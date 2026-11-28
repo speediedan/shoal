@@ -819,8 +819,20 @@ class View:
         return self.states.get(slug)
 
     def current_queue(self, slug: str) -> dict | None:
-        """The role's latest declared queue version (proposal §D), or None."""
-        return self.queues.get(slug)
+        """The role's latest declared queue version (proposal §D), or None. An ask the maintainer held to a time
+        (`asks_held`, `queue --hold-ask`) is back among the open `asks` once that time has passed, so every reader
+        (Needs you, the return and unraised-ask wakes, `next`) sees it open again without a write by the role."""
+        q = self.queues.get(slug)
+        held = (q or {}).get("asks_held")
+        if not held:
+            return q
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        due = [h for h in held if str(h.get("until") or "") <= now]
+        if not due:
+            return q
+        asks = list(q.get("asks") or [])
+        asks += [h["ask"] for h in due if h.get("ask") and h["ask"] not in asks]
+        return dict(q, asks=asks, asks_held=[h for h in held if h not in due] or None)
 
     def is_idle(self, slug: str) -> bool:
         """Idle = the role's latest queue version has no active item. A role that has

@@ -25,6 +25,12 @@ where you sit, and a question buried in a status report is not an ask.
    `queue` unpiped, never through grep or head: an `ERROR` (an ask number out of range) is the only
    sign that it wrote nothing. An ask whose answer was a condition stays recorded until the
    condition holds.
+6. **An ask the maintainer holds to a later time** ("hold until tonight", "ask me again tomorrow")
+   is neither answered nor open: record it with `queue --hold-ask <n> --hold-until <ISO UTC time>`
+   (at most 14 days out; pick a concrete time for "tonight" and say it in your reply). It leaves
+   Needs you until then, an item blocked on it stays blocked, and at that time it is open again and
+   you are woken to raise it. Do not leave a held ask open (it reads as a need all day) or drop it
+   (nothing brings it back). Asking it again with `--ask` opens it early.
 
 ## Answers from the Asks dialog
 

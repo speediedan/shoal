@@ -278,7 +278,12 @@ not shift as it does a number, and `shoal asks --question-json` carries each que
 role remove an answered ask in the same `queue` write that records its next wait or active item (one event: a write
 between the answer and the removal shows the answered ask as a need again), run unpiped, since an `--answered` number
 out of range is an `ERROR` that writes nothing (2026-11-26: `--answered 2` of one ask, piped through grep, left the
-ask in the next write for 11 s). `next` prints every
+ask in the next write for 11 s). An ask the maintainer holds to a later time is `queue --hold-ask <n> --hold-until
+<ISO>` (`asks_held` on the queue event, at most `worker.HOLD_MAX_DAYS` out): it is not an open ask, so it is no need, no
+return or unraised-ask wake and no user wait, while an item blocked on it stays blocked (`blockers.check`). Once its
+time passes `View.current_queue` puts it back among the open asks with no write by the role, so `asks-unraised` wakes
+the role to raise it (measured 2026-11-28: an ask held until the evening sat in Needs you all day, since a role could
+only keep it open or drop it). `next` lists held asks with their times. `next` prints every
 unread message of the maintainer's beside the newest five (it marks them all read). A
 prompting role is answered this way as well (`briefs.ANSWER_MAIL` in both briefs), and the answer reaches it through an
 open question (Wakes held for a person at the session, below). Each
