@@ -697,6 +697,40 @@ assert d["dropped_unanswered"] and d["dropped_unanswered"][0]["reason"] == "merg
 unset SHOAL_FAKE_PR
 [ "$(rc_of $H queue --shoal $SID --spec "$SPEC" --slug tl --asks-clear --no-sync)" = 1 ] || fail "blind --asks-clear accepted"
 check "asks=4" $H queue --shoal $SID --spec "$SPEC" --slug tl --answered 1 --answered 2 --no-sync
+# an ask the maintainer held to a time: kept, out of the open asks (no Needs you, no raise wake) until then
+[ "$(rc_of $H queue --shoal $SID --spec "$SPEC" --slug tl --hold-ask 1 --no-sync)" = 1 ] || fail "hold without a time accepted"
+[ "$(rc_of $H queue --shoal $SID --spec "$SPEC" --slug tl --hold-ask 1 --hold-until 2020-01-01T00:00Z --no-sync)" = 1 ] \
+  || fail "hold until a past time accepted"
+HOLD_UNTIL=$(date -u -d '+2 hours' +%Y-%m-%dT%H:%MZ)
+check "asks=3" $H queue --shoal $SID --spec "$SPEC" --slug tl --hold-ask 1 --hold-until "$HOLD_UNTIL" --no-sync
+check "asks=3" $H queue --shoal $SID --spec "$SPEC" --slug tl --no-sync   # a later write carries the hold forward
+check "ASKS HELD by the maintainer .*(until " $H next --shoal $SID --spec "$SPEC" --slug tl --peek --no-sync
+(cd "$SHOALD" && python3 - "$SPEC" <<'PY') || fail "held asks: view and expiry"
+import sys
+from ledger import Ledger, View
+from roles import ShoalSpec
+spec = ShoalSpec.load(sys.argv[1])
+view = View(Ledger(spec.sid, root=spec.ledger_dir, sync=False), spec)
+q = view.current_queue("tl")
+assert len(q["asks"]) == 3 and len(q["asks_held"]) == 1, q
+held = q["asks_held"][0]["ask"]
+assert held not in q["asks"], "a held ask is not an open one"
+# its time passes: the view puts it back among the open asks, with no write by the role
+view.queues["tl"] = dict(view.queues["tl"], asks_held=[dict(view.queues["tl"]["asks_held"][0], until="2020-01-01T00:00:00Z")])
+q2 = view.current_queue("tl")
+assert len(q2["asks"]) == 4 and held in q2["asks"] and not q2.get("asks_held"), q2
+# an item blocked on an ask stays blocked while the ask is held
+import blockers
+st, why = blockers.check(spec, view, "tl", {"asks": [], "asks_held": [{"ask": "x", "until": "2099-01-01T00:00:00Z"}]},
+                         "acme/app#1", "ask", {})
+assert st == "live" and "held until" in why, (st, why)
+print("held asks ok")
+PY
+# asking it again opens it at once (the role raises it early); then the cleanup clears every open ask
+HELD_TEXT=$(cd "$SHOALD" && python3 -c "
+from ledger import Ledger, View; from roles import ShoalSpec; s = ShoalSpec.load('$SPEC')
+print(View(Ledger(s.sid, root=s.ledger_dir, sync=False), s).current_queue('tl')['asks_held'][0]['ask'])")
+check "asks=4" $H queue --shoal $SID --spec "$SPEC" --slug tl --ask "$HELD_TEXT" --no-sync
 check "asks=0" $H queue --shoal $SID --spec "$SPEC" --slug tl --asks-clear --drop-reason "selftest cleanup" --no-sync
 # later sections still read ref states (asks naming #9301): answer them offline, never from GitHub
 export SHOAL_FAKE_REF_STATE='{"acme/app#9301": "OPEN"}'

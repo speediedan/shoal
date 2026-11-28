@@ -133,6 +133,9 @@ def check(spec, view, slug: str, q: dict, item_k: str, blocker: str, meta: dict 
     if k == "ask":
         if (q or {}).get("asks"):
             return "live", "ask recorded"
+        held = (q or {}).get("asks_held") or []
+        if held:  # the maintainer held it to a time: still the item's blocker, raised again then
+            return "live", f"ask held until {min(str(h.get('until') or '') for h in held)}"
         return "resolved", "no ask recorded: raise it (`queue --ask`) or the item is free"
     if k == "role":
         from ledger import item_key

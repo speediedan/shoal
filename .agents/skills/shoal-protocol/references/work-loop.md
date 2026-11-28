@@ -28,7 +28,8 @@
      `--ask`. Work the item needs that has no issue yet is not a blocker: do it within the item, or
      file it as an issue of its own and reference that. A free-text `hold:` names nothing, so the
      board reads it as blocked on nothing, and `next` prints `HOLD UNREFERENCED` for it;
-   - `--ask "<question>"`, `--answered <n>`, `--drop-ask <n> --drop-reason <why>`: see
+   - `--ask "<question>"`, `--answered <n>`, `--drop-ask <n> --drop-reason <why>`,
+     `--hold-ask <n> --hold-until <ISO>`: see
      `asks-and-offline.md`.
 3. Keep working the active item in the same turn.
 

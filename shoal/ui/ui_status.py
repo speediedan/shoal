@@ -528,6 +528,8 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
         "offers_open": len(view.queue(slug)),
         "mail_since_boundary": len(mail),
         "asks": [_short(a, 160) for a in asks],
+        # asks the maintainer held to a time (`queue --hold-ask`): not open, so never Needs you, until that time
+        "asks_held": [{"ask": _short(h.get("ask"), 160), "until": h.get("until")} for h in q.get("asks_held") or []],
         # each ask's id (ask_answers.ask_id of its full text): an answer names its ask by it, never by number alone
         "ask_ids": [ask_answers.ask_id(a) for a in asks],
         "answered": answer,
