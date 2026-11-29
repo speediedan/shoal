@@ -999,11 +999,52 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
         print("note: status ACTIVE means you keep working in this turn. The LAST write of every turn is a sleep "
               "status: `queue --wait <sub> --holder .. --target ..` (arm the waiter first) or `queue --idle`, or "
               "`--active <next item>` and continue. A turn that ends while active is woken to CONTINUE.")
+    ack_wakes(spec.sid, slug)
+    return 4 if lost else 0
+
+
+def ack_wakes(sid: str, slug: str) -> None:
+    """A `queue` write answers the pending wake requests (`/tmp/<id>/wake-<slug>`) the role has seen: those its watcher
+    delivered (sidecar `wake:<ts>` ids), and those written before its last `next` (the read cursor's time, which every
+    non-peek `next` rewrites). One that is neither stays for the watcher to deliver. Measured 2026-11-29: a role's fresh session read `next` while the maintainer was
+    offline, `offline off` queued its return wake 13 s later, and the boot turn's closing `queue` write removed that
+    wake unseen, so the role's saved ask was never raised."""
+    import json as _json
+    path = os.path.join(state_dir(sid), f"wake-{slug}")
     try:
-        os.remove(os.path.join(state_dir(spec.sid), f"wake-{slug}"))  # a pending health wake is now answered
+        read_at = datetime.datetime.fromtimestamp(os.path.getmtime(os.path.join(state_dir(sid), f"mail-read-{slug}")),
+                                                  datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OSError:
+        read_at = ""  # never read here: every pending request is answered, as before
+    try:  # the requests the role's watcher has delivered (`wake:<ts>` ids): the role saw those in its prompt
+        from ledger_watch import load_sidecar, sidecar_path
+        delivered = set(filter(None, load_sidecar(sidecar_path(sid, slug)).get("delivered", "").split(",")))
+    except Exception:  # noqa: BLE001 - no sidecar: nothing is known delivered
+        delivered = set()
+    keep = []
+    try:
+        with open(path) as fh:
+            for line in fh:
+                try:
+                    ts = str(_json.loads(line).get("ts") or "")
+                except ValueError:
+                    continue
+                if read_at and ts > read_at and f"wake:{ts}" not in delivered:
+                    keep.append(line if line.endswith("\n") else line + "\n")
+    except OSError:
+        return
+    try:
+        if not keep:
+            os.remove(path)
+            return
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            fh.writelines(keep)
+        os.replace(tmp, path)
+        print(f"note: {len(keep)} wake request(s) arrived after your last `next` and stay pending: run `shoal next` "
+              f"now and act on them")
     except OSError:
         pass
-    return 4 if lost else 0
 
 
 def cmd_freeze(a) -> int:

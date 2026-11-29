@@ -191,7 +191,7 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
 
 def _wake_requests(sid: str, slug: str) -> list[tuple[str, str]]:
     """Health-quorum wake requests (/tmp/<id>/wake-<slug>): one delivery per request line.
-    The file is removed by the role's next `shoal queue` write (the acknowledgement)."""
+    A `shoal queue` write removes the requests written before the role's last `next` (worker.ack_wakes)."""
     import json as _json
     out = []
     try:

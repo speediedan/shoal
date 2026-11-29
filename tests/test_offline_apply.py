@@ -326,5 +326,66 @@ class OfflineOffTests(unittest.TestCase):
         self.assertIn("[dry-run] user-offline off; would wake ['r1']; would list 1 recorded ask(s)", out)
 
 
+class AckWakesTests(unittest.TestCase):
+    """A `queue` write answers only the wake requests the role could have read (written before its last `next`)."""
+
+    def setUp(self):
+        import json as _json
+        from roles import state_dir
+        self.json = _json
+        self.sid = f"ackwakes-{os.getpid()}-{time.time_ns()}"
+        self.dir = state_dir(self.sid)
+        os.makedirs(self.dir, exist_ok=True)
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        self.wake = os.path.join(self.dir, "wake-r1")
+        self.cursor = os.path.join(self.dir, "mail-read-r1")
+
+    def write(self, *stamps):
+        with open(self.wake, "w") as fh:
+            for ts in stamps:
+                fh.write(self.json.dumps({"ts": ts, "condition": "user-offline-off", "text": "back"}) + "\n")
+
+    def read_at(self, ts):
+        import calendar
+        with open(self.cursor, "w") as fh:
+            fh.write("2026-11-29T04:33:32Z\n")  # the cursor's content is a msg ts; its mtime is when `next` ran
+        t = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+        os.utime(self.cursor, (t, t))
+
+    def test_a_wake_queued_after_the_roles_last_next_survives_its_queue_write(self):
+        # measured 2026-11-29: `next` at 17:36:01Z, the return wake at 17:36:14Z, the boot turn's write at 17:37:29Z
+        self.read_at("2026-11-29T17:36:01Z")
+        self.write("2026-11-29T17:30:00Z", "2026-11-29T17:36:14Z")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            worker.ack_wakes(self.sid, "r1")
+        kept = [self.json.loads(x)["ts"] for x in open(self.wake)]
+        self.assertEqual(kept, ["2026-11-29T17:36:14Z"], "the one it read is answered; the later one stays")
+        self.assertIn("1 wake request(s) arrived after your last `next`", out.getvalue())
+
+    def test_a_wake_its_watcher_delivered_is_answered_even_without_a_next(self):
+        self.read_at("2026-11-29T17:36:01Z")
+        self.write("2026-11-29T17:36:14Z")
+        with open(os.path.join(self.dir, "ledger-watch-r1.state"), "w") as fh:
+            fh.write("pid=1\ndelivered=msg:abc,wake:2026-11-29T17:36:14Z\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            worker.ack_wakes(self.sid, "r1")
+        self.assertFalse(os.path.exists(self.wake), "the role saw it in its prompt")
+
+    def test_wakes_the_role_could_read_are_all_answered(self):
+        self.read_at("2026-11-29T17:40:00Z")
+        self.write("2026-11-29T17:36:14Z")
+        with contextlib.redirect_stdout(io.StringIO()):
+            worker.ack_wakes(self.sid, "r1")
+        self.assertFalse(os.path.exists(self.wake))
+
+    def test_no_read_cursor_answers_everything_as_before(self):
+        self.write("2026-11-29T17:36:14Z")
+        with contextlib.redirect_stdout(io.StringIO()):
+            worker.ack_wakes(self.sid, "r1")
+        self.assertFalse(os.path.exists(self.wake))
+        worker.ack_wakes(self.sid, "r1")  # no file: nothing to do
+
+
 if __name__ == "__main__":
     unittest.main()

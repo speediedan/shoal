@@ -903,7 +903,7 @@ harness implements it in its own way:
 | harness | watcher alive | watcher dead |
 | --- | --- | --- |
 | opencode | a direct send to the session | the same |
-| Claude Code | a wake-request file `/tmp/<id>/wake-<slug>`, delivered by the role's own `ledger-watch` and acknowledged by its next `queue` write | a direct wake from the quorum (below) |
+| Claude Code | a wake-request file `/tmp/<id>/wake-<slug>`, delivered by the role's own `ledger-watch` and acknowledged by its next `queue` write, which answers only the requests the role has seen: delivered by its watcher (sidecar `wake:<ts>`) or written before its last `next` (`worker.ack_wakes`, by the read cursor's time); one that is neither stays to be delivered (2026-11-29: a boot turn's closing write removed the return wake queued 13 s after its `next`, and the role's ask was never raised) | a direct wake from the quorum (below) |
 
 Claude needs a wake path of its own because a headless send to a running Claude session forks it
 instead of waking it. A harness with no implementation returns `no-adapter`, and the condition
