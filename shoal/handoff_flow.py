@@ -66,6 +66,31 @@ def between(entry: dict) -> bool:
         role, health.claude_busy() if role.ecosystem == "claude" else {}, entry.get("cwd", "")) is True
 
 
+def wake_seat(label: str, text: str, dry_run: bool = False) -> str:
+    """Deliver `text` to a saved standalone seat on this host, the way an operator handoff asks one for a checkpoint,
+    only when it is between turns and never to the caller's own seat. Returns what happened."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(here, "ui"))
+    import backends
+    try:
+        entry = standalone_entry(label)
+    except HandoffError as exc:
+        return f"not woken: {exc}"
+    if is_self(entry):
+        return "not woken: it is the seat running this command"
+    if not between(entry):
+        return "not woken: the seat is mid-turn (it reads the ledger when it finishes)"
+    if dry_run:
+        return "dry-run: would wake"
+    backend = backends.get(entry["harness"])
+    if entry["harness"] == "claude":
+        import handover
+        spec, role = handover._pseudo(entry)
+        return "woken: " + backend.deliver(spec, role, entry["session"], text)
+    backend.send(entry["session"], entry.get("cwd") or os.getcwd(), text, model=entry.get("model", ""))
+    return "woken: send"
+
+
 def question_open(harness: str, session: str) -> bool:
     """A live Claude session stopped at an open question prompt. Other harnesses report no such state."""
     if harness != "claude" or not session:

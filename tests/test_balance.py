@@ -93,6 +93,19 @@ hot = [week(98.5, 30, "claude"), week(40, 96, "claude-2")]
 got = pick("", {A: 60.0, B: 140.0}, 0.5, snap=hot, over_for_min=0, left=B)
 check(got and got[1] == "claude-2" and "is near its limit (week 98.5% used)" in got[2],
       f"a quiet role leaves an account near its limit like any other: {got}")
+# a relaunch with no session (unpark) starts off an account that takes no new session, whatever `rebalance` says
+spent = [week(97.9, 30, "claude"), week(76, 86, "claude-2")]
+here = next(r for r in accounts.rank("claude", NOW, spent) if r["account"] == "")
+check(0 < here["score"] < accounts.RELAUNCH_FLOOR and not here["near"], f"97.9% of a week: open, not near: {here}")
+got = accounts.relaunch_pick("claude", "", NOW, spent)
+check(got and got[0] == "claude-2" and "claude has too little left for a new session" in got[1], f"unpark leaves it: {got}")
+check(accounts.relaunch_pick("claude", "", NOW, hot)[0] == "claude-2", "and an account near its limit")
+check(accounts.relaunch_pick("claude", "claude-2", NOW, spent) is None, "an account with room keeps its roles")
+check(accounts.relaunch_pick("claude", "", NOW, EVEN) is None, "and so does one at 40%")
+check(accounts.relaunch_pick("claude", "", NOW, [week(99, 30, "claude"), week(99, 30, "claude-2")]) is None,
+      "with nowhere better to go it keeps the recorded account")
+check(accounts.relaunch_pick("claude", "", NOW, [dict(week(99, 30, "claude"), stale=True), week(40, 96, "claude-2")])
+      is None, "a stale reading of its own account keeps it (nothing proves it spent)")
 # counts: with no spend known every role weighs 1 and the margin is in roles
 got = accounts.balance_pick("claude", "", {A: 7, B: 4}, False, ["claude"], NOW, EVEN)
 check(got and "7 roles against a 5.5-role share" in got[2], f"count mode: 1.5 roles over, a cut of 2 roles: {got}")

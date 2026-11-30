@@ -524,6 +524,32 @@ def choose(provider: str, now: float | None = None, snap: list | None = None) ->
                            f"({top['binding']})"
 
 
+# below this headroom score (the pace an account can still sustain to its reset, as a fraction of its average pace) a
+# relaunch does not start on it: 97.9% of a week used with 1.2 d left scores 0.0056, "open" yet spent within hours
+RELAUNCH_FLOOR = 0.05
+
+
+def relaunch_pick(provider: str, account: str, now: float | None = None,
+                  snap: list | None = None) -> tuple[str, str] | None:
+    """(account, why) a relaunch of a role with no session (unpark) should start on instead of its recorded `account`,
+    or None to keep it: only when that account has a fresh reading under RELAUNCH_FLOOR (or near a limit) and the
+    selection policy (`choose`) names another at or over it. A fresh session is not a move, so this holds whether or
+    not `[accounts] rebalance` is on (measured 2026-11-27: four roles unparked onto an account at 98% of its week, not
+    yet "near" under the 2% reserve, each needing a forced handoff within minutes of its boot)."""
+    if provider in excluded() or not several(provider) or setting("select", "balance") != "balance":
+        return None
+    rows = rank(provider, now, snap)
+    here = next((r for r in rows if r["account"] == (account or "")), None)
+    if here is None or here["score"] is None or (here["score"] >= RELAUNCH_FLOOR and not here["near"]):
+        return None
+    pick, why = choose(provider, now, snap)
+    to = next((r for r in rows if r["account"] == pick), None)
+    if pick == (account or "") or to is None or (to["score"] or 0) < RELAUNCH_FLOOR:
+        return None
+    return pick, f"{name(provider, account)} has too little left for a new session ({here['near'] or here['binding']}); " \
+                 f"{name(provider, pick)}: {why}"
+
+
 def choose_any(providers: list[str] | None = None, now: float | None = None,
                snap: list | None = None) -> tuple[str, str, str]:
     """(provider, account, why) across the balancing pool (`pool`): the account with the most weighted headroom of any

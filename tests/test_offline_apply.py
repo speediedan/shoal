@@ -124,8 +124,9 @@ class DetachedOfflineTests(unittest.TestCase):
 
 
 class FakeView:
-    def __init__(self, asks, offline=True, states=None):
+    def __init__(self, asks, offline=True, states=None, events=None):
         self.asks, self.offline, self.done, self.states = asks, offline, {}, states or {}
+        self.ledger = types.SimpleNamespace(events=lambda: list(events or []))
 
     def user_offline(self):
         return {"ts": "2026-11-20T00:00:00Z"} if self.offline else None
@@ -141,7 +142,7 @@ class OfflineOffTests(unittest.TestCase):
     """`offline off` on a synthetic shoal: the record first, the wakes a few at a time, the listing bounded."""
 
     def run_off(self, asks, wake, states, budget=5.0, dry_run=False, role_states=None, features=None, roles=None,
-                remote=None, sync=True):
+                remote=None, sync=True, ledger_events=None, seats=None, seat_wake=None):
         events, lock = [], threading.Lock()
         roles = roles or [types.SimpleNamespace(slug=s) for s in ("r1", "r2", "r3", "r4", "idle")]
         spec = types.SimpleNamespace(sid="alpha-20261101-000000", ledger_dir="", effective_repos=["example/app"],
@@ -174,7 +175,16 @@ class OfflineOffTests(unittest.TestCase):
         a = types.SimpleNamespace(sid=spec.sid, spec="", state="off", until="", note="", force=False, dry_run=dry_run,
                                   no_sync=True, ledger_dir="")
         out = io.StringIO()
-        with patch.object(worker, "_load", return_value=(spec, led, FakeView(asks, states=role_states))), \
+        import handoff_flow
+        import standalone
+
+        def wake_seat(label, text, dry_run=False):
+            events.append(("seat", label, text))
+            return (seat_wake or {}).get(label, "woken: deliver")
+        with patch.object(worker, "_load", return_value=(spec, led, FakeView(asks, states=role_states,
+                                                                              events=ledger_events))), \
+             patch.object(standalone, "load_standalone", return_value=list(seats or [])), \
+             patch.object(handoff_flow, "wake_seat", side_effect=wake_seat), \
              patch.object(worker, "View", return_value=FakeView({}, offline=False)), \
              patch.object(worker, "known_repos", return_value={}), patch.object(worker, "ref_state", side_effect=ref_state), \
              patch.object(worker, "HINT_BUDGET_S", budget), patch.object(health, "request_wake", side_effect=request_wake), \
@@ -239,6 +249,26 @@ class OfflineOffTests(unittest.TestCase):
         # without workwake every msg wakes its role: no mail then
         _, _, events, _ = self.run_off({"r1": ["merge #1"]}, lambda s: "wake-file", {}, role_states=waits)
         self.assertFalse([e for e in events if e[0] == "msg"], events)
+
+    def test_the_return_tells_each_saved_seat_that_wrote_while_the_maintainer_was_away(self):
+        # 2026-11-30: offline off at 15:53Z registered on both shoals, and the operator seat that kept the group
+        # overnight (writing as ext:<label>) learned of it only from the maintainer: a seat is no shoal role
+        ev = [{"ts": "2026-11-19T23:00:00Z", "by": "ext:old-seat"}, {"ts": "2026-11-20T09:12:00Z", "by": "ext:ops"},
+              {"ts": "2026-11-20T09:13:00Z", "by": "ext:elsewhere"}, {"ts": "2026-11-20T09:14:00Z", "by": "r1"}]
+        seats = [{"label": "ops", "session": "s1"}, {"label": "old-seat", "session": "s2"},
+                 {"label": "elsewhere", "session": "s3", "host": "host-b"}, {"label": "quiet", "session": "s4"}]
+        rc, out, events, _ = self.run_off({}, lambda s: "wake-file", {}, ledger_events=ev, seats=seats,
+                                          seat_wake={"ops": "not woken: the seat is mid-turn"})
+        self.assertEqual(rc, 0, out)
+        told = [e for e in events if e[0] == "seat"]
+        self.assertEqual([e[1] for e in told], ["ops"], "only a seat on this host that wrote during the window")
+        self.assertIn("the maintainer is back", told[0][2])
+        kinds = [e[0] for e in events]
+        self.assertLess(kinds.index("record"), kinds.index("seat"), "the record before the seat is told")
+        self.assertIn("  seat ops: not woken: the seat is mid-turn", out)
+        _, out, events, _ = self.run_off({}, lambda s: "wake-file", {}, ledger_events=ev, seats=seats, dry_run=True)
+        self.assertEqual(events, [])
+        self.assertIn("would tell seat(s) ops", out)
 
     def roles_across_hosts(self):
         ns = types.SimpleNamespace

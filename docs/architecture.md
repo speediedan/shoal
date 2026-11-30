@@ -235,7 +235,9 @@ woken to continue after `after_min` (default 5).
 **Wakes are work-only.** A role's `ledger-watch` wakes it for: an offer to it or to `*` while it is
 idle, or a `--now` offer at any time; strong board candidates when it is idle with nothing queued; a lost
 claim on, or withdrawal of, its active item; a health wake request. **Msgs are mail**: `next`
-prints them, and they wake nobody unless `user` sends one with `--wake`.
+prints them, and they wake nobody unless `user` sends one with `--wake`, or a peer role sends a `request` with
+`--ack` to a role between turns (idle, or waiting): that one wakes it at once rather than at the health ladder's
+10-minute unacked-work wake (`ledger_watch.peer_request_wakes`). A working role reads it at its boundary.
 
 **User-offline mode.** `offline on` is a `system` event from `user`. `next` then tells every role
 never to wait on the maintainer, to record each blocking ask with `queue --ask`, to stack PRs where
@@ -254,7 +256,11 @@ wake. A role on another host is woken by that host, never this one: the toggle a
 skipping a role that has written since the toggle, and prints each host's answer (`on <host> (<roles>): ...`). Left
 to that host's quorum (`asks-on-return`, after its 3 min grace and its next tick) the return reached two roles 7
 min late (2026-11-27); the quorum stays the fallback when a host cannot be reached. A parked role holding asks has no
-session to wake: the toggle names it with the `unpark` line that brings it back to raise them. The hint's GitHub reads (one per referenced item, cached per process) run eight at a time
+session to wake: the toggle names it with the `unpark` line that brings it back to raise them. A saved standalone seat
+is no role, so neither the wakes nor the return mail reach one: `offline off` also tells each seat saved on this host
+that wrote to the shoal (as `ext:<label>`) since the offline record (`worker.proxy_seats`, `tell_seats`), one message
+through `handoff_flow.wake_seat` and only between its turns, so an operator seat that kept the group overnight reports
+to the maintainer (2026-11-30: the operator seat learned of a 15:53Z return only from the maintainer). The hint's GitHub reads (one per referenced item, cached per process) run eight at a time
 (`REF_READS_AT_ONCE`) from before the record is written, and the listing waits at most `HINT_BUDGET_S` (20 s) for
 them: an ask whose item was not read by then is listed `(not checked: GitHub was slow)`. Two shoals with 28 asks read
 one by one took 33 s of GitHub reads and wake texts, past the Herdr app's 30 s exec limit (measured 2026-11-20), and
@@ -876,7 +882,11 @@ watchers with SIGKILL (no exit path can deliver a wake to the stopped session) a
 note, until} beside the empty session, which `show` prints. A full restart keeps a parked role parked; naming
 it (`restart --only`, `unpark`) relaunches it and clears the record. A relaunch starts on the account the role recorded;
 `unpark --account <name>` passes restart's `--set-account` for each role, so a role parked to spare a nearly spent
-account comes back on another one, not on the account it was parked to spare. `shoal remove-role` takes a role out for good (stops its session and watchers, prunes its incarnations
+account comes back on another one, not on the account it was parked to spare. Without `--account`, `unpark` and the
+quorum's automatic unpark check the recorded account first (`accounts.relaunch_pick`): when its fresh reading scores
+under `RELAUNCH_FLOOR` (0.05 of its average pace left to its reset: 97.9% of a week with 1.2 d left scores 0.006) or is
+near a limit, and the selection policy names another account of the provider at or over the floor, the role relaunches
+there and the line says why. A new session is not a move, so this holds whether or not `[accounts] rebalance` is on. `shoal remove-role` takes a role out for good (stops its session and watchers, prunes its incarnations
 on every harness, withdraws the offers addressed to it so those items can be filled again, releases its claims so they stay
 gone if the slug ever returns, removes it from the spec, writes
 `role-removed`; the ledger keeps its history), and `shoal remove-session`
@@ -2278,7 +2288,9 @@ block on Herdr's mod), and name each role in its shoal's color on its real host,
 (`shoal.group`, `shoal.state`: `ui_app.role_agent` from a status row's `agent`, `ui_app.standalone_agent` from a seat's
 report and registry entry: a Claude seat's job state with its background tasks and last turn's end, a Muse or Codex seat's
 status line (`native_report`), the wait it declared with `ui wait`, and a reply dismissed with `dismiss --session`,
-[`ui.md`](ui.md)), with Herdr's status on the same scale for a row that has none;
+[`ui.md`](ui.md)), with Herdr's status on the same scale for a row that has none. A role card whose terminal reports
+its attached client (`app=claude-code`, kept at a question or permission prompt) keeps the card's own icon, its
+provider's with the account's badge, from the app's `programs.json` (`shoalProgram`, read at most once a minute);
 `shoal-status` adds the next needs-you agent (Ctrl+Alt+N, in the pulse's order), the way back to home (`ui app-home`) and to a lattice (`ui app-lattice`) and per-provider usage (its hover gives each window's time to reset, not the percentages the bars show; read with `ui usage --json` from every machine at once, keeping the best answer: most accounts read, then most fresh, the machine of the space in view first on a tie, and drawing at once one where every account is read and fresh, since a host whose cache no UI feed refreshes answers with stale rows and `not collected yet`; until a reading lands it says `usage …`, a reading over an hour old, `USAGE_MAX_AGE_S`, is drawn as waiting and not as a value, and in its first two minutes a pass with no complete answer is retried every 5 s while the other machines' connections come up), and runs `ui app-sync` on a
 slow timer so roles tabs follow the roles, and this computer's copied mods and patched clones follow its checkout
 (`refresh_app_mods`: a pull updates the linked mods but left the copies on the last install's code). A roles tab is rebuilt only when every card in it is idle. The work is split where the data lives. `ui app-plan` runs on the host with the shoals

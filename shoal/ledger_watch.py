@@ -94,13 +94,27 @@ def now_iso() -> str:
 _RESOLVED_SEEN: set[str] = set()  # wait keys seen resolved on an earlier tick (the waittargets grace)
 
 
+def peer_request_wakes(view: View, slug: str, m: dict) -> bool:
+    """A peer's request that asks for an ack wakes its target between turns (idle, or waiting), not at the health
+    ladder's 10-minute wake: the same turn, 10 to 15 minutes sooner (measured 2026-11-29/30: two requests from one role to
+    another sat 6 and 15 minutes; every peer request since 11-20 asked for an ack). A working role reads it as
+    mail at its boundary, and the ladder still backs it; the maintainer's and the system's requests keep their paths."""
+    if m.get("kind") != "request" or not m.get("ack") or m.get("by") in ("user", "shoal") or m.get("by") == slug:
+        return False
+    if view.acknowledged(m):
+        return False
+    st = view.role_state(slug) or {}
+    return view.is_idle(slug) or st.get("state") == "waiting"
+
+
 def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str, str]]:
     """[(event id, one-line description)] for everything that needs slug now.
 
     With spec `features.workwake` (architecture doc §3.3) only WORK wakes the role: an
     offer while it is idle (or a `--now` offer from user), a change to
     its ACTIVE item, board candidates when idle with nothing queued, or a health wake
-    request. Msgs are mail (read by `shoal next`), except a `user` msg sent `--wake`."""
+    request. Msgs are mail (read by `shoal next`), except a `user` msg sent `--wake` and a peer's ack-requested
+    request to a role between turns (peer_request_wakes)."""
     out = []
     workwake = bool((getattr(spec, "features", {}) or {}).get("workwake")) if spec is not None else False
     idle = view.is_idle(slug) if workwake else True
@@ -122,7 +136,7 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
     # mid-turn, or deferred for background work, is older than the turn-end queue write that should release it,
     # and a role that wrote that queue without `next` never saw it (measured 2026-10-26: two held wakes lost)
     for m in view.msgs_to(slug, since_ts=mail_read_since(view.ledger.sid, slug)):
-        if workwake and not (m.get("by") == "user" and m.get("wake")):
+        if workwake and not (m.get("by") == "user" and m.get("wake")) and not peer_request_wakes(view, slug, m):
             continue  # mail, not a wake
         out.append((m["id"], f"MSG {m['by']}->{m['to']} [{m.get('kind', 'info')}] {short(m.get('text', ''), 120)}"
                     + (" (ack requested)" if m.get("ack") else "")))
