@@ -413,27 +413,9 @@ def _pct(v):
 # ---- waking a seat (opt-in) -----------------------------------------------------------
 
 def wake_seat(label, text, dry_run=False):
-    """Deliver `text` to a saved standalone seat on this host, the way an operator handoff asks one
-    for a checkpoint, only when it is between turns. Returns what happened."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    sys.path.insert(0, os.path.join(here, "ui"))
-    import backends
+    """Deliver `text` to a saved standalone seat on this host between its turns (handoff_flow.wake_seat)."""
     import handoff_flow
-    try:
-        entry = handoff_flow.standalone_entry(label)
-    except handoff_flow.HandoffError as exc:
-        return f"not woken: {exc}"
-    if not handoff_flow.between(entry):
-        return "not woken: the seat is mid-turn (it can read the report when it finishes)"
-    if dry_run:
-        return "dry-run: would wake"
-    backend = backends.get(entry["harness"])
-    if entry["harness"] == "claude":
-        import handover
-        spec, role = handover._pseudo(entry)
-        return "woken: " + backend.deliver(spec, role, entry["session"], text)
-    backend.send(entry["session"], entry.get("cwd") or os.getcwd(), text, model=entry.get("model", ""))
-    return "woken: send"
+    return handoff_flow.wake_seat(label, text, dry_run)
 
 
 # ---- commands -------------------------------------------------------------------------

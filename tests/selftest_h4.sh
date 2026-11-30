@@ -574,6 +574,7 @@ echo "== 8 wakes are work-only: busy roles are not woken by offers or peer mail"
 $H queue --shoal $SID --spec "$SPEC" --slug tl --active $I4:fix --next "" --no-sync >/dev/null
 $H offer --shoal $SID --spec "$SPEC" --to tl --item app#9201:fix --no-sync >/dev/null
 $H msg --shoal $SID --spec "$SPEC" --by up --to tl --text "peer chatter" --no-sync >/dev/null
+PEER_REQ=$($H msg --shoal $SID --spec "$SPEC" --by up --to tl --kind request --ack --text "peer needs a hand" --no-sync | sed -n 's/.*\[\([0-9a-f]*\)\]$/\1/p')
 python3 - "$SHOALD" "$SPEC" "$A" <<'PY' || fail "busy-role gating wrong"
 import sys; sys.path.insert(0,sys.argv[1])
 from roles import ShoalSpec; from ledger import Ledger, View; from ledger_watch import actionable
@@ -598,7 +599,10 @@ from roles import ShoalSpec; from ledger import Ledger, View; from ledger_watch 
 s=ShoalSpec.load(sys.argv[2]); v=View(Ledger(s.sid,root=sys.argv[3],sync=False),s)
 acts=[d for _,d in actionable(v,"tl",s.role("tl"),s,board=True)]
 assert any("9201" in d for d in acts) and not any("peer chatter" in d for d in acts), acts
+assert any("peer needs a hand" in d for d in acts), acts  # an ack-requested peer request wakes a role between turns
 PY
+[ -n "$PEER_REQ" ] || fail "peer request id not printed"
+$H msg --shoal $SID --spec "$SPEC" --by tl --to up --re "$PEER_REQ" --text "on it" --no-sync >/dev/null  # acked: no unacked work later
 check "MAIL" $H next --shoal $SID --spec "$SPEC" --slug tl --no-sync
 
 echo "== 9 health quorum: leeway, ladder, adapters, peer check, validity, resolved waits"

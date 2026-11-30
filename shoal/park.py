@@ -177,9 +177,31 @@ def unpark(spec, spec_path: str, slugs: list[str], dry_run: bool = False, accoun
         print(f"unpark: {', '.join(not_parked)} not parked (unknown, or it has a session): use restart for those")
         return 1
     base = unpark_argv(spec_path, slugs)
-    argv = base + [f"--set-account={s}:{account}" for s in slugs if account] + (["--dry-run"] if dry_run else [])
+    sets = [f"--set-account={s}:{account}" for s in slugs] if account else relaunch_accounts(spec, slugs)
+    argv = base + sets + (["--dry-run"] if dry_run else [])
     print("unpark: " + " ".join(argv[len(base) - 5:]))
     return subprocess.run(argv).returncode
+
+
+def relaunch_accounts(spec, slugs: list[str], say=print) -> list[str]:
+    """restart's `--set-account` for each local role whose recorded account takes no new session now, to the one the
+    selection policy picks (accounts.relaunch_pick); nothing for the others, which keep theirs."""
+    import accounts
+    from roles import is_local
+    out = []
+    for s in slugs:
+        r = spec.role(s)
+        if r is None or not is_local(r, spec):
+            continue
+        try:
+            pick = accounts.relaunch_pick(r.ecosystem, r.account)
+        except Exception as exc:  # noqa: BLE001 - a reading problem never blocks a relaunch; it keeps its account
+            say(f"unpark: {s}: account check skipped ({exc})")
+            continue
+        if pick is not None:
+            say(f"unpark: {s}: {pick[1]}")
+            out.append(f"--set-account={s}:{pick[0] or r.ecosystem}")
+    return out
 
 
 def due(spec) -> list:
@@ -208,9 +230,11 @@ def auto_unpark(spec, spec_path: str, state: dict, acts: list, dry_run: bool = F
         last = seen.get(r.slug)
         if last and (age_min(last) or 0.0) < UNPARK_RETRY_MIN:
             continue
-        argv = unpark_argv(spec_path, [r.slug])
+        notes: list[str] = []
+        argv = unpark_argv(spec_path, [r.slug]) + relaunch_accounts(spec, [r.slug], say=notes.append)
         if dry_run:
-            acts.append((r.slug, "unpark", f"would restart ({r.parked.get('until')}: {why}) (dry-run)"))
+            acts.append((r.slug, "unpark", f"would restart ({r.parked.get('until')}: {why})"
+                         + "".join(f"; {n.removeprefix('unpark: ')}" for n in notes) + " (dry-run)"))
             continue
         from backends import spawn_detached
         from roles import state_dir
@@ -219,7 +243,8 @@ def auto_unpark(spec, spec_path: str, state: dict, acts: list, dry_run: bool = F
         spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=open(log, "a"), stderr=subprocess.STDOUT,
                        cwd=spec.dir or None)
         seen[r.slug] = iso()
-        acts.append((r.slug, "unpark", f"{r.parked.get('until')} {why}: restart started (log {log})"))
+        acts.append((r.slug, "unpark", f"{r.parked.get('until')} {why}: restart started (log {log})"
+                     + "".join(f"; {n.removeprefix('unpark: ')}" for n in notes)))
 
 
 def autopark_cfg(spec) -> dict | None:

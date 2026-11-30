@@ -34,7 +34,8 @@ per decision. That is stigmergy: coordination through the traces each agent leav
    it with a reason. A busy lease is a wait on `lease:<key>`, never idle. A freeze binds only while `next` prints `FREEZE ACTIVE`; a message announcing one
    binds nothing once `next` stops showing it.
 3. **Only work wakes you.** New work while idle, a change to your active item, a wait you armed, or
-   a health wake. Mail never wakes you; read it at the boundary. To get a peer to do something, the
+   a health wake. Mail never wakes you (except a peer's `--kind request --ack`, which wakes you between turns:
+   ack it with `msg --re <id>`); read it at the boundary. To get a peer to do something, the
    maintainer offers it as work, or you hand your claim over with `release --kind handoff --to
    <role>`. A maintainer answer that delegates your items to a peer is carried out the same way
    (claim each item, then hand it over), never by mail, and the ask is not done until the handoff

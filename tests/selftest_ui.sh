@@ -2551,6 +2551,8 @@ import os, shutil, subprocess, tempfile
 if shutil.which("node"):
     js = "\n".join(l for l in helper[:helper.index("export default class Agents extends View {")].split("\n") if not l.startswith("import "))
     js = ('const shared = () => ({}); const run = () => null; const panes = () => []; const openOverlay = () => null;\n'
+          'const FILES = {}; let fileReads = 0; const appHome = () => "/app";\n'
+          'const readTextFile = async (p) => (fileReads++, FILES[p] ?? null);\n'
           'const T = { r1: { "shoal.group": "waiting", "shoal.state": "remote-ci", "shoal.pane": "alpha/core" },\n'
           '            r2: { "shoal.group": "dismissed", "shoal.state": "asked" }, s1: { "shoal.state": "your-turn" },\n'
           '            a1: { "shoal.group": "working", "shoal.state": "working", "shoal.pane": "alpha/core", "shoal.attached": "1" },\n'
@@ -2613,7 +2615,18 @@ if shutil.which("node"):
           'for (const a of Object.keys(T).map((x) => b(x))) { shoalRole(a); shoalRank(a, 2); shoalTip(a); shoalStale(a); shoalMore(a, null, true, "x"); shoalTrackKey(a); shoalBadge(a); }\n'
           'shoalFresh(Date.now());\n'
           'eq(reads, 0, "rows read the render\'s index, not the list");\n'
-          'shoalHasAsks(b("r1")); eq(reads, 1, "a click reads the live list");\n')
+          'shoalHasAsks(b("r1")); eq(reads, 1, "a click reads the live list");\n'
+          # an attached client's report keeps the card's own icon (its account badge), read from the program table
+          'FILES["/app/programs.json"] = JSON.stringify({ programs: { core: { icon: "shoal-icons/claude-2.svg", tint: false } } });\n'
+          'const plain = { key: "claude", icon: "icons/claude.svg", tint: false };\n'
+          'Q.r1 = { app: "claude-code", kind: "question" };\n'
+          'eq(shoalProgram({ address: "r1", program: plain }), plain, "before the table is read: the client\'s");\n'
+          'await new Promise((r) => setTimeout(r, 10));\n'
+          'eq(shoalProgram({ address: "r1", program: plain }).icon, "shoal-icons/claude-2.svg", "then the card\'s own badge");\n'
+          'Q.c1 = { app: "core" };\n'
+          'eq(shoalProgram({ address: "c1", program: plain }), plain, "the card\'s own report: Herdr\'s entry already is the card\'s");\n'
+          'eq(shoalProgram({ address: "s2", program: plain }), plain, "a seat\'s card: its own");\n'
+          'eq(fileReads, 1, "the table is read at most once a minute");\n')
     with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False) as fh:
         fh.write(js)
     r = subprocess.run(["node", fh.name], capture_output=True, text=True)

@@ -1238,6 +1238,34 @@ def _wakes_here(a) -> int:
     return 0
 
 
+def proxy_seats(view, since: str) -> list[str]:
+    """Saved standalone seats on this host that wrote to this shoal (as `ext:<label>`) since `since`: the seats that
+    acted for the maintainer while they were offline."""
+    from standalone import load_standalone
+    labels = {e["label"] for e in load_standalone() if e.get("label") and not e.get("host") and not e.get("dismissed")}
+    wrote = {str(e.get("by"))[4:] for e in view.ledger.events()
+             if str(e.get("by") or "").startswith("ext:") and str(e.get("ts") or "") >= since}
+    return sorted(labels & wrote)
+
+
+def tell_seats(spec, view, since: str, at: str) -> list[tuple[str, str]]:
+    """`offline off`: one message to each proxy seat (proxy_seats), between its turns, so an operator seat that kept
+    the group overnight learns of the return. A seat is no shoal role, so the return wake and mail never reached one
+    (2026-11-30: the toggle at 15:53Z registered on both shoals; the operator seat learned of it only from the
+    maintainer). [(label, what happened)]."""
+    import handoff_flow
+    out = []
+    for label in proxy_seats(view, since):
+        text = (f"SHOAL {spec.sid}: the maintainer is back (offline off at {at}). You wrote to this shoal while they "
+                f"were away: report what you did and what is left to them now, and treat any overnight latitude as "
+                f"ended unless they renew it.")
+        try:
+            out.append((label, handoff_flow.wake_seat(label, text)))
+        except Exception as exc:  # noqa: BLE001 - a seat that cannot be told never fails the toggle
+            out.append((label, f"not woken: {short(str(exc), 120)}"))
+    return out
+
+
 def _offline_one(a) -> int:
     from concurrent.futures import ThreadPoolExecutor, as_completed, wait
     if getattr(a, "wakes_here", False):
@@ -1262,7 +1290,9 @@ def _offline_one(a) -> int:
     if a.dry_run:
         print(f"[dry-run] user-offline {a.state}; would wake {here or 'nobody'}"
               + "".join(f"; would ask {h} to wake {', '.join(ss)}" for h, ss in sorted(remote.items()))
-              + (f"; would list {len(asks)} recorded ask(s)" if asks else ""))
+              + (f"; would list {len(asks)} recorded ask(s)" if asks else "")
+              + (f"; would tell seat(s) {', '.join(seats)}" if (seats := ([] if on or cur is None else
+                                                                         proxy_seats(view, cur.get("ts", "")))) else ""))
         for slug in parked:
             print(f"  {slug}: {parked_note(spec, view, slug, on)}")
         return 0
@@ -1298,6 +1328,9 @@ def _offline_one(a) -> int:
         woke = here + [s for h in sorted(remote) for s in remote[h]]
         print(f"user-offline {a.state} [{ev['id']}]; woke {woke or 'nobody'}"
               + (f"; parked, not woken: {parked}" if parked else ""), flush=True)
+        if not on and cur is not None:
+            for label, said in tell_seats(spec, view, cur.get("ts", ""), ev.get("ts") or "now"):
+                print(f"  seat {label}: {said}", flush=True)
         if asks:
             wait(list(pending.values()), timeout=HINT_BUDGET_S)
             late = {ref for ref, f in pending.items() if not f.done()}

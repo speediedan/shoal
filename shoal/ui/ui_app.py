@@ -1764,7 +1764,7 @@ SHOAL_LAYOUT = "shoal"
 CLONE_MARK = ".shoal-clone"
 AGENTS_HELPER = """// shoal: the lattice's motion budget (motion.js, copied in beside this file: CLONE_FILES), so the header's clock
 // redraws only where the lattice would animate.
-import { readTextFile } from "herdr";
+import { readTextFile, appHome } from "herdr";
 import { resolveTier, rendererFromProcess } from "./motion.js";
 
 // shoal: one render's terminals by address, and the shoals' colors (shoalIndex, given the list the render already reads):
@@ -1823,6 +1823,30 @@ const SHOAL_ANSWERABLE = { asked: true, question: true };
 function shoalClientAnswered(a) {
   return a.status === "working" && shoalLabel(a, "shoal.group") === "needs-you"
     && Boolean(SHOAL_ANSWERABLE[shoalLabel(a, "shoal.state")]) && shoalClientTerm(a) !== null;
+}
+
+// The row's icon while the attached client's report is the terminal's: Herdr draws the client's program (app=claude-code,
+// the plain provider icon), so an attached card at a question lost its account badge until it detached (2026-11-27). The
+// card's own entry in the app's program table (install_programs: keyed by the role's name, its provider's icon with the
+// account's badge) is read in the background, at most once a minute, and drawn in its place.
+let SHOAL_PROGRAMS = null, SHOAL_PROGRAMS_AT = 0;
+function shoalPrograms(now = Date.now()) {
+  if (now - SHOAL_PROGRAMS_AT >= 60000) {
+    SHOAL_PROGRAMS_AT = now;
+    Promise.resolve().then(() => readTextFile(`${appHome()}/programs.json`)).then((text) => {
+      try { SHOAL_PROGRAMS = JSON.parse(text ?? "{}")?.programs ?? {}; } catch { /* a half-written table: next time */ }
+    }).catch(() => {});
+  }
+  return SHOAL_PROGRAMS ?? {};
+}
+function shoalProgram(a) {
+  const term = shoalTerm(a.address);
+  const label = term?.labels?.["shoal.pane"] ?? "";
+  const cut = label.lastIndexOf("/");
+  const app = term?.report?.app ?? a.app ?? "";
+  if (cut < 0 || label.startsWith("standalone/") || !app || app === label.slice(cut + 1)) return a.program;
+  const own = shoalPrograms()[label.slice(cut + 1)];
+  return own?.icon ? { ...a.program, icon: own.icon, tint: Boolean(own.tint) } : a.program;
 }
 
 // A row shows its role. Focus alone moves to a pane the zoom hides, so a zoomed view stays zoomed, on this role:
@@ -2021,6 +2045,9 @@ export default class Agents extends View {"""
 CLONES = {
     "agents": ("shoal-agents", [
         ("export default class Agents extends View {", AGENTS_HELPER),
+        # a role card under its attached client keeps its own icon (shoalProgram), not the client's plain one
+        ("      const pic = icon(a.program, 16, t.foreground);\n",
+         "      const pic = icon(shoalProgram(a), 16, t.foreground);\n"),
         ("      const more = detail.get(a.address);\n",
          "      const sr = shoalRole(a);\n      const more = shoalMore(a, sr, byPriority || a.pinned, detail.get(a.address));\n"),
         # the priority view's sections by the derived agent state (shoalRank), Herdr's status where a row has none
