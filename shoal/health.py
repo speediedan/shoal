@@ -1385,7 +1385,7 @@ def balance_pick(spec: ShoalSpec, role, pinned: bool) -> tuple[str, str, str, st
                                  counts=counts, unit=unit, left=left, over_for_min=over_for)
     if pick is None:
         return None
-    return (*pick, "limit" if " is near its limit (" in pick[2] else "share")
+    return (*pick, "limit" if " is near its limit (" in pick[2] or " is signed out (" in pick[2] else "share")
 
 
 def balance_hold(kind: str, slug: str, state: dict, quota_done: bool) -> str:
@@ -1415,14 +1415,56 @@ def balance_moved(state: dict, slug: str, kind: str, src: str, what: str) -> Non
         accounts.note_share_move(iso(), what)
 
 
+def restart_account(role, extra) -> tuple[str, str]:
+    """(provider, account) the new session of a restart of `role` with `extra` starts on: `--set-ecosystem` clears the
+    account and `--set-account` names one, as `shoal restart` applies them."""
+    eco = next((x.split(":", 1)[1] for x in extra or () if x.startswith(f"--set-ecosystem={role.slug}:")), "")
+    named = next((x.split(":", 1)[1] for x in extra or () if x.startswith(f"--set-account={role.slug}:")), None)
+    if eco and eco != role.ecosystem:
+        acct = named or ""
+    else:
+        eco, acct = role.ecosystem, (role.account or "") if named is None else named
+    return eco, "" if acct in (eco, "default") else acct
+
+
+def signin_retarget(spec: ShoalSpec, role, extra: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
+    """(`extra`, what it did): a restart's arguments with its new session moved off an account known to be signed out
+    onto another of the same provider (accounts.signout_pick), and the line that says why; `extra` as it was and ""
+    when that account is not known to be signed out, no other account is better, or the other is a Claude account
+    that does not trust the shoal's folder. Measured 2026-12-01: an automatic relaunch of a role whose session had died
+    started it on an account whose login could not be renewed, which its usage reading did not show."""
+    eco, acct = restart_account(role, extra)
+    try:
+        pick = accounts.signout_pick(eco, acct)
+    except Exception:  # noqa: BLE001 - no readings or settings: the restart keeps its account
+        return extra, ""
+    if pick is None:
+        return extra, ""
+    to, why = pick
+    if eco == "claude":
+        from backends import claude_untrusted
+        if claude_untrusted(to, spec.dir):
+            return extra, ""
+    pre = f"--set-account={role.slug}:"
+    return (tuple(x for x in extra if not x.startswith(pre)) + (f"{pre}{to or eco}",),
+            f"account {accounts.name(eco, acct)} -> {accounts.name(eco, to)} ({why})")
+
+
 def rebalance(spec: ShoalSpec, role) -> tuple[str, ...]:
     """`[accounts] rebalance`: (the restart argument, what it does, kind, the account left) to start this role's
     automatic restart on the account `balance_pick` moves it to within its provider (the quota handoff's pick: one
     rule, so neither undoes the other), or () to keep its account: the setting off, another host's role, no move due, a
     share move held (`balance_hold`: this host's settle; the restart itself is no extra session, so the role's cooldown
     does not hold it), or a Claude account that does not trust the shoal's folder (the restart would stop the old
-    session, then fail to start the new one)."""
-    if role is None or not accounts.rebalance_on() or not is_local(role, spec):
+    session, then fail to start the new one). A role recorded on an account known to be signed out starts on a working
+    account of its provider whether or not the setting is on (`signin_retarget`): no session there can start
+    (2026-12-01)."""
+    if role is None or not is_local(role, spec):
+        return ()
+    extra, said = signin_retarget(spec, role, ())
+    if said:
+        return extra[0], said, "limit", f"{role.ecosystem}/{role.account or ''}"
+    if not accounts.rebalance_on():
         return ()
     try:
         pick = balance_pick(spec, role, True)
@@ -1496,6 +1538,9 @@ def note_restart_failure(spec: ShoalSpec, role, error: str, extra: tuple[str, ..
                error=short_line(error, 240), extra=list(extra or rec.get("extra") or []),
                retry_at=iso(utcnow() + datetime.timedelta(minutes=restart_backoff_min(fails))))
     save_restart_record(spec.sid, role.slug, rec)
+    bad = accounts.signed_out_line(error)
+    if bad:  # the launch says its account cannot sign in: kept, so the next try and every pick go elsewhere
+        accounts.note_signin(*restart_account(role, tuple(rec["extra"])), False, bad, "restart")
     return rec
 
 
@@ -1514,7 +1559,8 @@ def restart_lock_held(sid: str, slug: str) -> bool:
 
 
 def log_failure(path: str, offset: int) -> str:
-    """The line that says why a detached restart failed, from its log after `offset`: its last FAIL line, else its last."""
+    """The line that says why a detached restart failed, from its log after `offset`: its last line that says a sign-in
+    is gone (accounts.signed_out_line), else its last FAIL line, else its last."""
     try:
         with open(path, errors="replace") as fh:
             fh.seek(max(0, int(offset or 0)))
@@ -1522,7 +1568,9 @@ def log_failure(path: str, offset: int) -> str:
     except (OSError, ValueError):
         return "its log is unreadable"
     fail = [x for x in lines if "FAIL" in x or "Error" in x or "REFUSED" in x]
-    return (fail or lines or ["it ended with nothing in its log"])[-1]
+    # a session that could not sign in says so on a line of its own ("Login reached its time limit · Please run /login")
+    login = [x for x in lines if accounts.signed_out_line(x)]
+    return (login or fail or lines or ["it ended with nothing in its log"])[-1]
 
 
 def restart_harnesses(role, extra: tuple[str, ...]) -> list[str]:
@@ -2275,7 +2323,12 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                     quota_done = True
                     ch += f"; {c['detail']}"
             elif action == "restart" and c["condition"] == "restart-retry":
-                ch = context_restart(spec, spec_path, role_, dry_run, tuple(c.get("extra") or ()))
+                # its recorded arguments may name the account the failure was on: off it when it is signed out
+                extra_, moved_ = signin_retarget(spec, role_, tuple(c.get("extra") or ())) if role_ is not None \
+                    else (tuple(c.get("extra") or ()), "")
+                ch = context_restart(spec, spec_path, role_, dry_run, extra_)
+                if moved_ and not ch.startswith("FAILED"):
+                    ch += f"; {moved_}"
             elif action == "restart":
                 moved = rebalance(spec, role_)
                 ch = context_restart(spec, spec_path, role_, dry_run, moved[:1])

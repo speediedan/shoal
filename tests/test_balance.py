@@ -256,6 +256,16 @@ got = health.balance_pick(SPEC, lead, False)
 check(got and got[1] == "claude-2" and got[3] == "share", f"then moves: {got}")
 st["quota_left"] = {"lead": {"from": "claude/claude-2", "at": health.iso()}}
 check(health.balance_pick(SPEC, lead, False) is None, "unless that is the account it left today (twice the margin)")
+# an account whose sign-in is known to have failed (2026-12-01: a login past its time limit, its meter showing room) is
+# left as one at its limit: whatever the return margin, and held by no cooldown or settle
+accounts.note_signin("claude", "", False, "Login reached its time limit · Please run /login", "restart")
+got = health.balance_pick(SPEC, lead, False)
+check(got and got[1] == "claude-2" and got[3] == "limit" and got[2].startswith("claude is signed out (Login reached"),
+      f"a role leaves a signed-out account: {got}")
+check(health.balance_hold(got[3], "lead", {"quota_moved": {"lead": health.iso()}}, False) == "",
+      "and the move is not held by the role's cooldown")
+os.remove(accounts.signin_path())
+check(health.balance_pick(SPEC, lead, False) is None, "with no sign-in failure kept, the margins hold again")
 check(health.beat_spend(SPEC) == {"spend": {"lead": 6.5}}, f"the beat carries the spend: {health.beat_spend(SPEC)}")
 health._BALANCE.clear()
 health._BALANCE["off"] = True
