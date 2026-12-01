@@ -285,6 +285,16 @@ def ledger_pull_min() -> float:
         return 0.0
 
 
+def prune_standalone() -> bool:
+    """`prune_standalone` in the host config (env SHOAL_PRUNE_STANDALONE): whether a completed handoff of a saved
+    standalone seat prunes that seat's older Claude jobs (prune.auto_standalone). Default true; false, 0, no or off
+    turns it off."""
+    v = _get("prune_standalone", names("PRUNE_STANDALONE"), True)
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() not in ("0", "false", "no", "off")
+
+
 def lease_cmd() -> str:
     return _path(_get("lease_cmd", names("LEASE_CMD") + ("GPU_LEASE_CMD",), ""))
 

@@ -2,7 +2,8 @@
 """Hermetic proof of `prune-incarnations` (shoal/prune.py): every guard keeps its session, an eligible Claude job is
 removed only after its tombstone is written (transcript untouched) and the jobs sharing its conversation are stopped
 again, Codex/opencode/Muse prunes reach the right fake API or move, a dry run changes nothing, the N-1 rule of
-features.prune, and pruned incarnations keep their names in `context-report`.
+features.prune, a standalone seat's handoff prune (`--seat`, `--keep`, auto_standalone), and pruned incarnations keep
+their names in `context-report`.
 
 Every harness is a fake: `claude` and `openchamber` are scripts first on PATH, `codex app-server` is a script named by
 SHOAL_CODEX_BIN, OpenChamber's HTTP API is SHOAL_FAKE_OPENCHAMBER_API (a request log), and `claude agents` answers
@@ -107,6 +108,8 @@ job("5f5f5f5f", "seatA", conv("5f5f5f5f")); row("5f5f5f5f", "seatA")
 job("5e5e5e5e", "seatA", conv("5e5e5e5e")); row("5e5e5e5e", "seatA")
 # a stopped `/bg` fork of seatA: the seat's name, ids of its own; the registry records 5f5f5f5f, so it is not the seat
 job("5c5c5c5c", "seatA", conv("5c5c5c5c")); row("5c5c5c5c", "seatA")
+# a live job of seatA (an attached client, say): the seat filter considers it and guard (d) keeps it
+job("56565656", "seatA", conv("56565656")); row("56565656", "seatA", state="working", pid=4545)
 # a registry entry that records no id at all is matched by its label
 job("5b5b5b5b", "seatB", conv("5b5b5b5b")); row("5b5b5b5b", "seatB")
 # seatC records a session and an EMPTY job string (an interactive seat never backgrounded): "" is no id, so its
@@ -218,7 +221,7 @@ os.environ.update({
     "SHOAL_FAKE_SESSIONS": json.dumps({"claude": ROWS, "opencode": {}}),
     "SHOAL_CODEX_BIN": os.path.join(BIN, "codex-fake"), "SHOAL_CODEX_STATE": os.path.join(T, "codex-state"),
     "SHOAL_MUSE_DATA": MROOT, "SHOAL_MUSE_STATE": MSTATE, "SHOAL_FAKE_OPENCHAMBER_API": os.path.join(T, "ocapi.log"),
-    "SHOAL_PRUNE_VERIFY_S": "0", "CLAUDE_CODE_SESSION_ID": conv("e0e0e0e0"), "OPENCHAMBER_DATA_DIR": os.path.join(T, "noc")})
+    "SHOAL_PRUNE_VERIFY_S": "0", "SHOAL_CONFIG": os.path.join(T, "host.toml"),"CLAUDE_CODE_SESSION_ID": conv("e0e0e0e0"), "OPENCHAMBER_DATA_DIR": os.path.join(T, "noc")})
 os.environ.pop("SHOAL_SPEC", None)
 os.environ.pop("CLAUDE_PID", None)
 sys.path.insert(0, SHOALD)
@@ -259,7 +262,7 @@ try:
         ("claude", "0a0a0a0a"): ("keep", "younger than --min-age"),
         ("claude", "5f5f5f5f"): ("keep", "(a-c) standalone seat seatA"),
         ("claude", "5e5e5e5e"): ("prune", ""), ("claude", "5c5c5c5c"): ("prune", ""),
-        ("claude", "5d5d5d5d"): ("prune", ""),
+        ("claude", "5d5d5d5d"): ("prune", ""), ("claude", "56565656"): ("keep", "(d) live worker"),
         ("claude", "5b5b5b5b"): ("keep", "(a-c) standalone seat seatB (no recorded id: matched by label)"),
         ("codex", "t-current"): ("keep", "(a-c) current session of cx@"), ("codex", "t-old1"): ("prune", ""),
         ("codex", "t-busy"): ("keep", "(d) thread active"),
@@ -293,6 +296,49 @@ try:
     check(prune.auto(sp, sp.role("up"), "restart", dry_run=True) == "", "auto prune for a parked role")
     out = prune.auto(sp, tl, "restart", detach=False, dry_run=True, log=quiet.append)
     check(out.startswith(f"would prune 2 tl incarnation(s) <= r{tl.seq - 1}"), f"in-process auto :: {out}")
+
+    # ---- one standalone seat's predecessors, after its handoff (--seat, --keep; auto_standalone) ------------------
+    before = snapshot()
+    keep = prune.keep_protect("seatA", ["5e5e5e5e", conv("5f5f5f5f")])
+    res = prune.run(harnesses=("claude",), only_seat="seatA", extra_protect=keep, min_age=0, dry_run=True,
+                    trigger="handoff", sizes=False, log=quiet.append)
+    vs = verdicts(res)
+    check(set(vs) == {("claude", j) for j in ("5f5f5f5f", "5e5e5e5e", "5c5c5c5c", "56565656")},
+          f"the seat filter considers only seatA's jobs :: {sorted(vs)}")
+    check(vs[("claude", "5e5e5e5e")][0] == "keep" and "kept by the handoff of seatA" in vs[("claude", "5e5e5e5e")][1],
+          f"the previous session is kept :: {vs[('claude', '5e5e5e5e')]}")
+    check(vs[("claude", "5f5f5f5f")][0] == "keep", f"the new session is kept :: {vs[('claude', '5f5f5f5f')]}")
+    check(vs[("claude", "56565656")][0] == "keep" and "(d) live worker" in vs[("claude", "56565656")][1],
+          f"guards still apply to a seat's jobs :: {vs[('claude', '56565656')]}")
+    check(vs[("claude", "5c5c5c5c")][0] == "prune", f"an older job of the seat goes :: {vs[('claude', '5c5c5c5c')]}")
+    check(snapshot() == before and not os.path.exists(CLOG), "a seat dry run changed something")
+    out = prune.auto_standalone("seatA", ["5e5e5e5e", "", conv("5f5f5f5f")], detach=False, dry_run=True,
+                                log=quiet.append)
+    check(out == "would prune 1 older Claude job(s) of seatA", f"in-process auto_standalone :: {out}")
+    out = prune.auto_standalone("seatA", ["5e5e5e5e", conv("5f5f5f5f")], dry_run=True)
+    check(out.startswith("would run: ") and "prune-incarnations --standalone --harness claude --seat seatA" in out
+          and f"--keep 5e5e5e5e,{conv('5f5f5f5f')}" in out and "--min-age 0" in out and "--trigger handoff" in out,
+          f"detached auto_standalone argv :: {out}")
+    check(prune.seat_log("seat A/x").endswith(os.path.join(prune.HOST_SID, "prune-seat-seat_A_x.log")),
+          f"seat log :: {prune.seat_log('seat A/x')}")
+    for off in ("0", "false", "off"):
+        os.environ["SHOAL_PRUNE_STANDALONE"] = off
+        check(prune.auto_standalone("seatA", ["5e5e5e5e"], dry_run=True) == "", f"SHOAL_PRUNE_STANDALONE={off} is off")
+    os.environ.pop("SHOAL_PRUNE_STANDALONE")
+    # the hidden CLI options: a dry run through `prune-incarnations`, the seat's jobs only, the kept ids kept
+    cp = subprocess.run([sys.executable, os.path.join(SHOALD, "cli.py"), "prune-incarnations", "--standalone",
+                         "--seat", "seatA", "--keep", "5e5e5e5e," + conv("5f5f5f5f"), "--min-age", "0", "--dry-run"],
+                        capture_output=True, text=True)
+    rows_ = [ln.split() for ln in cp.stdout.splitlines() if ln.startswith("  ") and ln.split()[0] in
+             ("5f5f5f5f", "5e5e5e5e", "5c5c5c5c", "56565656", "5b5b5b5b", "5d5d5d5d", "a1a1a1a1")]
+    check(cp.returncode == 0 and sorted((r[0], r[2]) for r in rows_) == [
+        ("56565656", "keep"), ("5c5c5c5c", "prune"), ("5e5e5e5e", "keep"), ("5f5f5f5f", "keep")],
+        f"CLI --seat dry run :: rc {cp.returncode} {cp.stdout[-800:]} {cp.stderr[-400:]}")
+    check("== codex" not in cp.stdout, f"--seat lists Claude only :: {cp.stdout[:300]}")
+    cp = subprocess.run([sys.executable, os.path.join(SHOALD, "cli.py"), "prune-incarnations", "--seat", "seatA",
+                         "--all-specs", "--dry-run"], capture_output=True, text=True)
+    check(cp.returncode == 2 and "--seat takes no" in cp.stdout, f"--seat with --all-specs :: {cp.stdout}")
+    check(not os.path.exists(CLOG), "a seat dry run reached claude")
 
     # ---- a job whose folder a start doc names stays until the doc stops naming it ---
     saved = open(SPEC).read()

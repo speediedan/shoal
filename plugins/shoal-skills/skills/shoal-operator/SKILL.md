@@ -33,7 +33,9 @@ Old incarnations stay in each harness's session list until pruned. With `feature
 restart or handover prunes the role's earlier incarnations once the new one is proven.
 For a one-off cleanup: `shoal prune-incarnations --all-specs [--standalone] [--matcher] --dry-run`,
 read the keep/prune table, then run it without `--dry-run`. It never removes a current, parked or
-registered session, a live one, or one whose worktree still exists.
+registered session, a live one, or one whose worktree still exists. A saved standalone seat's
+handoff prunes that seat's older Claude jobs by itself, keeping the session it left and the new one
+(host `prune_standalone`, default on; `SHOAL_PRUNE_STANDALONE=0` keeps them for a hand prune).
 
 ## Accounts
 

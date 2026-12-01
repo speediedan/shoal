@@ -20,6 +20,7 @@ sys.path[:0] = [str(PACKAGE), str(PACKAGE / "ui")]
 import backends
 import handoff_flow as flow
 import park
+import prune
 import ui_actions
 import ui_herdr
 import ui_runs
@@ -49,6 +50,10 @@ class HandoffTests(unittest.TestCase):
         self.exe = patch.object(backends, "harness_exe", side_effect=lambda name, wait_s=None: f"/opt/<prefix>/{name}")
         self.exe.start()
         self.addCleanup(self.exe.stop)
+        # a completed Claude seat handoff prunes the seat's older jobs: recorded here, never a detached real prune
+        self.auto_prune = patch.object(prune, "auto_standalone", return_value="")
+        self.auto_prune_mock = self.auto_prune.start()
+        self.addCleanup(self.auto_prune.stop)
 
     def write_doc(self, state):
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -391,6 +396,61 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual((row["session"], row["job"]), ("dddd0002-2222-4222-8222-222222222222", "dddd0002"))
         self.assertEqual(row["lineage"], [{"harness": "claude", "session": entry["session"], "job": "cccc0001",
                                            "until": row["handover_state"]["at"]}])
+        # the seat's older Claude jobs are pruned, keeping the session it left and the new one
+        self.auto_prune_mock.assert_called_once()
+        label, keep = self.auto_prune_mock.call_args.args
+        self.assertEqual(label, "example-seat")
+        self.assertTrue({entry["session"], "cccc0001", "dddd0002-2222-4222-8222-222222222222"} <= set(keep), keep)
+        self.assertTrue(self.auto_prune_mock.call_args.kwargs.get("detach", True), "the handoff must not wait on removals")
+
+    def _claude_handoff(self):
+        entry = self.claude_seat()
+        target = types.SimpleNamespace(create=lambda *a, **k: "dddd0002-2222-4222-8222-222222222222")
+        with patch.object(flow, "between", return_value=True), patch.object(park, "stop_session", return_value="stopped"), \
+             patch.object(backends, "get", return_value=target):
+            return flow.standalone_handoff(self.args, entry, str(self.doc), "claude", time.monotonic() + 2, prepare=False)
+
+    def test_a_failing_seat_prune_does_not_fail_the_handoff(self):
+        self.write_doc("restart-ready")
+        self.auto_prune_mock.side_effect = RuntimeError("claude agents listing broke")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self._claude_handoff(), 0)
+        self.assertIn("Handoff complete", out.getvalue())
+        self.assertIn("older Claude jobs skipped (claude agents listing broke)", out.getvalue())
+        self.assertEqual(load_standalone()[0]["session"], "dddd0002-2222-4222-8222-222222222222")
+
+    def test_a_non_claude_seat_handoff_prunes_nothing(self):
+        backend = types.SimpleNamespace(create=unittest.mock.Mock(return_value="new-session"))
+        with patch.object(flow, "between", return_value=True), patch.object(backends, "get", return_value=backend), \
+             patch.object(park, "stop_session", return_value="stopped"):
+            self.assertEqual(flow.standalone_handoff(self.args, self.entry, str(self.doc), "muse", time.monotonic() + 1,
+                                                     prepare=False), 0)
+        self.auto_prune_mock.assert_not_called()
+        # a move onto Claude does prune (older Claude jobs of the seat may exist from before)
+        self.assertEqual(flow.prune_seat("example-seat", {"harness": "codex"}, "old-thread", "claude",
+                                         "dddd0002-2222-4222-8222-222222222222"), "")
+        self.assertEqual(self.auto_prune_mock.call_count, 1)
+
+    def test_the_seat_prune_switch_is_honored(self):
+        self.auto_prune.stop()  # the real auto_standalone: off by the host switch, so it reaches no listing or process
+        try:
+            with patch.dict(os.environ, SHOAL_PRUNE_STANDALONE="0"), patch.object(prune, "run") as run, \
+                 patch("backends.spawn_detached") as spawn:
+                self.assertEqual(flow.prune_seat("example-seat", {"harness": "claude", "job": "cccc0001"},
+                                                 "cccc0001-1111", "claude", "dddd0002-2222"), "")
+                run.assert_not_called()
+                spawn.assert_not_called()
+            with patch.dict(os.environ, SHOAL_PRUNE_STANDALONE="1", SHOAL_CONFIG=str(self.root / "host.toml")), \
+                 patch("backends.spawn_detached") as spawn, patch.object(prune, "seat_log", return_value=str(self.root / "p.log")):
+                did = flow.prune_seat("example-seat", {"harness": "claude", "job": "cccc0001"}, "cccc0001-1111",
+                                      "claude", "dddd0002-2222")
+                argv = spawn.call_args.args[0]
+                self.assertIn("pruning example-seat's older Claude jobs", did)
+                self.assertEqual(argv[argv.index("--seat") + 1], "example-seat")
+                self.assertEqual(argv[argv.index("--keep") + 1], "cccc0001-1111,cccc0001,dddd0002-2222,dddd0002")
+        finally:
+            self.auto_prune.start()
 
     def test_a_question_does_not_stop_the_role_wait_silently(self):
         role = types.SimpleNamespace(slug="core", session="old-session", ecosystem="claude", doc=str(self.doc))

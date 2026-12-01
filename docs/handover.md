@@ -159,6 +159,15 @@ host without refusing, since that cannot be moved. Removing a role is the one ex
 "delete": true}` deletes instead of archiving where a harness can. Retirement condition: fold into the default after two
 clean weeks.
 
+**Automatic for a standalone seat** (host switch `prune_standalone`, env `SHOAL_PRUNE_STANDALONE`, default on): once
+`shoal handoff` of a saved seat completes and the seat's old or new session is Claude, that seat's older Claude jobs are
+pruned at once, detached from the handoff (`prune-incarnations --standalone --harness claude --seat <label> --keep
+<old>,<new> --min-age 0 --trigger handoff`, log `/tmp/_host/prune-seat-<label>.log`). Only jobs named after the seat are
+considered; the session it left (the fallback until the new one proves itself, as N-1 is for a role) and the new one
+are kept, and every guard above still applies. A prune that fails is noted in the handoff's output and never fails the
+handoff. Without it, standalone predecessors piled up until a hand prune (19 old jobs of one seat on one host). Set
+`prune_standalone = false` in the host config, or `SHOAL_PRUNE_STANDALONE=0`, to keep them for a hand prune.
+
 Each removal is one `pruned` telemetry event. A pruned Claude incarnation keeps its name in `context-report`, from its
 tombstone and from the spec's generation history.
 

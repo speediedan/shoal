@@ -136,6 +136,11 @@
 # its home cards and lattice show an old copy. Default: 0 (never).
 # ledger_pull_min = 5
 
+# Whether a completed handoff of a saved standalone seat prunes that seat's older Claude jobs, keeping the session it
+# left and the new one (docs/handover.md, "Pruning old incarnations"); every prune guard still applies. A top-level key
+# (above the first [table] in a real host.toml). Env: SHOAL_PRUNE_STANDALONE (0, false, no or off). Default: true
+# prune_standalone = false
+
 # The model and effort a session moved to a provider gets when the handoff names none (`shoal handoff --ecosystem`, the
 # Handoff dialog). Without them, a provider's empty model means whatever its own client last saved as its default, which
 # an interactive model pick can change for every later session. Moving back to a provider gets these again. Default: none.
