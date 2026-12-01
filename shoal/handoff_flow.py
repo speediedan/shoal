@@ -476,4 +476,22 @@ def standalone_handoff(a, entry: dict, doc: str, eco: str, deadline: float, prep
     if not ui_herdr.update_standalone(original, updates):
         raise HandoffError(f"replacement {new} started, but the seat registry changed: reconcile it before retrying")
     note(f"Handoff complete: {label} now follows {new}; its space and saved settings are retained")
+    prune_seat(label, original, old, eco, new)
     return 0
+
+
+def prune_seat(label: str, original: dict, old: str, eco: str, new: str, detach: bool = True) -> str:
+    """The seat's older Claude jobs go once its handoff completes (prune.auto_standalone): the session it left (the
+    fallback until the new one proves itself) and the new one are kept, and every prune guard applies. Only where a
+    Claude job is involved (standalone predecessors are Claude jobs); never fails the handoff."""
+    if original.get("harness") != "claude" and eco != "claude":
+        return ""
+    keep = [old, original.get("job", ""), new, new[:8] if eco == "claude" else ""]
+    try:
+        import prune
+        did = prune.auto_standalone(label, keep, detach=detach, log=lambda m: note("  " + m))
+    except Exception as exc:  # noqa: BLE001 - a prune never fails a handoff
+        did = f"prune of {label}'s older Claude jobs skipped ({str(exc)[:160]}); `shoal prune-incarnations --standalone` removes them by hand"
+    if did:
+        note(did)
+    return did

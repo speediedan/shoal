@@ -33,6 +33,10 @@ id in a spec's generation history; standalone predecessors only with `--standalo
 Automatic (features.prune, default off): once a successor proves itself (its `first-turn` handover event, or
 `verify_consumer` in a restart), the role's earlier incarnations are pruned, on every harness (a role may have
 moved provider). Never on park. Each removal is one `pruned` telemetry event.
+
+Automatic for a standalone seat (host switch `prune_standalone` / SHOAL_PRUNE_STANDALONE, default on): a completed
+handoff of a saved seat prunes that seat's older Claude jobs (`--seat <label>`), keeping the session it left (the
+fallback until the new one proves itself) and the new one (`--keep`). Every guard above still applies.
 """
 from __future__ import annotations
 
@@ -157,7 +161,7 @@ class World:
 
     def __init__(self, ledger_dir: str = "", selected: list[str] | None = None, all_specs: bool = False,
                  extra_protect: list[tuple[str, str]] | None = None, only_slug: str = "", max_seq: int = 0,
-                 removing: bool = False):
+                 removing: bool = False, only_seat: str = ""):
         self.ledger_dir = ledger_dir or config.ledger_dir()
         paths = sorted(glob.glob(os.path.join(self.ledger_dir, "shoals", "*", "shoal.json")))
         pin = config.env("SPEC")
@@ -172,7 +176,7 @@ class World:
                 continue
         sel = {os.path.abspath(p) for p in (selected or [])}
         self.selected = [(p, d) for p, d in self.specs if all_specs or os.path.abspath(p) in sel]
-        self.only_slug, self.max_seq = only_slug, max_seq
+        self.only_slug, self.max_seq, self.only_seat = only_slug, max_seq, only_seat
         self.protect: list[tuple[str, str]] = list(extra_protect or [])
         for _p, d in self.specs:
             sid = str(d.get("shoal") or "")
@@ -316,7 +320,10 @@ class World:
         return "", "", "", 0
 
     def wanted(self, c: Cand) -> bool:
-        """The auto-prune filter: only this role's incarnations up to `max_seq`."""
+        """The auto-prune filter: only this role's incarnations up to `max_seq`, or only this standalone seat's jobs
+        (a job named after the seat's label)."""
+        if self.only_seat:
+            return c.kind == "standalone" and c.name == self.only_seat
         if not self.only_slug:
             return True
         return c.kind == "role" and c.slug == self.only_slug and 0 < c.seq <= self.max_seq
@@ -622,10 +629,13 @@ def table(harness: str, listed: int, cands: list[Cand], log=print) -> None:
 def run(*, specs: list[str] | None = None, all_specs: bool = False, harnesses: tuple = HARNESSES,
         standalone: bool = False, matcher: bool = False, delete: bool = False, min_age: float = 86400,
         batch: int = 10, dry_run: bool = False, only_slug: str = "", max_seq: int = 0, trigger: str = "manual",
-        extra_protect: list[tuple[str, str]] | None = None, sizes: bool = True, log=print) -> dict:
-    """Gather, judge and (unless dry_run) prune. Returns {harness: {"listed", "cands", "failed"}}."""
+        extra_protect: list[tuple[str, str]] | None = None, sizes: bool = True, only_seat: str = "",
+        log=print) -> dict:
+    """Gather, judge and (unless dry_run) prune. Returns {harness: {"listed", "cands", "failed"}}. `only_seat` limits
+    the candidates to one standalone seat's Claude jobs (implies `standalone`)."""
+    standalone = standalone or bool(only_seat)
     w = World(selected=specs, all_specs=all_specs, extra_protect=extra_protect, only_slug=only_slug, max_seq=max_seq,
-              removing=trigger == "remove")
+              removing=trigger == "remove", only_seat=only_seat)
     out = {}
     for h in harnesses:
         try:
@@ -701,6 +711,43 @@ def auto(spec, role, trigger: str, spec_path: str = "", dry_run: bool = False, d
     return f"{'would prune' if dry_run else 'pruned'} {n} {role.slug} incarnation(s) <= r{max_seq}"
 
 
+def seat_log(label: str) -> str:
+    """Where a seat's automatic prune writes: the host state dir (a standalone seat belongs to no shoal)."""
+    from roles import state_dir
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("._") or "seat"
+    return os.path.join(state_dir(HOST_SID), f"prune-seat-{safe}.log")
+
+
+def auto_standalone(label: str, keep_ids, detach: bool = True, dry_run: bool = False, log=print) -> str:
+    """After a standalone seat's handoff, prune that seat's older Claude jobs (a job named after its label), keeping
+    `keep_ids` (the session it left, the fallback until the new one proves itself, and the new one) on top of every
+    guard. Off when the host says so (`config.prune_standalone`). `detach` runs it as its own process (the handoff must
+    not wait on removals); otherwise in this process. Returns what was done, '' when nothing applies."""
+    keep = [str(k) for k in dict.fromkeys(keep_ids or []) if k]
+    if not label or not config.prune_standalone():
+        return ""
+    if detach:
+        argv = shlex.split(config.cli()) + ["prune-incarnations", "--standalone", "--harness", "claude",
+                                            "--seat", label, "--keep", ",".join(keep), "--min-age", "0",
+                                            "--no-sizes", "--trigger", "handoff"]
+        if dry_run:
+            return "would run: " + " ".join(shlex.quote(x) for x in argv)
+        from backends import spawn_detached
+        logf = seat_log(label)
+        os.makedirs(os.path.dirname(logf), exist_ok=True)
+        with open(logf, "a") as fh:  # the child holds its own copy of the descriptor
+            spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT)
+        return f"pruning {label}'s older Claude jobs, keeping {', '.join(k[:8] for k in keep)} (log {logf})"
+    res = run(harnesses=("claude",), standalone=True, min_age=0, dry_run=dry_run, trigger="handoff",
+              extra_protect=keep_protect(label, keep), sizes=False, only_seat=label, log=log)
+    n = sum(1 for v in res.values() for c in v["cands"] if c.verdict == "prune")
+    return f"{'would prune' if dry_run else 'pruned'} {n} older Claude job(s) of {label}"
+
+
+def keep_protect(seat: str, ids) -> list[tuple[str, str]]:
+    return [(str(i), f"kept by the handoff of {seat or 'the seat'} (its previous or new session)") for i in ids if i]
+
+
 # ---- CLI ------------------------------------------------------------------------------------------------------
 
 def cmd_prune(a) -> int:
@@ -709,7 +756,12 @@ def cmd_prune(a) -> int:
     if bad:
         print(f"prune-incarnations: unknown harness {bad} (want {','.join(HARNESSES)})")
         return 2
-    if not (a.spec or a.all_specs or a.standalone or a.matcher):
+    if a.seat and (a.spec or a.all_specs or a.role):
+        print("prune-incarnations: --seat takes no --spec, --all-specs or --role (it names one standalone seat)")
+        return 2
+    if a.seat:  # a standalone seat's predecessors are Claude jobs: the other listings have nothing to offer
+        hs = tuple(h for h in hs if h == "claude")
+    if not (a.spec or a.all_specs or a.standalone or a.matcher or a.seat):
         print("prune-incarnations: name what to prune: --spec S or --all-specs (and/or --standalone, --matcher)")
         return 2
     try:
@@ -722,7 +774,8 @@ def cmd_prune(a) -> int:
         return 2
     res = run(specs=[a.spec] if a.spec else [], all_specs=a.all_specs, harnesses=hs, standalone=a.standalone,
               matcher=a.matcher, delete=a.delete, min_age=min_age, batch=a.batch, dry_run=a.dry_run,
-              only_slug=a.role, max_seq=a.max_seq if a.role else 0, trigger=a.trigger, sizes=not a.no_sizes)
+              only_slug=a.role, max_seq=a.max_seq if a.role else 0, trigger=a.trigger, sizes=not a.no_sizes,
+              only_seat=a.seat, extra_protect=keep_protect(a.seat, [k.strip() for k in a.keep.split(",")]))
     return 1 if any(v.get("failed") for v in res.values()) else 0
 
 
@@ -744,6 +797,8 @@ def add_parser(sub) -> None:
     p.add_argument("--role", default="", help=argparse_hide())
     p.add_argument("--max-seq", type=int, default=0, help=argparse_hide())
     p.add_argument("--trigger", default="manual", help=argparse_hide())
+    p.add_argument("--seat", default="", help=argparse_hide())   # one standalone seat's Claude jobs (a handoff's prune)
+    p.add_argument("--keep", default="", help=argparse_hide())   # comma list of job/session ids kept on top of the guards
     p.set_defaults(func=cmd_prune)
 
 

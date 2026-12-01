@@ -88,7 +88,7 @@ to match against), so a group can work from other trackers or a plain file.
 | residual lane | a role with `aux: true`, `aux-init`, `aux-launch` (`shoal/aux.py`) | optional role | work no active lane covers |
 | wait-target providers | `shoal/providers.py` | always | resolve `--target <kind>:<ref>` to pending, resolved or unknown |
 | harness adapters | `shoal/backends.py` | always | create, message and probe sessions per harness |
-| incarnation pruning | `shoal/prune.py` (`prune-incarnations`), `Backend.prune` per harness | by hand; automatic with `prune` | remove old role incarnations from each harness's session listing, behind guards (section 7) |
+| incarnation pruning | `shoal/prune.py` (`prune-incarnations`), `Backend.prune` per harness | by hand; automatic with `prune` (roles) and host `prune_standalone` (standalone seats, default on) | remove old role incarnations and a handed-off seat's older Claude jobs from each harness's session listing, behind guards (section 7) |
 | sensors | `shoal/watchers.py` (`watch lanes`, `watch pipeline`) | always | harness server respawn, CI pipeline starvation |
 | heartbeat daemon | `shoal/heartbeat.py` | when `health` is off | stall detection without the quorum |
 | live upgrade | `shoal/upgrade.py` (`upgrade`) | always | roll new code and feature edits into a running group |
@@ -1054,7 +1054,13 @@ and job ids an entry records, by label only for an entry that records neither), 
 conversation a live or protected job shares, (f) holding an existing worktree or a process's cwd, (g) the job the prune
 runs in, or (h) locked or bound to a ledger-watch, nor anything younger than `--min-age`. With `features.prune` the
 role's earlier incarnations (N-1 and before, on every harness) are pruned once incarnation N proves itself (its
-`first-turn` handover event, run detached, or `verify_consumer` in `restart`), and a park prunes nothing. A job whose folder
+`first-turn` handover event, run detached, or `verify_consumer` in `restart`), and a park prunes nothing. A completed
+handoff of a saved standalone seat (`handoff_flow.standalone_handoff`, when the seat's old or new session is Claude)
+prunes that seat's older Claude jobs at once (`prune.auto_standalone`, run detached with the hidden
+`prune-incarnations --seat <label> --keep <old>,<new>`, logging to `/tmp/_host/prune-seat-<label>.log`): only jobs named
+after the seat, keeping the session it left (the fallback until the new one proves itself) and the new one on top of
+every guard. A failure there is noted and never fails the handoff; the host switch `prune_standalone` (env
+`SHOAL_PRUNE_STANDALONE`, default on) turns it off. A job whose folder
 a start doc names is kept (a role being removed: its own doc does not count), and `queue --restart-ready` refuses a doc that
 names one still on this host and notes one that is not. Each removal is a
 `pruned` telemetry event. The matcher deletes its own session after every run.

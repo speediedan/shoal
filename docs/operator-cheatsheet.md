@@ -204,6 +204,10 @@ export S=<id> SPEC=<path to the group's spec>
     shoal upgrade --spec $SPEC --enable prune      # automatic N-2 pruning (default off)
     ```
 
+  A saved standalone seat's handoff prunes that seat's older Claude jobs by itself (kept: the session it left and the
+  new one; every guard applies; log `/tmp/_host/prune-seat-<label>.log`). Host config `prune_standalone = false` or
+  `SHOAL_PRUNE_STANDALONE=0` turns that off.
+
 - The residual lane, started alone (no incarnation bump):
 
     ```bash
