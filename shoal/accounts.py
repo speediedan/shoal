@@ -12,7 +12,8 @@ exactly as before. Extra accounts are declared per host in the host config:
 
 SHOAL never inspects, syncs or validates what sits behind an account (whether two accounts share settings is the
 operator's business), and it does not enforce a provider's limits: a launch on an account that is not signed in fails
-with the provider's own message, like any launch failure.
+with the provider's own message, like any launch failure. What a CLI has already said about a sign-in is kept for a
+while, though, so balancing does not send new sessions to an account it knows cannot sign in (`signed_out`).
 
 What SHOAL does need is where a provider keeps an account's state, to read jobs, transcripts and the daemon roster:
 `HOME_VARS` names the variable and its default per provider. A session lives in exactly one account, so a reader finds
@@ -224,10 +225,14 @@ def signin(provider: str, account: str = "") -> str:
     try:
         d = json.loads(r.stdout)
         if isinstance(d, dict) and "loggedIn" in d:
+            note_signin(provider, account, bool(d.get("loggedIn")), "not signed in", "auth status")
             return (f"signed in as {d.get('email') or '?'} ({d.get('subscriptionType') or d.get('authMethod') or '?'})"
                     if d.get("loggedIn") else "not signed in")
     except ValueError:
         pass
+    bad = signed_out_line(out)
+    if bad or r.returncode == 0:  # an answer either way; a report that is neither is no reading
+        note_signin(provider, account, not bad, bad, "auth status")
     return (out.splitlines() or [f"rc={r.returncode}"])[-1][:160]
 
 
@@ -340,11 +345,156 @@ def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN
         return f"keepalive failed ({exc.__class__.__name__})"
     after = token_hours(provider, account)
     if after is not None and after > max(before, 0) + 0.01:
+        note_signin(provider, account, True, "", "keepalive")
         return f"refreshed: {before:.1f} -> {after:.1f} h"
     said = (r.stdout + r.stderr).strip().splitlines()
     if r.returncode == 0 and after is not None and after > 0:
+        note_signin(provider, account, True, "", "keepalive")
         return f"still valid ({after:.1f} h left): the CLI refreshes only a token about to expire"
-    return f"not refreshed ({said[-1][:160] if said else f'rc={r.returncode}'}): sign in again"
+    bad = signed_out_line(r.stdout + r.stderr)
+    if bad:  # the CLI's own call says the sign-in is gone: balancing keeps new sessions off it (signed_out)
+        note_signin(provider, account, False, bad, "keepalive")
+    return f"not refreshed ({bad or (said[-1][:160] if said else f'rc={r.returncode}')}): sign in again " \
+           f"(`{signin_remedy(provider, account)}`)"
+
+
+# ---- a sign-in that failed ------------------------------------------------------------------------------------------
+# A usage reading is not a sign-in. Measured 2026-12-01 on a host with two Claude accounts: the default account's login
+# had expired for good (`claude -p` in its config dir: "Failed to authenticate: this login reached its time limit and
+# cannot be renewed"; a session launched on it printed only "Login reached its time limit · Please run /login"), yet
+# its meter showed a week barely used, so `shoal accounts` named it for a new session, and the health quorum relaunched
+# a role whose session had died onto it, which failed; rebalance and the quota handoff had to be turned off by hand.
+# So each answer about an account's sign-in that shoal already gets from the CLI is kept (`signin.json` beside the usage
+# cache) for SIGNIN_TTL_S: the sign-in report (`shoal accounts --check`), the keepalive's headless call, and the line a
+# failed restart ends on. While a failure is kept the account is signed out (`signed_out`): balancing never picks it
+# (`rank` marks it; `choose`, `choose_any`, `shares` and `balance_pick` skip it or move a role off it), and a role
+# recorded on it relaunches on another account of its provider (`signout_pick`). Only a failure counts: no reading, an
+# old one or an unclear answer excludes nothing. A new sign-in (the account's credentials file written after the
+# failure) ends it at once, and the health quorum asks the CLI again about a failed account every SIGNIN_RECHECK_S
+# (`recheck_signins`: a call refused at sign-in spends no quota), so a failure stays known while it lasts.
+SIGNIN_TTL_S = 3600
+SIGNIN_RECHECK_S = 1200
+# what the CLIs say when a sign-in is gone (never what they say about a usage limit)
+SIGNED_OUT = re.compile(r"not (?:signed|logged) in|(?:signed|logged) out|cannot be renewed|reached its time limit|"
+                        r"failed to authenticate|please run /login|invalid (?:api key|bearer token|credentials)|"
+                        r"(?:oauth )?token (?:has )?(?:expired|been revoked)|login (?:has )?expired|"
+                        r"(?:http|status|error)[ :]*401\b|\b401 unauthorized", re.I)  # never a bare 401 (#401 is an issue)
+STRONG_SOURCES = ("keepalive", "restart")  # a real call or launch; the sign-in report reads the stored sign-in only
+CRED_FILES = {"claude": ".credentials.json", "codex": "auth.json"}
+LOGIN_CMD = {"claude": "claude auth login", "codex": "codex login"}
+
+
+def signed_out_line(text: str) -> str:
+    """The line of a CLI's output that says a sign-in is gone ("" when none does)."""
+    for ln in (text or "").splitlines():
+        if SIGNED_OUT.search(ln):
+            return ln.strip()[:160]
+    return ""
+
+
+def signin_path() -> str:
+    import subscription_usage
+    return os.path.join(os.path.dirname(str(subscription_usage.cache_path())), "signin.json")
+
+
+def _signin_doc() -> dict:
+    import json
+    try:
+        d = json.load(open(signin_path()))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def note_signin(provider: str, account: str, ok: bool, why: str, source: str, now: float | None = None) -> None:
+    """Keep what a CLI just said about an account's sign-in. An answer from the sign-in report, which reads only the
+    stored sign-in, does not clear a failure a real call or launch found (STRONG_SOURCES) within the TTL."""
+    import json
+    import time
+    now = time.time() if now is None else now
+    k = f"{provider}/{account or ''}"
+    doc = _signin_doc()
+    prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
+    if ok and prev and not prev.get("ok") and prev.get("source") in STRONG_SOURCES and source not in STRONG_SOURCES \
+            and now - float(prev.get("at") or 0) < SIGNIN_TTL_S:
+        return
+    doc[k] = {"ok": bool(ok), "why": "" if ok else (why or "sign-in failed")[:200], "source": source, "at": now}
+    try:
+        os.makedirs(os.path.dirname(signin_path()), mode=0o700, exist_ok=True)
+        tmp = signin_path() + f".{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            json.dump(doc, fh)
+        os.replace(tmp, signin_path())
+    except OSError:
+        pass
+
+
+def _cred_mtime(provider: str, account: str) -> float:
+    f, h = CRED_FILES.get(provider), home(provider, account)
+    try:
+        return os.path.getmtime(os.path.join(h, f)) if f and h else 0.0
+    except OSError:
+        return 0.0
+
+
+def signin_failure(provider: str, account: str = "", now: float | None = None) -> dict:
+    """The kept failure of an account's sign-in ({why, source, at}), or {} when none is known now: no reading, a
+    success, one older than SIGNIN_TTL_S, or one the account's credentials file was written after (a new sign-in)."""
+    import time
+    now = time.time() if now is None else now
+    rec = _signin_doc().get(f"{provider}/{account or ''}")
+    if not isinstance(rec, dict) or rec.get("ok"):
+        return {}
+    try:
+        at = float(rec.get("at") or 0)
+    except (TypeError, ValueError):
+        return {}
+    if now - at > SIGNIN_TTL_S or _cred_mtime(provider, account) > at:
+        return {}
+    return rec
+
+
+def signed_out(provider: str, account: str = "", now: float | None = None) -> str:
+    """Why an account is known to be signed out ("" when it is not known to be): what the CLI said, and where."""
+    rec = signin_failure(provider, account, now)
+    return f"{rec.get('why') or 'sign-in failed'} ({rec.get('source') or '?'})" if rec else ""
+
+
+def signin_remedy(provider: str, account: str = "") -> str:
+    """The command that signs an account in again, in its own state directory."""
+    cmd = LOGIN_CMD.get(provider)
+    if not cmd:
+        return f"sign {name(provider, account)} in again"
+    var = HOME_VARS[provider][0]
+    if account:
+        return f"{var}={home(provider, account)} {cmd}"
+    return f"env -u {var} {cmd}" if several(provider) else cmd
+
+
+def recheck_signins(providers: list[str] | None = None, probe=None, now: float | None = None) -> list[str]:
+    """Ask the CLI again about each account whose kept sign-in failure was read SIGNIN_RECHECK_S ago or more (an account
+    with none is not asked): Claude by the keepalive's call (made whatever the token's hours), another provider by its
+    sign-in report; each answer is kept as it is read. `probe(provider, account)` stands in for the CLI. Says what each
+    said."""
+    import time
+    now = time.time() if now is None else now
+    doc = _signin_doc()
+    out = []
+    for p in (pool() if providers is None else providers):
+        for a in of(p):
+            rec = doc.get(f"{p}/{a}")
+            if not isinstance(rec, dict) or rec.get("ok") or now - float(rec.get("at") or 0) < SIGNIN_RECHECK_S:
+                continue
+            if _cred_mtime(p, a) > float(rec.get("at") or 0):
+                continue  # signed in again since: nothing to ask
+            if probe is not None:
+                said = probe(p, a)
+            elif p == "claude":
+                said = keepalive(p, a, float("inf"))
+            else:
+                said = signin(p, a)
+            out.append(f"{name(p, a)}: {said}")
+    return out
 
 
 # ---- quota balance -------------------------------------------------------------------------------------------------
@@ -439,8 +589,10 @@ def _dur(s: float) -> str:
 
 def rank(provider: str, now: float | None = None, snap: list | None = None) -> list[dict]:
     """The provider's accounts on this host, best first: [{account, name, score, binding, units, plan, weighted, held,
-    near}] from the cached usage readings (no read here: `shoal ui usage --refresh` refreshes them); an account with no
-    fresh reading last. `weighted` is the score times units over BASE_UNITS, `held` that of `headroom(held=True)`."""
+    near, signout}] from the cached usage readings (no read here: `shoal ui usage --refresh` refreshes them); an account
+    with no fresh reading last. `weighted` is the score times units over BASE_UNITS, `held` that of
+    `headroom(held=True)`, `signout` why its sign-in is known to have failed ("" when it is not: `signed_out`), which no
+    pick takes whatever its reading says."""
     import time
     import subscription_usage
     now = time.time() if now is None else now
@@ -454,12 +606,13 @@ def rank(provider: str, now: float | None = None, snap: list | None = None) -> l
         units, plan = capacity(provider, a)
         out.append({"account": a, "name": name(provider, a), "score": score, "binding": why, "units": units,
                     "plan": plan, "weighted": None if score is None else score * units / BASE_UNITS,
-                    "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now)})
+                    "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now),
+                    "signout": signed_out(provider, a)})
     # ties (two fresh 5 h windows bind alike) go to the account whose longer windows lose the most quota unused
     return sorted(out, key=lambda r: (r["weighted"] is None, -(r["weighted"] or 0), -(r["held"] or 0)))
 
 
-def refresh_readings(collect=None) -> str:
+def refresh_readings(collect=None, probe=None) -> str:
     """Refresh this host's cached usage readings when they are due (`subscription_usage.collect`: one host-wide lock and
     the per-account poll interval, so a call between polls reads nothing), for every account balancing may choose among.
     Balancing only reads the cache, and only the UI feeder filled it, which runs on the operator's machine: measured
@@ -467,7 +620,8 @@ def refresh_readings(collect=None) -> str:
     an account near its limit, an automatic restart there could only fall back to the default account, and its
     declared accounts' sign-ins were never kept (the meter runs `keepalive` before a read). The health quorum calls this
     once per run on every host with a local role. Nothing is read unless `[accounts] quota_handoff`, `rebalance` or
-    `keepalive` is on. Says what it did."""
+    `keepalive` is on. An account whose sign-in is known to have failed is asked about again when that is due
+    (`recheck_signins`; `probe` stands in for the CLI there). Says what it did."""
     if not (quota_handoff_on() or rebalance_on() or keepalive_on()):
         return ""
     keys = list(dict.fromkeys(usage_key(p, a) for p in pool() for a in of(p)))
@@ -477,7 +631,12 @@ def refresh_readings(collect=None) -> str:
         import subscription_usage
         collect = subscription_usage.collect
     collect(keys)
-    return f"usage readings due refreshed ({', '.join(keys)})"
+    said = f"usage readings due refreshed ({', '.join(keys)})"
+    try:
+        again = recheck_signins(probe=probe)
+    except Exception as exc:  # noqa: BLE001 - a sign-in check never stops the readings
+        again = [f"skipped ({exc.__class__.__name__})"]
+    return said + (f"; sign-ins checked again: {'; '.join(again)}" if again else "")
 
 
 USAGE_KEYS = {"opencode": "opencode-go"}  # a provider whose usage reading has another name
@@ -510,18 +669,47 @@ def choose(provider: str, now: float | None = None, snap: list | None = None) ->
     """(account, why) the selection policy picks for a new session on `provider`: `[accounts] select = "balance"` (the
     default) the best-scored eligible account (a score above 0 and not near a limit), `default` the provider's default.
     The default account whenever the provider has one account, is excluded from balancing, or no account has a fresh,
-    eligible reading."""
+    eligible reading. Never an account known to be signed out while another is not (`signout_pick`)."""
+    acct, why = _choose(provider, now, snap)
+    return signout_pick(provider, acct, now, snap) or (acct, why)
+
+
+def _choose(provider: str, now: float | None = None, snap: list | None = None) -> tuple[str, str]:
     if provider in excluded():
         return "", "excluded from balancing ([accounts] exclude)"
     if not several(provider):
         return "", "one account"
     if setting("select", "balance") not in ("balance",):
         return "", "select = default"
-    top = next((r for r in rank(provider, now, snap) if r["score"] and not r["near"]), None)
+    rows = rank(provider, now, snap)
+    top = next((r for r in rows if r["score"] and not r["near"] and not r["signout"]), None)
     if top is None:
         return "", "no account has a fresh reading with room left: the default"
+    out = [r["name"] for r in rows if r["signout"]]
     return top["account"], f"most quota to use before its reset {top['score']:.2g} x {top['units']} units " \
-                           f"({top['binding']})"
+                           f"({top['binding']})" + (f"; signed out: {', '.join(out)}" if out else "")
+
+
+def signout_pick(provider: str, account: str, now: float | None = None,
+                 snap: list | None = None) -> tuple[str, str] | None:
+    """(account, why) a new session for `account` starts on instead when that account is known to be signed out
+    (`signed_out`): another account of the provider that is not, the best-scored with room first, then one with no
+    fresh reading (it may start; a session on a signed-out account cannot), never one at its limit or within the
+    reserve. None to keep `account`: it is not known to be signed out, or no other account qualifies. This holds
+    whatever `select`, `exclude` or `rebalance` say, since none of them can make that session start."""
+    if not several(provider):
+        return None
+    gone = signed_out(provider, account)
+    if not gone:
+        return None
+    rows = [r for r in rank(provider, now, snap) if r["account"] != (account or "") and not r["signout"]]
+    to = next((r for r in rows if r["score"] and not r["near"]), None) or \
+        next((r for r in rows if r["score"] is None), None)
+    if to is None:
+        return None
+    how = (f"most quota to use before its reset {to['score']:.2g} x {to['units']} units ({to['binding']})"
+           if to["score"] else "no fresh reading, and not known to be signed out")
+    return to["account"], f"{name(provider, account)} is signed out ({gone}); {to['name']}: {how}"
 
 
 # below this headroom score (the pace an account can still sustain to its reset, as a fraction of its average pace) a
@@ -535,7 +723,11 @@ def relaunch_pick(provider: str, account: str, now: float | None = None,
     or None to keep it: only when that account has a fresh reading under RELAUNCH_FLOOR (or near a limit) and the
     selection policy (`choose`) names another at or over it. A fresh session is not a move, so this holds whether or
     not `[accounts] rebalance` is on (measured 2026-11-27: four roles unparked onto an account at 98% of its week, not
-    yet "near" under the 2% reserve, each needing a forced handoff within minutes of its boot)."""
+    yet "near" under the 2% reserve, each needing a forced handoff within minutes of its boot). An account known to be
+    signed out is left first, whatever its reading (`signout_pick`)."""
+    moved = signout_pick(provider, account, now, snap)
+    if moved:
+        return moved
     if provider in excluded() or not several(provider) or setting("select", "balance") != "balance":
         return None
     rows = rank(provider, now, snap)
@@ -554,15 +746,16 @@ def choose_any(providers: list[str] | None = None, now: float | None = None,
                snap: list | None = None) -> tuple[str, str, str]:
     """(provider, account, why) across the balancing pool (`pool`): the account with the most weighted headroom of any
     provider in it (ties to the one whose longer windows lose the most). ("", "", why) when the pool is empty or no
-    account has a fresh reading with room left: the caller then keeps its provider. `--ecosystem auto` on handoff and
-    add-role."""
+    account has a fresh reading with room left: the caller then keeps its provider. Never an account known to be
+    signed out. `--ecosystem auto` on handoff and add-role."""
     if setting("select", "balance") != "balance":
         return "", "", "select = default"
     best = None
     for p in pool(providers):
         for r in rank(p, now, snap):
-            if r["score"] and not r["near"] and (best is None or (r["weighted"], r["held"] or 0) >
-                                                 (best[2]["weighted"], best[2]["held"] or 0)):
+            if not r["score"] or r["near"] or r["signout"]:
+                continue
+            if best is None or (r["weighted"], r["held"] or 0) > (best[2]["weighted"], best[2]["held"] or 0):
                 best = (p, r["account"], r)
     if best is None:
         return "", "", "no provider in the pool has a fresh reading with room left"
@@ -633,13 +826,14 @@ def near_limit(usage_row: dict, now: float | None = None) -> str:
 
 def shares(load: dict, providers: list[str] | None = None, now: float | None = None,
            snap: list | None = None, counts: dict | None = None) -> dict[tuple[str, str], dict]:
-    """{(provider, account): {load, roles, share, target, units, weighted, near, open, binding}} over the balancing pool:
+    """{(provider, account): {load, roles, share, target, units, weighted, near, open, binding, signout}} over the pool:
     each account's share is its capacity-weighted held headroom (`weighted`: `headroom(held=True)`, over its windows of
     a day or more, so a 5 h window moves roles only at its reserve; at most a fresh window's, its units over BASE_UNITS,
     so an account near its reset with room to spare does not draw every role) over the pool's total, and `target` that
     share of the load on the pool now (`load`: the roles' spend per account, or their count, from `balance_load`;
     `counts`, the roles, for display). `open`: a new session may start there now (its score above 0). An account with no
-    fresh reading takes no share and keeps its load.
+    fresh reading takes no share and keeps its load; nor does one known to be signed out (`signout`), whose roles
+    `balance_pick` moves off as off an account near its limit.
 
     The cap was `units` until 2026-11-26, against a weighted score in plans (score x units / BASE_UNITS), so it never
     bound: a week with half its quota left a day before its reset scored 3.4 against a fresh week's 0.98, and each
@@ -647,7 +841,7 @@ def shares(load: dict, providers: list[str] | None = None, now: float | None = N
     rows = []
     for p in pool(providers):
         for r in rank(p, now, snap):
-            w = 0.0 if r["held"] is None or r["near"] else min(r["held"], r["units"] / BASE_UNITS)
+            w = 0.0 if r["held"] is None or r["near"] or r["signout"] else min(r["held"], r["units"] / BASE_UNITS)
             rows.append(((p, r["account"]), w, r))
     total_w = sum(w for _, w, _ in rows)
     n = sum(load.get(k, 0) for k, _, _ in rows)
@@ -656,7 +850,8 @@ def shares(load: dict, providers: list[str] | None = None, now: float | None = N
         share = w / total_w if total_w else 0.0
         out[k] = {"load": load.get(k, 0), "roles": (counts if counts is not None else load).get(k, 0),
                   "share": share, "target": share * n, "units": r["units"],
-                  "weighted": w, "near": r["near"], "open": bool(r["score"]), "binding": r["binding"]}
+                  "weighted": w, "near": r["near"], "open": bool(r["score"]) and not r["signout"],
+                  "binding": r["binding"], "signout": r["signout"]}
     return out
 
 
@@ -779,8 +974,8 @@ def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, 
     """(provider, account, why) a role on `provider`/`account` should move to now, or None to stay. One rule for the
     quiet-boundary quota handoff and the account a context restart starts on, so neither undoes the other:
 
-    - near a limit (a window within the reserve): off, whatever the role spends, to the account furthest under its share
-      that is not near one and can take a new session;
+    - near a limit (a window within the reserve), or known to be signed out (`signed_out`): off, whatever the role
+      spends, to the account furthest under its share that is neither and can take a new session;
     - for share, only with hysteresis. Its account is over its share by the margin (`share_margin_pct` of the pool's
       load; `load` is spend per account from `balance_load`, or role counts) and has been for `share_hold_min`
       (`over_for_min`, from the quorum; None skips that check), and the move cuts the imbalance by the margin too:
@@ -794,15 +989,18 @@ def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, 
     plan = shares(load, providers, now, snap, counts)
     key = (provider, account or "")
     here = plan.get(key)
-    if here is None or (not here["near"] and here["weighted"] == 0 and here["binding"] == "no fresh reading"):
+    if here is None or (not here["near"] and not here["signout"] and here["weighted"] == 0
+                        and here["binding"] == "no fresh reading"):
         return None
     room = [(k, v) for k, v in plan.items() if k != key and v["weighted"] > 0 and v["open"] and not v["near"]
+            and not v["signout"]
             and (k[0] == provider if pinned else (k[0] == provider or preferred(k[0]) is None or slug in preferred(k[0])))]
     if not room:
         return None
-    if here["near"]:
+    if here["near"] or here["signout"]:
         (p, a), v = max(room, key=lambda kv: (kv[1]["target"] - kv[1]["load"], kv[1]["weighted"]))
-        return p, a, f"{name(provider, account)} is near its limit ({here['near']}); {name(p, a)} has room " \
+        off = f"is signed out ({here['signout']})" if here["signout"] else f"is near its limit ({here['near']})"
+        return p, a, f"{name(provider, account)} {off}; {name(p, a)} has room " \
                      f"({_amt(v['load'], unit)} of {_share(v['target'], unit)}, {v['units']} units)"
     m = share_margin_pct() / 100 * sum(v["load"] for v in plan.values())
     over = here["load"] - here["target"]
@@ -887,6 +1085,9 @@ def cmd_accounts(a) -> int:
     for r in rows:
         s = scores.get((r["provider"], r["account"])) or {}
         r["score"], r["binding"] = s.get("score"), s.get("binding", "")
+        r["signed_out"] = signed_out(r["provider"], r["account"])
+        if r["signed_out"]:
+            r["remedy"] = signin_remedy(r["provider"], r["account"])
     if getattr(a, "json", False):
         print(json.dumps({"accounts": rows, "select": setting("select", "balance"), "config": config.config_path()}))
         return 0
@@ -904,6 +1105,8 @@ def cmd_accounts(a) -> int:
         line += f"  {units} units" + (f" ({plan})" if plan else "")
         if r.get("binding"):
             line += f"  headroom {r['score']:.2g} ({r['binding']})" if r["score"] is not None else f"  ({r['binding']})"
+        if r.get("signed_out"):  # whatever its meter says, no pick takes it until it signs in again
+            line += f"  SIGNED OUT: {r['signed_out']}; no session starts here until `{r['remedy']}`"
         print(line)
     for p in sorted({r["provider"] for r in rows}):
         acct, why = choose(p)
@@ -922,7 +1125,8 @@ def cmd_accounts(a) -> int:
             print(f"  share {name(p, acct)}: {v['roles']} role(s) running"
                   + (f", {v['load']:.1f}M/day spent against a {v['target']:.1f}M/day share" if unit != "roles"
                      else f", {v['target']:.1f} its share")
-                  + (f" (near its limit: {v['near']})" if v["near"] else ""))
+                  + (f" (near its limit: {v['near']})" if v["near"] else "")
+                  + (" (signed out: it takes no share)" if v.get("signout") else ""))
         print(f"  a share move needs its account over by {share_margin_pct():g}% of the pool's load for "
               f"{share_hold_min():g} min and the move to cut that much; a role moved for share stays "
               f"{quota_cooldown_min():g} min")

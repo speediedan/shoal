@@ -38,7 +38,13 @@ case "$1" in
   agents) cat "$d/fake-agents.json" ;;
   --bg) echo "backgrounded · ${{FAKE_NEW_ID:-feedf00d}}" ;;
   stop|rm|respawn|logs) echo "ok $1 $2" ;;
-  -p) # a headless call refreshes an expired token, as the real CLI does (and only then)
+  auth) # the sign-in report reads the stored sign-in: it says signed in even for a login that cannot be renewed
+      if [ -e "$d/logged-out" ]; then echo '{{"loggedIn": false}}'; else echo '{{"loggedIn": true, "subscriptionType": "max"}}'; fi ;;
+  -p) if [ -e "$d/dead" ]; then # a login past its time limit (2026-12-01): the call fails at sign-in
+        echo 'Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login`' >&2
+        exit 1
+      fi
+      # a headless call refreshes an expired token, as the real CLI does (and only then)
       python3 - "$d/.credentials.json" <<'PY'
 import json, sys, time
 p = sys.argv[1]
@@ -375,6 +381,131 @@ out = health.context_restart(RSPEC, "/s.json", RSPEC.roles[0], True, ("--set-acc
 check(out.endswith("--set-account=x:claude-2"), f"the restart carries the account: {out}")
 subscription_usage.snapshot, accounts.balance_load = _snapshot, _bload
 use(TWO_CFG)
+
+# ---- a sign-in that failed: never picked, its roles relaunch elsewhere (2026-12-01) ----------------------------------
+# The default account's login had reached its time limit: `claude -p` failed at sign-in, sessions launched on it
+# printed only "Login reached its time limit · Please run /login", yet its meter showed a week barely used, so balancing
+# named it for new sessions and an automatic relaunch started a role there, which failed.
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import types  # noqa: E402
+
+for said_, bad_ in (("Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude "
+                     "auth login`", True), ("Login reached its time limit · Please run /login", True),
+                    ("API Error: 401 {\"type\":\"authentication_error\"}", True), ("Not logged in", True),
+                    ("OK", False), ("You've hit your usage limit · resets 3pm", False), ("HTTP 429", False), ("", False),
+                    ("HTTP 401: login rejected", True), ("restart failed: see example#401", False)):
+    check(bool(accounts.signed_out_line(said_)) == bad_, f"a sign-in failure is told from other output: {said_!r}")
+os.remove(accounts.signin_path()) if os.path.exists(accounts.signin_path()) else None
+SPENT_2 = [dict(reading(0, 132), provider="claude"), dict(reading(90, 140), provider="claude-2")]
+check(accounts.choose("claude", NOW, SPENT_2)[0] == "" and accounts.signed_out("claude", "") == "" and
+      accounts.relaunch_pick("claude", "", NOW, SPENT_2) is None,
+      "no sign-in reading excludes nothing: the default, with the most room, is the pick")
+# the keepalive's call fails at sign-in: kept, with the remedy in the account's own config dir
+creds(D1, -1)
+open(os.path.join(D1, "dead"), "w").close()
+said = accounts.keepalive("claude", "")
+check(said.startswith("not refreshed (Failed to authenticate") and "`env -u CLAUDE_CONFIG_DIR claude auth login`" in said,
+      f"the keepalive says the login is gone and how to sign in again: {said}")
+gone = accounts.signed_out("claude", "")
+check("cannot be renewed" in gone and gone.endswith("(keepalive)"), f"and the failure is kept: {gone!r}")
+check(accounts.signin_remedy("claude", "claude-2") == f"CLAUDE_CONFIG_DIR={D2} claude auth login",
+      "a declared account signs in again in its own config dir")
+row = next(r for r in accounts.rank("claude", NOW, SPENT_2) if r["account"] == "")
+check(row["score"] > 1 and row["signout"] == gone, f"its meter still shows room, but rank marks it: {row}")
+acct, why = accounts.choose("claude", NOW, SPENT_2)
+check(acct == "claude-2", f"balancing never picks it, whatever its meter says: {acct} ({why})")
+check(accounts.choose_any(["claude"], NOW, SPENT_2)[1] == "claude-2", "nor does `--ecosystem auto`")
+got = accounts.relaunch_pick("claude", "", NOW, SPENT_2)
+check(got and got[0] == "claude-2" and got[1].startswith("claude is signed out (Failed to authenticate"),
+      f"a relaunch of a role recorded on it goes to the working account and says why: {got}")
+got = accounts.relaunch_pick("claude", "", NOW, [SPENT_2[0], {"provider": "claude-2", "stale": True}])
+check(got and got[0] == "claude-2" and "no fresh reading, and not known to be signed out" in got[1],
+      f"even to an account with no fresh reading: a launch there may start, one on the signed-out account cannot: {got}")
+check(accounts.relaunch_pick("claude", "claude-2", NOW, SPENT_2) is None, "a working account keeps its roles")
+plan = accounts.shares({("claude", ""): 2, ("claude", "claude-2"): 1}, ["claude"], NOW, SPENT_2)
+check(plan[("claude", "")]["weighted"] == 0 and not plan[("claude", "")]["open"], f"it takes no share: {plan}")
+got = accounts.balance_pick("claude", "", {("claude", ""): 1, ("claude", "claude-2"): 2}, True, ["claude"], NOW, SPENT_2)
+check(got and got[1] == "claude-2" and "claude is signed out (" in got[2],
+      f"the quota handoff and the rebalanced restart move a role off it, however its share stands: {got}")
+check(accounts.balance_pick("claude", "claude-2", {("claude", ""): 0, ("claude", "claude-2"): 3}, True, ["claude"],
+                            NOW, SPENT_2) is None, "and never onto it")
+# the quorum's restart of a role recorded on it: onto the working account with rebalance off, and it says why
+_snapshot = subscription_usage.snapshot
+subscription_usage.snapshot = lambda keys, now=None: {"accounts": SPENT_2}
+check(not accounts.rebalance_on(), "rebalance is off here")
+RSPEC.roles[0].account = ""
+check(health.rebalance(RSPEC, RSPEC.roles[0]) == (), "never onto an account that has not trusted the folder")
+json.dump({"projects": {T: {"hasTrustDialogAccepted": True}}}, open(os.path.join(D2, ".claude.json"), "w"))
+moved = health.rebalance(RSPEC, RSPEC.roles[0])
+check(moved and moved[0] == "--set-account=x:claude-2" and moved[1].startswith("account claude -> claude-2 (claude is "
+                                                                                "signed out (") and moved[2] == "limit",
+      f"a restart leaves a signed-out account whether or not rebalance is on: {moved}")
+extra, did = health.signin_retarget(RSPEC, RSPEC.roles[0], ("--set-account=x:claude", "--note=x:hi"))
+check(extra == ("--note=x:hi", "--set-account=x:claude-2") and did,
+      f"a retried restart whose arguments name the signed-out account goes to the working one: {extra}")
+check(health.signin_retarget(RSPEC, RSPEC.roles[0], ("--set-account=x:claude-2",)) == (("--set-account=x:claude-2",), ""),
+      "a restart already bound for a working account is left as it is")
+# the sign-in report reads the stored sign-in and says signed in: that does not clear what the CLI's call found
+check(accounts.signin("claude", "").startswith("signed in") and accounts.signed_out("claude", ""),
+      "a weaker answer does not clear a failure a real call found")
+# a new sign-in (the credentials file written after the failure) ends it at once
+creds(D1, 8)
+os.utime(os.path.join(D1, ".credentials.json"), (_time.time() + 1, _time.time() + 1))
+check(accounts.signed_out("claude", "") == "" and accounts.choose("claude", NOW, SPENT_2)[0] == "",
+      "once signed in again it is picked as before")
+# a failure older than the TTL is no reading
+accounts.note_signin("claude", "", False, "Not logged in", "keepalive", now=_time.time() - accounts.SIGNIN_TTL_S - 5)
+check(accounts.signed_out("claude", "") == "", "an old failure excludes nothing")
+# the line a failed restart ends on counts too: kept for the account that restart was starting on
+os.remove(os.path.join(D1, "dead"))
+health.note_restart_failure(RSPEC, Role(slug="x", ecosystem="claude", account="", session="s-1"),
+                            "the detached restart ended without recording a new session: Login reached its time limit "
+                            "· Please run /login", ("--set-account=x:claude-2",))
+check("Please run /login" in accounts.signed_out("claude", "claude-2") and accounts.signed_out("claude", "") == "",
+      "a launch that could not sign in marks the account it launched on")
+check(accounts.signout_pick("claude", "claude-2", NOW, [SPENT_2[0], dict(reading(99.5, 2), provider="claude-2")]) ==
+      ("", accounts.signout_pick("claude", "claude-2", NOW, SPENT_2)[1]), "the default takes its roles")
+logf = os.path.join(T, "restart.log")
+open(logf, "w").write("restarting x\nLogin reached its time limit · Please run /login\nFAIL: x: no session recorded\n")
+check(health.log_failure(logf, 0) == "Login reached its time limit · Please run /login",
+      "a restart log names the sign-in failure before its FAIL line")
+# both signed out: nowhere better, so the record stands (and a launch fails with the provider's own message)
+accounts.note_signin("claude", "", False, "Not logged in", "keepalive")
+check(accounts.signout_pick("claude", "", NOW, SPENT_2) is None, "with no working account the recorded one stays")
+# the quorum asks the CLI again about a failed account when due, and only about one
+accounts.note_signin("claude", "claude-2", True, "", "keepalive")
+asked = []
+check(accounts.recheck_signins(["claude"], probe=lambda p, a: asked.append(a) or "x") == [] and asked == [],
+      "a fresh failure is not asked about again")
+_old = _time.time() - accounts.SIGNIN_RECHECK_S - 60  # signed in before the failure, not since
+os.utime(os.path.join(D1, ".credentials.json"), (_old, _old))
+accounts.note_signin("claude", "", False, "Not logged in", "keepalive", now=_time.time() - accounts.SIGNIN_RECHECK_S - 5)
+accounts.recheck_signins(["claude"], probe=lambda p, a: asked.append(a) or "x")
+check(asked == [""], f"a failure read {accounts.SIGNIN_RECHECK_S} s ago is asked again, a working account never: {asked}")
+creds(D1, -1)
+open(os.path.join(D1, "dead"), "w").close()
+_old = _time.time() - accounts.SIGNIN_RECHECK_S - 60  # signed in before the failure, not since
+os.utime(os.path.join(D1, ".credentials.json"), (_old, _old))
+accounts.note_signin("claude", "", False, "Not logged in", "keepalive", now=_time.time() - accounts.SIGNIN_RECHECK_S - 5)
+open(LOG, "w").close()
+said = accounts.recheck_signins(["claude"])
+check(said and "cannot be renewed" in said[0] and any(c.startswith("default|-p ") for c in calls()) and
+      "cannot be renewed" in accounts.signed_out("claude", ""),
+      f"by the keepalive's call, whatever the token's hours, and the answer is kept: {said} {calls()}")
+# `shoal accounts`: the account reads signed out with the remedy, and a new session goes elsewhere
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    accounts.cmd_accounts(types.SimpleNamespace(json=False, check=False, keepalive=False))
+shown = buf.getvalue()
+check("SIGNED OUT: Failed to authenticate" in shown and "until `env -u CLAUDE_CONFIG_DIR claude auth login`" in shown,
+      f"`shoal accounts` shows it signed out, with the remedy: {shown}")
+check("claude: a new session would go to claude-2 (most quota" in shown and "; signed out: claude;" in shown,
+      f"and says a new session goes to the working account: {shown}")
+os.remove(os.path.join(D1, "dead"))
+os.remove(accounts.signin_path())
+subscription_usage.snapshot = _snapshot
+RSPEC.roles[0].account = "claude-2"
 
 # ---- capacity: a plan's units weigh its headroom; shares and the quota handoff ---------------------------------------
 check(accounts.capacity("claude", "") == (100, "") and accounts.capacity("codex", "") == (100, ""),

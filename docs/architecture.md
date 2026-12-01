@@ -899,7 +899,9 @@ account comes back on another one, not on the account it was parked to spare. Wi
 quorum's automatic unpark check the recorded account first (`accounts.relaunch_pick`): when its fresh reading scores
 under `RELAUNCH_FLOOR` (0.05 of its average pace left to its reset: 97.9% of a week with 1.2 d left scores 0.006) or is
 near a limit, and the selection policy names another account of the provider at or over the floor, the role relaunches
-there and the line says why. A new session is not a move, so this holds whether or not `[accounts] rebalance` is on. `shoal remove-role` takes a role out for good (stops its session and watchers, prunes its incarnations
+there and the line says why. A new session is not a move, so this holds whether or not `[accounts] rebalance` is on.
+A recorded account whose sign-in is known to have failed is left first, whatever its reading (see "A sign-in that
+failed" under provider accounts). `shoal remove-role` takes a role out for good (stops its session and watchers, prunes its incarnations
 on every harness, withdraws the offers addressed to it so those items can be filled again, releases its claims so they stay
 gone if the slug ever returns, removes it from the spec, writes
 `role-removed`; the ledger keeps its history), and `shoal remove-session`
@@ -1159,6 +1161,29 @@ default `~/.codex`).
   no session) for each account whose token has lapsed or is within minutes of it; with `[accounts] keepalive = true`
   (opt-in: about three tiny calls per account a day) the usage meter does the same before it reads. The refresh is the
   CLI's own, so it follows how the CLI shares a token among processes; refreshing from shoal would race it.
+- **A sign-in that failed.** A usage reading is not a sign-in. Measured 2026-12-01 on a host with two Claude accounts:
+  the default account's login had expired for good (`claude -p` in its config dir: "Failed to authenticate: this login
+  reached its time limit and cannot be renewed"; a session launched on it printed only "Login reached its time limit ·
+  Please run /login"), yet its meter showed a week barely used, so `shoal accounts` named it for a new session, and an
+  automatic health relaunch of a role whose session had died started there and failed; the operator turned
+  `rebalance` and `quota_handoff` off by hand. Now every answer about a sign-in that shoal already gets from a CLI is
+  kept for an hour (`accounts.SIGNIN_TTL_S`, in `signin.json` beside the usage cache): the sign-in report (`shoal
+  accounts --check`), the keepalive's headless call, and the line a failed restart ends on (`health.log_failure`
+  prefers that line). While a failure is kept the account is signed out (`accounts.signed_out`): `rank` marks it, and
+  `choose`, `choose_any`, `shares` and `balance_pick` never pick it, whatever its reading says; the quota handoff and a
+  rebalanced restart move a role off it as off an account near its limit (kind `limit`, held by no cooldown or
+  settle); and a relaunch of a role recorded on it starts on another account of its provider (`accounts.signout_pick`:
+  the best-scored with room, else one with no fresh reading, never one at its limit), with the reason in its line,
+  whether or not `rebalance` is on: unpark (`relaunch_pick`), the quorum's restart (`health.rebalance`) and a retried
+  restart whose arguments name that account (`health.signin_retarget`). Only a failure counts: no reading, an old one
+  or an unclear answer excludes nothing, and the sign-in report (which reads only the stored sign-in, and said signed in
+  for the dead login) never clears a failure a real call or launch found. Writing the account's credentials file
+  (`claude auth login`) ends a failure at once. Each health run that refreshes the readings asks the CLI again about a
+  failed account once its failure is 20 min old (`accounts.recheck_signins`: Claude by the keepalive's call, which a
+  dead login refuses before any model use; another provider by its sign-in report), so the failure stays known while
+  it lasts and no CLI call is added to a pick. `shoal accounts` prints such an account as `SIGNED OUT` with what the CLI
+  said and the remedy (`CLAUDE_CONFIG_DIR=<its dir> claude auth login`; `env -u CLAUDE_CONFIG_DIR claude auth login`
+  for the default account), and its `--json` carries `signed_out` and `remedy`.
 - **Balance (spend down).** As a window nears its limit its remaining quota is used, not avoided: an account leaves
   service only at the reserve (`[accounts] reserve_pct`, default 2: enough to restart a role on another account,
   erring towards now and then reaching the limit and taking the restart-ready handover). An account's headroom in a
