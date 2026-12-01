@@ -39,6 +39,9 @@ class Case(unittest.TestCase):
                   patch.object(backends, "fake_sessions", lambda: None),
                   patch.object(cd, "_systemctl", side_effect=lambda *a: (self.ctl.append(a), DONE)[1]),
                   patch.object(cd, "_sleep", self.slept.append),
+                  # a test's processes inherit the caller's cgroup, which on a host running the real service IS the
+                  # unit's (a seat on that account): read them as plain processes unless a test says otherwise
+                  patch.object(cd, "cgroup", lambda pid: "/user.slice/test-caller.scope"),
                   patch.dict(os.environ, {"SHOAL_SYSTEMD_USER_DIR": str(self.units), "HC_SCOPE": "1-caller",
                                           "INVOCATION_ID": "abc"})):
             p.start()
