@@ -393,7 +393,8 @@ import types  # noqa: E402
 for said_, bad_ in (("Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude "
                      "auth login`", True), ("Login reached its time limit · Please run /login", True),
                     ("API Error: 401 {\"type\":\"authentication_error\"}", True), ("Not logged in", True),
-                    ("OK", False), ("You've hit your usage limit · resets 3pm", False), ("HTTP 429", False), ("", False)):
+                    ("OK", False), ("You've hit your usage limit · resets 3pm", False), ("HTTP 429", False), ("", False),
+                    ("HTTP 401: login rejected", True), ("restart failed: see example#401", False)):
     check(bool(accounts.signed_out_line(said_)) == bad_, f"a sign-in failure is told from other output: {said_!r}")
 os.remove(accounts.signin_path()) if os.path.exists(accounts.signin_path()) else None
 SPENT_2 = [dict(reading(0, 132), provider="claude"), dict(reading(90, 140), provider="claude-2")]

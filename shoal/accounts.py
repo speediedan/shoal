@@ -377,7 +377,8 @@ SIGNIN_RECHECK_S = 1200
 # what the CLIs say when a sign-in is gone (never what they say about a usage limit)
 SIGNED_OUT = re.compile(r"not (?:signed|logged) in|(?:signed|logged) out|cannot be renewed|reached its time limit|"
                         r"failed to authenticate|please run /login|invalid (?:api key|bearer token|credentials)|"
-                        r"(?:oauth )?token (?:has )?(?:expired|been revoked)|login (?:has )?expired|\b401\b", re.I)
+                        r"(?:oauth )?token (?:has )?(?:expired|been revoked)|login (?:has )?expired|"
+                        r"(?:http|status|error)[ :]*401\b|\b401 unauthorized", re.I)  # never a bare 401 (#401 is an issue)
 STRONG_SOURCES = ("keepalive", "restart")  # a real call or launch; the sign-in report reads the stored sign-in only
 CRED_FILES = {"claude": ".credentials.json", "codex": "auth.json"}
 LOGIN_CMD = {"claude": "claude auth login", "codex": "codex login"}
