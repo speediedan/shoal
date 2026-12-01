@@ -532,6 +532,16 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(flow.wake_seat("example-seat", "mail", dry_run=True), "dry-run: would wake")
             self.assertEqual(flow.wake_seat("example-seat", "mail"), "woken: resume (fake)")
 
+    def test_a_deferred_delivery_is_not_a_wake(self):
+        entry = self.claude_seat()
+        # idle at its prompt, a scheduled check-in pending: a stop would drop it, so the delivery defers
+        held = {"id": "cccc0001", "sessionId": entry["session"], "state": "done", "pid": 4242, "cwd": str(self.root),
+                "tempo": "idle", "inFlight": {"tasks": 1, "queued": 0, "kinds": ["session_cron"]}}
+        env, busy = self.seat_listing([held])
+        with env, busy, patch.dict(os.environ, CLAUDE_JOB_DIR="/jobs/dddd0002"):
+            self.assertTrue(flow.between(entry))
+            self.assertEqual(flow.wake_seat("example-seat", "mail"), "not woken: deferred (background work in flight)")
+
     def test_a_working_or_unlisted_seat_is_not_woken(self):
         entry = self.claude_seat()
         working = {"id": "cccc0001", "sessionId": entry["session"], "state": "working", "pid": 4242, "cwd": str(self.root)}

@@ -95,7 +95,11 @@ def wake_seat(label: str, text: str, dry_run: bool = False) -> str:
     if entry["harness"] == "claude":
         import handover
         spec, role = handover._pseudo(entry)
-        return "woken: " + backend.deliver(spec, role, entry["session"], text)
+        ch = backend.deliver(spec, role, entry["session"], text)
+        # a deferral or failure delivered nothing: "woken: deferred (...)" let a mail-wake timer mark its mail as read
+        # and never retry it (2026-12-01: two looped-lens reports to the overnight seat, deferred for a pending session
+        # cron, which a stop would drop). Only a channel that ran is a wake.
+        return ("not woken: " if ch.startswith(("deferred", "FAILED")) else "woken: ") + ch
     backend.send(entry["session"], entry.get("cwd") or os.getcwd(), text, model=entry.get("model", ""))
     return "woken: send"
 
