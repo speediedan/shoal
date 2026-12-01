@@ -516,5 +516,30 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(flow.standalone_handoff(self.args, self.entry, str(self.doc), "muse", time.monotonic() + 2, prepare=False), 0)
         stop.assert_called_once()
 
+    def seat_listing(self, rows):
+        """The live listing (`claude agents --json`) omits a job with no worker; `--all` (the fake rows) lists it."""
+        import health
+        live = {str(r["sessionId"]): "busy" if r.get("state") == "working" else "idle" for r in rows if r.get("pid")}
+        return patch.dict(os.environ, SHOAL_FAKE_SESSIONS=json.dumps({"claude": rows})), \
+            patch.object(health, "claude_busy", return_value=live)
+
+    def test_a_seat_whose_worker_exited_is_between_turns_and_a_wake_resumes_it(self):
+        entry = self.claude_seat()
+        gone = {"id": "cccc0001", "sessionId": entry["session"], "state": "done", "pid": None, "cwd": str(self.root)}
+        env, busy = self.seat_listing([gone])
+        with env, busy, patch.dict(os.environ, CLAUDE_JOB_DIR="/jobs/dddd0002"):
+            self.assertTrue(flow.between(entry))
+            self.assertEqual(flow.wake_seat("example-seat", "mail", dry_run=True), "dry-run: would wake")
+            self.assertEqual(flow.wake_seat("example-seat", "mail"), "woken: resume (fake)")
+
+    def test_a_working_or_unlisted_seat_is_not_woken(self):
+        entry = self.claude_seat()
+        working = {"id": "cccc0001", "sessionId": entry["session"], "state": "working", "pid": 4242, "cwd": str(self.root)}
+        for rows in ([working], []):
+            env, busy = self.seat_listing(rows)
+            with env, busy, patch.dict(os.environ, CLAUDE_JOB_DIR="/jobs/dddd0002"):
+                self.assertFalse(flow.between(entry))
+                self.assertTrue(flow.wake_seat("example-seat", "mail", dry_run=True).startswith("not woken"))
+
 if __name__ == "__main__":
     unittest.main()

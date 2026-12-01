@@ -62,8 +62,17 @@ def between(entry: dict) -> bool:
     import health
     import park
     role = types.SimpleNamespace(ecosystem=entry["harness"], session=entry["session"], slug=entry.get("label", "seat"))
-    return not park.session_held(role, entry.get("cwd", "")) and health.session_between_turns(
-        role, health.claude_busy() if role.ecosystem == "claude" else {}, entry.get("cwd", "")) is True
+    if park.session_held(role, entry.get("cwd", "")):
+        return False
+    claude = role.ecosystem == "claude"
+    cbusy = health.claude_busy() if claude else {}
+    now = health.session_between_turns(role, cbusy, entry.get("cwd", ""))
+    if now is None and claude:
+        # a background seat whose worker has exited (`claude stop`, an idle worker retired, a reap): the live listing
+        # omits it, `--all` lists it with no pid. It has no turn running; a wake resumes it (ClaudeBackend.deliver).
+        # Reading it as unknown refused every handoff and mail wake to such a seat (2026-12-01).
+        return health.claude_worker_gone(role, cbusy)
+    return now is True
 
 
 def wake_seat(label: str, text: str, dry_run: bool = False) -> str:

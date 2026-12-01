@@ -260,7 +260,10 @@ session to wake: the toggle names it with the `unpark` line that brings it back 
 is no role, so neither the wakes nor the return mail reach one: `offline off` also tells each seat saved on this host
 that wrote to the shoal (as `ext:<label>`) since the offline record (`worker.proxy_seats`, `tell_seats`), one message
 through `handoff_flow.wake_seat` and only between its turns, so an operator seat that kept the group overnight reports
-to the maintainer (2026-11-30: the operator seat learned of a 15:53Z return only from the maintainer). The hint's GitHub reads (one per referenced item, cached per process) run eight at a time
+to the maintainer (2026-11-30: the operator seat learned of a 15:53Z return only from the maintainer). "Between its
+turns" (`handoff_flow.between`, also the handoff's gate) includes a Claude background seat whose worker has exited:
+the live listing omits such a job and `--all` lists it with no pid (`health.claude_worker_gone`), and the wake
+resumes it. Read as unknown, it refused every wake and handoff to an idled-out seat (2026-12-01). The hint's GitHub reads (one per referenced item, cached per process) run eight at a time
 (`REF_READS_AT_ONCE`) from before the record is written, and the listing waits at most `HINT_BUDGET_S` (20 s) for
 them: an ask whose item was not read by then is listed `(not checked: GitHub was slow)`. Two shoals with 28 asks read
 one by one took 33 s of GitHub reads and wake texts, past the Herdr app's 30 s exec limit (measured 2026-11-20), and
