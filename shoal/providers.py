@@ -219,7 +219,9 @@ def job(ref: str, slug: str, sid: str) -> Result:
     active = st.get("ActiveState", "")
     if active in ("active", "activating", "deactivating", "reloading"):
         return True, f"unit {unit} {active}"
-    rc_file = jobs.paths(sid, unit)["rc"] if sid else ""
+    # a job started here over ssh from another host writes its rc file under ~/shoal-jobs (host_paths), and its meta
+    # is on that other host: reading only the data dir called a clean finish unverifiable (2026-12-01)
+    rc_file = jobs.host_paths(unit, jobs.paths(sid, unit))["rc"] if sid else ""
     if rc_file and os.path.exists(rc_file):
         with open(rc_file) as fh:
             return False, f"unit {unit} exited rc={fh.read().strip()}"

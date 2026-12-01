@@ -461,7 +461,13 @@ survives that. With `--on user@host` (or a `[hosts.<server>]` name, whose route'
 file under `~/shoal-jobs` there; the local meta records the host and `wait`, `status` and `stop` follow it
 over ssh; the remote cwd, checkout, venv and any lease wrapping are the caller's to have in place: this
 moves compute, not state), which is how a serialized local resource (`cpu-heavy`, the one big GPU) is
-relieved by an idle second host without moving any role.
+relieved by an idle second host without moving any role. `~/shoal-jobs` is the one location such a unit's
+log, rc, result and grant files live on its host, for `--on` and `--place` alike (`jobs.remote_paths`), and
+a reader on that host checks it too (`jobs.host_paths`): a role on the job's host whose launcher placed
+the job from another host has no meta locally, so its `job wait` and its `job:` wait target read
+whichever of the shoal's data dir and `~/shoal-jobs` holds the newer run. Reading only the data dir read a
+clean finish as a kill (measured 2026-12-01: a research chain that ended rc=0 read `UNIT-GONE-NO-STATUS`
+with `(no log)` and exit 1, and `next` called its wait target unverifiable for want of an rc file).
 
 **Job memory ceilings.** Every job unit, local, `--on` or placed, has a `MemoryMax` (default 16G) and runs in the
 user slice `shoal-jobs.slice`, whose `MemoryHigh` (18G) throttles and `MemoryMax` (20G) OOM-kills inside the slice, so

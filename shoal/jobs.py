@@ -17,6 +17,9 @@ With `--on`, the same transient-unit model runs on another host over ssh (the un
 and its rc file live under ~/shoal-jobs there; the local meta records the host, and
 wait/status/stop follow it over ssh). The remote cwd and everything the command needs
 (checkout, venv, the lease wrapper) must already exist there: this moves compute, not state.
+A reader on the job's own host (a role there waiting on a job its launcher placed from another host,
+whose meta stays on that host) finds those files through host_paths(): `wait` and the `job:` wait
+target read whichever of the data dir and ~/shoal-jobs holds the newer run.
 
 The command runs inside a wrapper that writes its exit code to a status file, because a
 collected transient unit forgets its result. `wait` prints exactly one verdict line on
@@ -259,11 +262,40 @@ def _ssh(host: str, script: str, timeout: int = 60) -> subprocess.CompletedProce
 
 
 def remote_paths(unit: str, home: str = "") -> dict[str, str]:
-    """Absolute remote paths (systemd expands no `~`); `home` from remote_home()."""
+    """Absolute remote paths (systemd expands no `~`); `home` from remote_home(). The one location a unit started
+    over ssh (`--on`, or placed onto another pool host) writes its log, rc and result files, on the host it runs on;
+    a reader on that host finds them through host_paths()."""
     base = f"{home}/shoal-jobs" if home else REMOTE_DIR
     return {"log": f"{base}/{unit}.log", "rc": f"{base}/{unit}.rc", "result": f"{base}/{unit}.result",
             "granted": f"{base}/{unit}.granted",
             "claim": f"{base}/{unit}.claim", "out": f"{base}/{unit}.out"}
+
+
+HOST_KEYS = ("log", "rc", "result", "granted", "claim", "out")
+
+
+def _newest(d: dict) -> float:
+    t = 0.0
+    for k in ("log", "rc", "result"):
+        try:
+            t = max(t, os.path.getmtime(d[k]))
+        except (OSError, KeyError, TypeError):
+            pass
+    return t
+
+
+def host_paths(unit: str, p: dict) -> dict:
+    """The status files of `unit` as a reader on this host finds them: `p` (this shoal's data and state dirs), or,
+    when its newest run's files are there instead, `p` with the log, rc, result and grant files of the `~/shoal-jobs`
+    dir that remote_paths() names on this host. A job started here over ssh from another host (`--on`, or `--place`d
+    here) writes only there, and its meta lives on the launching host, so a waiter on this host that read only `p`
+    read a clean finish as a kill (measured 2026-12-01: a chain that ended rc=0 read `UNIT-GONE-NO-STATUS`, `(no
+    log)`, exit 1, and its wait target `unverifiable, no rc file`). The newer of the two wins, so a job name run
+    once each way reads its latest run."""
+    h = remote_paths(unit, os.path.expanduser("~"))
+    if _newest(h) > _newest(p):
+        return dict(p, **{k: h[k] for k in HOST_KEYS})
+    return p
 
 
 def remote_home(host: str) -> str:
@@ -830,8 +862,10 @@ def _wait_local(a, unit: str, p: dict, meta: dict) -> int:
     seen = False
     watch = ThrottleWatch(a, unit)
     print(f"{now_iso()} waiting on {unit} (pid {os.getpid()})")
+    base = p
     while True:
         st = unit_state(unit)
+        p = host_paths(unit, base)  # read after the unit's state, so an rc written as it ended is seen
         active = st.get("ActiveState") in ("active", "activating", "deactivating", "reloading")
         seen = seen or active
         if active:
