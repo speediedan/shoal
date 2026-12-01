@@ -267,14 +267,49 @@ def stage_retire(spec: ShoalSpec, old_sessions: list[str],
 _MISSING = object()
 
 
+def _incarnation(d: dict) -> int:
+    """A spec dict's incarnation (a legacy spec stores only `gen`, r{incarnation+1})."""
+    if "incarnation" in d:
+        return int(d.get("incarnation") or 0)
+    m = re.match(r"r(\d+)$", str(d.get("gen") or ""))
+    return int(m.group(1)) - 1 if m else 0
+
+
+def _binding_rank(d: dict, role: dict) -> tuple:
+    """How recent a role's session binding in spec `d` is: the role's seq, then the spec's incarnation, then when
+    that incarnation's generation record started (its launch). A later relaunch of the role ranks higher."""
+    inc = _incarnation(d)
+    gen = f"r{inc + 1}" if "incarnation" in d else str(d.get("gen") or "")
+    started = next((str(g.get("started_utc") or "") for g in reversed(d.get("generations") or [])
+                    if str(g.get("gen", "")) == gen), "")
+    return int(role.get("seq") or 0), inc, started
+
+
+# the role fields that say which session holds it: a stale writer's never land over a newer binding
+BINDING_FIELDS = ("session", "seq", "parked")
+
+
 def merge_spec(base: dict, ours: dict, theirs: dict) -> tuple[dict, list[str]]:
     """Apply what THIS process changed (base -> ours) onto the copy on the remote (theirs): top-level
     keys whole, roles by slug and then field by field, generations by `gen`. A key both sides changed
     differently takes ours and is returned as a conflict to report. Another host's restart of its own
-    role and this host's restart of another role then both survive (a whole-file save lost one)."""
+    role and this host's restart of another role then both survive (a whole-file save lost one).
+
+    Three things are not last-writer-wins, because a writer can hold its base for minutes (a restart loads the
+    spec, launches, verifies each launched role for up to 10 minutes, then saves) while another restart lands:
+    - `incarnation` (and `gen`, derived from it) never decreases: a writer that moved it takes the larger of its
+      own and the remote's.
+    - A role whose `session` both sides moved keeps the newer binding (`_binding_rank`: seq, then incarnation,
+      then launch time); when the remote's is newer, none of this writer's `BINDING_FIELDS` land.
+    - A generation record both sides changed keeps the remote's when the remote is at a higher incarnation, or at
+      the same one with a record that started later.
+    Measured 2026-12-01: a health relaunch saved 10 minutes after it loaded the spec, put a role back on its own
+    failed launch over an operator restart made meanwhile, took the incarnation back one, and rewrote the
+    previous generation's end time."""
     import copy
     out = copy.deepcopy(theirs)
     conflicts: list[str] = []
+    kept = "also changed on the remote; this host's value kept"
 
     def changed(o, b):
         return o is not b and o != b
@@ -282,18 +317,25 @@ def merge_spec(base: dict, ours: dict, theirs: dict) -> tuple[dict, list[str]]:
     # keys the spec model never writes (the ledger-init snapshot's `snapshot_utc`, `canonical`) are not this
     # process's to change: `ours` lacks them only because `to_dict` does not produce them
     modeled = set(ShoalSpec(sid="_").to_dict()) | {"home"}
-    for k in (set(base) | set(ours)) - {"roles", "generations"}:
+    for k in (set(base) | set(ours)) - {"roles", "generations", "gen", "incarnation"}:
         if k not in modeled:
             continue
         o, b, t = ours.get(k, _MISSING), base.get(k, _MISSING), theirs.get(k, _MISSING)
         if not changed(o, b):
             continue
         if changed(t, b) and changed(t, o):
-            conflicts.append(k)
+            conflicts.append(f"{k}: {kept}")
         if o is _MISSING:
             out.pop(k, None)
         else:
             out[k] = copy.deepcopy(o)
+    inc_o, inc_b, inc_t = _incarnation(ours), _incarnation(base), _incarnation(theirs)
+    if inc_o != inc_b:  # this process moved the incarnation: never below the remote's
+        inc = max(inc_o, inc_t)
+        if inc_t != inc_b and inc_t != inc_o:
+            conflicts.append(f"incarnation: also moved on the remote (r{inc_t + 1}, this host r{inc_o + 1}): "
+                             f"r{inc + 1} kept")
+        out["incarnation"], out["gen"] = inc, f"r{inc + 1}"
     # roles: keyed by slug, merged per field
     bR = {r["slug"]: r for r in base.get("roles", [])}
     oR = {r["slug"]: r for r in ours.get("roles", [])}
@@ -307,7 +349,7 @@ def merge_spec(base: dict, ours: dict, theirs: dict) -> tuple[dict, list[str]]:
             res = t
         elif b is None:  # added here
             if t is not None and changed(t, o):
-                conflicts.append(f"role {slug}")
+                conflicts.append(f"role {slug}: {kept}")
             res = o
         elif o is None:  # removed here
             res = None
@@ -315,14 +357,21 @@ def merge_spec(base: dict, ours: dict, theirs: dict) -> tuple[dict, list[str]]:
             conflicts.append(f"role {slug}: changed here, removed elsewhere: stays removed")
             res = None
         else:  # modified here: our changed fields onto theirs
-            res = copy.deepcopy(t if t is not None else b)
+            res = copy.deepcopy(t)
+            so, sb, st = o.get("session", ""), b.get("session", ""), t.get("session", "")
+            stale = changed(so, sb) and changed(st, sb) and changed(st, so) and \
+                _binding_rank(theirs, t) > _binding_rank(ours, o)
+            if stale:
+                conflicts.append(f"role {slug}.session: the remote's newer binding kept ({str(st)[:8] or '-'}, seq "
+                                 f"{t.get('seq')}, r{inc_t + 1}) over this host's {str(so)[:8] or '-'} (seq "
+                                 f"{o.get('seq')}, r{inc_o + 1})")
             for f in set(b) | set(o):
                 of, bf = o.get(f, _MISSING), b.get(f, _MISSING)
-                if not changed(of, bf):
+                if not changed(of, bf) or (stale and f in BINDING_FIELDS):
                     continue
-                tf = t.get(f, _MISSING) if t is not None else _MISSING
-                if t is not None and changed(tf, bf) and changed(tf, of):
-                    conflicts.append(f"role {slug}.{f}")
+                tf = t.get(f, _MISSING)
+                if changed(tf, bf) and changed(tf, of):
+                    conflicts.append(f"role {slug}.{f}: {kept}")
                 if of is _MISSING:
                     res.pop(f, None)
                 else:
@@ -330,15 +379,22 @@ def merge_spec(base: dict, ours: dict, theirs: dict) -> tuple[dict, list[str]]:
         if res is not None:
             roles.append(res)
     out["roles"] = roles
-    # generations: keyed by gen, ours wins for an entry it changed
+    # generations: keyed by gen, ours wins for an entry it changed, unless the remote changed it too and is newer
     if "generations" in ours or "generations" in theirs:
         key = lambda g: str(g.get("gen", ""))  # noqa: E731
         bG = {key(g): g for g in base.get("generations", []) or []}
         oG = {key(g): g for g in ours.get("generations", []) or []}
         gens = {key(g): g for g in theirs.get("generations", []) or []}
         for k, g in oG.items():
-            if changed(g, bG.get(k)):
-                gens[k] = copy.deepcopy(g)
+            bg, tg = bG.get(k), gens.get(k)
+            if not changed(g, bg):
+                continue
+            if tg is not None and changed(tg, bg) and changed(tg, g) and \
+                    (inc_t, str(tg.get("started_utc") or "")) > (inc_o, str(g.get("started_utc") or "")):
+                conflicts.append(f"generation {k}: the remote's newer record kept (the remote is at r{inc_t + 1}, "
+                                 f"this host at r{inc_o + 1})")
+                continue
+            gens[k] = copy.deepcopy(g)
         out["generations"] = sorted(gens.values(), key=lambda g: (int(g.get("incarnation", 0) or 0), str(g.get("started_utc", ""))))
     return out, conflicts
 
@@ -404,7 +460,7 @@ def persist_spec(spec: ShoalSpec, path: str, note: str = "", attempts: int = 3) 
         setattr(spec, f.name, getattr(fresh, f.name))
     spec.base = json.loads(json.dumps(merged))
     for k in conflicts:
-        print(f"WARN spec merge: {k} was also changed on the remote; this host's value kept")
+        print(f"WARN spec merge: {k}")
     if pushed:
         print(f"spec committed + pushed in {root}")
     else:

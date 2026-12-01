@@ -504,6 +504,8 @@ for genuine in (False, True):
     assert ("WARN spec merge: role alpha.session" in out) == genuine, out
 print("restart snapshot merge ok")
 PY3
+echo "== a stale spec write never moves a role's session, the incarnation or a generation record backwards"
+python3 "$TESTD/test_spec_merge.py" || fail "stale spec write"
 expect 0 $H sync --shoal t1shoal --ledger-dir "$B"
 echo "== multi-host: locality (a remote role is not watched, woken or launched from this host)"
 MH="$S/mh"; mkdir -p "$MH/shoals/t1shoal"

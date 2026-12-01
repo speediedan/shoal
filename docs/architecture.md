@@ -1274,7 +1274,20 @@ is the only coordination path (no host-to-host connection is needed for correctn
 - **The spec** is JSON and cannot merge by union: `cli.persist_spec` pulls under the clone's lock, applies
   only its own changes (the spec as loaded, `ShoalSpec.base`, to as saved: `merge_spec`, roles by slug and
   field, generations by `gen`) onto the fresh copy, and on a rejected push undoes only its own commit and
-  merges again. A key both hosts changed keeps this host's value and is printed as a conflict.
+  merges again. A key both hosts changed keeps this host's value and is printed as a conflict, with three
+  exceptions for a writer whose base predates a newer write (a restart holds its base for minutes: it loads
+  the spec, launches, verifies each launched role for up to 10 minutes, then saves). The `incarnation`
+  (and `gen`) never decreases: a writer that moved it saves the larger of its own and the remote's. A role
+  whose `session` both sides moved keeps the newer binding, ranked by the role's `seq`, then the
+  incarnation, then that incarnation's launch time (`started_utc`); when the remote's ranks higher, none
+  of this writer's binding fields (`session`, `seq`, `parked`) land, so a stale full-id adoption or park
+  cannot rebind a relaunched role either. A generation record both sides changed keeps the remote's when
+  the remote is at a higher incarnation, or at the same one with a record that started later. Measured 2026-12-01: a health relaunch saved 10 minutes after it
+  loaded the spec, while another role's restart and an operator restart of the same role had landed. Its
+  session change was a both-sides conflict that kept its own value, so the role went back to the relaunch's
+  failed session, the incarnation went back one, the previous generation's end time was rewritten, and the
+  next restart reused a generation number. A stale writer's relaunch of a role nobody else touched still
+  lands; its generation record does when the remote holds none under that number.
 - **Host names are labels, not identities.** A host's `server` (config, default its host name) is the name
   roles and beats use; nothing authenticates it (push access to the ledger remote is the only authority).
   It must be unique among the hosts of a shoal, or two hosts treat the same roles as local. That is
