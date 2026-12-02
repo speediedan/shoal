@@ -47,6 +47,30 @@ def ask_lead(text: str) -> str:
     return out or t[:LEAD_CHARS]
 
 
+# `queue --hold-ask <n> --hold-until maintainer`: held until the maintainer comes back to it, with no time. Such a hold
+# never opens by itself (no Needs you, no raise wake); the maintainer answers it, or the role reopens it when asked for
+# it. Measured 2026-12-02: a role recorded a deferred review ("I'll review drafts 2 and 3 and tell you") as an open ask,
+# did not raise it, and sat in Needs you with no question on screen; asks-unraised would have re-asked it.
+HOLD_MAINTAINER = "maintainer"
+
+
+def held_by_maintainer(h: dict) -> bool:
+    """A held ask with no time: the maintainer deferred it and comes back to it."""
+    return str((h or {}).get("until") or "").strip().lower() == HOLD_MAINTAINER
+
+
+def held_label(h: dict) -> str:
+    """How a held ask reads: `held (deferred by the maintainer)` or `held until <time>`."""
+    return "held (deferred by the maintainer)" if held_by_maintainer(h) else f"held until {(h or {}).get('until')}"
+
+
+def first_line(text: str, limit: int = 0) -> str:
+    """An ask's first non-empty line, whitespace collapsed; cut to `limit` characters (with an ellipsis) when given."""
+    t = next((ln for ln in str(text or "").splitlines() if ln.strip()), "")
+    t = " ".join(t.split())
+    return t if not limit or len(t) <= limit else t[:limit - 1].rstrip() + "…"
+
+
 def name(r: dict) -> str:
     """A parsed line's ask as it names it: `re ask 2 [a1b2c3] "Merge PR #12 ..."`."""
     return f"re ask {r['n']}" + (f" [{r['id']}]" if r["id"] else "") + (f" \"{r['lead']}\"" if r["lead"] else "")
@@ -97,15 +121,24 @@ def answered(text: str, asks: list, ids: list | None = None) -> list[int]:
     return sorted({r["now"] for r in resolve(text, asks, ids) if r["now"] and r["how"] != "reworded"})
 
 
-def next_lines(text: str, asks: list, sid: str = "", slug: str = "") -> list[str]:
+def next_lines(text: str, asks: list, sid: str = "", slug: str = "", held: list | None = None) -> list[str]:
     """What `next` prints under a maintainer's message that answers asks: one line per `re ask` line, saying which of
     the role's asks it answers now, or that it answers none of them, so the role acts on the ask itself, never on its
-    number."""
+    number. `held`: the role's held asks (`asks_held`); a line that names none of the open asks but one of these (by id
+    or opening words) answers that held ask: the maintainer came back to it."""
     asks = [str(a) for a in asks or []]
+    held_t = [str((h or {}).get("ask") or "") for h in held or []]
     tail = f" --shoal {sid} --slug {slug}" if sid and slug else ""
     out = []
     for r in resolve(text, asks):
         named = name(r)
+        if r["how"] == "gone" and held_t and (r["id"] or r["lead"].strip()):
+            hit = resolve(name(dict(r, n=0)), held_t)[0]
+            if hit["how"] in ("id", "quote"):
+                j = hit["now"]
+                out.append(f"    ANSWER {named} -> your HELD ask h{j} (\"{ask_lead(held_t[j - 1])}\"): the maintainer came "
+                           f"back to it. Act on the answer, then `queue{tail} --answered {ask_id(held_t[j - 1])}`")
+                continue
         if r["how"] in ("id", "quote"):
             out.append(f"    ANSWER {named} -> your ask {r['now']} now (\"{ask_lead(asks[r['now'] - 1])}\"): act on it, "
                        f"then `queue{tail} --answered {ask_id(asks[r['now'] - 1])}`")

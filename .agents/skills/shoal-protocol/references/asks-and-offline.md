@@ -31,6 +31,21 @@ where you sit, and a question buried in a status report is not an ask.
    Needs you until then, an item blocked on it stays blocked, and at that time it is open again and
    you are woken to raise it. Do not leave a held ask open (it reads as a need all day) or drop it
    (nothing brings it back). Asking it again with `--ask` opens it early.
+7. **An ask the maintainer defers with no time** ("I'll review drafts 2 and 3 and tell you",
+   "later") is `queue --hold-ask <n> --hold-until maintainer`; a new question is recorded and held in
+   one write (`queue --ask "<q>" --hold-ask "<q>" --hold-until maintainer`), and a time they give
+   later is `--hold-ask h<k> --hold-until <ISO>`. Never leave it as an open ask you do not raise:
+   that shows the maintainer Needs you with nothing on screen, and health wakes you to re-ask what
+   they said they would come back to. It is never raised again by itself; `next` lists it as
+   `[h<k> <id>] ... (held (deferred by the maintainer))`.
+8. **When the maintainer comes back to a held ask:** an answer that names it (`next` says
+   `your HELD ask h<k>`) is acted on and removed with `queue --answered <id>`; if they ask for it
+   ("what did you need from me?"), open it with `queue --reopen-ask h<k>` and raise it with the
+   question tool, built from `shoal asks --question-json` as in steps 2 to 5.
+
+**Never end a turn with a question to the maintainer in plain text.** Every question that needs
+their decision goes through the question tool, built from `shoal asks --question-json`; a question
+in your reply text is not an ask (nothing records it, and nothing shows it to them again).
 
 ## Answers from the Asks dialog
 

@@ -821,13 +821,15 @@ class View:
     def current_queue(self, slug: str) -> dict | None:
         """The role's latest declared queue version (proposal §D), or None. An ask the maintainer held to a time
         (`asks_held`, `queue --hold-ask`) is back among the open `asks` once that time has passed, so every reader
-        (Needs you, the return and unraised-ask wakes, `next`) sees it open again without a write by the role."""
+        (Needs you, the return and unraised-ask wakes, `next`) sees it open again without a write by the role. One the
+        maintainer deferred with no time (`--hold-until maintainer`) never opens by itself: they come back to it."""
         q = self.queues.get(slug)
         held = (q or {}).get("asks_held")
         if not held:
             return q
+        import ask_answers
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        due = [h for h in held if str(h.get("until") or "") <= now]
+        due = [h for h in held if not ask_answers.held_by_maintainer(h) and str(h.get("until") or "") <= now]
         if not due:
             return q
         asks = list(q.get("asks") or [])
@@ -920,6 +922,21 @@ def _hold_note(view: View, slug: str) -> str:
         return ""
 
 
+def ask_lines(q: dict, prefix: str = "", limit: int = 0) -> list[str]:
+    """A role's asks as the role view and the status table show them: each open ask (the maintainer's to answer) and
+    each held one with how it is held, by text (its first line when `limit` is given). A role in Needs you for its asks
+    always shows what to answer, a question on screen or not (measured 2026-12-02: a role read Needs you with an ask
+    recorded and not raised, and nothing on screen to answer)."""
+    import ask_answers
+
+    def text(x) -> str:
+        return ask_answers.first_line(x, limit) if limit else " ".join(str(x or "").split())
+    out = [f"{prefix}ask [{i} {ask_answers.ask_id(x)}]: {text(x)}" for i, x in enumerate((q or {}).get("asks") or [], 1)]
+    out += [f"{prefix}{ask_answers.held_label(h)} [h{j} {ask_answers.ask_id(h.get('ask'))}]: {text(h.get('ask'))}"
+            for j, h in enumerate((q or {}).get("asks_held") or [], 1)]
+    return out
+
+
 def render_role(view: View, slug: str, candidates: list[dict] | None = None,
                 hb_age_min: float | None = None, n_msgs: int = 5) -> str:
     L = []
@@ -954,6 +971,7 @@ def render_role(view: View, slug: str, candidates: list[dict] | None = None,
     if qv is not None:
         L.append(f"queue v{qv.get('version')}: active={qv.get('active') or '-'} next={','.join(qv.get('next') or []) or '-'}"
                  + (f" asks={len(qv['asks'])}" if qv.get("asks") else ""))
+        L += ask_lines(qv)
     for request in view.unacked_to(slug):
         L.append(f"REQUEST NEEDS ACK {request['id']} from {request['by']}: "
                  f"reply with msg --re {request['id']} ({short(request.get('text', ''), 100)})")
@@ -1049,6 +1067,11 @@ def render_all(view: View, spec, candidates_for=None, hb_ages: dict[str, float] 
             fill += f", pinned to {pin}"
         ng = grants_by_role.get(r.slug, 0) + grants_by_role.get("*", 0)
         L.append(f"| **{r.label}** | {fill} | {state} | {act} | {', '.join(nxt) or '—'} | {ng or '—'} | {last} |")
+    asks = [x for r in spec.roles for x in ask_lines(view.current_queue(r.slug) or {}, f"  {r.slug} ", 120)]
+    if asks:
+        L.append("")
+        L.append("asks (open ones are yours to answer; held ones wait for you or their time):")
+        L += asks
     pool = [o for o in view.offers.values() if o["status"] == "open" and o["to"] == "*"]
     if pool:
         L.append("")

@@ -348,6 +348,11 @@ def card_report(r: dict, tag: str) -> dict:
         # the badge says a question; the message says which: the asks first, the status after (it is cut at 200)
         each = max(40, (150 - 10) // len(asks))
         bits.insert(0, f"{len(asks)} ask{'s' if len(asks) > 1 else ''}: " + "; ".join(a[:each].rstrip() + ("…" if len(a) > each else "") for a in asks) + " ·")
+    held = [h for h in r.get("asks_held") or [] if isinstance(h, dict)]
+    if held and not asks:
+        # a held ask is no need, but it stays findable: the card names it and how it is held (its role view has the text)
+        bits.append(f"{held[0].get('label') or 'held'}: {str(held[0].get('ask') or '')[:60]}"
+                    + (f" (+{len(held) - 1} held)" if len(held) > 1 else ""))
     # every ask the role has, for the row's right-click; whether they are the badge's question, for its click
     n_asks = len(asks) if asks and state == "blocked" else 0
     asks_badge = bool(n_asks) and kind == "question" and "blocked-on-question" not in reasons

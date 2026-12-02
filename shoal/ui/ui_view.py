@@ -664,6 +664,9 @@ def card(sid: str, slug: str, force: bool = False, rows_out: list | None = None)
                 pass
     for i, a in enumerate(r["asks"], 1):
         rows.append([f"ask {i}", " ".join(str(a).split())])
+    for j, h in enumerate(r.get("asks_held") or [], 1):
+        # a held ask stays findable: one the maintainer deferred reads `held (deferred by the maintainer)`
+        rows.append([f"held ask h{j}", f"{h.get('label') or 'held'}: " + " ".join(str(h.get("ask") or "").split())])
     if r.get("says"):
         rows.append(["it says", " ".join(str(r["says"]).split())])
     if r.get("dismissed"):

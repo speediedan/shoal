@@ -54,7 +54,11 @@ per decision. That is stigmergy: coordination through the traces each agent leav
    has no question tool: record the ask with `queue --ask` and the maintainer answers it from the Asks
    view's choices. An answer from the Asks view names each ask by id and opening words: act on the
    ask `next` maps it to, never on its number, and if that answer closed your open question, take it
-   from `next`. Details: `references/asks-and-offline.md`.
+   from `next`. Never end a turn with a question to the maintainer in plain text: every decision you
+   need from them goes through the question tool. When they defer an answer ("I'll review it and tell
+   you", "later"), hold the ask (`queue --hold-ask <n> --hold-until <their time, or maintainer>`),
+   never leave it open and unraised; when they come back to it, act on their answer, or reopen it
+   (`--reopen-ask h<k>`) and raise it. Details: `references/asks-and-offline.md`.
 5. **Your watcher is your ears.** Arm `shoal ledger-watch` as instructed in your brief, prove its pid
    every time you re-arm (two separate commands: `cat` the sidecar, then `ps -p <that number>`;
    never `$(...)` command substitution), and treat a `killed` notification as a wake. Details:

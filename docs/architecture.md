@@ -296,7 +296,23 @@ ask in the next write for 11 s). An ask the maintainer holds to a later time is 
 return or unraised-ask wake and no user wait, while an item blocked on it stays blocked (`blockers.check`). Once its
 time passes `View.current_queue` puts it back among the open asks with no write by the role, so `asks-unraised` wakes
 the role to raise it (measured 2026-11-28: an ask held until the evening sat in Needs you all day, since a role could
-only keep it open or drop it). `next` lists held asks with their times. `next` prints every
+only keep it open or drop it). An ask the maintainer defers with no time ("I'll review drafts 2 and 3 and tell you") is
+`--hold-until maintainer` (`ask_answers.HOLD_MAINTAINER`, `until: maintainer` on the held entry): `View.current_queue`
+never opens it, so it is never Needs you and never raised by `asks-unraised` or `asks-on-return`; the maintainer comes
+back to it, by an answer that names it (`next` maps a `re ask` line whose id or opening words match a held ask to it,
+`ask_answers.next_lines`) and the role's `queue --answered <id|hK>`, or by asking for it, when the role opens it again
+with `queue --reopen-ask <hK|id>` and raises it with the question tool. `--answered`, `--drop-ask` and `--hold-ask` take a
+held ask by `h<k>`, id or text (an open ask keeps its number), so a deferred ask can be given a time later. `offline off`
+lists each one deferred over `worker.HOLD_REMIND_H` (24 h) before as a plain reminder in its return summary
+(`worker.deferred_reminders`), never a need. Measured 2026-12-02: a role recorded such a deferral as an open ask and did
+not raise it, then sat in Needs you behind a remote-ci wait with no question on screen, and `asks-unraised` would have
+re-asked what the maintainer said they would come back to. Held asks are listed, with `held (deferred by the
+maintainer)` or `held until <time>`, in `next` (`[h<k> <id>]`), the role view (`shoal show --slug`, full text), the
+status table (`shoal show` and `ui status`, first lines under the table), the role card (`held ask h<k>`), the Asks
+view's text and `held` list, and a card message when the role has no open ask; an item blocked on a held ask reads
+`held`/`ask held` in the agents list, not Needs you. And a role in Needs you for its open asks always shows what to
+answer: the `asked` row's detail is every open ask by its first line (`ui_status.asks_text`), and `shoal show` lists
+them (`ledger.ask_lines`). `next` lists held asks with their times. `next` prints every
 unread message of the maintainer's beside the newest five (it marks them all read). A
 prompting role is answered this way as well (`briefs.ANSWER_MAIL` in both briefs), and the answer reaches it through an
 open question (Wakes held for a person at the session, below). Each
