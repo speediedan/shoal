@@ -269,6 +269,7 @@ python3 "$TESTD/test_pool.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/
 python3 "$TESTD/test_job_memory.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_memory.py"; fail "job memory ceilings (tests/test_job_memory.py)"; }
 python3 "$TESTD/test_job_host_paths.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_host_paths.py"; fail "a job's status files on its own host (tests/test_job_host_paths.py)"; }
 python3 "$TESTD/test_job_result_hook.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_result_hook.py"; fail "a job unit's result hook survives a reload on every launch path (tests/test_job_result_hook.py)"; }
+python3 "$TESTD/test_watch_scope.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_watch_scope.py"; fail "a persistent ledger-watch moves into a scope of its own (tests/test_watch_scope.py)"; }
 python3 "$TESTD/test_agent_rotation.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_agent_rotation.py"; fail "azure agent rotation for research reservations (tests/test_agent_rotation.py)"; }
 python3 "$TESTD/test_pool_reserve.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_pool_reserve.py"; fail "all-or-nothing research reservations and job memory pressure (tests/test_pool_reserve.py)"; }
 pool_clean() { have_systemd && systemctl --user stop 'shoal-pooltest-*' 2>/dev/null; rm -rf /tmp/pooltest; }

@@ -466,7 +466,7 @@ work only offers to them or to `*`; `fill=none` roles never claim.
 
 | type | runs as | wakes | detected dead by |
 | --- | --- | --- | --- |
-| `ledger-watch` | setsid-detached (Claude: `--wake direct`; opencode: `--wake send:<own id>`; muse/codex: `--wake exec:<own id>`), or an in-session background command (Claude under `direct_wake: dead`: `--wake exit`) | its own session, for work only | sidecar pid; health `watcher-dead`; a hold for an attached client, health `wakes-held` (§7) |
+| `ledger-watch` | setsid-detached, then in a scope of its own (`shoal-watch-<slug>-<pid>.scope`, §7 Claude daemon) (Claude: `--wake direct`; opencode: `--wake send:<own id>`; muse/codex: `--wake exec:<own id>`), or an in-session background command (Claude under `direct_wake: dead`: `--wake exit`) | its own session, for work only | sidecar pid; health `watcher-dead`; a hold for an attached client, health `wakes-held` (§7) |
 | wait waiter (CI, lease, job) | an in-session background command, head-pinned, with verdict lines | its own session | a missing verdict; health `wait-resolved`, `wait-validity` |
 | job unit and `job wait` | a `systemd-run --user` transient unit in `shoal-jobs.slice`, with a `MemoryHigh` cap and a `MemoryMax` ceiling | its own session, through the waiter | `JOB-VERDICT` line (`result=oom-kill` when a memory ceiling killed it); unit state; on another host, `HOST-REBOOTED` when its boot id changed under the job |
 | `health-a`, `health-b` | systemd user timers | roles (through adapters), the maintainer | each checks the other's tick |
@@ -1067,6 +1067,21 @@ does), and `OOMPolicy=continue`, so one session's OOM kill does not stop the res
 
 `shoal claude-daemon status` and `doctor` print each account's daemon pid, origin and cgroup: `WARN` for one started on
 demand and for a daemon or session that carries a token. Health pages the second (`claude-daemon`).
+
+**A watcher's own scope.** A Claude role arms its `ledger-watch` from a Bash call in its own session, and `setsid` gives
+it a session of its own but not a cgroup, so it started in the cgroup of the account's daemon unit (measured 2026-12-02:
+all eleven Claude watchers on two hosts). Whatever ends that unit's cgroup (a daemon replacement, `systemctl kill`, a stop
+under another KillMode) would end those watchers with it, while job units, in their own cgroups, run on. So a persistent
+watcher (`direct`, `send:`, `exec:`), once it has recorded its pid in its sidecar, asks the user manager for a transient
+scope holding just its own pid (`watch_scope.py`: `StartTransientUnit` with `PIDs`, through `busctl`),
+`shoal-watch-<slug>-<pid>.scope` in `shoal-watch.slice`, and waits up to 10 s for the move to land (systemd 255 queues
+it). One path covers every arm: the role's own, the quorum's re-arm and shoal's Codex and Muse arms. A watcher already
+running moves without a restart: it re-executes in place (same pid) once shoal's code changes, and the new code moves
+it. Only the pid moves; children it starts later (a wake's short client call, a Codex or Muse turn) start in the scope,
+and the scope is collected when the watcher exits. A move never stops a watcher: with no user manager (macOS, a
+container) or a failed call it runs on where it is, and the sidecar's `scope_note=` says why. `status` prints each live
+watcher's `scope=<unit>`, or `cgroup=<unit>` and the note. Off with `watch_scope = false` in the host config or
+`SHOAL_WATCH_SCOPE=0`; off under `SHOAL_FAKE_SESSIONS` unless `SHOAL_WATCH_SCOPE=1`.
 
 ### When roles wake, and what that costs
 

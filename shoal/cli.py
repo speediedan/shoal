@@ -1291,6 +1291,20 @@ def cmd_sync_models(a: argparse.Namespace) -> int:
     return 0
 
 
+def _watch_scope_text(pid: int, sc: dict) -> str:
+    """Where a live watcher runs, from /proc: `scope=<its own unit>`, or `cgroup=<unit it was started in>` with the
+    reason it did not move (watch_scope.py)."""
+    import watch_scope
+    cg = watch_scope.cgroup_of(pid)
+    if not cg:
+        return ""
+    own = watch_scope.own_scope(cg)
+    if own:
+        return f"scope={own}"
+    note = sc.get("scope_note", "")
+    return f"cgroup={cg.rstrip('/').rsplit('/', 1)[-1]}" + (f" ({note})" if note else "")
+
+
 def cmd_status(spec: ShoalSpec) -> int:
     print(f"shoal {spec.sid} incarnation={spec.incarnation} ({spec.display_gen}) dir={spec.dir} "
           "mode=flattened"
@@ -1335,7 +1349,8 @@ def cmd_status(spec: ShoalSpec) -> int:
                 held = _ledger_watch.hold_text(_ledger_watch.current_hold(sc, bool(alive)))
                 print(f"  ledger-watch {r.slug}: session={sc.get('session_id', '?')[:12]} pid={pid} "
                       f"{'alive' if alive else 'DEAD'} last_tick={sc.get('last_tick', 'never')} "
-                      f"last_wake={sc.get('last_wake', 'never')}" + (f" {held}" if held else ""))
+                      f"last_wake={sc.get('last_wake', 'never')}" + (f" {held}" if held else "")
+                      + (f" {_watch_scope_text(int(pid), sc)}" if alive and pid.isdigit() else ""))
             else:
                 print(f"  ledger-watch {r.slug}: not armed (no sidecar)")
     except Exception as exc:  # noqa: BLE001

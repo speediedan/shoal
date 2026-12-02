@@ -30,6 +30,8 @@ session at an open question) it also records held_since=, held_reason=
 (`attached:<pid>` or `question`), held_events= and held_client=; they are
 cleared once it delivers, or once nothing is held. `health` pages a hold for
 an attached client once (`wakes-held`), and `next --peek` and `show` print it.
+A persistent watcher also records scope= (the `shoal-watch-*.scope` it moved
+into, watch_scope.py) or scope_note= (why it runs where it started).
 """
 from __future__ import annotations
 
@@ -631,6 +633,18 @@ def cmd_ledger_watch(a) -> int:
               wake=a.wake, interval=str(a.interval), fetch_fail="0")
     sc.setdefault("delivered", "")
     save_sidecar(sc_path, sc)
+    if persistent:
+        # the one watcher armed for this role (its pid recorded first, so a second arm meanwhile finds it) leaves the
+        # cgroup it was started in (a Claude daemon's, from a role's Bash call), so nothing that ends that unit ends it
+        # (watch_scope.py); after a re-exec in place it is already in its scope
+        import watch_scope
+        how, detail = watch_scope.move(sid, slug)
+        if how != "kept":
+            print(f"{now_iso()} scope: {how}: {detail}", flush=True)
+        ok = how in ("moved", "kept")
+        sc["scope"] = detail.split(" ", 1)[0] if ok else ""
+        sc["scope_note"] = "" if ok else f"{how}: {detail}"
+        save_sidecar(sc_path, sc)
     led = Ledger(sid, root=a.ledger_dir or (spec.ledger_dir if spec else None), sync=not a.no_sync)
     if not led.exists() and led.sync:
         led.pull()
