@@ -151,7 +151,8 @@ class Run(unittest.TestCase):
         self.assertIn("MemoryMax=16G", argv)
         self.assertIn("MemoryHigh=24G", argv)
         hook = next(x for x in argv if x.startswith("ExecStopPost="))
-        self.assertIn("$$SERVICE_RESULT", hook)
+        self.assertIn('"$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS"', hook)
+        self.assertNotIn("$$", hook)  # a reload doubles each `$`: see tests/test_job_result_hook.py
         self.assertIn(jobs.paths("memtest", jobs.unit_name("memtest", "tl", "suite"))["result"], hook)
         self.assertIn("MemoryMax=20G", Path(self.units, jobs.JOBS_SLICE).read_text())
         meta = json.loads(Path(jobs.paths("memtest", argv[argv.index("--unit") + 1])["meta"]).read_text())
