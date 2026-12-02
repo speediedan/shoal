@@ -984,7 +984,7 @@ def cmd_reserve(a) -> int:
     import priority  # a priority window refuses a reservation by a role outside it (priority.py)
     res = str(a.resources)
     wants = (["gpu"] if "gpu" in res else []) + (["cpu-heavy"] if "cpu-heavy" in res else [])
-    why = priority.job_refusal(str(a.owner).split("/")[-1], wants or ["gpu"])
+    why = priority.job_refusal(str(a.owner).split("/")[-1], wants or ["gpu"], host=a.host or None)
     if why:
         print(json.dumps({"error": why}) if a.json else f"RESERVE-FAILED: {why}")
         return 5

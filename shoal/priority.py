@@ -3,7 +3,8 @@
 §6, "Priority window").
 
     shoal priority on --owner <shoal>/<slug> [--allow a,b,c] --until <ISO|+2h> --note "<why>" [--cap-gib 4]
-    shoal priority approve --to <slug> --what gpu,cpu-heavy --until <ISO|+2h> --note "<why>"   (the owner, or the maintainer)
+    shoal priority approve --to <slug> --what gpu,cpu-heavy --until <ISO|+2h> --note "<why>" [--host H[,H]]
+                                                    (the owner, or the maintainer; --host: only on those hosts)
     shoal priority revoke --to <slug>
     shoal priority off
     shoal priority status [--json]
@@ -157,11 +158,17 @@ def privileged(rec: dict, slug: str) -> bool:
     return bool(slug) and (slug == owner_slug(rec) or slug in (rec.get("allow") or []))
 
 
-def approval(rec: dict, slug: str, want: str, now: float | None = None) -> dict | None:
-    """The owner's approval of `want` ("gpu" or "cpu-heavy") for `slug` while it lasts, else None."""
+def approval(rec: dict, slug: str, want: str, now: float | None = None, host: str | None = None) -> dict | None:
+    """The owner's approval of `want` ("gpu" or "cpu-heavy") for `slug` on `host` while it lasts, else None. An approval
+    that names hosts covers only those; one that names none covers every host. `host` defaults to this one; "*" asks
+    whether any host is approved (`job run --place auto`: the gate on the host it lands on decides the rest)."""
     now = time.time() if now is None else now
+    host = config.server() if host is None else host
     for ap in rec.get("approvals") or []:
         if ap.get("slug") != slug or want not in (ap.get("what") or []):
+            continue
+        hosts = [h for h in ap.get("hosts") or [] if h]
+        if hosts and host != "*" and host not in hosts:
             continue
         end = _epoch(ap.get("until") or "")
         if end is None or now < end:
@@ -169,22 +176,27 @@ def approval(rec: dict, slug: str, want: str, now: float | None = None) -> dict 
     return None
 
 
-def decide(rec: dict | None, slug: str, wants, now: float | None = None) -> str:
-    """'' when `slug` may have `wants` now, else why not."""
+def decide(rec: dict | None, slug: str, wants, now: float | None = None, host: str | None = None) -> str:
+    """'' when `slug` may have `wants` on `host` (default this one) now, else why not."""
     if not active(rec, now) or not slug or privileged(rec, slug):
         return ""
-    missing = [w for w in wants if w in WANTS and approval(rec, slug, w, now) is None]
+    missing = [w for w in wants if w in WANTS and approval(rec, slug, w, now, host) is None]
     if not missing:
         return ""
+    where = config.server() if host is None else host
     return (f"PRIORITY WINDOW until {rec.get('until')}: {' and '.join(missing)} on this pool is for "
-            f"{owner_slug(rec)}'s program ({rec.get('note') or 'no note'}); {slug} has no approval for it. Ask "
-            f"{owner_slug(rec)} first (`shoal msg --to {owner_slug(rec)} --kind request --ack`: what, how long, why); "
-            f"it approves with `shoal priority approve --to {slug} --what {','.join(missing)} --until <when>`")
+            f"{owner_slug(rec)}'s program ({rec.get('note') or 'no note'}); {slug} has no approval for it"
+            + ("" if where == "*" else f" on {where}") + f". Ask "
+            f"{owner_slug(rec)} first (`shoal msg --to {owner_slug(rec)} --kind request --ack`: what, where, how long, "
+            f"why); it approves with `shoal priority approve --to {slug} --what {','.join(missing)} --until <when> "
+            f"[--host <host>]`")
 
 
-def memory_cap(rec: dict | None, slug: str, now: float | None = None) -> int | None:
-    """The MemoryMax (bytes) a job of `slug` gets under the window, None when no cap applies."""
-    if not active(rec, now) or not slug or privileged(rec, slug) or approval(rec, slug, "cpu-heavy", now):
+def memory_cap(rec: dict | None, slug: str, now: float | None = None, host: str | None = None) -> int | None:
+    """The MemoryMax (bytes) a job of `slug` gets on `host` (default this one) under the window, None when no cap
+    applies."""
+    if (not active(rec, now) or not slug or privileged(rec, slug)
+            or approval(rec, slug, "cpu-heavy", now, host)):
         return None
     try:
         gib = float(rec.get("cap_gib", DEFAULT_CAP_GIB))
@@ -209,9 +221,9 @@ def size_bytes(v: str) -> float | None:
     return None
 
 
-def capped_max(slug: str, memory_max: str, now: float | None = None) -> str:
-    """The MemoryMax a job of `slug` must run under instead of `memory_max`, '' when it may keep its own."""
-    cap = memory_cap(read_local(now), slug, now)
+def capped_max(slug: str, memory_max: str, now: float | None = None, host: str | None = None) -> str:
+    """The MemoryMax a job of `slug` must run under on `host` instead of `memory_max`, '' when it may keep its own."""
+    cap = memory_cap(read_local(now), slug, now, host)
     if not cap:
         return ""
     cur = size_bytes(memory_max)
@@ -244,11 +256,16 @@ def job_wants(needs: str, cpu_heavy: bool, cmd: list[str]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def job_refusal(slug: str, wants, now: float | None = None) -> str:
+def job_refusal(slug: str, wants, now: float | None = None, host: str | None = None) -> str:
     try:
-        return decide(read_local(now), slug, wants, now)
+        return decide(read_local(now), slug, wants, now, host)
     except Exception:  # noqa: BLE001 - a broken window never blocks a job
         return ""
+
+
+def _on(ap: dict) -> str:
+    hosts = [h for h in ap.get("hosts") or [] if h]
+    return f" on {','.join(hosts)}" if hosts else ""
 
 
 def banner(slug: str, now: float | None = None) -> str:
@@ -264,12 +281,12 @@ def banner(slug: str, now: float | None = None) -> str:
                        "(`shoal priority approve --to <slug> --what gpu,cpu-heavy --until <when> --note ...`)."
                        if slug == own else " You may use them for that program's work only; other use needs "
                        f"{own}'s approval.")
-    aps = [f"{w} until {approval(rec, slug, w, now).get('until')}" for w in WANTS if approval(rec, slug, w, now)]
+    aps = [f"{w}{_on(x)} until {x.get('until')}" for w in WANTS for x in [approval(rec, slug, w, now, "*")] if x]
     cap = memory_cap(rec, slug, now)
     return (head + f" You ({slug}) take no GPU and run no cpu-heavy work without {own}'s approval (ask: `shoal msg --to "
             f"{own} --kind request --ack`); job run, pool reserve and the lease helper refuse it."
             + (f" Approved: {'; '.join(aps)}." if aps else "")
-            + (f" Your jobs run under MemoryMax {cap / 1024 ** 3:g}G." if cap else "")
+            + (f" Your jobs here run under MemoryMax {cap / 1024 ** 3:g}G." if cap else "")
             + " Low-resource work goes on: docs, reading, triage, planning, small checks.")
 
 
@@ -460,7 +477,7 @@ def _apply(rec: dict, what: str, a) -> int:
 def describe(rec: dict | None, now: float | None = None) -> str:
     if not active(rec, now):
         return "no priority window"
-    aps = [f"{x.get('slug')}: {','.join(x.get('what') or [])} until {x.get('until')}"
+    aps = [f"{x.get('slug')}: {','.join(x.get('what') or [])}{_on(x)} until {x.get('until')}"
            for x in rec.get("approvals") or [] if (_epoch(x.get("until") or "") or 1e18) > (now or time.time())]
     return (f"priority window for {rec.get('owner')} until {rec.get('until')} ({rec.get('note') or 'no note'}); allowed: "
             f"{', '.join(rec.get('allow') or []) or 'none'}; others' jobs capped at {rec.get('cap_gib', DEFAULT_CAP_GIB)}G; "
@@ -535,8 +552,18 @@ def cmd_priority(a) -> int:
         except ValueError as exc:
             print(f"ERROR: {exc}")
             return 1
-        aps.append({"slug": a.to, "what": what, "until": until, "note": a.note or "", "by": by, "ts": utc(now)})
-        label = f"priority approve {a.to}: {','.join(what)} until {until} by {by}" + (f" ({a.note})" if a.note else "")
+        hosts = [h.strip() for h in (getattr(a, "host", "") or "").split(",") if h.strip()]
+        import pool_cli
+        unknown = [h for h in hosts if h not in pool_cli.pool_names()]
+        if unknown:
+            print(f"ERROR: --host {','.join(unknown)} is not a pool host (pool: {', '.join(pool_cli.pool_names())})")
+            return 1
+        ap = {"slug": a.to, "what": what, "until": until, "note": a.note or "", "by": by, "ts": utc(now)}
+        if hosts:
+            ap["hosts"] = hosts
+        aps.append(ap)
+        label = (f"priority approve {a.to}: {','.join(what)}{_on(ap)} until {until} by {by}"
+                 + (f" ({a.note})" if a.note else ""))
     else:
         label = f"priority revoke {a.to} by {by}"
     rec = dict(cur, approvals=aps, ts=utc(now))
@@ -555,6 +582,7 @@ def add_parser(sub) -> None:
                    help="on: MemoryMax for jobs of roles outside the window (0: none)")
     p.add_argument("--to", default="", help="approve/revoke: the role's slug")
     p.add_argument("--what", default="", help="approve: gpu, cpu-heavy or both (comma)")
+    p.add_argument("--host", default="", help="approve: only on these pool hosts (comma; default every host)")
     p.add_argument("--pid", type=int, default=0, help="gate: the requesting process")
     p.add_argument("--want", default="", help="gate: the requested keys (gpu, cpu-heavy)")
     p.add_argument("--gpus", default="", help="gate: the request's --gpus")

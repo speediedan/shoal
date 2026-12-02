@@ -223,5 +223,65 @@ class TestCommand(Base):
         self.assertIn("RESERVE-FAILED: PRIORITY WINDOW", out)
 
 
+class TestHosts(Base):
+    """An approval may name hosts (2026-12-02: looped-lens approved a role's 4090 run on one host and declined the same
+    role's 64G CPU run on the other; an approval without hosts could not say that)."""
+
+    def setUp(self):
+        super().setUp()
+        self.rec = self.window(approvals=[{"slug": "it-mvp-builder", "what": ["gpu", "cpu-heavy"], "hosts": ["hostA"],
+                                           "until": "2099-01-01T00:00:00Z"},
+                                          {"slug": "fts-core", "what": ["gpu"], "until": "2099-01-01T00:00:00Z"}])
+
+    def test_named_host_only(self):
+        d = priority.decide
+        self.assertEqual(d(self.rec, "it-mvp-builder", ["gpu"], host="hostA"), "")
+        why = d(self.rec, "it-mvp-builder", ["gpu"], host="hostB")
+        self.assertIn("no approval for it on hostB", why)
+        self.assertIn("--host <host>", why)
+        self.assertEqual(d(self.rec, "it-mvp-builder", ["gpu", "cpu-heavy"], host="*"), "")  # --place auto
+
+    def test_this_host_by_default(self):
+        with mock.patch.dict(os.environ, {"SHOAL_SERVER": "hostB"}):
+            self.assertIn("on hostB", priority.decide(self.rec, "it-mvp-builder", ["cpu-heavy"]))
+        with mock.patch.dict(os.environ, {"SHOAL_SERVER": "hostA"}):
+            self.assertEqual(priority.decide(self.rec, "it-mvp-builder", ["cpu-heavy"]), "")
+
+    def test_no_hosts_covers_every_host(self):
+        for h in ("hostA", "hostB", "*", None):
+            self.assertEqual(priority.decide(self.rec, "fts-core", ["gpu"], host=h), "")
+
+    def test_memory_cap_per_host(self):
+        self.assertIsNone(priority.memory_cap(self.rec, "it-mvp-builder", host="hostA"))
+        self.assertEqual(priority.memory_cap(self.rec, "it-mvp-builder", host="hostB"), 4 * 1024 ** 3)
+        self.assertEqual(priority.capped_max("it-mvp-builder", "64G", host="hostB"), "4G")
+        self.assertEqual(priority.capped_max("it-mvp-builder", "64G", host="hostA"), "")
+
+    def test_banner_names_hosts(self):
+        self.assertIn("gpu on hostA until", priority.banner("it-mvp-builder"))
+
+    def test_job_run_on_another_host_refused(self):
+        r = subprocess.run([sys.executable, str(SHOALD / "cli.py"), "job", "run", "--shoal", SID, "--slug",
+                            "it-mvp-builder", "--name", "x", "--place", "hostB", "--needs", "gpu", "--dry-run", "--",
+                            "python", "x.py"], capture_output=True, text=True, env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("on hostB", r.stdout)
+
+    def test_approve_host_flag(self):
+        import config
+        here = config.server()
+        r = subprocess.run([sys.executable, str(SHOALD / "cli.py"), "priority", "approve", "--to", "fts-core", "--what",
+                            "gpu", "--host", here, "--no-event", "--local"], capture_output=True, text=True,
+                           env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ap = [x for x in priority.read_local()["approvals"] if x["slug"] == "fts-core"]
+        self.assertEqual(ap[0]["hosts"], [here])
+        r = subprocess.run([sys.executable, str(SHOALD / "cli.py"), "priority", "approve", "--to", "fts-core", "--what",
+                            "gpu", "--host", "nosuchhost", "--no-event", "--local"], capture_output=True, text=True,
+                           env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("not a pool host", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

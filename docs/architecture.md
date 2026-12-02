@@ -380,9 +380,13 @@ ledger of the clone. While it is on, a role that is neither the owner nor allowe
   `<data root>/_pool/priority-gate.jsonl`;
 - `next` prints the window's rules to every role, and what it may do.
 
-The owner approves with `shoal priority approve --to <slug> --what gpu,cpu-heavy --until <when> --note <why>` (the
-command reads who runs it from the process, as the gate does: only the owner or the maintainer approves), and `revoke`
-takes one back. A window ends at `priority off` or at `--until`. What it does not stop: work already running, and a
+The owner approves with `shoal priority approve --to <slug> --what gpu,cpu-heavy --until <when> --note <why>
+[--host H[,H]]` (the command reads who runs it from the process, as the gate does: only the owner or the maintainer
+approves), and `revoke` takes one back. An approval with `--host` covers only those pool hosts (measured 2026-12-02: the
+owner approved a role's run on one host's 4090 and declined the same role's 64G CPU run on the other, beside its
+training); one without covers every host. The gate judges the host it runs on, `job run` the host the job runs on (`--on`,
+a pinned `--place`; any approved host for `--place auto`, where the gate on the chosen host decides the rest), and `pool
+reserve` its `--host`. A window ends at `priority off` or at `--until`. What it does not stop: work already running, and a
 role of the program using GPUs for other work (that stays a rule by mail).
 
 **Wait discipline** (`waitdiscipline`), enforced by `queue --wait` and `transition`:
