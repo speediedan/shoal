@@ -88,7 +88,11 @@ The maintainer's offers always outrank the board.
 Use `msg --kind request --to <role> --text "<request>"` when a shared operational decision needs
 that role's response, such as opening a host window. This uses the existing acknowledgment fields
 and health's `unacked-work` ladder even while the recipient waits on CI. It does not assign board
-items or grant authority. Ordinary `info` mail still never wakes a role directly.
+items or grant authority. Ordinary `info` mail still never wakes a role directly. A request with
+`--ack` from a peer does wake a recipient that is idle or waiting, between turns, so a notice that a
+resource a waiting peer needs has freed (a GPU, a reservation you released) is sent as `msg --kind
+request --ack`: as `info` it sits unread while the peer sleeps beside the free resource (measured
+2026-12-02: about 4 h). `msg` prints a hint when plain mail goes to a role in a research wait.
 
 At the next safe boundary, acknowledge with `msg --kind ack --to <sender> --re <request-id>
 --text "<decision or explicit blocker>"` before another long wait. A request that needs a grant is

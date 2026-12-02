@@ -164,6 +164,160 @@ class GpuWaits(unittest.TestCase):
                          ["r11260730-15d1", self.RID])
 
 
+def probe(gpus, leases=(), res=(), queue=(), ok=True):
+    """A synthetic `pool probe`: devices, the lease helper's status and the host's reservations."""
+    return {"gpus": [{"uuid": u} for u in gpus], "lease": {"ok": ok, "leases": list(leases), "queue": list(queue)},
+            "reservations": [dict({"alive": True, "state": "held"}, **r) for r in res]}
+
+
+def resv(rid, owner, *uuids, **kw):
+    return dict({"id": rid, "for": owner, "devices": [{"uuid": u} for u in uuids]}, **kw)
+
+
+class CapacityFreed(unittest.TestCase):
+    """A role in a GPU wait is woken once when GPUs it could use free elsewhere on the pool (measured 2026-12-02: a
+    role waiting on one reservation slept about 4 h beside a GPU another reservation freed)."""
+    X = "r12020100-aaaa"  # the reservation the role waits on, on hosta
+    Y = "r12020200-bbbb"  # another role's, on hostb: released while the role waits
+    MINE = "r12020300-cccc"
+
+    def setUp(self):
+        import health
+        self.health = health
+        role = lambda s: types.SimpleNamespace(slug=s, session="sess-" + s, server="")  # noqa: E731
+        self.spec = types.SimpleNamespace(sid="example", roles=[role("role"), role("peer")], home="")
+        self.states = {"role": {"state": "waiting", "sub": "research-window", "target": f"resv:{self.X}",
+                                "holder": "peer's run", "ts": ago(60)}}
+        self.view = types.SimpleNamespace(role_state=lambda s: self.states.get(s))
+        self.state = {}
+        for p in (patch.object(health, "is_local", return_value=True),
+                  patch.object(state, "read_wait", side_effect=lambda sid, s: {
+                      "target": (self.states.get(s) or {}).get("target"),
+                      "since_utc": (self.states.get(s) or {}).get("ts")})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_(self, probes):
+        return [c for c in self.health.capacity_freed(self.spec, self.view, self.state, probes)
+                if c["condition"] == "capacity-freed"]
+
+    def pool(self, b_res=(), a_res=None, b_leases=()):
+        a = probe(["GPU-a0", "GPU-a1"], res=[resv(self.X, "example/peer", "GPU-a0", "GPU-a1")] if a_res is None else a_res)
+        return {"hosta": a, "hostb": probe(["GPU-b0", "GPU-b1"], leases=b_leases, res=b_res)}
+
+    def test_free_view_reads_what_no_request_may_take(self):
+        p = probe(["G0", "G1", "G2", "G3"], leases=[{"key": "gpu@G0", "held": True, "holder": "ci-agent"}],
+                  queue=[{"key": "gpu", "want": ["G1"], "waiter": "w", "ticket": 7}],
+                  res=[resv(self.Y, "other/peer", "G2"), resv(self.MINE, "example/role", "G3", state="waiting"),
+                       resv("r12020400-dddd", "other/gone", "G3", alive=False)])
+        v = pool_reserve.free_view(p)
+        self.assertEqual(sorted(v["busy"]), ["G0", "G1", "G2"], "a waiting request or a dead one holds nothing")
+        self.assertEqual((v["busy"]["G2"]["resv"], v["busy"]["G2"]["for"]), (self.Y, "other/peer"))
+        whole = probe(["G0", "G1"], leases=[{"key": "gpu", "held": True, "holder": "suite"}])
+        self.assertEqual(sorted(pool_reserve.free_view(whole)["busy"]), ["G0", "G1"], "the whole-server lease")
+        for bad in ({"error": "unreachable"}, probe(["G0"], ok=False), probe([]), {"pool": False}):
+            self.assertIsNone(pool_reserve.free_view(bad), bad)
+        after = pool_reserve.free_view(probe(["G0", "G1", "G2", "G3"]))
+        self.assertEqual(sorted(pool_reserve.freed(v, after)), ["G0", "G1", "G2"])
+
+    def test_a_gpu_freed_on_another_host_wakes_the_waiting_role_once(self):
+        self.assertEqual(self.run_(self.pool(b_res=[resv(self.Y, "other/peer", "GPU-b0", "GPU-b1")])), [],
+                         "the first reading only records")
+        c = self.run_(self.pool(b_res=[]))
+        self.assertEqual([(x["slug"], x["key"].split("@")[0]) for x in c], [("role", "free:hostb")])
+        d = c[0]["detail"]
+        for want in ("hostb", f"2 device(s) of reservation {self.Y} (other/peer) ended", "2 of 2 GPU(s)",
+                     f"resv:{self.X}", "pool reserve --host hostb --resources gpus:1 --for example/role"):
+            self.assertIn(want, d)
+        self.assertEqual(self.health.LADDERS["capacity-freed"], [(0, "wake")])
+        self.assertIn("capacity-freed", self.health.GAP_EXEMPT, "news that spoils is not held by the wake gap")
+        again = self.run_(self.pool(b_res=[]))
+        self.assertEqual([x["key"] for x in again], [c[0]["key"]], "one instance per freeing event: one wake")
+        taken = self.run_(self.pool(b_res=[resv("r12020500-eeee", "other/third", "GPU-b0", "GPU-b1")]))
+        self.assertEqual((taken, self.state["gpu_free"]["events"]), ([], []), "taken again: nothing to wake for")
+
+    def test_a_lease_holder_that_ends_frees_capacity_too(self):
+        held = [{"key": "gpu@GPU-b1", "held": True, "holder": "shoal-other-peer-train"}]
+        self.run_(self.pool(b_leases=held, b_res=[resv(self.Y, "other/peer", "GPU-b0")]))
+        c = self.run_(self.pool(b_res=[resv(self.Y, "other/peer", "GPU-b0")]))
+        self.assertEqual(len(c), 1)
+        self.assertIn("1 device(s) of lease holder shoal-other-peer-train ended", c[0]["detail"])
+
+    def test_what_the_wait_already_covers_or_cannot_use_wakes_nobody(self):
+        # its own target ending is wait-resolved's news
+        self.run_(self.pool())
+        self.assertEqual(self.run_(self.pool(a_res=[])), [])
+        # a wait recorded after the event
+        self.state.clear()
+        self.run_(self.pool(b_res=[resv(self.Y, "other/peer", "GPU-b0", "GPU-b1")]))
+        self.states["role"]["ts"] = "2099-01-01T00:00:00Z"
+        self.assertEqual(self.run_(self.pool(b_res=[])), [])
+        # a scheduled window names no reservation and queues none: not a GPU wait, and no wait at all drops the readings
+        self.states["role"] = {"state": "waiting", "sub": "research-window", "target": "time:2099-01-01T00:00:00Z",
+                               "holder": "overnight window", "ts": ago(60)}
+        self.state.clear()
+        self.run_(self.pool(b_res=[resv(self.Y, "other/peer", "GPU-b0", "GPU-b1")]))
+        self.assertEqual(self.run_(self.pool(b_res=[])), [])
+        self.states["role"] = {"state": "idle"}
+        self.assertEqual(self.run_(self.pool()), [])
+        self.assertNotIn("gpu_free", self.state)
+
+    def test_an_own_request_sets_the_need_and_its_host_is_left_to_the_pool(self):
+        mine = resv(self.MINE, "example/role", state="waiting", want="gpus:2")
+        a_res = [resv(self.X, "example/peer", "GPU-a0", "GPU-a1"), mine]
+        b_two = probe(["GPU-b0", "GPU-b1", "GPU-b2"], res=[resv(self.Y, "other/peer", "GPU-b0"),
+                                                          resv("r12020600-ffff", "other/third", "GPU-b1")])
+        self.run_({"hosta": probe(["GPU-a0", "GPU-a1"], res=a_res), "hostb": b_two})
+        one = probe(["GPU-b0", "GPU-b1", "GPU-b2"], res=[resv("r12020600-ffff", "other/third", "GPU-b1"),
+                                                         resv("r12020700-abcd", "other/fourth", "GPU-b2")])
+        self.assertEqual(self.run_({"hosta": probe(["GPU-a0", "GPU-a1"], res=a_res), "hostb": one}), [],
+                         "one free GPU where it needs two")
+        two = probe(["GPU-b0", "GPU-b1", "GPU-b2"], res=[resv("r12020700-abcd", "other/fourth", "GPU-b2")])
+        c = self.run_({"hosta": probe(["GPU-a0", "GPU-a1"], res=a_res), "hostb": two})
+        self.assertEqual(sorted(x["key"].split(":")[-1] for x in c), ["GPU-b0", "GPU-b1"],
+                         "both events, now that two stand free (one wake: the quorum merges a role's due conditions)")
+        self.assertIn(f"reservation {self.Y} (other/peer) ended", c[0]["detail"] + c[1]["detail"])
+        self.assertIn("you need 2", c[0]["detail"])
+        self.assertIn(f"your waiting request {self.MINE} on hosta", c[0]["detail"])
+        # the host its own request waits on: the pool grants it there in order
+        z = resv("r12020800-bcde", "other/fifth", "GPU-a2")
+        self.run_({"hosta": probe(["GPU-a0", "GPU-a1", "GPU-a2"], res=[mine, z]), "hostb": two})
+        c = self.run_({"hosta": probe(["GPU-a0", "GPU-a1", "GPU-a2"], res=[mine]), "hostb": two})
+        self.assertTrue(c and not [x for x in c if x["key"].startswith("free:hosta")], c)
+
+    def test_an_unread_host_keeps_its_last_reading_and_frees_nothing(self):
+        self.run_(self.pool(b_res=[resv(self.Y, "other/peer", "GPU-b0", "GPU-b1")]))
+        self.assertEqual(self.run_({"hosta": self.pool()["hosta"], "hostb": {"error": "unreachable"}}), [])
+        self.assertEqual(len(self.run_(self.pool(b_res=[]))), 1, "read again: the change since its last reading")
+
+    def test_the_watcher_delivers_the_facts_past_the_offline_banner(self):
+        import ledger_watch
+        reason = "GPU capacity freed on hostb at 2026-12-02T02:38:00Z: 1 device(s) of reservation r1 (o/p) ended. " * 2
+        text = f"USER OFFLINE since x: {'do not wait ' * 20} || SHOAL-WAKE role@example [capacity-freed]: {reason} || run `shoal next`"
+        line = ledger_watch._wake_line("capacity-freed", text)
+        self.assertTrue(line.startswith("HEALTH capacity-freed: GPU capacity freed on hostb"), line)
+        self.assertIn("(USER OFFLINE: read `next`)", line)
+        self.assertNotIn("run `shoal next`", line)
+        self.assertEqual(ledger_watch._wake_line("parked-work", text), f"HEALTH parked-work: {text[:159]}…")
+
+
+class GpuWaitHint(unittest.TestCase):
+    def test_plain_mail_to_a_research_wait_gets_the_request_hint(self):
+        import ledger_cli
+        st = {"state": "waiting", "sub": "research-window"}
+        target = types.SimpleNamespace(slug="role")
+        with patch.object(ledger_cli, "View") as v:
+            v.return_value.role_state.return_value = st
+            hint = ledger_cli._gpu_wait_hint(SPEC, None, target, "peer", "info")
+            self.assertIn("--kind request --ack", hint)
+            self.assertIn("research-window wait", hint)
+            for by, kind in (("peer", "request"), ("user", "info"), ("shoal", "info")):
+                self.assertEqual(ledger_cli._gpu_wait_hint(SPEC, None, target, by, kind), "", (by, kind))
+            self.assertEqual(ledger_cli._gpu_wait_hint(SPEC, None, None, "peer", "info"), "")
+            v.return_value.role_state.return_value = {"state": "waiting", "sub": "local-ci"}
+            self.assertEqual(ledger_cli._gpu_wait_hint(SPEC, None, target, "peer", "info"), "")
+
+
 class ProvenBlockers(unittest.TestCase):
     def q(self, blocker, since):
         return {"next": ["repo#1:fix"], "next_blocked": {"repo#1": blocker}, "next_blocked_meta": {"repo#1": {"since": since}}}

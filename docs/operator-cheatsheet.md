@@ -109,6 +109,13 @@ export S=<id> SPEC=<path to the group's spec>
     shoal msg --shoal $S --to <role> --wake --text "<question>? Answer first-person."
     ```
 
+  Between roles, `--wake` is not honoured: a peer's `--kind request --ack` is what wakes a role that is idle or
+  waiting (between turns). A notice that a resource a waiting peer needs is free (a GPU, a released reservation)
+  goes that way; as plain `info` mail it is read only at the peer's next boundary (measured 2026-12-02: a role
+  slept about 4 h beside a free GPU a peer had mailed it about). `msg` prints a one-line hint when plain mail
+  goes to a role in a research wait. A role in a GPU wait is also woken by health itself when GPUs free on a pool
+  host (`capacity-freed`, below).
+
 - A role's recorded asks as the question sets it will raise (live PR labels):
 
     ```bash
@@ -306,6 +313,12 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   granted again, whichever role asks. `pool reserve` prints `RESERVE-WAITING <id>` when it has to wait; `pool release
   <id>` cancels it, and its `pool reserve` exits `RESERVE-CANCELLED`. A reservation whose `--until` passed, or whose
   holder died, is kept while a job placed in it still runs (`kept while <unit> runs` in `pool status`).
+- A role in a GPU wait (a research wait on a `resv:` target, on reservations its holder names, or with a pool
+  request of its own still waiting) is woken once per freeing event when GPUs free on a pool host: a device
+  another role's reservation, a lease holder or a queued ticket held at the quorum's last run is free now, with
+  enough free there for the role's request (one GPU when it has none). The health wake `capacity-freed` names the
+  host, how many freed and which reservation or lease holder ended; the role decides. Not for the host where its
+  own request waits (the pool grants it there in order), nor for its own `resv:` target ending (`wait-resolved`).
 - Lease scope: a local CPU suite takes `--lease cpu-light` (`--needs cpu --cpu-light`), which yields to
   CI; CPU work that must hold the host takes `--lease cpu-heavy` (`--needs cpu --cpu-heavy`); a bare
   `--cpu-heavy` on the helper also reserves every GPU.

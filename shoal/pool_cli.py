@@ -157,10 +157,11 @@ def holder_history(host: str, now: float | None = None) -> dict[str, list[float]
     return out
 
 
-def probe(now: float | None = None) -> dict:
+def probe(now: float | None = None, expire: bool = True) -> dict:
     """This host as a pool member: lease status from the configured helper's `--status --json`, the
     latest resource sample's devices and memory (a live read when there is none fresh), cores, CI
-    environments, worktree root and the probe's time."""
+    environments, worktree root and the probe's time. `expire=False` reads the reservations as they stand and ends
+    none (a reader, such as the health quorum, rather than the pool's own sweep)."""
     import resource_usage
     now = time.time() if now is None else now
     host = config.server()
@@ -185,7 +186,8 @@ def probe(now: float | None = None) -> dict:
         cores = os.cpu_count()
     try:
         import pool_reserve
-        pool_reserve.expire(now)
+        if expire:
+            pool_reserve.expire(now)
         reservations = pool_reserve.report()
     except Exception as exc:  # noqa: BLE001 - reservations unreadable: reported, the probe still answers
         reservations = [{"id": "?", "error": str(exc)[:160], "alive": True}]

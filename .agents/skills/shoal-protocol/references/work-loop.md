@@ -82,7 +82,11 @@ Sleep only on a real wait or an empty queue:
   `lease:` it waits for. GPUs another role reserved are a wait on that reservation, never a guessed time:
   queue a request of your own (`shoal pool reserve`, from a launcher job) and wait on `--target resv:<its id>`
   (resolved when granted) or the launcher's `job:`; at the least, wait on the holder's `resv:<id>`, which
-  resolves when it ends. Never cover a window with a timer job (`job run` sleeping until a time) as a
+  resolves when it ends. Such a GPU wait (a `resv:` target, a reservation your holder names, or a request of
+  your own still waiting) is also woken once per freeing event when GPUs free on another pool host, enough for
+  your request (one GPU when you have none): the health wake `capacity-freed` names the host, how many freed and
+  which reservation or lease holder ended. Read `shoal pool status`, then reserve them and re-point your wait,
+  or keep your wait; another role may take them first. Never cover a window with a timer job (`job run` sleeping until a time) as a
   `local-ci` wait: it is not CI, and shoal wakes you itself when the window opens.
 - **Which substate:** `session-blocked` is for another role in this shoal (`--blocked-on
   <role>:<item>`, never yourself). Your item waiting on something outside the shoal, such as an
