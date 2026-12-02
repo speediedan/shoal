@@ -102,14 +102,18 @@ RETURN_MAIL = ("USER-ONLINE: the maintainer is back. Roles holding asks or waiti
 
 
 HOLD_MAX_DAYS = 14  # an ask held further out than this is a decision to drop it (`--drop-ask`), not a hold
+HOLD_REMIND_H = 24  # a hold the maintainer deferred with no time is listed again at their return once this old
 
 
 def parse_hold_until(text: str) -> tuple[str, str]:
     """(until as `YYYY-MM-DDTHH:MM:SSZ`, '') for `--hold-until`, or ('', why not): an ISO UTC time in the future, at
-    most HOLD_MAX_DAYS away."""
+    most HOLD_MAX_DAYS away, or `maintainer` (ask_answers.HOLD_MAINTAINER): held, with no time, until the maintainer
+    comes back to it."""
     t = (text or "").strip()
     if not t:
         return "", "no time given"
+    if t.lower() == ask_answers.HOLD_MAINTAINER:
+        return ask_answers.HOLD_MAINTAINER, ""
     try:
         dt = datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
     except ValueError:
@@ -136,8 +140,9 @@ RETURN_PROTOCOL = (
     f"then raise EVERY set, one question-tool call per set (at most {ASKS_PER_SET} questions each). (3) Remove "
     "each answered ask with `queue --answered <n>`, in the same write that records your next wait or active item; "
     "an ask the maintainer answered with a hold until a later time is `queue --hold-ask <n> --hold-until <ISO UTC>` "
-    "(out of Needs you until then, raised again at that time), not left open; disclose any DROPPED ASKS in your last "
-    "set.")
+    "(out of Needs you until then, raised again at that time), and one they deferred with no time (\"I'll review it and "
+    "tell you\") is `--hold-until maintainer` (never raised again until they come back to it), not left open; disclose "
+    "any DROPPED ASKS in your last set.")
 
 
 def ask_refs(ask: str, default_repo: str, known: dict[str, str] | None = None) -> list[str]:
@@ -448,14 +453,15 @@ def cmd_next(a) -> int:
         out.append(f"MAIL {len(mail)} unread since your last `next` (read it now; "
                    + ("--peek: left unread for the role; " if getattr(a, "peek", False) else "this call marked it read; ")
                    + "mail never wakes you):")
-        now_asks = list((view.current_queue(slug) or {}).get("asks") or [])
+        now_q = view.current_queue(slug) or {}
+        now_asks, now_held = list(now_q.get("asks") or []), list(now_q.get("asks_held") or [])
         for k, m in enumerate(mail):
             if k < len(mail) - 5 and m.get("by") != "user":
                 continue  # the newest five, and every one of the maintainer's: this call marks them all read
             text = m.get("text", "") if m.get("by") == "user" else short(m.get("text", ""), 300)
             out.append(f"  {m['ts']} {m['by']}->{m['to']} [{m.get('kind', 'info')}] {text}")
             if m.get("by") == "user" and m.get("to") == slug:  # which of its asks an answer names NOW, or none
-                out += ask_answers.next_lines(m.get("text", ""), now_asks, spec.sid, slug)
+                out += ask_answers.next_lines(m.get("text", ""), now_asks, spec.sid, slug, now_held)
     dropped = recent_drops(view, slug)
     if dropped:
         out.append("DROPPED ASKS (not answered; disclose each to the maintainer in your next question set): "
@@ -472,8 +478,11 @@ def cmd_next(a) -> int:
         if online:
             out.append("ASKS TO RAISE: " + RETURN_PROTOCOL)
     if q.get("asks_held"):
-        out.append("ASKS HELD by the maintainer (not raised, not Needs you; each opens again at its time and is raised "
-                   "then): " + " | ".join(f"{h.get('ask')} (until {h.get('until')})" for h in q["asks_held"]))
+        out.append("ASKS HELD by the maintainer (not raised, not Needs you; one held until a time opens again then and "
+                   "is raised; one deferred by the maintainer is never raised until they come back to it: an answer "
+                   "naming it, or their asking for it, which you `--reopen-ask` and raise): " + " | ".join(
+                       f"[h{j} {ask_answers.ask_id(h.get('ask'))}] {h.get('ask')} ({ask_answers.held_label(h)})"
+                       for j, h in enumerate(q["asks_held"], 1)))
     # integrity of what the role holds or intends
     for it in ([active] if active else []) + nxt:
         key = item_key(it)
@@ -719,51 +728,87 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
         dropped += [{"ask": x, "reason": a.drop_reason, "answered": False} for x in asks]
         asks = []
 
-    def _idx(d: str, flag: str) -> int | None:
+    # an ask the maintainer answered "hold until <time>": kept, out of the open asks (no Needs you, no raise wake)
+    # until then, when the ledger view puts it back among them (View.current_queue). Measured 2026-11-28: an ask held
+    # until the evening sat in Needs you all day, because a role could only keep it open or drop it. `--hold-until
+    # maintainer` holds it with no time, until the maintainer comes back to it (ask_answers.HOLD_MAINTAINER)
+    held = [dict(h) for h in (prev.get("asks_held") or [])]
+    # new asks first, after the open ones (their numbers do not shift), so one write can record and hold an ask
+    asks += [x for x in a.ask or [] if x not in asks]
+
+    def _find(d: str) -> tuple[str, int] | None:
+        """("open", i) or ("held", j) for an ask reference: an open ask's number, `h<k>` for a held one, or either's id
+        or text."""
         if d.isdigit() and 1 <= int(d) <= len(asks):
-            return int(d) - 1
-        for known in ([ask_answers.ask_id(x) for x in asks], asks):  # its id, or its text
-            if d in known:
-                return known.index(d)
-        print(f"ERROR: {flag} {d!r}: not an ask number (1..{len(asks)}), ask id or ask text")
+            return "open", int(d) - 1
+        m = re.fullmatch(r"[hH](\d+)", d)
+        if m and 1 <= int(m.group(1)) <= len(held):
+            return "held", int(m.group(1)) - 1
+        for kind, texts in (("open", asks), ("held", [h["ask"] for h in held])):
+            for known in ([ask_answers.ask_id(x) for x in texts], texts):  # its id, or its text
+                if d in known:
+                    return kind, known.index(d)
         return None
-    drop: dict[int, dict] = {}
+
+    def _idx(d: str, flag: str, kinds: tuple = ("open", "held")) -> tuple[str, int] | None:
+        got = _find(d)
+        if got is None or got[0] not in kinds:
+            want = ", ".join(filter(None, (f"an open ask's number (1..{len(asks)})" if "open" in kinds else "",
+                                           f"a held ask's h<k> (h1..h{len(held)})" if "held" in kinds and held else "")))
+            print(f"ERROR: {flag} {d!r}: not {want or 'an ask'}, ask id or ask text (nothing written)")
+            return None
+        return got
+
+    def _text(got: tuple[str, int]) -> str:
+        return asks[got[1]] if got[0] == "open" else held[got[1]]["ask"]
+    drop: dict[tuple, dict] = {}
     for d in a.answered or []:
-        i = _idx(d, "--answered")
-        if i is None:
+        got = _idx(d, "--answered")  # a held ask too: the maintainer came back to it with the answer
+        if got is None:
             return 1
-        drop[i] = {"ask": asks[i], "reason": "answered", "answered": True}
+        drop[got] = {"ask": _text(got), "reason": "answered", "answered": True}
     for d in a.drop_ask or []:
         if not a.drop_reason:
             print("ERROR: --drop-ask needs --drop-reason (why it no longer applies); an answered ask is "
                   "--answered N. A silent drop lost a ripe merge ask on 2026-09-24.")
             return 1
-        i = _idx(d, "--drop-ask")
-        if i is None:
+        got = _idx(d, "--drop-ask")
+        if got is None:
             return 1
-        drop[i] = {"ask": asks[i], "reason": a.drop_reason, "answered": False}
-    # an ask the maintainer answered "hold until <time>": kept, out of the open asks (no Needs you, no raise wake)
-    # until then, when the ledger view puts it back among them (View.current_queue). Measured 2026-11-28: an ask held
-    # until the evening sat in Needs you all day, because a role could only keep it open or drop it
-    held = [dict(h) for h in (prev.get("asks_held") or [])]
-    hold_ix: dict[int, dict] = {}
+        drop[got] = {"ask": _text(got), "reason": a.drop_reason, "answered": False}
+    hold_ix: dict[tuple, dict] = {}
     if a.hold_ask:
         until, why = parse_hold_until(getattr(a, "hold_until", "") or "")
         if why:
-            print(f"ERROR: --hold-ask needs --hold-until <ISO UTC time>: {why} (nothing written)")
+            print(f"ERROR: --hold-ask needs --hold-until <ISO UTC time | maintainer>: {why} (nothing written)")
             return 1
         for d in a.hold_ask:
-            i = _idx(d, "--hold-ask")
-            if i is None:
+            got = _idx(d, "--hold-ask")  # a held ask too: its hold changes (the maintainer gave a time after all)
+            if got is None:
                 return 1
-            if i in drop:
+            if got in drop:
                 print(f"ERROR: --hold-ask {d!r}: that ask is also answered or dropped in this write (nothing written)")
                 return 1
-            hold_ix[i] = {"ask": asks[i], "until": until, "at": now_iso()}
-    held += [hold_ix[i] for i in sorted(hold_ix)]
-    dropped += [drop[i] for i in sorted(drop)]
-    asks = [x for i, x in enumerate(asks) if i not in drop and i not in hold_ix]
-    asks += [x for x in (a.ask or []) if x not in asks]
+            hold_ix[got] = {"ask": _text(got), "until": until, "at": now_iso()}
+    reopen: list[tuple] = []
+    for d in getattr(a, "reopen_ask", None) or []:
+        # the maintainer came back to a held ask (asked for it): open again, to raise with the question tool
+        got = _idx(d, "--reopen-ask", ("held",))
+        if got is None:
+            return 1
+        if got in drop or got in hold_ix:
+            print(f"ERROR: --reopen-ask {d!r}: that ask is also answered, dropped or held in this write (nothing "
+                  f"written)")
+            return 1
+        reopen.append(got)
+    dropped += [drop[k] for k in sorted(drop)]
+    reopened = [held[j]["ask"] for _, j in sorted(reopen)]
+    gone = set(drop) | set(hold_ix) | set(reopen)
+    fresh = [hold_ix[k] for k in sorted(hold_ix)]
+    held = [h for j, h in enumerate(held) if ("held", j) not in gone and h["ask"] not in {f["ask"] for f in fresh}]
+    held += fresh
+    asks = [x for i, x in enumerate(asks) if ("open", i) not in gone]
+    asks += [x for x in reopened if x not in asks]
     held = [h for h in held if h["ask"] not in asks]  # asked again in this write: open, not held
     rescan_min = a.rescan_min
     if a.wait:
@@ -1266,6 +1311,23 @@ def tell_seats(spec, view, since: str, at: str) -> list[tuple[str, str]]:
     return out
 
 
+def deferred_reminders(spec: ShoalSpec, view: View, now: datetime.datetime | None = None) -> list[str]:
+    """The return summary's reminder of asks the maintainer deferred with no time (`--hold-until maintainer`) at least
+    HOLD_REMIND_H ago: listed for them, never raised to them and never Needs you (they said they would come back)."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    cut = (now - datetime.timedelta(hours=HOLD_REMIND_H)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = []
+    for r in spec.roles:
+        for j, h in enumerate((view.current_queue(r.slug) or {}).get("asks_held") or [], 1):
+            if ask_answers.held_by_maintainer(h) and str(h.get("at") or "") <= cut:
+                out.append(f"  DEFERRED by you since {h.get('at') or '?'} (a reminder, not raised): {r.slug} [h{j} "
+                           f"{ask_answers.ask_id(h.get('ask'))}] {ask_answers.first_line(h.get('ask'), 200)}")
+    if out:
+        out.append(f"{len(out)} ask(s) you deferred over {HOLD_REMIND_H} h ago: when ready, answer each with `shoal msg "
+                   f"--to <role>` naming it, or ask the role to raise it")
+    return out
+
+
 def _offline_one(a) -> int:
     from concurrent.futures import ThreadPoolExecutor, as_completed, wait
     if getattr(a, "wakes_here", False):
@@ -1287,6 +1349,7 @@ def _offline_one(a) -> int:
     here, remote, parked = split_targets(spec, targets)
     asks = [] if on else [(r.slug, i, ask) for r in spec.roles
                           for i, ask in enumerate((view.current_queue(r.slug) or {}).get("asks") or [], 1)]
+    deferred = [] if on else deferred_reminders(spec, view)
     if a.dry_run:
         print(f"[dry-run] user-offline {a.state}; would wake {here or 'nobody'}"
               + "".join(f"; would ask {h} to wake {', '.join(ss)}" for h, ss in sorted(remote.items()))
@@ -1345,6 +1408,8 @@ def _offline_one(a) -> int:
                   + (f", {unchecked} not checked against GitHub within {HINT_BUDGET_S:g} s" if unchecked else "")
                   + ". Each woken role re-verifies its asks, drops the stale ones, and raises the rest to you as "
                   f"prompted question sets (at most {ASKS_PER_SET} per set).")
+        for line in deferred:
+            print(line)
     finally:
         if reads:
             reads.shutdown(wait=False, cancel_futures=True)
@@ -1395,12 +1460,16 @@ def add_parsers(sub) -> None:
     p.add_argument("--drop-reason", default="", help="why the dropped asks no longer apply (required)")
     p.add_argument("--answered", action="append", default=[], metavar="N|ID|TEXT",
                    help="remove an ask the maintainer answered (repeatable); prefer this to --asks-clear")
-    p.add_argument("--hold-ask", action="append", default=[], metavar="N|ID|TEXT",
-                   help="an ask the maintainer answered 'hold until <time>': kept, out of Needs you until --hold-until, "
-                        "then open again and raised (repeatable)")
-    p.add_argument("--hold-until", default="", metavar="ISO",
+    p.add_argument("--hold-ask", action="append", default=[], metavar="N|hK|ID|TEXT",
+                   help="an ask the maintainer answered 'hold until <time>' or deferred ('I'll review it and tell you'): "
+                        "kept, out of Needs you and never raised until --hold-until (repeatable)")
+    p.add_argument("--hold-until", default="", metavar="ISO|maintainer",
                    help=f"when held asks open again: an ISO UTC time (e.g. 2026-11-29T03:00Z), at most {HOLD_MAX_DAYS} "
-                        "days away")
+                        "days away, or `maintainer`: no time, held until the maintainer comes back to it (an answer "
+                        "naming it, or their asking for it)")
+    p.add_argument("--reopen-ask", action="append", default=[], metavar="hK|ID|TEXT",
+                   help="a held ask the maintainer came back to (asked for it): open again, to raise with the question "
+                        "tool (repeatable)")
     p.add_argument("--reason", default="", help="why next is shorter than the maximum")
     p.add_argument("--restart-ready", action="store_true",
                    help="your start doc is refreshed and nothing is mid-flight: hand over to a fresh session here "

@@ -115,6 +115,12 @@ export S=<id> SPEC=<path to the group's spec>
     shoal asks --shoal $S --slug <role>
     ```
 
+- Deferring an answer ("I'll review it and tell you", "ask me tonight"): the role holds that ask with `queue --hold-ask
+  <n> --hold-until <ISO time | maintainer>`. A held ask is out of Needs you and is not raised again (one held until a
+  time is raised at that time). `shoal show --shoal $S --slug <role>` and the role's card list it as `held (deferred by
+  the maintainer)` with its text; answer it when ready with `shoal msg --to <role>` naming it, or ask the role to raise
+  it. `offline off` reminds you of each one deferred over 24 h ago.
+
 - Clearing a "needs you" you have seen: `shoal dismiss --shoal $S --role R` (right-click in the app's agents list). It comes back when
   something new is raised; `--undo` brings it back now. The role keeps running, and health is unchanged. To stop a role, `shoal park`.
 - Going away and coming back. Roles record their asks while you are offline; on return each one holding asks

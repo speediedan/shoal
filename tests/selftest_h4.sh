@@ -78,6 +78,7 @@ python3 "$TESTD/test_pool_metrics.py" || fail "pool imbalance over compatible de
 python3 "$TESTD/test_resume_missing_cwd.py" || fail "resume restores a missing session directory"
 python3 "$TESTD/test_claude_daemon.py" || fail "the durable Claude daemon service (tests/test_claude_daemon.py)"
 python3 "$TESTD/test_ask_answers.py" || fail "answers name their asks by id and reach a role at an open question (tests/test_ask_answers.py)"
+python3 "$TESTD/test_held_asks.py" || fail "an ask the maintainer deferred is held, never raised, and still shown (tests/test_held_asks.py)"
 
 echo "== 1 working context: scope derives, migrate converts and removes scope"
 check '"tl-4-migration": 3.0' $H context show --shoal $SID --spec "$SPEC" --slug tl
@@ -709,7 +710,7 @@ check "asks=4" $H queue --shoal $SID --spec "$SPEC" --slug tl --answered 1 --ans
 HOLD_UNTIL=$(date -u -d '+2 hours' +%Y-%m-%dT%H:%MZ)
 check "asks=3" $H queue --shoal $SID --spec "$SPEC" --slug tl --hold-ask 1 --hold-until "$HOLD_UNTIL" --no-sync
 check "asks=3" $H queue --shoal $SID --spec "$SPEC" --slug tl --no-sync   # a later write carries the hold forward
-check "ASKS HELD by the maintainer .*(until " $H next --shoal $SID --spec "$SPEC" --slug tl --peek --no-sync
+check "ASKS HELD by the maintainer .*(held until " $H next --shoal $SID --spec "$SPEC" --slug tl --peek --no-sync
 (cd "$SHOALD" && python3 - "$SPEC" <<'PY') || fail "held asks: view and expiry"
 import sys
 from ledger import Ledger, View

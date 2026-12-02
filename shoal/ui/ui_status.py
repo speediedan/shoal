@@ -528,8 +528,10 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
         "offers_open": len(view.queue(slug)),
         "mail_since_boundary": len(mail),
         "asks": [_short(a, 160) for a in asks],
-        # asks the maintainer held to a time (`queue --hold-ask`): not open, so never Needs you, until that time
-        "asks_held": [{"ask": _short(h.get("ask"), 160), "until": h.get("until")} for h in q.get("asks_held") or []],
+        # asks the maintainer held to a time or deferred (`queue --hold-ask`): not open, so never Needs you; one held to a
+        # time is open again then, one deferred (`until: maintainer`) waits for the maintainer to come back to it
+        "asks_held": [{"ask": _short(h.get("ask"), 160), "until": h.get("until"), "id": ask_answers.ask_id(h.get("ask")),
+                       "label": ask_answers.held_label(h)} for h in q.get("asks_held") or []],
         # each ask's id (ask_answers.ask_id of its full text): an answer names its ask by it, never by number alone
         "ask_ids": [ask_answers.ask_id(a) for a in asks],
         "answered": answer,
@@ -1217,6 +1219,11 @@ def render_text(doc: dict, width: int = 0, usage: bool = True) -> str:
             rows.append([r["slug"], r["harness"], status_label(r), r["session"], r["active"] or "-", nx or "-",
                          _age(r["last_write_age_s"]), ", ".join(att) or "-"])
         heads = ["role", "ecosystem", "status", "session", "active", "next", "last write", "attention"]
+        # each role's asks by their first line, under the table: Needs you for asks always shows what to answer
+        ask_rows = [f"  {r['slug']} ask [{i}]: {ask_answers.first_line(a, 140)}" for r in s["roles"]
+                    for i, a in enumerate(r["asks"], 1)]
+        ask_rows += [f"  {r['slug']} {h.get('label') or 'held'} [h{j}]: {ask_answers.first_line(h.get('ask'), 140)}"
+                     for r in s["roles"] for j, h in enumerate(r.get("asks_held") or [], 1)]
         mh = bool(s.get("multi_host"))  # multi-host: a host column after the role (the role rows stay 8 wide)
         hosts_ = [r["host"] for r in s["roles"]]
         wide_h = heads[:1] + ["host"] + heads[1:] if mh else heads
@@ -1235,6 +1242,9 @@ def render_text(doc: dict, width: int = 0, usage: bool = True) -> str:
             busy = [[r[0], r[4], r[5]] for r in rows if r[4] != "-" or r[5] != "-"]
             if busy:
                 out.append(ascii_table(["role", "active", "next"], busy, width, flex=(2, 1, 0)))
+        if ask_rows:
+            out.append("asks (open ones are yours to answer; held ones wait for you or their time):")
+            out += ask_rows
         conds = (s.get("conditions") or {}).get("open", [])
         if conds:
             out.append("open health conditions:")
@@ -1395,6 +1405,16 @@ AGENT_GROUPS = ("needs-you", "working", "waiting", "blocked", "held")
 BLOCKED_SUBS = ("session-blocked", "upstream")
 
 
+def asks_text(asks: list) -> str:
+    """Every open ask by its first line, for an `asked` row: Needs you for asks always says what to answer, a question
+    on screen or not (measured 2026-12-02: a role read Needs you with an ask recorded and not raised)."""
+    asks = [str(a) for a in asks or []]
+    if len(asks) == 1:
+        return ask_answers.first_line(asks[0])
+    each = max(30, 150 // max(1, len(asks)))
+    return f"{len(asks)} asks: " + "; ".join(f"[{i}] {ask_answers.first_line(a, each)}" for i, a in enumerate(asks, 1))
+
+
 def agent_state(role, role_status: str, sub: str, st: dict, q: dict, reasons: list[str], sess: str,
                 wait_done: bool, stale_nb: dict | None = None, answer: dict | None = None) -> dict:
     """{group, state, detail} for one role: an accurate state that does not collapse to the status word, in the group
@@ -1425,7 +1445,7 @@ def agent_state(role, role_status: str, sub: str, st: dict, q: dict, reasons: li
             said = f"you answered ask {', '.join(str(n) for n in answer['asks'])} of {len(asks)}; "
         elif answer and answer.get("late"):
             said = f"you answered {_age(answer.get('age_s'))} ago and it has not taken that up; "
-        return g("needs-you", "asked", ("parked; " if "parked" in r else "") + said + also + str(asks[0]))
+        return g("needs-you", "asked", ("parked; " if "parked" in r else "") + said + also + asks_text(asks))
     if "parked" in r:
         return g("held", "parked", "parked by the operator: no session, no wakes")
     if "restarting" in r:
@@ -1464,6 +1484,12 @@ def agent_state(role, role_status: str, sub: str, st: dict, q: dict, reasons: li
         return g("held", "observer", "fill=none: works only what it is handed")
     import blockers as _bl
     kinds = [_bl.kind(v) for v in nb.values()]
+    held = q.get("asks_held") or []
+    if "ask" in kinds and held:
+        # its ask is held (no open ask here, or the first branch took it): nothing for the maintainer to answer now, so
+        # not Needs you; the Held section shows the ask and how it is held
+        h = held[0]
+        return g("held", "ask held", f"{ask_answers.held_label(h)}: {ask_answers.first_line(h.get('ask'))}")
     for k, state in (("ask", "asked"), ("role", "blocked: role"), ("upstream", "blocked: upstream"),
                      ("lease", "blocked: lease")):
         if k in kinds:

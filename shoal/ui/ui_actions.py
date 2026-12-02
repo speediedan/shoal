@@ -696,7 +696,17 @@ def view(verb: str, a) -> dict:
                           + "".join(f"\n  ask {i}: {q}\n    answer: {' | '.join(o)}" for i, (q, o)
                                     in enumerate(zip(x["asks"], x["options"]), 1)) for x in rows]) \
             or "no open asks and no role waiting on a question"
-        return dict(base, text=text, asks=rows)
+        # asks the maintainer held or deferred (`queue --hold-ask`): not open and never raised, listed in full so a
+        # deferred one can still be found and answered (`shoal msg --to <role>` naming it)
+        held = [(r["slug"], j, h) for r in s.get("roles", []) if not a.role or r["slug"] == a.role
+                for j, h in enumerate((view.current_queue(r["slug"]) or {}).get("asks_held") or [], 1)]
+        if held:
+            text += "\n" + "\n".join(f"{slug} held ask h{j} [{ask_answers.ask_id(h.get('ask'))}], "
+                                     f"{ask_answers.held_label(h)}: {' '.join(str(h.get('ask') or '').split())}"
+                                     for slug, j, h in held)
+        return dict(base, text=text, asks=rows,
+                    held=[{"role": slug, "ask": h.get("ask"), "id": ask_answers.ask_id(h.get("ask")),
+                           "until": h.get("until"), "label": ask_answers.held_label(h)} for slug, j, h in held])
     if verb == "queue":
         import ui_queue
         try:
