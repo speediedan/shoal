@@ -701,12 +701,20 @@ def cmd_run(a) -> int:
         print(f"JOB-REFUSED: {why}. A lease or pool hold would not survive the host's reboots, so this is the guard")
         return 5
     import priority  # a priority window: GPUs and heavy CPU/memory for one program, others capped (priority.py)
-    why = priority.job_refusal(a.slug, priority.job_wants(getattr(a, "needs", "cpu"), getattr(a, "cpu_heavy", False), cmd))
+    # an approval may name hosts: judge the host the job runs on (--on, a pinned --place), any host for --place auto
+    if getattr(a, "on", ""):
+        target = maintenance.server_of(a.on)
+    elif getattr(a, "place", ""):
+        target = "*" if a.place == "auto" else a.place
+    else:
+        target = None
+    why = priority.job_refusal(a.slug, priority.job_wants(getattr(a, "needs", "cpu"), getattr(a, "cpu_heavy", False), cmd),
+                               host=target)
     if why:
         print(f"JOB-REFUSED: {why}")
         return 5
     try:
-        capped = priority.capped_max(a.slug, a.memory_max)
+        capped = priority.capped_max(a.slug, a.memory_max, host=target)
     except Exception:  # noqa: BLE001 - a broken window never blocks a job
         capped = None
     if capped:
