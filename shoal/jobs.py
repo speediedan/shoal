@@ -7,7 +7,7 @@ runs under `systemd-run --user` in its own cgroup with a `MemoryHigh` cap and a 
 inside the shared `shoal-jobs.slice` whose own ceiling bounds every lane job on the host together,
 survives the session, and is followed by a tiny in-session waiter that is safe to re-arm:
 
-    shoal job run  --shoal H --slug S --name suite [--memory-high 24G] [--memory-max 16G] [--cwd DIR] -- pytest -x tests/
+    shoal job run  --shoal H --slug S --name suite [--memory-high 24G] [--memory-max 16G] [--no-swap|--swap] [--cwd DIR] -- pytest -x tests/
     shoal job run  --shoal H --slug S --name suite --on user@host --cwd /remote/dir -- <lease-wrapped cmd>
     shoal job wait --shoal H --slug S --name suite      # run as the background command; re-arm freely
     shoal job status --shoal H [--slug S]
@@ -212,7 +212,36 @@ def unit_limits(a, slice_name: str) -> list[str]:
         out += ["-p", f"MemoryHigh={a.memory_high}"]
     if a.memory_max:
         out += ["-p", f"MemoryMax={a.memory_max}"]
+    if getattr(a, "no_swap", False):
+        out += ["-p", "MemorySwapMax=0"]
     return out
+
+
+def swap_choice(a, gpus: int) -> tuple[bool, str]:
+    """(whether the job unit runs with MemorySwapMax=0, why). `--no-swap` / `--swap` decide when given; otherwise a
+    `--class research` job that asks for `gpus` > 0 runs without swap (unless the host config's `[jobs]
+    research_gpu_no_swap` is false), and every other job keeps swap as before. A unit's MemoryHigh also caps its page
+    cache, so a GPU job mapping a store larger than its cap reclaims continuously and, with swap allowed, swaps its
+    anonymous memory out from under the GPU runtime (measured 2026-12-01: two research fits mapping a 94 GB store
+    under a 60G MemoryHigh logged 2,090 high events and 26.9M reclaimed pages, and both died together on GPU page
+    faults)."""
+    explicit = getattr(a, "swap", None)
+    if explicit is not None:
+        return (not explicit, "--swap" if explicit else "--no-swap")
+    if getattr(a, "job_class", "ci") == "research" and gpus > 0:
+        if config.jobs_research_gpu_no_swap():
+            return True, "research GPU job default"
+        return False, "[jobs] research_gpu_no_swap = false"
+    return False, ""
+
+
+def needs_gpus(needs: str) -> int:
+    """The GPU count `--needs` asks for (0 for cpu, or for a value placement would refuse)."""
+    import pool
+    try:
+        return int(pool.parse_needs(needs or "cpu").get("gpus") or 0)
+    except ValueError:
+        return 0
 
 
 def result_hook(path: str) -> list[str]:
@@ -604,6 +633,7 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
     meta = {"unit": unit, "shoal": a.sid, "slug": a.slug, "name": a.name, "cmd": cmd, "cwd": cwd,
             "started_utc": now_iso(), "host": host, "log": rp["log"], "rc_file": rp["rc"],
             "memory_high": a.memory_high, "memory_max": a.memory_max, "class": getattr(a, "job_class", "ci"),
+            "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
             "slice": {"name": JOBS_SLICE, "high": high, "max": mx} if slice_sh else {}, "boot_id": boot_id}
     with open(p["meta"], "w") as fh:
         json.dump(meta, fh, indent=1)
@@ -655,6 +685,7 @@ def cmd_run(a) -> int:
     if why:
         print(f"JOB-REFUSED: {why}. A lease or pool hold would not survive the host's reboots, so this is the guard")
         return 5
+    a.no_swap, a.swap_reason = swap_choice(a, needs_gpus(getattr(a, "needs", "cpu")))
     unit = unit_name(a.sid, a.slug, a.name)
     p = paths(a.sid, unit)
     if getattr(a, "place", ""):
@@ -708,6 +739,7 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
     meta = {"unit": unit, "shoal": a.sid, "slug": a.slug, "name": a.name, "cmd": cmd, "cwd": cwd,
             "started_utc": now_iso(), "log": p["log"], "rc_file": p["rc"],
             "memory_high": a.memory_high, "memory_max": a.memory_max, "class": getattr(a, "job_class", "ci"),
+            "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
             "slice": {"name": JOBS_SLICE, "high": high, "max": mx} if slice_name else {}}
     with open(p["meta"], "w") as fh:
         json.dump(meta, fh, indent=1)
@@ -952,6 +984,13 @@ def throttled_jobs(sid: str) -> list[tuple[dict, dict]]:
     return out
 
 
+def _swap_text(meta: dict) -> str:
+    """` swap=off (<why>)` for a job recorded with MemorySwapMax=0, else ""."""
+    if not meta.get("no_swap"):
+        return ""
+    return f" swap=off ({meta.get('swap_reason') or '--no-swap'})"
+
+
 def cmd_status(a) -> int:
     sdir = paths(a.sid, "x")["sdir"]
     try:
@@ -973,7 +1012,7 @@ def cmd_status(a) -> int:
                        if m.get("placement") else "")
             pr = st.get("pressure") or {}
             print(f"{m['unit']}{where}: {st.get('ActiveState', 'unreachable')}{' THROTTLED' if pr.get('throttled') else ''} "
-                  f"rc={st.get('rc') or '-'} started={m['started_utc']}{granted} :: {' '.join(m['cmd'])[:80]}"
+                  f"rc={st.get('rc') or '-'} started={m['started_utc']}{granted}{_swap_text(m)} :: {' '.join(m['cmd'])[:80]}"
                   + (f"\n    {pressure_text(pr)}" if pr and st.get("ActiveState") == "active" else ""))
             continue
         st = unit_state(m["unit"])
@@ -988,7 +1027,7 @@ def cmd_status(a) -> int:
                    if m.get("placement") else "")
         pr = pressure_of(st.get("ControlGroup", "")) if st.get("ActiveState") == "active" else {}
         print(f"{m['unit']}: {st.get('ActiveState', '?')}/{st.get('SubState', '?')}{' THROTTLED' if pr.get('throttled') else ''} "
-              f"rc={rc} started={m['started_utc']}{granted} :: {' '.join(m['cmd'])[:80]}"
+              f"rc={rc} started={m['started_utc']}{granted}{_swap_text(m)} :: {' '.join(m['cmd'])[:80]}"
               + (f"\n    last: {last}" if last else "") + (f"\n    {pressure_text(pr)}" if pr else ""))
     return 0
 
@@ -1046,6 +1085,13 @@ def add_parsers(sub) -> None:
                         "[jobs] memory_max in the host config, else features.placement.job_memory_max, else 16G; "
                         "0 or '' = none. Every job also runs in shoal-jobs.slice, capped at 18G high / 20G max by "
                         "default ([jobs] slice_memory_high / slice_memory_max)")
+    sw = q.add_mutually_exclusive_group()
+    sw.add_argument("--no-swap", dest="swap", action="store_const", const=False, default=None,
+                    help="MemorySwapMax=0 on the unit: its memory is never swapped out (MemoryHigh then only reclaims "
+                         "page cache and throttles). The default for a --class research job that asks for GPUs "
+                         "(--needs gpu...) unless the host config sets [jobs] research_gpu_no_swap = false")
+    sw.add_argument("--swap", dest="swap", action="store_const", const=True,
+                    help="allow swap (the systemd default), also for a --class research GPU job")
     q.add_argument("--cwd", default="")
     q.add_argument("--on", default="", help="ssh target (user@host): run the unit there instead; "
                                             "--cwd must exist on that host, lease wrapping is the command's job")
@@ -1059,7 +1105,8 @@ def add_parsers(sub) -> None:
     g.add_argument("--place", default="", metavar="auto|HOST",
                    help="auto: the pool host with the earliest predicted finish; HOST: pin that pool host")
     g.add_argument("--needs", default="cpu", metavar="cpu|gpu[:N][:vendor][:vramGiB]",
-                   help="cpu (default) or gpu: count, vendor any|nvidia|amd (default: the home host's), min VRAM")
+                   help="cpu (default) or gpu: count, vendor any|nvidia|amd (default: the home host's), min VRAM. "
+                        "Without --place it only marks a --class research job as a GPU job (the --no-swap default)")
     g.add_argument("--cpu-heavy", action="store_true",
                    help="also take the cpu-heavy lease, exclusive and ahead of CI (CPU work that must hold the host, a "
                         "benchmark; CPU-only work takes only `--lease cpu-heavy`)")

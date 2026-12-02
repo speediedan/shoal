@@ -40,6 +40,8 @@ when neither is importable the file is skipped with one warning on stderr.
   jobs.memory_max, jobs.slice_memory_high, jobs.slice_memory_max (none)
                                                              the spec's features.placement values, else 16G, 18G, 20G
                                                                  (lane job memory ceilings; 0 or "": off)
+  jobs.research_gpu_no_swap (none)                           true (a `--class research` job that asks for GPUs runs
+                                                                 with MemorySwapMax=0 unless it passes --swap)
 
 `lease_cmd` falls back to `GPU_LEASE_CMD` when `SHOAL_LEASE_CMD` is unset.
 
@@ -507,6 +509,17 @@ def jobs_memory() -> dict:
     keys = {"memory_max": "job_memory_max", "slice_memory_high": "jobs_slice_memory_high",
             "slice_memory_max": "jobs_slice_memory_max"}
     return {keys[k]: v[k] for k in keys if k in v}
+
+
+def jobs_research_gpu_no_swap() -> bool:
+    """`[jobs] research_gpu_no_swap` in the host config: whether a `--class research` job that asks for GPUs runs
+    with `MemorySwapMax=0` when it passes neither `--no-swap` nor `--swap` (jobs.swap_choice). Default true; false,
+    0, no or off keeps swap allowed for them on the host that launches the job."""
+    v = file_values().get("jobs") or {}
+    v = v.get("research_gpu_no_swap", True) if isinstance(v, dict) else True
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() not in ("0", "false", "no", "off")
 
 
 def summary() -> dict:
