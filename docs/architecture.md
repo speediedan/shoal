@@ -486,6 +486,19 @@ OOM stop kills the exit-code wrapper too: `job wait` then prints `JOB-VERDICT <u
 with the ceilings the job ran under and what to change, instead of `UNIT-GONE-NO-STATUS`. The job meta records the
 effective `memory_max` and `slice`.
 
+**No swap for research GPU jobs.** A unit's `MemoryHigh` caps its page cache too, so a job that maps a store larger
+than its `--memory-high` reclaims continuously, and with swap allowed the kernel swaps its anonymous memory as well
+(measured 2026-12-01: two research fits mapping a 94 GB store under `MemoryHigh=60G` logged 2,090 `high` events and
+26.9M reclaimed pages, and both died together on GPU page faults, `hipErrorIllegalAddress`, with swap the likely
+cause). `job run --no-swap` adds `MemorySwapMax=0` to the unit (local, `--on` and placed alike, through
+`jobs.unit_limits`), and it is the default for a `--class research` job that asks for GPUs: `--needs gpu...`, or,
+placed, a reservation that holds GPUs (`jobs.swap_choice`). `--swap` opts such a job back in, and `[jobs]
+research_gpu_no_swap = false` in the launching host's config turns the default off there; CI and CPU research jobs
+keep swap as before. The meta records `no_swap` and `swap_reason` (a placed job's request carries both, so a move
+keeps them), and `job status` shows `swap=off (<reason>)`. Without swap, `MemoryHigh` still evicts page cache, so a
+research job mapping a large store should size `--memory-high` above the store it streams, or leave it off and rely
+on `MemoryMax`.
+
 **Memory pressure.** A ceiling that throttles rather than kills is silent: a unit at its slice's `MemoryHigh` reads
 `active` while its tasks stall on reclaim (measured 2026-11-25: `shoal-jobs.slice` sat above its 18G `MemoryHigh` for an
 hour at full pressure avg10 65 to 80%, and a small GPU training job read 3 MB/s in D state, making no progress while its

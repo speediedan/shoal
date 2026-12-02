@@ -1,6 +1,6 @@
 """Lane job memory ceilings (shoal/jobs.py, shoal/pool.py): the per-job MemoryMax, the shared shoal-jobs.slice
-written once per host, its shell twin for a job started over ssh, and the `result=oom-kill` verdict. systemd is
-never called: systemctl and systemd-run are mocked or stubbed, and every file lands in a scratch dir."""
+written once per host, its shell twin for a job started over ssh, the `result=oom-kill` verdict, and MemorySwapMax=0
+(`--no-swap`, the default for a research GPU job). systemd is never called: systemctl and systemd-run are mocked or stubbed, and every file lands in a scratch dir."""
 import argparse
 import io
 import json
@@ -108,12 +108,13 @@ class Slice(unittest.TestCase):
 
 def run_args(**kw):
     a = dict(sid="memtest", slug="tl", name="suite", on="", place="", cwd="", env=[], memory_high="24G",
-             memory_max=None, dry_run=False, spec="", job_class="ci", cmd=["--", "pytest", "-x"])
+             memory_max=None, dry_run=False, spec="", job_class="ci", swap=None, needs="cpu",
+             cmd=["--", "pytest", "-x"])
     a.update(kw)
     return argparse.Namespace(**a)
 
 
-class Run(unittest.TestCase):
+class RunCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = self.tmp.name
@@ -142,6 +143,8 @@ class Run(unittest.TestCase):
             rc = jobs.cmd_run(a)
         return rc, calls, out.getvalue()
 
+
+class Run(RunCase):
     def test_default_ceilings(self):
         rc, calls, out = self.start(run_args())
         self.assertEqual(rc, 0, out)
@@ -195,6 +198,81 @@ class Run(unittest.TestCase):
         self.assertIn("MemoryMax=16G", argv)
         self.assertTrue(any(x.startswith("ExecStopPost=") and f"{rhome}/shoal-jobs/" in x for x in argv))
         self.assertIn("MemoryMax=20G", Path(self.units, jobs.JOBS_SLICE).read_text())
+
+
+class NoSwap(RunCase):
+    """MemorySwapMax=0 on the unit: `--no-swap`, or by default a `--class research` job that asks for GPUs, local,
+    --on and placed alike; recorded in the meta and shown by `job status`."""
+
+    def meta_of(self, argv):
+        return json.loads(Path(jobs.paths("memtest", argv[argv.index("--unit") + 1])["meta"]).read_text())
+
+    def test_ci_and_research_cpu_keep_swap(self):
+        for kw in ({}, {"needs": "gpu:2"}, {"job_class": "research"}, {"name": "r2", "job_class": "research", "needs": "x"}):
+            rc, calls, out = self.start(run_args(**kw))
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(any(x.startswith("MemorySwapMax") for x in calls[-1]), kw)
+            self.assertEqual((self.meta_of(calls[-1])["no_swap"], self.meta_of(calls[-1])["swap_reason"]), (False, ""))
+
+    def test_research_gpu_default(self):
+        rc, calls, out = self.start(run_args(job_class="research", needs="gpu:2:amd"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("MemorySwapMax=0", calls[-1])
+        self.assertIn("MemoryHigh=24G", calls[-1])
+        meta = self.meta_of(calls[-1])
+        self.assertEqual((meta["no_swap"], meta["swap_reason"]), (True, "research GPU job default"))
+        with mock.patch.object(jobs, "unit_state", return_value={"ActiveState": "inactive", "SubState": "dead"}), \
+                redirect_stdout(io.StringIO()) as st:
+            jobs.cmd_status(argparse.Namespace(sid="memtest", slug=""))
+        self.assertIn("swap=off (research GPU job default)", st.getvalue())
+
+    def test_flags_win(self):
+        rc, calls, _ = self.start(run_args(job_class="research", needs="gpu", swap=True))
+        self.assertFalse(any(x.startswith("MemorySwapMax") for x in calls[-1]))
+        self.assertEqual(self.meta_of(calls[-1])["swap_reason"], "--swap")
+        rc, calls, _ = self.start(run_args(name="ci2", swap=False))
+        self.assertIn("MemorySwapMax=0", calls[-1])
+        self.assertEqual(self.meta_of(calls[-1])["swap_reason"], "--no-swap")
+
+    def test_host_config_turns_the_default_off(self):
+        Path(self.tmp.name, "none.toml").write_text('[jobs]\nresearch_gpu_no_swap = false\n')
+        rc, calls, _ = self.start(run_args(job_class="research", needs="gpu:1"))
+        self.assertFalse(any(x.startswith("MemorySwapMax") for x in calls[-1]))
+        self.assertEqual(self.meta_of(calls[-1])["swap_reason"], "[jobs] research_gpu_no_swap = false")
+        rc, calls, _ = self.start(run_args(name="n2", job_class="research", needs="gpu:1", swap=False))
+        self.assertIn("MemorySwapMax=0", calls[-1])
+
+    def test_parser(self):
+        import argparse as ap
+        top = ap.ArgumentParser()
+        jobs.add_parsers(top.add_subparsers(dest="cmd"))
+        base = ["job", "run", "--shoal", "x", "--slug", "s", "--name", "n"]
+        self.assertIsNone(top.parse_args(base + ["--", "true"]).swap)
+        self.assertIs(top.parse_args(base + ["--no-swap", "--", "true"]).swap, False)
+        self.assertIs(top.parse_args(base + ["--swap", "--", "true"]).swap, True)
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            top.parse_args(base + ["--swap", "--no-swap", "--", "true"])
+
+    def test_remote_and_placed_launch(self):
+        """--on: the ssh script's systemd-run carries it; a placed launch passes the request's choice through."""
+        a = run_args(on="fakehost", cwd="/w", dry_run=True, job_class="research", needs="gpu:1")
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(jobs.cmd_run(a), 0)
+        self.assertIn("MemorySwapMax=0", out.getvalue())
+        import pool_cli
+        req = {"sid": "memtest", "slug": "tl", "name": "pl", "cmd": ["true"], "env": [], "memory_high": "60G",
+               "memory_max": "", "job_slice": {"high": "", "max": ""}, "cwd": "/w", "class": "research",
+               "demand": pool.demand("gpu:1", job_class="research"), "no_swap": True,
+               "swap_reason": "research GPU job default", "reservation": {"id": "r1", "devices": [{"uuid": "GPU-0", "vendor": "amd"}]}}
+        target = {"name": "home", "lease_cmd": "lease", "gpus": [], "reserved_devices": [], "worktree_root": ""}
+        unit = jobs.unit_name("memtest", "tl", "pl")
+        with redirect_stdout(io.StringIO()) as out:
+            rc, _ = pool_cli.launch(req, target, unit, jobs.paths("memtest", unit), "home", dry_run=True)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("MemorySwapMax=0", out.getvalue())
+        with redirect_stdout(io.StringIO()) as out:
+            pool_cli.launch(dict(req, no_swap=False), target, unit, jobs.paths("memtest", unit), "home", dry_run=True)
+        self.assertNotIn("MemorySwapMax", out.getvalue())
 
 
 class Verdict(unittest.TestCase):

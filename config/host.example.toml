@@ -125,6 +125,10 @@
 # memory_max = "16G"
 # slice_memory_high = "18G"
 # slice_memory_max = "20G"
+# A `--class research` job that asks for GPUs runs with MemorySwapMax=0 (no swap), unless it passes --swap: its
+# MemoryHigh also caps its page cache, so a job mapping a store larger than its cap reclaims continuously and, with
+# swap allowed, swaps its anonymous memory out from under the GPU runtime. false keeps swap allowed. Default: true
+# research_gpu_no_swap = true
 
 # Repositories whose .shoal/lifecycle.toml [hooks] this host runs (docs/lifecycle.md). Hooks are code
 # execution from repository content, so they are ignored for any repository not listed. Default: []

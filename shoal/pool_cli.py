@@ -574,7 +574,8 @@ def launch(req: dict, target: dict, unit: str, p: dict, home: str, dry_run: bool
     ns = argparse.Namespace(sid=req["sid"], slug=req["slug"], name=req["name"], on=target["name"] if remote else "",
                             cwd=cwd, env=list(req.get("env") or []) + [f"GPU_LEASE_PROJECT={unit}"],
                             memory_high=req.get("memory_high", ""), memory_max=req.get("memory_max", ""),
-                            job_slice=req.get("job_slice"), dry_run=dry_run, spec="", job_class=req.get("class") or "ci")
+                            job_slice=req.get("job_slice"), dry_run=dry_run, spec="", job_class=req.get("class") or "ci",
+                            no_swap=bool(req.get("no_swap")), swap_reason=req.get("swap_reason") or "")
     rc = jobs._run_remote(ns, wrapped, unit, p) if remote else jobs._run_local(ns, wrapped, unit, p)
     return rc, info
 
@@ -672,6 +673,7 @@ def run_placed(a, cmd: list[str], unit: str, p: dict) -> int:
     target = next(h for h in hosts if h["name"] == res["host"])
     req = {"sid": a.sid, "slug": a.slug, "name": a.name, "cmd": list(cmd), "env": list(a.env or []),
            "memory_high": a.memory_high, "memory_max": a.memory_max, "job_slice": getattr(a, "job_slice", None),
+           "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
            "cwd": os.path.abspath(a.cwd or src["path"] or os.getcwd()), "repo_path": src["path"], "url": src["url"],
            "sha": src["sha"], "repo": src["identity"], "ci_env": a.ci_env, "demand": dem, "class": a.job_class,
            "stage_home": bool(a.ref and src["url"])}
@@ -688,8 +690,8 @@ def run_placed(a, cmd: list[str], unit: str, p: dict) -> int:
         "submit_ts": now, "submit_utc": utc(now), "moves": 0, "moved": [], "marker": info["marker"],
         "claim": info["claim"], "out": info["out"], "worktree": info["worktree"], "mirror": info.get("mirror", ""),
         "decision": decision,
-        "request": {k: req[k] for k in ("cmd", "env", "memory_high", "memory_max", "job_slice", "cwd", "repo_path", "url", "sha",
-                                         "repo", "ci_env", "class", "stage_home")}})
+        "request": {k: req[k] for k in ("cmd", "env", "memory_high", "memory_max", "job_slice", "no_swap", "swap_reason",
+                                         "cwd", "repo_path", "url", "sha", "repo", "ci_env", "class", "stage_home")}})
     save_meta(a.sid, unit, meta)
     jobs._emit(a.sid, a.slug, "placed", f"{unit} on {res['host']} ({res['reason']}) scope={info['scope']}",
                {"placement": decision})
@@ -736,9 +738,12 @@ def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
         print(f"JOB-REFUSED: the reservation is on {target['name']}, and {src['block']}")
         return 3
     reason = f"research reservation {res['id']}"
+    # the reservation's GPUs are the job's own even under `--needs cpu`: the research no-swap default follows them
+    a.no_swap, a.swap_reason = jobs.swap_choice(a, max(int(dem.get("gpus") or 0), len(res.get("devices") or [])))
     print(f"PLACEMENT {unit}: {target['name']} ({reason}) scope=reservation" + (f" sha={src['sha'][:12]}" if src["sha"] else ""))
     req = {"sid": a.sid, "slug": a.slug, "name": a.name, "cmd": list(cmd), "env": list(a.env or []),
            "memory_high": a.memory_high, "memory_max": a.memory_max, "job_slice": getattr(a, "job_slice", None),
+           "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
            "cwd": os.path.abspath(a.cwd or src["path"] or os.getcwd()), "repo_path": src["path"], "url": src["url"],
            "sha": src["sha"], "repo": src["identity"], "ci_env": a.ci_env, "demand": dem, "class": "research",
            "reservation": res, "stage_home": bool(a.ref and src["url"])}
@@ -755,8 +760,8 @@ def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
         "priority": a.priority, "submit_ts": now, "submit_utc": utc(now), "moves": 0, "moved": [],
         "max_moves": 0, "reservation": res["id"], "marker": info["marker"], "claim": info["claim"],
         "out": info["out"], "worktree": info["worktree"], "mirror": info.get("mirror", ""), "decision": decision,
-        "request": {k: req[k] for k in ("cmd", "env", "memory_high", "memory_max", "job_slice", "cwd", "repo_path", "url", "sha",
-                                         "repo", "ci_env", "class", "stage_home")}})
+        "request": {k: req[k] for k in ("cmd", "env", "memory_high", "memory_max", "job_slice", "no_swap", "swap_reason",
+                                         "cwd", "repo_path", "url", "sha", "repo", "ci_env", "class", "stage_home")}})
     save_meta(a.sid, unit, meta)
     _attach(target["name"], home, res["id"], unit)
     jobs._emit(a.sid, a.slug, "placed", f"{unit} on {target['name']} ({reason})", {"placement": decision})

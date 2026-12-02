@@ -428,6 +428,13 @@ check "PLACEMENT shoal-pooltest-pl-x1: farhost (research reservation $RID) scope
   $PJ --name x1 --class research --place auto --needs gpu:1 --repo "$PL/poolrepo" --dry-run -- true
 grep -q "export CUDA_VISIBLE_DEVICES=" "$S/last_check.out" && ! grep -q "bin/lease" "$S/last_check.out" \
   || fail "a research job takes its reservation's device and no lease :: $(cat "$S/last_check.out")"
+grep -q "MemorySwapMax=0" "$S/last_check.out" || fail "a research GPU job runs without swap by default :: $(cat "$S/last_check.out")"
+check "PLACEMENT shoal-pooltest-pl-x1: farhost (research reservation $RID) scope=reservation" \
+  $PJ --name x1 --class research --place auto --repo "$PL/poolrepo" --dry-run -- true
+grep -q "MemorySwapMax=0" "$S/last_check.out" || fail "the reservation's GPUs make a --needs cpu research job a GPU job (no swap)"
+check "PLACEMENT shoal-pooltest-pl-x1: farhost (research reservation $RID) scope=reservation" \
+  $PJ --name x1 --class research --place auto --swap --repo "$PL/poolrepo" --dry-run -- true
+grep -q "MemorySwapMax" "$S/last_check.out" && fail "--swap keeps swap for a research GPU job :: $(cat "$S/last_check.out")"
 check "JOB-REFUSED: a research job runs only inside a reservation its role owns" \
   env SHOAL_ROUTE_CACHE="$PL/rc2" $PENV $H job run --shoal pooltest --slug other --name x2 --class research --place auto --repo "$PL/poolrepo" --dry-run -- true
 check "RELEASED $RID on farhost" $PENV $H pool release "$RID" --host farhost
