@@ -993,6 +993,18 @@ def cmd_status(a) -> int:
     return 0
 
 
+def _stop_note(meta: dict) -> str:
+    """What a stop does to the reservation a research job ran in: one held `--until job:<name>` ends at the next
+    reservation sweep on its host, read from the unit result the stop leaves (pool_reserve.job_ended)."""
+    rid = (meta.get("placement") or {}).get("reservation")
+    if not rid:
+        return ""
+    host = meta.get("host") or ""
+    return (f"\nreservation {rid}: if held --until job:{meta.get('name')}, it is released at the next reservation sweep"
+            f"{' on ' + host if host else ''} (one `resources watch` sample); `{config.cli()} pool release {rid}"
+            f"{' --host ' + host if host else ''}` releases it now")
+
+
 def cmd_stop(a) -> int:
     unit, _ = resolve(a)
     meta = _meta_for(a, unit)
@@ -1005,13 +1017,14 @@ def cmd_stop(a) -> int:
         except (OSError, subprocess.TimeoutExpired) as exc:
             print(f"ERROR: ssh to {meta['host']} failed: {exc}")
             return 2
-        print(f"stopped {unit} on {meta['host']}" if r.returncode == 0 else f"ERROR: {r.stderr.strip()[-200:]}")
+        print(f"stopped {unit} on {meta['host']}{_stop_note(meta)}" if r.returncode == 0
+              else f"ERROR: {r.stderr.strip()[-200:]}")
         return r.returncode
     if a.dry_run:
         print(f"[dry-run] systemctl --user stop {unit}.service")
         return 0
     r = _systemctl("stop", f"{unit}.service")
-    print(f"stopped {unit}" if r.returncode == 0 else f"ERROR: {r.stderr.strip()[-200:]}")
+    print(f"stopped {unit}{_stop_note(meta)}" if r.returncode == 0 else f"ERROR: {r.stderr.strip()[-200:]}")
     return r.returncode
 
 

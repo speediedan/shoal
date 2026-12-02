@@ -11,7 +11,8 @@ A reservation is one or more held leases, taken with the host's lease helper in 
 and `cpu-heavy` as its own hold, so one GPU can be kept for research while the rest of the host stays in
 the CI pool. Reservations are recorded in a host-local file (`<data_root>/_pool/reservations.json`),
 reported by `pool probe`, and released by `pool release`, at `--until` (a time, or the end of the
-owner's job of that name), or when their holder dies. The planner treats reserved resources as
+owner's job of that name: its exit code, or its unit result alone after a `job stop` or a kill; job_ended), or when
+their holder dies. The planner treats reserved resources as
 unavailable to CI work; a `research` job placed with `--place` runs only inside a reservation its role owns.
 While any reservation stands (or is still taking its holds), this host's Azure agent is out of rotation and a
 build already waiting here on a reserved resource is re-queued (agent_rotation.py).
@@ -373,19 +374,26 @@ def pick(items: list[dict], gpus: dict, lease: dict, records: dict, rid: str = "
     return picks, ""
 
 
+def _job_status_paths(sid: str, role: str, name: str, key: str = "rc") -> list[str]:
+    """Where the owner's job of that name writes its `key` status file on this host (`rc`, or `result`: the unit's
+    `$SERVICE_RESULT` line): this shoal's state dir, and `~/shoal-jobs` for a job started here over ssh."""
+    import jobs
+    unit = jobs.unit_name(sid, role, name)
+    return [jobs.paths(sid, unit)[key], jobs.remote_paths(unit, os.path.expanduser("~"))[key]]
+
+
 def _job_rc_paths(rec: dict) -> list[str]:
+    """The exit (rc) and unit-result files of a reservation's `--until job:` job, wherever it writes them here."""
     until = str(rec.get("until") or "")
     if not until.startswith("job:"):
         return []
-    import jobs
     sid, _, role = str(rec.get("for") or "/").partition("/")
-    unit = jobs.unit_name(sid, role, until[4:])
-    return [jobs.paths(sid, unit)["rc"], jobs.remote_paths(unit, os.path.expanduser("~"))["rc"]]
+    return [p for k in ("rc", "result") for p in _job_status_paths(sid, role, until[4:], k)]
 
 
 def _rc_marks(rec: dict) -> dict:
-    """{rc path: mtime} of the `--until job:` exit files present when the reservation was granted: a file left by
-    an earlier run of the same job name is not that job finishing."""
+    """{status file: mtime} of the `--until job:` exit and unit-result files present when the reservation was
+    granted: a file left by an earlier run of the same job name is not that job finishing."""
     out = {}
     for p in _job_rc_paths(rec):
         with contextlib.suppress(OSError):
@@ -686,24 +694,74 @@ def attach(rid: str, unit: str) -> dict | None:
     return rec
 
 
-def job_finished(sid: str, role: str, name: str, marks: dict | None = None) -> bool:
-    """Has the owner's job of that name run to an exit code on this host (as a local or a placed
-    remote unit)? A job that has not started yet is not finished, and an exit file an earlier run of the
-    same name left (`marks`: those present at the grant, with their mtimes) is not this one finishing."""
+RUNNING = ("active", "activating", "deactivating", "reloading")
+GONE_GRACE_S = 120.0  # a job-bound reservation's job seen running, then gone with no status file, ends this long after
+
+
+def _new_since_grant(p: str, marks: dict, granted: float | None) -> bool:
+    """Has status file `p` been written since the grant? One present at the grant (`marks`) counts once its mtime
+    changes; one absent then counts, unless it predates the grant (a record granted before unit-result files were
+    marked does not list an earlier run's result file, so its age decides)."""
+    try:
+        m = os.path.getmtime(p)
+    except OSError:
+        return False
+    if p in marks:
+        return m != marks[p]
+    return granted is None or m >= granted
+
+
+def job_ended(sid: str, role: str, name: str, marks: dict | None = None, granted: float | None = None) -> str:
+    """How the owner's job of that name ended on this host (as a local or a placed remote unit), or "" while it
+    runs or has not ended since the grant (`granted`, epoch). An exit code ends it; so does the unit's result line
+    alone, which the unit's `ExecStopPost` writes at every end, including those that kill the wrapper before it
+    writes an exit code: a `job stop`, an OOM kill (measured 2026-12-02: research jobs stopped with `job stop` left
+    their `--until job:` reservations held for up to an hour, each with a `success killed TERM` result and no exit
+    file, so the owner's next request queued behind its own hold). A status file an earlier run of the same name
+    left (`marks`: those present at the grant, with their mtimes) is not this one ending."""
     import jobs
     unit = jobs.unit_name(sid, role, name)
-    if jobs.unit_state(unit).get("ActiveState") in ("active", "activating", "deactivating", "reloading"):
-        return False
+    if jobs.unit_state(unit).get("ActiveState") in RUNNING:
+        return ""
     marks = marks or {}
-    for p in [jobs.paths(sid, unit)["rc"], jobs.remote_paths(unit, os.path.expanduser("~"))["rc"]]:
-        if not os.path.exists(p):
-            continue
-        if p not in marks:
-            return True
-        with contextlib.suppress(OSError):
-            if os.path.getmtime(p) != marks[p]:
-                return True
-    return False
+    for p in _job_status_paths(sid, role, name, "rc"):
+        if _new_since_grant(p, marks, granted):
+            return "finished"
+    for p in _job_status_paths(sid, role, name, "result"):
+        if _new_since_grant(p, marks, granted):
+            line = ""
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                line = " ".join(_text(p).split())[:60]
+            return f"ended with no exit code (unit result `{line}`: stopped or killed)"
+    return ""
+
+
+def job_finished(sid: str, role: str, name: str, marks: dict | None = None, granted: float | None = None) -> bool:
+    """Has the owner's job of that name ended on this host since the grant (job_ended)?"""
+    return bool(job_ended(sid, role, name, marks, granted))
+
+
+def _job_gone(rec: dict, now: float) -> tuple[str, dict]:
+    """(why a reservation's `--until job:` job counts as ended though it left no status file, or ""; the record
+    fields to update). Only a job the sweep saw running since the grant (`job_seen`) can be gone: once its unit is
+    inactive or collected with no exit code and no unit result (its user manager died, a `systemctl kill -s KILL`
+    of every process), it ends GONE_GRACE_S after the sweep first found it so (`job_gone_since`), so it cannot hold
+    a device forever. A job that has not started since the grant is never gone, and one running again is not."""
+    import jobs
+    import pool_cli
+    sid, _, role = str(rec.get("for") or "/").partition("/")
+    unit = jobs.unit_name(sid, role, str(rec.get("until") or "")[4:])
+    active = jobs.unit_state(unit).get("ActiveState")
+    if active in RUNNING:
+        if rec.get("job_seen") and not rec.get("job_gone_since"):
+            return "", {}
+        return "", {"job_seen": rec.get("job_seen") or pool_cli.utc(now), "job_gone_since": None}
+    if not rec.get("job_seen") or active not in ("inactive", "failed"):
+        return "", {}  # not started since the grant, or the user manager did not answer: nothing is known gone
+    since = float(rec.get("job_gone_since") or now)
+    if now - since >= GONE_GRACE_S:
+        return f"ended with no status (its unit gone for {int(now - since)} s with no exit code or unit result)", {}
+    return "", ({} if rec.get("job_gone_since") else {"job_gone_since": since})
 
 
 def running_jobs(rec: dict) -> list[str]:
@@ -776,8 +834,13 @@ def expire(now: float | None = None, emit=True, peers: bool = False) -> list[dic
         until, reason = str(rec.get("until") or ""), ""
         if until.startswith("job:"):
             sid, _, role = str(rec.get("for") or "/").partition("/")
-            if job_finished(sid, role, until[4:], rec.get("rc_marks")):
-                reason = f"expired ({until} finished)"
+            ended = job_ended(sid, role, until[4:], rec.get("rc_marks"), pool._epoch(rec.get("granted_utc")))
+            if not ended:
+                ended, seen = _job_gone(rec, now)
+                if seen:
+                    _update(rid, **seen)
+            if ended:
+                reason = f"expired ({until} {ended})"
         elif (pool._epoch(until) or float("inf")) <= now:
             reason = f"expired (until {until})"
         lost = not holders_alive(rec)
