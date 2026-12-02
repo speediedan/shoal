@@ -700,6 +700,18 @@ def cmd_run(a) -> int:
     if why:
         print(f"JOB-REFUSED: {why}. A lease or pool hold would not survive the host's reboots, so this is the guard")
         return 5
+    import priority  # a priority window: GPUs and heavy CPU/memory for one program, others capped (priority.py)
+    why = priority.job_refusal(a.slug, priority.job_wants(getattr(a, "needs", "cpu"), getattr(a, "cpu_heavy", False), cmd))
+    if why:
+        print(f"JOB-REFUSED: {why}")
+        return 5
+    try:
+        capped = priority.capped_max(a.slug, a.memory_max)
+    except Exception:  # noqa: BLE001 - a broken window never blocks a job
+        capped = None
+    if capped:
+        print(f"(priority window: MemoryMax {capped} for this job, from {a.memory_max or 'none'})", file=sys.stderr)
+        a.memory_max = capped
     a.no_swap, a.swap_reason = swap_choice(a, needs_gpus(getattr(a, "needs", "cpu")))
     unit = unit_name(a.sid, a.slug, a.name)
     p = paths(a.sid, unit)

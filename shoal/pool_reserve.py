@@ -981,6 +981,13 @@ def _remote(host: str, args: list[str], timeout: float, stream_err: bool = False
 def cmd_reserve(a) -> int:
     local = config.server()
     import pool_cli
+    import priority  # a priority window refuses a reservation by a role outside it (priority.py)
+    res = str(a.resources)
+    wants = (["gpu"] if "gpu" in res else []) + (["cpu-heavy"] if "cpu-heavy" in res else [])
+    why = priority.job_refusal(str(a.owner).split("/")[-1], wants or ["gpu"])
+    if why:
+        print(json.dumps({"error": why}) if a.json else f"RESERVE-FAILED: {why}")
+        return 5
     if a.host and a.host != local and a.host not in pool_cli.pool_names():
         print(f"RESERVE-FAILED: {a.host} is not a pool host (pool: {', '.join(pool_cli.pool_names()) or 'none'})")
         return 1

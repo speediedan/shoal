@@ -358,6 +358,33 @@ good. A remote host's marker is set through its route, and the command refuses w
 window does not stop: work already running, and anything that does not go through shoal (the CI agent's own jobs, a raw
 lease): a test still holds the host's leases, and takes them again after each reboot.
 
+**Priority windows** (`shoal/priority.py`). For a while the pool's GPUs and heavy CPU/memory belong to one role's program
+(Looped Lens phase 1, 2026-12-02 to 12-05). Measured 2026-12-02: a role outside that program took speediedl's 4090
+through the lease helper while looped-lens's own request for the card waited behind it, and another queued a 16 GB CPU
+suite on the host where a 57-75 GB training job ran; broadcast rules alone stop neither. `shoal priority on --owner
+<shoal>/<slug> --allow a,b --until <ISO|+2h> --note <why> [--cap-gib 4]` writes a marker on every pool host
+(`<data root>/_pool/priority.json`, set on the others through their routes) and a `priority` system event in every shoal
+ledger of the clone. While it is on, a role that is neither the owner nor allowed, and holds no approval for it:
+
+- `job run` refuses a job that wants a GPU (`--needs gpu..`, or a command that leases one with `--gpus`, `--lease gpu` or a
+  bare lease-helper call) or cpu-heavy work (`--cpu-heavy`, `--lease cpu-heavy`), and runs its other jobs under MemoryMax
+  = the cap (4 GiB by default, unless asked for less);
+- `pool reserve` refuses it;
+- **the lease helper refuses it**: `on` installs `shoal priority gate` as the helper's gate
+  (`$XDG_CONFIG_HOME/gpu_lease/gate`; the helper calls it for gpu and cpu-heavy requests and refuses only on its exit 77),
+  so a direct call from a role's own shell is held to the same rule. The gate identifies the caller from its process
+  ancestry: a job unit's name, a watcher scope (`shoal-watch-<slug>-<pid>.scope`, so a Codex or Muse turn), a research
+  hold's or placed job's `GPU_LEASE_PROJECT`, or a role's Claude session id. It refuses only a caller it places as such a
+  role; anyone else (CI, which runs as its own user with its own home, a person, a standalone seat) passes, and so does
+  every caller when the gate fails or times out (the helper's 15 s). Each decision about a role is logged to
+  `<data root>/_pool/priority-gate.jsonl`;
+- `next` prints the window's rules to every role, and what it may do.
+
+The owner approves with `shoal priority approve --to <slug> --what gpu,cpu-heavy --until <when> --note <why>` (the
+command reads who runs it from the process, as the gate does: only the owner or the maintainer approves), and `revoke`
+takes one back. A window ends at `priority off` or at `--until`. What it does not stop: work already running, and a
+role of the program using GPUs for other work (that stays a rule by mail).
+
 **Wait discipline** (`waitdiscipline`), enforced by `queue --wait` and `transition`:
 
 - a `user-auth`, `user-design` or `user-feedback` wait is refused unless the queue records the ask;

@@ -415,7 +415,12 @@ def cmd_next(a) -> int:
            f"IDENTITY: your Lane row label is `{me.label}` (base name, then your session tag; never the "
            f"incarnation number)"]
     import maintenance
-    for banner in (freeze_banner(view), offline_banner(view), maintenance.banner(view)):
+    import priority
+    try:
+        prio = priority.banner(slug)
+    except Exception:  # noqa: BLE001 - the window's banner never breaks `next`
+        prio = ""
+    for banner in (freeze_banner(view), offline_banner(view), maintenance.banner(view), prio):
         if banner:
             out.append(banner)
     try:
