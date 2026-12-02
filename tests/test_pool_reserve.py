@@ -393,6 +393,105 @@ class AllOrNothing(unittest.TestCase):
             self.assertEqual([g["id"] for g in h.pr.expire(emit=False)], [rec["id"]])
         shutil.rmtree(rc.parent.parent, ignore_errors=True)
 
+    def job_files(self, name):
+        """The job's unit-state switch and its status files in both places it may write them here (the state dir,
+        and `~/shoal-jobs` under a scratch HOME), as `job run` leaves them."""
+        import jobs
+        home = self.h.d / "home"
+        home.mkdir(exist_ok=True)
+        hp = patch.dict(os.environ, {"HOME": str(home)})
+        hp.start()
+        self.addCleanup(hp.stop)
+        unit = jobs.unit_name("resvtest", "r", name)
+        st = Path(jobs.paths("resvtest", unit)["rc"]).parent
+        self.addCleanup(shutil.rmtree, st.parent, True)
+        state = {"ActiveState": "inactive"}
+        us = patch.object(jobs, "unit_state", side_effect=lambda u: dict(state) if u == unit else {})
+        us.start()
+        self.addCleanup(us.stop)
+        return state, jobs.paths("resvtest", unit), jobs.remote_paths(unit, str(home))
+
+    @staticmethod
+    def write(p, text, age=0.0):
+        Path(p).parent.mkdir(parents=True, exist_ok=True)
+        Path(p).write_text(text)
+        if age:
+            os.utime(p, (time.time() - age, time.time() - age))
+
+    def test_job_stop_ends_a_job_bound_reservation(self):
+        # measured 2026-12-02: `job stop` kills the wrapper before it writes an exit code; only the unit's
+        # ExecStopPost result line (`success killed TERM`) is left, and the reservation stayed held
+        for where, dev in (("state", "GPU-big"), ("home", "GPU-small")):
+            with self.subTest(where=where):
+                name = f"stopped-{where}"
+                state, p, hp = self.job_files(name)
+                files = p if where == "state" else hp
+                self.write(files["result"], "exit-code exited 1\n", age=600)  # an earlier run's result
+                rec = self.h.pr.reserve(f"gpu@{dev}", "resvtest/r", f"job:{name}", timeout_min=0.1)
+                self.assertEqual(self.h.pr.expire(emit=False), [])  # not started: the old result is not its end
+                os.remove(files["result"])  # `job run` clears the status files as it starts the unit
+                state["ActiveState"] = "active"
+                self.assertEqual(self.h.pr.expire(emit=False), [])  # running: never released
+                state["ActiveState"] = "deactivating"  # ExecStopPost writes the result while the unit stops
+                self.write(files["result"], "success killed TERM\n")
+                self.assertEqual(self.h.pr.expire(emit=False), [])
+                state["ActiveState"] = "inactive"
+                gone = self.h.pr.expire(emit=False)
+                self.assertEqual([g["id"] for g in gone], [rec["id"]])
+                self.assertIn(f"job:{name} ended with no exit code", gone[0]["released"])
+                self.assertIn("success killed TERM", gone[0]["released"])
+                self.assertEqual(self.h.records(), {})
+
+    def test_a_record_granted_before_result_marks_ignores_an_older_result(self):
+        state, p, _hp = self.job_files("legacy")
+        self.write(p["result"], "success exited 0\n", age=600)
+        rec = self.h.pr.reserve("gpu@GPU-big", "resvtest/r", "job:legacy")
+        d = self.h.pr.load()
+        d[rec["id"]]["rc_marks"] = {k: v for k, v in d[rec["id"]]["rc_marks"].items() if k.endswith(".rc")}
+        self.h.pr._save(d)  # as an older copy of this code granted it: only exit files marked
+        self.assertEqual(self.h.pr.expire(emit=False), [])  # older than the grant: not this job ending
+        self.write(p["result"], "success killed TERM\n")
+        self.assertEqual([g["id"] for g in self.h.pr.expire(emit=False)], [rec["id"]])
+
+    def test_a_job_gone_with_no_status_ends_after_the_grace(self):
+        pr = self.h.pr
+        state, _p, _hp = self.job_files("vanished")
+        rec = pr.reserve("gpu@GPU-big", "resvtest/r", "job:vanished")
+        t0 = time.time()
+        for dt in (0, pr.GONE_GRACE_S * 10):  # granted, job not started yet: never gone, however long
+            self.assertEqual(pr.expire(t0 + dt, emit=False), [])
+        self.assertNotIn("job_seen", self.h.records()[rec["id"]])
+        state["ActiveState"] = "active"
+        self.assertEqual(pr.expire(t0, emit=False), [])
+        self.assertTrue(self.h.records()[rec["id"]]["job_seen"])
+        state.clear()  # the user manager did not answer: unknown, so not gone
+        self.assertEqual(pr.expire(t0 + 5 + pr.GONE_GRACE_S * 10, emit=False), [])
+        self.assertNotIn("job_gone_since", self.h.records()[rec["id"]])
+        state["ActiveState"] = "inactive"  # its user manager died: no exit code, no unit result
+        self.assertEqual(pr.expire(t0 + 10, emit=False), [])
+        self.assertEqual(self.h.records()[rec["id"]]["job_gone_since"], t0 + 10)
+        self.assertEqual(pr.expire(t0 + 10 + pr.GONE_GRACE_S - 1, emit=False), [])
+        state["ActiveState"] = "active"  # back (a restart under the same name): the clock starts over
+        self.assertEqual(pr.expire(t0 + 200, emit=False), [])
+        self.assertNotIn("job_gone_since", self.h.records()[rec["id"]])
+        state["ActiveState"] = "inactive"
+        self.assertEqual(pr.expire(t0 + 300, emit=False), [])
+        gone = pr.expire(t0 + 300 + pr.GONE_GRACE_S, emit=False)
+        self.assertEqual([g["id"] for g in gone], [rec["id"]])
+        self.assertIn("job:vanished ended with no status", gone[0]["released"])
+
+    def test_job_stop_names_the_reservation(self):
+        import jobs
+        meta = {"name": "study", "host": "<pool-host>", "placement": {"reservation": "r12020639-0000"}}
+        a = argparse.Namespace(unit="shoal-resvtest-r-study", sid="resvtest", slug="r", name="study", dry_run=False)
+        out = io.StringIO()
+        with patch.object(jobs, "_meta_for", return_value=meta), \
+                patch.object(jobs, "_ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(jobs.cmd_stop(a), 0)
+        self.assertIn("reservation r12020639-0000: if held --until job:study, it is released at the next", out.getvalue())
+        self.assertIn("pool release r12020639-0000 --host <pool-host>", out.getvalue())
+
     def test_hold_scope(self):
         pr = self.h.pr
         self.assertEqual(pr.scope_argv("r1", 0), [])  # SHOAL_HOLD_SCOPE=0

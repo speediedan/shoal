@@ -404,7 +404,11 @@ esac
                 with patch("jobs.unit_state", return_value={}):
                     self.assertEqual(pool_reserve.expire(emit=False), [])          # the job never ran: kept
                     rc = Path("/tmp/s/jobs/shoal-s-r-exp.rc")
-                    with patch("os.path.exists", side_effect=lambda p: p == str(rc)):
+                    def mtime(p):  # the job's exit file, written after the grant; nothing else exists
+                        if p == str(rc):
+                            return _t.time()
+                        raise FileNotFoundError(p)
+                    with patch("os.path.getmtime", side_effect=mtime):
                         gone = pool_reserve.expire(emit=False)
                 self.assertEqual([g["id"] for g in gone], [rec["id"]])
                 self.assertIn("job:exp finished", gone[0]["released"])

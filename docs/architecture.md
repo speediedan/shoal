@@ -635,9 +635,19 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   **Ending.** `shoal pool release <id> [--host H]` releases it; on a request still waiting it cancels it (its `pool
   reserve` exits `RESERVE-CANCELLED`, rc 3, so a launcher chained on it stops) and leaves nothing behind; it also
   stops a request an older copy of this code was taking (its `holds/<id>.pending` marker and `holds/<id>-*.pid`
-  holds). A reservation also ends at `--until` (a time passed, or the owner's job of that name wrote an exit code on
-  H after the grant; an exit file left by an earlier run of the same name does not count), checked by every probe
-  and every `resources watch` sample, and is dropped when its holder died. Either way, while a job placed in it
+  holds). A reservation also ends at `--until` (a time passed, or the owner's job of that name ended on H after the
+  grant), checked by every probe and every `resources watch` sample, and is dropped when its holder died. A job
+  ends when it writes an exit code, or when its unit's `ExecStopPost` writes the unit result with no exit code (a
+  `job stop` or an OOM kill ends the wrapper before it writes one: measured 2026-12-02, research jobs stopped with
+  `job stop` left their `--until job:` reservations held for up to an hour with a `success killed TERM` result and
+  no exit file, five times on two pool hosts, so the owner's next request queued behind its own hold). Both files
+  are read in this shoal's state dir and in `~/shoal-jobs` (a job started on H over ssh writes there), and a file
+  present at the grant (`rc_marks`, its mtime) counts only once rewritten, so an earlier run of the same name never
+  ends it; a record granted before result files were marked counts a result file only if it is newer than the grant.
+  A job the sweep saw running since the grant (`job_seen`) whose unit is then gone with neither file (its user
+  manager died, every process killed) ends 120 s after the sweep first found it so (`job_gone_since`); a job not
+  started since the grant, or one whose unit state the user manager did not answer, is never gone. `job stop` of a job placed in a reservation names it and how to release it
+  at once. Either way, while a job placed in it
   (its `job:<name>`, or one attached) is still running on H, it is kept (`kept` in the record, a
   `reservation-kept` event) and a lost hold is taken again where it can be, until that job ends. A waiting request
   whose `pool reserve` is gone is dropped; one whose record vanished while it waits (an older `expire`, in a
