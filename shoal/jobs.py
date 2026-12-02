@@ -247,8 +247,23 @@ def needs_gpus(needs: str) -> int:
 def result_hook(path: str) -> list[str]:
     """An ExecStopPost writing the unit's `$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS` (`oom-kill killed KILL` when
     a memory ceiling killed it): a collected transient unit forgets its result, and the wrapper's rc file is never
-    written when the OOM stop kills the wrapper too. `$$` keeps systemd from expanding the variables itself."""
-    return ["-p", f"ExecStopPost=/bin/sh -c 'echo \"$$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS\" > \"{path}\"'"]
+    written when the OOM stop kills the wrapper too.
+
+    Each `$` is single and inside a word, like the ExecStart wrapper's `$@`, `$?` and `$rc`: systemd expands only
+    `${NAME}`, a whole-word `$NAME` and `$$`, so it hands these to /bin/sh as they are. A `$$` here is not safe:
+    systemd 255 writes a transient unit's file with every `$` doubled, and a `daemon-reload` while the unit runs
+    reloads the command from that file, so `$$NAME` reached /bin/sh as `$$NAME`, its own pid followed by the name
+    (measured 2026-12-02: pool-host result files reading `<pid>SERVICE_RESULT <pid>EXIT_CODE <pid>EXIT_STATUS`,
+    each from a job that a reload of the user manager overlapped). A single `$` reads the same before and after."""
+    return ["-p", f"ExecStopPost=/bin/sh -c 'echo \"$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS\" > \"{path}\"'"]
+
+
+def unit_result(text: str) -> str:
+    """The unit result word (`success`, `oom-kill`, `exit-code`, ...) from a result file's text, or "" when the line
+    is empty or malformed (a `<pid>SERVICE_RESULT ...` line an older hook wrote after a reload): a reader then knows
+    only that the unit ended, with no exit code."""
+    w = (text or "").split()[:1]
+    return w[0] if w and re.fullmatch(r"[a-z][a-z-]*", w[0]) else ""
 
 
 def _slice_limits(a) -> tuple[str, str]:
@@ -845,7 +860,7 @@ def _wait_remote(a, unit: str, meta: dict) -> int:
                     time.sleep(a.poll)
                     continue
                 rc = int(st["rc"]) if (st.get("rc") or "").lstrip("-").isdigit() else None
-                if (st.get("result") or "").split()[:1] == ["oom-kill"]:
+                if unit_result(st.get("result") or "") == "oom-kill":
                     verdict = (f"JOB-VERDICT {unit} result=oom-kill exit={rc if rc is not None else '-'} "
                                f"({oom_detail(meta)}; see {host} journal for {unit}.service)")
                 elif rc is not None:
@@ -917,7 +932,7 @@ def _wait_local(a, unit: str, p: dict, meta: dict) -> int:
             if gone == "moving":
                 time.sleep(a.poll)
                 continue
-            result = (_read(p.get("result")).split() or [st.get("Result") or ""])[0]
+            result = unit_result(_read(p.get("result"))) or st.get("Result") or ""
             if result == "oom-kill":
                 verdict = (f"JOB-VERDICT {unit} result=oom-kill exit={rc if rc is not None else '-'} "
                            f"({oom_detail(meta)}; see `journalctl --user -u {unit}.service`)")

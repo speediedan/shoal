@@ -484,7 +484,16 @@ limits changed, followed by one `daemon-reload`; a file without the marker is th
 `$SERVICE_RESULT` in `<unit>.result` beside its rc file, because a collected transient unit forgets its result and the
 OOM stop kills the exit-code wrapper too: `job wait` then prints `JOB-VERDICT <unit> result=oom-kill exit=<rc|->`
 with the ceilings the job ran under and what to change, instead of `UNIT-GONE-NO-STATUS`. The job meta records the
-effective `memory_max` and `slice`.
+effective `memory_max` and `slice`. The hook's variables (`$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS`), like the
+exit-code wrapper's `$@`, `$?` and `$rc`, carry a single `$` inside a word, which systemd passes to `/bin/sh` as it is;
+none is written `$$`. systemd 255 writes a transient unit's file with every `$` doubled, and a `daemon-reload` while
+the unit runs reloads its commands from that file, so a `$$` reached `/bin/sh` as `$$`, its own pid (measured
+2026-12-02: result files on a pool host read `<pid>SERVICE_RESULT <pid>EXIT_CODE <pid>EXIT_STATUS`, each from a job a
+reload overlapped; the ssh quoting of `--on` and placed launches was sound). Every launch path (local, `--on`,
+`--place` here or on another host) builds the hook with `jobs.result_hook`, and `tests/test_job_result_hook.py` runs
+each path's exact systemd-run argv through a model of systemd's expansion, with and without that reload. A reader
+(`job wait`, a reservation's `--until job:`) takes a malformed result line as a unit that ended with no exit code
+(`jobs.unit_result`).
 
 **No swap for research GPU jobs.** A unit's `MemoryHigh` caps its page cache too, so a job that maps a store larger
 than its `--memory-high` reclaims continuously, and with swap allowed the kernel swaps its anonymous memory as well

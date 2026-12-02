@@ -732,6 +732,8 @@ def job_ended(sid: str, role: str, name: str, marks: dict | None = None, granted
             line = ""
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 line = " ".join(_text(p).split())[:60]
+            if not jobs.unit_result(line):  # empty, or an older hook's `<pid>SERVICE_RESULT ...` line
+                return "ended with no exit code (unit result unreadable: stopped or killed)"
             return f"ended with no exit code (unit result `{line}`: stopped or killed)"
     return ""
 
