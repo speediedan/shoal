@@ -397,6 +397,9 @@ def cmd_msg(a) -> int:
         _wake_fallback(spec, target, ev)
     for line in _answer_notes(spec, led, ev):
         print(line)
+    hint = _gpu_wait_hint(spec, led, target, by, a.kind)
+    if hint:
+        print(hint)
     if target is not None and by not in ("user",) + SYSTEM_WRITERS and re.search(r"#\d+", a.text or ""):
         # FM-4 (measured 2026-10-08): a lane delegated seven items to an assigned reviewer by mail
         print(f"note: this is mail. {a.to} reads it at its next `next`; it is not woken by it"
@@ -405,6 +408,24 @@ def cmd_msg(a) -> int:
               + f". To pass an item you hold: `release --item <repo#n> --kind handoff --to {a.to}` (wakes it, and it "
               f"may claim). An item you do not hold needs a user offer: record an ask.")
     return 0
+
+
+def _gpu_wait_hint(spec, led, target, by: str, kind: str) -> str:
+    """A one-line hint when a role's plain mail goes to a role in a research wait: that mail wakes nothing, so a notice
+    that a resource it waits on is free should be a request with an ack, which wakes it between turns (measured
+    2026-12-02: a peer's mail saying a GPU was free sat about 4 h beside a role waiting on another reservation). No
+    behaviour changes: the mail is sent as written. '' when there is nothing to say."""
+    if target is None or by in ("user",) + SYSTEM_WRITERS or kind not in ("", "info", "note"):
+        return ""
+    try:
+        from state import RESEARCH_SUBS
+        st = View(led, spec).role_state(target.slug) or {}
+    except Exception:  # noqa: BLE001 - a hint never fails a message
+        return ""
+    if st.get("state") != "waiting" or st.get("sub") not in RESEARCH_SUBS:
+        return ""
+    return (f"hint: {target.slug} is in a {st.get('sub')} wait, and plain mail does not wake it. If this says a "
+            f"resource it waits on is free, send it as `msg --kind request --ack`, which wakes it between turns.")
 
 
 def _wake_fallback(spec: ShoalSpec, target, ev: dict) -> None:

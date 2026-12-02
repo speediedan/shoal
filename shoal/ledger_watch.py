@@ -203,6 +203,20 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
     return out
 
 
+# health wakes whose facts the role decides on: delivered with room for them, past the offline banner and the SHOAL-WAKE
+# prefix that fill the usual 160 characters (capacity-freed: what freed, on which host, how many are free there)
+FACT_WAKES = ("capacity-freed",)
+
+
+def _wake_line(cond: str, text: str) -> str:
+    """The watcher's one line for a health wake request."""
+    if any(c in FACT_WAKES for c in cond.split("+")) and f"[{cond}]: " in text:
+        reason = text.split(f"[{cond}]: ", 1)[1].split(" || run `", 1)[0]
+        return (f"HEALTH {cond}: {short(reason, 480)}"
+                + (" (USER OFFLINE: read `next`)" if text.startswith("USER OFFLINE") else ""))
+    return f"HEALTH {cond}: {short(text, 160)}"
+
+
 def _wake_requests(sid: str, slug: str) -> list[tuple[str, str]]:
     """Health-quorum wake requests (/tmp/<id>/wake-<slug>): one delivery per request line.
     A `shoal queue` write removes the requests written before the role's last `next` (worker.ack_wakes)."""
@@ -215,7 +229,7 @@ def _wake_requests(sid: str, slug: str) -> list[tuple[str, str]]:
                     d = _json.loads(line)
                 except ValueError:
                     continue
-                out.append((f"wake:{d.get('ts')}", f"HEALTH {d.get('condition', '')}: {short(d.get('text', ''), 160)}"))
+                out.append((f"wake:{d.get('ts')}", _wake_line(str(d.get("condition", "")), str(d.get("text", "")))))
     except OSError:
         pass
     return out

@@ -311,12 +311,12 @@ def _take(rid: str, picks: list[dict], lease_cmd: str, owner: str, gpus: dict) -
     return holds, ""
 
 
-def pick(items: list[dict], gpus: dict, lease: dict, records: dict, rid: str = "") -> tuple[list[dict] | None, str]:
-    """The concrete holds for a request, all of them free now, or (None, why not). Busy: a device or cpu-heavy the
-    helper reports held, or wanted by a ticket already queued there (the helper would put that ticket first), or
-    listed by another live reservation here (even one the helper reports free: a hold lost while its job still
-    runs). `gpus:N` takes the N smallest free devices (the helper's best fit)."""
-    busy: dict[str, str] = {}
+def busy_devices(lease: dict, held) -> tuple[dict[str, dict], str, str]:
+    """({device uuid: {"who": text, and for a reservation "resv": its id, "for": its owner}}, the whole-server gpu
+    lease's holder, cpu-heavy's holder): what no request may take now. A device or cpu-heavy the helper reports held,
+    or wanted by a ticket already queued there (the helper would put that ticket first), or listed by one of `held`
+    (the live held reservations here, even one the helper reports free: a hold lost while its job still runs)."""
+    busy: dict[str, dict] = {}
     whole = cpu_busy = ""
     if lease.get("ok"):
         for row in lease.get("leases") or []:
@@ -326,7 +326,7 @@ def pick(items: list[dict], gpus: dict, lease: dict, records: dict, rid: str = "
             if key == "gpu" and row.get("mode", "exclusive") != "shared":
                 whole = who
             elif key.startswith("gpu@"):
-                busy[key[4:]] = who
+                busy[key[4:]] = {"who": who}
             elif key == "cpu-heavy":
                 cpu_busy = who
         for q in lease.get("queue") or []:
@@ -338,17 +338,26 @@ def pick(items: list[dict], gpus: dict, lease: dict, records: dict, rid: str = "
                     if w == "all":
                         whole = whole or who
                     else:
-                        busy.setdefault(str(w), who)
+                        busy.setdefault(str(w), {"who": who})
             elif q.get("key") == "cpu-heavy":
                 cpu_busy = cpu_busy or who
-    for r in records.values():
-        if not isinstance(r, dict) or r.get("id") == rid or state_of(r) != "held" or not alive(r):
-            continue
+    for r in held:
         who = f"reservation {r.get('id')} ({r.get('for')})"
         for d in r.get("devices") or []:
-            busy[str(d.get("uuid"))] = who
+            busy[str(d.get("uuid"))] = {"who": who, "resv": str(r.get("id") or ""), "for": str(r.get("for") or "")}
         if r.get("cpu"):
             cpu_busy = who
+    return busy, whole, cpu_busy
+
+
+def pick(items: list[dict], gpus: dict, lease: dict, records: dict, rid: str = "") -> tuple[list[dict] | None, str]:
+    """The concrete holds for a request, all of them free now, or (None, why not). Busy is what `busy_devices` says,
+    against every other live held reservation here. `gpus:N` takes the N smallest free devices (the helper's best
+    fit)."""
+    held = [r for r in records.values()
+            if isinstance(r, dict) and r.get("id") != rid and state_of(r) == "held" and alive(r)]
+    busy_, whole, cpu_busy = busy_devices(lease, held)
+    busy = {u: v["who"] for u, v in busy_.items()}
     gpu_items = [i for i in items if i["kind"] != "cpu"]
     if gpu_items and whole:
         return None, f"the whole-server gpu lease is held by {whole}"
@@ -372,6 +381,30 @@ def pick(items: list[dict], gpus: dict, lease: dict, records: dict, rid: str = "
             return None, f"cpu-heavy is held by {cpu_busy}"
         picks.append({"kind": "cpu"})
     return picks, ""
+
+
+def free_view(probe: dict) -> dict | None:
+    """A host's GPUs as a pool probe shows them: {"gpus": [uuid], "busy": {uuid: what holds it (busy_devices)}}, every
+    device busy while the whole-server lease is held. None when the probe cannot say (an error, no GPUs, its lease
+    helper or reservations unread): an unknown host frees nothing."""
+    if not isinstance(probe, dict) or probe.get("error") or probe.get("pool") is False:
+        return None
+    gpus = [str(g["uuid"]) for g in probe.get("gpus") or [] if isinstance(g, dict) and g.get("uuid")]
+    res, lease = probe.get("reservations"), probe.get("lease") or {}
+    if not gpus or not lease.get("ok") or not isinstance(res, list) \
+            or any(isinstance(r, dict) and r.get("error") for r in res):
+        return None
+    held = [r for r in res if isinstance(r, dict) and r.get("alive", True) and state_of(r) == "held"]
+    busy, whole, _ = busy_devices(lease, held)
+    if whole:
+        for u in gpus:
+            busy.setdefault(u, {"who": whole})
+    return {"gpus": gpus, "busy": {u: v for u, v in busy.items() if u in gpus}}
+
+
+def freed(prev: dict, now: dict) -> dict[str, dict]:
+    """{uuid: what held it} for the devices busy in `prev` and free in `now`, two free_view readings of one host."""
+    return {u: w for u, w in (prev.get("busy") or {}).items() if u in now["gpus"] and u not in now["busy"]}
 
 
 def _job_status_paths(sid: str, role: str, name: str, key: str = "rc") -> list[str]:

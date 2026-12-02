@@ -17,6 +17,9 @@ boundary), so a new instance restarts the ladder and one instance never escalate
   unacked-work       open offer to an idle role (or --now) newer than its queue version   wake@10 wake@30 page@60
   wait-resolved      a machine-checkable wait target is no longer pending, or every reservation  wake@15 restart@60
                      a research wait on a `time:` target names has ended
+  capacity-freed     a GPU another role's reservation, a lease or a queued ticket held is free now on a pool  wake@0
+                     host, with enough free there for a local role in a GPU wait (once per freeing event; not
+                     held by wake_gap_min)
   asks-on-return     the maintainer came back; a role holding asks has not written since    wake@3 (once a return)
                      (or one waiting on the maintainer)
   blocker-resolved   a next item's role or provider blocker cleared                         wake@0
@@ -93,6 +96,9 @@ LADDERS = {
     # a role that slept through its wake on a resolved wait is handed to a fresh session at that wait: a page asked the
     # maintainer to do what the quorum can (2026-11-18); a page only when the restart fails
     "wait-resolved": [(15, "wake"), (60, "restart")],
+    # GPU capacity a role in a GPU wait could use freed elsewhere on the pool (capacity_freed): news for the role to
+    # judge, once per freeing event; a role that lets it pass keeps its wait
+    "capacity-freed": [(0, "wake")],
     "watcher-dead": [(10, "wake"), (40, "page")],
     # an interactive client attached to an exec session (a native view opened from the role's card and left open) holds
     # every wake its watcher would deliver, rightly, but silently: one page per hold (2026-11-22: a user offer sat 6 h)
@@ -185,6 +191,9 @@ REWAKE_CONDS = ("parked-work", "hold-long", "blocker-resolved")
 REWAKE_MIN = 720
 ONLINE_SETTLE_MIN = 20
 WAKE_GAP_MIN = 30
+# news that spoils: a GPU freed now may be taken by the next request in minutes, so its wake is not held by the gap
+# (each freeing event wakes a role at most once, which is its rate limit)
+GAP_EXEMPT = ("capacity-freed",)
 REARM_RETRY_MIN = 15
 RETURN_GRACE_MIN = 3     # `offline off`'s own wake goes first on its host
 RETURN_WINDOW_MIN = 720  # a return older than this is not news to a role that has not written since
@@ -1193,6 +1202,137 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
     return out
 
 
+# ---- capacity freed: a GPU wait hears of GPUs that free anywhere on the pool ------------------------------------
+
+CAPACITY_EVENT_MAX_H = 12  # a freeing event older than this is dropped, whatever stands free
+
+
+def pool_probes() -> dict[str, dict]:
+    """{host: pool probe} for every pool host: this one read in process, ending no reservation (the pool's own sweep
+    does that), the others' cached `pool probe`."""
+    import pool_cli
+    home = config.server()
+    names = pool_cli.pool_names()
+    out: dict[str, dict] = {}
+    if home in names:
+        try:
+            out[home] = pool_cli.probe(expire=False)
+        except Exception as exc:  # noqa: BLE001 - an unreadable host frees nothing
+            out[home] = {"host": home, "error": str(exc)[:200]}
+    others = [n for n in names if n != home]
+    if others:
+        out.update(pool_cli.gather(only=others))
+    return out
+
+
+def _gpu_need(rows: list[dict]) -> int:
+    """The fewest GPUs any of a role's waiting pool requests asks for (1 when none says)."""
+    import pool_reserve
+    need = []
+    for r in rows:
+        try:
+            need.append(sum(1 for i in pool_reserve.parse_resources(r.get("want") or "") if i["kind"] != "cpu"))
+        except ValueError:
+            continue
+    return max(1, min(need)) if need else 1
+
+
+def capacity_freed(spec: ShoalSpec, view, state: dict, probes: dict | None = None) -> list[dict]:
+    """`capacity-freed`: a local role in a GPU wait (a research wait on a `resv:` target, on reservations its holder
+    names, or with a pool request of its own still waiting) is woken once when GPU capacity frees on a pool host where
+    it could use it: a device another role's reservation, a lease holder or a queued ticket held at this quorum's last
+    run is free now, and enough devices stand free there for the role's need (its waiting request's GPU count, else
+    one). Its wait target alone missed that (measured 2026-12-02: a role waiting on one reservation slept about 4 h
+    beside a GPU another reservation freed, and a peer's plain mail saying so could not wake it).
+
+    Each freeing event is a reading-to-reading change of one host's free devices (`pool_reserve.free_view`/`freed`),
+    kept in the quorum state (`gpu_free`) while one of its devices stays free, so a wake held (usage limit, settle) is
+    still due later and one taken back is not. A condition instance per role and event, so one event wakes each role
+    at most once. Not for: an event older than the role's wait; a host where the role's own request waits (the pool
+    grants it there in order); devices the role's own reservation, its `resv:` target or a reservation its holder
+    names freed (`wait-resolved` covers those). The pool is read only while some local role is in a research wait; with
+    none, the readings are dropped, so a wait that starts later hears only of what frees after it."""
+    from state import RESEARCH_SUBS, read_wait
+    import pool_reserve
+    cands: dict[str, dict] = {}
+    for role in spec.roles:
+        if not role.session or not is_local(role, spec):
+            continue
+        st = view.role_state(role.slug) or {}
+        if st.get("state") != "waiting" or st.get("sub") not in RESEARCH_SUBS:
+            continue
+        w = read_wait(spec.sid, role.slug) or {}
+        cands[role.slug] = {"sub": st.get("sub"), "target": str(w.get("target") or st.get("target") or ""),
+                            "holder": str(st.get("holder") or w.get("holder") or ""),
+                            "since": str(w.get("since_utc") or st.get("ts") or "")}
+    if not cands:
+        state.pop("gpu_free", None)
+        return []
+    probes = pool_probes() if probes is None else probes
+    gf = state.setdefault("gpu_free", {})
+    hosts, events = gf.setdefault("hosts", {}), gf.setdefault("events", [])
+    views: dict[str, dict] = {}
+    now = iso()
+    for host, p in sorted(probes.items()):
+        v = pool_reserve.free_view(p)
+        if v is None:
+            continue  # unread: its last reading stands, and nothing there is called free
+        prev = hosts.get(host)
+        if prev:
+            f = pool_reserve.freed(prev, v)
+            if f:
+                # keyed by its devices too: two readings within a second (a test, a manual run) are two events
+                events.append({"id": f"{host}@{now}:{','.join(sorted(f))}", "host": host, "ts": now, "freed": f})
+        hosts[host] = views[host] = v
+    for h in [h for h in hosts if h not in probes]:
+        del hosts[h]
+
+    def free_now(ev: dict) -> list[str]:
+        v = views.get(ev["host"])
+        return [u for u in ev["freed"] if v is not None and u in v["gpus"] and u not in v["busy"]]
+    gf["events"] = events = [e for e in events if (age_min(e.get("ts", "")) or 0.0) < CAPACITY_EVENT_MAX_H * 60
+                             and (e["host"] not in views or free_now(e))]
+    rows = [dict(r, host=h) for h, p in probes.items() for r in ((p or {}).get("reservations") or [])
+            if isinstance(r, dict) and r.get("alive", True)]
+    out = []
+    for slug, wt in sorted(cands.items()):
+        owner = f"{spec.sid}/{slug}"
+        mine = [r for r in rows if r.get("for") == owner and pool_reserve.state_of(r) == "waiting"]
+        kind, _, ref = wt["target"].partition(":")
+        covered = set(pool_reserve.named(wt["holder"])) | ({ref.strip()} if kind == "resv" else set())
+        if not (mine or covered):
+            continue  # a scheduled window, or a run of its own: no wait on GPUs
+        need = _gpu_need(mine)
+        skip = {r["host"] for r in mine}
+        for ev in events:
+            v = views.get(ev["host"])
+            if v is None or ev["ts"] < wt["since"] or ev["host"] in skip:
+                continue
+            ended = {}
+            for u in free_now(ev):
+                x = ev["freed"][u]
+                if x.get("for") == owner or (x.get("resv") and x["resv"] in covered):
+                    continue
+                what = f"reservation {x['resv']} ({x.get('for')})" if x.get("resv") else f"lease holder {x.get('who')}"
+                ended[what] = ended.get(what, 0) + 1
+            nfree = len(v["gpus"]) - len(v["busy"])
+            if not ended or nfree < need:
+                continue
+            h = ev["host"]
+            move = (f"; your waiting request {', '.join(r['id'] for r in mine)} on {', '.join(sorted(skip))} can then "
+                    f"be cancelled (`shoal pool release <id> --host <host>`)") if mine else ""
+            out.append({"slug": slug, "condition": "capacity-freed", "key": f"free:{ev['id']}", "since": ev["ts"],
+                        "first_seen": True,
+                        "detail": f"GPU capacity freed on {h} at {ev['ts']}: "
+                                  + "; ".join(f"{n} device(s) of {w} ended" for w, n in sorted(ended.items()))
+                                  + f". {nfree} of {len(v['gpus'])} GPU(s) there are free now (you need {need}). Your "
+                                  f"{wt['sub']} wait on {wt['target'] or 'its target'} still stands, and another role "
+                                  f"may take these first: read `shoal pool status`, then reserve them if they fit "
+                                  f"(`shoal pool reserve --host {h} --resources gpus:{need} --for {owner} --until "
+                                  f"job:<name>`) and re-point your wait{move}, or keep your wait"})
+    return out
+
+
 def rearm_watcher(spec: ShoalSpec, role, state: dict, dry_run: bool = False) -> str:
     """Re-arm a dead DETACHED ledger-watch from the quorum, with no model turn: Claude `--wake direct`,
     opencode `send:` and muse/codex `exec:` watchers run setsid-detached, so shoal can start one as well as
@@ -2068,6 +2208,10 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     conds += watched_checkouts(spec, dry_run)
     conds += orphaned_leases(spec)
     conds += throttled_jobs(spec)
+    try:
+        conds += capacity_freed(spec, view, state)
+    except Exception as exc:  # noqa: BLE001 - a pool read never breaks a health run
+        acts.append(("health", "capacity-freed", f"skipped ({str(exc)[:80]})"))
     if not dry_run and is_local_any(spec) and health_cfg(spec).get("context_snapshot", True):
         try:
             # one context-cost snapshot per host per UTC day (context_cost.py): the first run after midnight writes it
@@ -2283,7 +2427,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                     hold = "maintainer offline"
                 elif settling and c["condition"] != "asks-on-return":  # the return's own wake is not held by it
                     hold = f"settling {settle_min:g} min after the maintainer's return"
-                elif c["slug"] not in merged and (age_min(last_wake.get(c["slug"], "")) or 1e9) < gap_min:
+                elif c["slug"] not in merged and c["condition"] not in GAP_EXEMPT \
+                        and (age_min(last_wake.get(c["slug"], "")) or 1e9) < gap_min:
                     hold = f"woken {age_min(last_wake[c['slug']]):.0f} min ago (gap {gap_min:g})"
                 if hold:
                     if lad.get("quiet") != hold.split(" ")[0]:
