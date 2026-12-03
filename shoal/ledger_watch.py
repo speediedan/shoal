@@ -733,7 +733,7 @@ def cmd_ledger_watch(a) -> int:
             save_sidecar(sc_path, sc)
             continue
         held = hold_reason(a.wake, session, role.ecosystem if role else "muse", repo_dir) if persistent else ""
-        through =through_question(view, slug, new, spec, role, session or "", sc) \
+        through = through_question(view, slug, new, spec, role, session or "", sc) \
             if a.wake == "direct" and held in ("", "question") else ""
         if through:
             held = ""
