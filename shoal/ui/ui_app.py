@@ -1984,15 +1984,14 @@ function shoalWhenTip(section, dur, w = null, upd = "") {
     : "since this list saw the row move there");
   return w?.upd ? `${head} · last ledger update ${upd} ago: its last state or queue write` : head;
 }
-// The row's times: its time in its section, then, for a role, its last ledger update in a form of its own (`upd 16m`),
-// both from absolute times, so each render counts them up; the tooltip says what each is. `fmt` is the list's own
-// duration format.
+// The row's time: its time in its section, counted up from an absolute time at each render. A role's last ledger update
+// is in the tooltip only (the maintainer, 2026-12-03: two times side by side read as one), so the row shows one time.
+// `fmt` is the list's own duration format.
 function shoalWhenEl(t, a, section, stamp, now, fmt) {
   const w = shoalWhen(a, stamp);
   const dur = fmt(now - w.at), upd = w.upd ? fmt(now - w.upd) : "";
   return h_flex().id(`shoal-when-${a.address}`).flex_none().gap(4).items_center().tooltip(shoalWhenTip(section, dur, w, upd))
-    .child(div().text_size(11).text_color(t.dim).child(dur))
-    .when(Boolean(upd), (el) => el.child(div().text_size(10).text_color(t.dim).child(`· upd ${upd}`)));
+    .child(div().text_size(11).text_color(t.dim).child(dur));
 }
 // How old the status is: each card on a machine reads one status, rebuilt there every SHOAL_FEED_S plus the time a
 // rebuild takes, and re-reads it every SHOAL_CARD_S; the first card to read a rebuild labels its time (shoal.asof).
