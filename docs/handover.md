@@ -174,7 +174,10 @@ tombstone and from the spec's generation history.
 ## Setting the limit
 
 Context cost is measured, not guessed: `shoal context-report [--days N] [--json]` reads this host's Claude transcripts, with no
-model calls. Per session it reports:
+model calls. A call is one model reply, counted once by its message id: Claude Code writes one transcript record per
+content block, each repeating the reply's usage, and before 2026-12 every record counted, so reports, snapshots
+(`"v": 1`) and handover paybacks from then read about 2x high (1.8x to 2.3x measured). Old snapshot files are kept as
+written; snapshots since carry `"v": 2`. Per session it reports:
 - calls and calls per day;
 - cold calls (more than half the context written fresh) and cold wakes (gaps over the cache's hour);
 - average and current context;

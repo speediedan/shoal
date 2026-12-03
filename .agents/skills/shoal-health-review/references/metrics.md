@@ -9,7 +9,7 @@ most failure modes can be derived from streams shoal already writes.
 | source | what it holds | durable? |
 | --- | --- | --- |
 | ledger (`shoals/<id>/ledger/*.jsonl`) | queue (status, next, `next_blocked`, `next_blocked_meta`, asks), state (sub, target, rescan), claim, release, done, offer, msg, system | yes (git) |
-| telemetry (`<data root>/<id>/telemetry/events-*.jsonl`) | `session_transition`; `watch_event` kinds `health` (`<condition> step<N>:<wake\|page> -> <channel>`), `job-start`, `job-verdict`, `ledger-wake`, `digest-refresh`; `pr_merged`, `issue_closed` | yes |
+| telemetry (`<data root>/<id>/telemetry/events-*.jsonl`) | `session_transition`; `watch_event` kinds `health` (`<condition> step<N>:<wake\|page> -> <channel>`), `job-start`, `job-verdict`, `ledger-wake` (once per delivered wake, with `channel` and `causes`; before 2026-12 `channel=ledger`, emitted before delivery and repeated while deferred), `wake-deferred` (once per deferral), `digest-refresh`; `pr_merged`, `issue_closed` | yes |
 | state dir (`/tmp/<id>`) | job `.json`/`.rc`, wait proofs, watcher sidecars, `health.json` | **no**: wiped at reboot |
 | health journal | the same ladder actions as telemetry | depends on journald rotation |
 

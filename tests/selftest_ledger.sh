@@ -190,7 +190,7 @@ check "ledger: .*events=" $H status --spec "$SPEC"
 check "ledger lint" $H doctor --spec "$SPEC"
 check "## Ledger economics" $H report --spec "$SPEC" --gen r1 --dry-run --no-pull
 check "## Wake efficiency" $H report --spec "$SPEC" --gen r1 --dry-run --no-pull
-check "§13 wasted wakes" $H report --spec "$SPEC" --gen r1 --dry-run --no-pull
+check "§13 unproductive wakes" $H report --spec "$SPEC" --gen r1 --dry-run --no-pull
 check "ledger-watch --shoal t1shoal --slug alpha --wake direct" $H brief --spec "$SPEC" --slug alpha  # Claude: direct wake by default
 check "wake send:" $H brief --spec "$SPEC" --slug beta
 check "prove the pid with TWO separate commands: first .cat /tmp/t1shoal/ledger-watch-alpha.state." $H brief --spec "$SPEC" --slug alpha

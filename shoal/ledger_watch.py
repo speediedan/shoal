@@ -49,6 +49,7 @@ from ledger import OFFER_WRITERS  # noqa: E402
 from ledger import Ledger, LedgerError, View, fmt_item, item_key, short  # noqa: E402
 from roles import ShoalSpec, canon_wake, find_spec, is_detached_wake, mail_read_since, state_dir  # noqa: E402
 import config  # noqa: E402
+import wake_economy  # noqa: E402
 
 TOOL_PATH = config.tool_path()
 _ENV = config.tool_env()
@@ -563,12 +564,17 @@ def fire(wake: str, text: str, repo_dir: str, ecosystem: str = "muse", model: st
     return True
 
 
-def emit_wake(sid: str, slug: str, session: str, eco: str, reason: str, n: int) -> None:
+def emit_wake(sid: str, slug: str, session: str, eco: str, reason: str, n: int, channel: str = "",
+              causes: list[str] = (), kind: str = "ledger-wake") -> None:
+    """One `watch_event` per delivered wake (`ledger-wake`, after the delivery took, with its channel and causes), or
+    per deferral episode (`wake-deferred`, when it starts). `note` keeps the item classes (`HEALTH,MSG`) that readers
+    of older events split on. Before 2026-12 the event went out before delivery with `channel=ledger`, so a deferred
+    delivery was logged again every tick (wake_economy reads those collapsed)."""
     try:
         from shoal_telemetry import append_event, build_event, resolve_dir
         ev = build_event(sid, session or slug, eco or "?", "watch_event",
-                         [f"kind=ledger-wake", f"slug={slug}", f"note={reason}", f"n={n}",
-                          "channel=ledger"])
+                         [f"kind={kind}", f"slug={slug}", f"note={reason}", f"n={n}",
+                          f"channel={channel or 'unknown'}", f"causes={'+'.join(causes)}"])
         append_event(resolve_dir(None, sid), ev)
     except Exception:
         pass
@@ -707,6 +713,7 @@ def cmd_ledger_watch(a) -> int:
         sc["fetch_fail"] = str(fails)
         if not new:
             note_hold(sc, "", 0)
+            sc.pop("deferred_since", None)
             save_sidecar(sc_path, sc)
             continue
         held = hold_reason(a.wake, session, role.ecosystem if role else "muse", repo_dir) if persistent else ""
@@ -738,10 +745,11 @@ def cmd_ledger_watch(a) -> int:
         note_hold(sc, "", 0)
         save_sidecar(sc_path, sc)
         reason = ",".join(sorted({d.split()[0] for _, d in new}))
+        why = wake_economy.causes([d for _, d in new])
+        eco = role.ecosystem if role else ""
         text = (f"{label} at {now_iso()} ({len(new)} new): " + " | ".join(d for _, d in new)
                 + f" || next: `shoal show --shoal {sid} --slug {slug}`; act (claim/msg/release), transition"
                 + ("; your watcher keeps running (no re-arm)." if persistent else ", re-arm."))
-        emit_wake(sid, slug, session, role.ecosystem if role else "", reason, len(new))
         if a.wake == "direct":
             if through:
                 was, sc["through"] = sc.get("through", ""), through
@@ -756,12 +764,25 @@ def cmd_ledger_watch(a) -> int:
                     sc["through"] = was  # nothing was stopped
                 if "at a question" in ch:
                     note_hold(sc, "question", len(new))
+                if not sc.get("deferred_since"):
+                    # one event when a deferral starts, never one per tick (2026-11: one role logged 2,176 deferred
+                    # attempts as wakes); it ends at the next delivery or when nothing is left to deliver
+                    sc["deferred_since"] = now_iso()
+                    emit_wake(sid, slug, session, eco, reason, len(new), wake_economy.channel(ch), why,
+                              kind="wake-deferred")
                 save_sidecar(sc_path, sc)
                 continue
             fired = not ch.startswith(("FAILED", "no-adapter"))
+            ch = wake_economy.channel(ch)
         else:
             fired = fire(a.wake, text, repo_dir, role.ecosystem if role else "muse",
                          getattr(role, "model", "") or "", getattr(role, "effort", "") or "")
+            ch = a.wake.split(":", 1)[0]
+        if fired:
+            # after the delivery took: one event per wake that reached the role, with how and why
+            emit_wake(sid, slug, session, eco, reason, len(new), ch, why)
+            if sc.pop("deferred_since", None):
+                save_sidecar(sc_path, sc)
         if a.wake == "print":
             continue
         if persistent:

@@ -1495,7 +1495,8 @@ source, harness adapters) and their contracts are in [`providers.md`](providers.
 ## 9. Telemetry and reports
 
 - **Streams:** `session_transition` events from `queue` and `transition`; `watch_event`s for
-  ledger wakes, health actions (condition and ladder step), job starts and verdicts, pool placements
+  ledger wakes (`ledger-wake`, emitted once per wake that reached the role, after its delivery took, with the
+  `channel` it went by and its `causes`; `wake-deferred`, once when a deferral starts), health actions (condition and ladder step), job starts and verdicts, pool placements
   (`placed`, `moved`, `lease-granted`, `overrun`, `reserved`, `released`, each `placed` and `moved` carrying the hosts considered and
   their predicted starts), and digest refreshes; `handover` phases; one `pruned` event per removed incarnation (in the owning group's telemetry, or
   `<data_root>/_host/telemetry/` for standalone and matcher sessions); reconcile ground truth from GitHub (timer at 04:07 and 16:07); and the ledger itself.
@@ -1504,7 +1505,7 @@ source, harness adapters) and their contracts are in [`providers.md`](providers.
 - **Identity:** time in state is keyed by role slug; anything unresolvable counts as one
   `unresolved` bucket, never a row.
 - **Reports** (`report`, and a weekly timer): outcomes, time in state, transition quality, wait
-  discipline, wake efficiency, ledger economics, health actions, job units, digest refreshes, host
+  discipline, wake efficiency (delivered wakes in classes A, B and C, below; §13 counts A and B), ledger economics, health actions, job units, digest refreshes, host
   memory-pressure fires and harness reaps, and a verdict section. Time in state there is ledger
   status time, not work time (see below).
 
@@ -1701,6 +1702,40 @@ gauges for the last stored day and the seven days ending there (`shoal_efficienc
 `_aar`, `_role_work_fraction`, `_role_time_coverage` and `_lines_per_role_ci_wait_hour`); labels are
 repository, shoal, window and bucket, never a PR number, title or SHA.
 
+### Wake economy (`shoal/wake_economy.py`)
+
+A wake is worth its turn only if the woken role does something with it. Measured 2026-11-03 to 12-03 over two shoals
+(896 wakes read from the role transcripts): 25% of delivered wakes wrote nothing to the ledger or only bookkeeping, while
+the old §13 rule (any ledger write within 30 minutes counts as action) flagged 0.8%, and the watcher's own telemetry
+overstated wakes: it emitted `ledger-wake` before delivering, so a deferred delivery was logged again every tick (one role
+logged 2,176 deferred attempts in a week that delivered 4).
+
+- **Delivered wakes:** the watcher emits `watch_event kind=ledger-wake` after a delivery took (Claude `resume` or
+  `stop+resume`, `exec`, `send`, `print`, `exit`), with `channel` and `causes`: the health condition names of a wake
+  request, `msg`, `msg-request` (a peer's or the maintainer's request), `offer`, `board`, `job` or `lease` (a resolved
+  wait target), `wait-resolved`, `claim-lost`, `withdrawn`. `note` keeps the item classes (`HEALTH,MSG`) older readers
+  split on. A failed delivery emits nothing; a deferred one emits `kind=wake-deferred` once per deferral episode (the
+  sidecar's `deferred_since`, cleared by a delivery or when nothing is left to deliver). The health quorum's direct wakes
+  (`<conditions> stepN:wake -> resume`, `stop+resume`, `opencode-send`, `codex-send`) count too; its `wake-file` wakes
+  are the watcher's to deliver and are counted there. Events written before this rule (`channel=ledger`) are read with
+  a repeat of the same note within 10 minutes collapsed.
+- **Classes**, from the ledger alone (no transcript read, so every harness is measured the same way), over what the
+  woken role wrote from the wake until its next wake or an hour: **A** no write; **B** only a same-target wait, an ack
+  after a wake that was not a request, declines of what woke it, a queue whose active and next did not change (or whose
+  reason says it was judged again), or other bookkeeping; **C** a claim, a done, an offer, a release that is not a
+  decline, a wait on a new target, a queue whose active or next changed, a job start, or a substantive msg (60
+  characters or more; an ack counts when a request woke the role). A and B are unproductive. `shoal report` §13 and its
+  wake efficiency section use these classes.
+- **Cost:** where a harness's transcripts can be read on the host (`COLD_READERS`: Claude today; another harness adds
+  its two readers there), the cold-wake cost of a woken turn is its first call's cache write when more than half the
+  context was written fresh, weighted as `context-report` weighs it, and a new incarnation's first turn is measured as
+  the tokens it did not read from cache. A wake on a harness without a reader, or on another host, is `uncosted`, and the
+  per role-day cost scales the costed wakes up to all of them rather than read the rest as free.
+- **Rows:** `shoal efficiency snapshot --role-time-spec R` adds a `wakes` block to each shoal day row (delivered, role
+  days, A, B, C, unproductive causes, cold cost, fresh first-turn tokens, and the role start docs whose header is over
+  its repository's cap, `startdoc.header_stats`, as of the snapshot). A role-day is a role with a delivered wake or a
+  ledger write that day. It reads the shoal's local telemetry and its ledger clone, never syncing or writing either.
+
 ### CI efficiency review (`shoal efficiency review`, `shoal efficiency experiment`)
 
 `shoal/efficiency_review.py` reads only the snapshot rows and an experiments log (no GitHub, no
@@ -1710,7 +1745,10 @@ days ending with D (default the newest row) with the seven before and with a fix
 merged PR and per PR head, mean push to CI complete, gate wait per build, merged lines and job-minutes
 per day, and the guardrails: rerun share, failed gates per gate build, reverts per merged PR, unleased
 CPU jobs per day) and per shoal (CI and lease share, lease share, AAR, RWF, coverage, lines per role
-CI wait hour). It ranks the largest sources of waste in the current window from `by_source`, split
+CI wait hour, and the wake economy: delivered and unproductive wakes per role-day, the unproductive share, cold-wake
+cost per role-day, fresh first-turn tokens per new incarnation, start docs over the header cap; with a table of the
+current window's unproductive wakes by cause). Rows written before the wake economy have no `wakes` block, and a window
+of them shows those metrics as `-`. It ranks the largest sources of waste in the current window from `by_source`, split
 into CI time and waits, each with minutes per PR head against the previous and baseline windows. It
 writes `efficiency-review-<D>.md` (`--report-dir`, else `[efficiency] report_dir`, else `reports/`
 beside the rows) and prints the path; `--dry-run` prints the report and writes nothing.

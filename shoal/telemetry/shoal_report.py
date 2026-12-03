@@ -25,9 +25,9 @@ instrument prints as `unobserved`, never as zero.
 The shoal ledger (2026-09-20) is folded in (ledger.as_telemetry)
 and three sections are added — Ledger economics (offers by source, claims
 and self-fill share, releases by kind, done verified against reconcile,
-offer→claim and claim→done latencies), Wake efficiency (ledger-wake
-events → first ledger action by that role; wakes with no action are the
-token-waste figure), and Messages (by kind and target; broadcasts; ack
+offer→claim and claim→done latencies), Wake efficiency (delivered wakes
+classed A/B/C by what the woken role wrote next, wake_economy.py; A and B
+are the token-waste figure), and Messages (by kind and target; broadcasts; ack
 latency). Failure signatures gain §13 (wasted wakes), §14 (contested
 claims), §15 (permission violations) and §16 (broadcast storms).
 """
@@ -406,27 +406,22 @@ def ledger_economics(evs, w1, truth=None):
             "verified": ver, "lat_oc": lat_oc, "lat_cd": lat_cd, "per_role": per_role}
 
 
-def wake_efficiency(evs, w1, act_window_min=30):
-    """ledger-wake watch_events → next ledger action (claim/done/release/msg/
-    state) by the same role. No action within act_window = wasted wake."""
-    wakes = [e for e in evs if e.get("type") == "watch_event" and e.get("kind") == "ledger-wake"]
-    acts = [e for e in evs if e.get("type") in ("ledger_claim", "ledger_done", "ledger_release",
-                                                "ledger_msg", "session_transition")]
+def wake_efficiency(evs, w1, ledger_evs=None):
+    """Delivered wakes (watcher `ledger-wake` events, health's direct wakes) classed from the woken role's ledger
+    writes until its next wake or an hour (wake_economy.classify): A wrote nothing, B only re-recorded a wait, acked,
+    declined what woke it or rewrote an unchanged queue, C did work. A and B are the unproductive (wasted) wakes."""
+    import wake_economy
+    if ledger_evs is not None:  # every ledger write, twins kept and before the window too (the wait or queue it repeats)
+        evs = [e for e in evs if not wake_economy.is_write(e)] + list(ledger_evs)
+    ws = wake_economy.classify_all(evs)
     rows, per = [], {}
-    for w in wakes:
-        t0 = parse_ts(w["ts_utc"])
-        slug = w.get("slug", "?")
-        nxt = next((a for a in acts if a.get("slug") == slug and parse_ts(a["ts_utc"]) > t0), None)
-        lat = (parse_ts(nxt["ts_utc"]) - t0).total_seconds() if nxt else None
-        wasted = lat is None or lat > act_window_min * 60
-        p = per.setdefault(slug, {"wakes": 0, "wasted": 0, "lat": []})
+    for w in ws:
+        p = per.setdefault(w["slug"], {"wakes": 0, "wasted": 0, "A": 0, "B": 0, "C": 0, "lat": []})
         p["wakes"] += 1
-        p["wasted"] += 1 if wasted else 0
-        if lat is not None and not wasted:
-            p["lat"].append(lat)
-        rows.append((w["ts_utc"], slug, w.get("note", "")[:40], w.get("n", ""), dur(lat) if lat is not None else "no action in window",
-                     "WASTED" if wasted else ""))
-    return wakes, rows, per
+        p[w["cls"]] += 1
+        p["wasted"] += w["cls"] in "AB"
+        rows.append((w["ts"], w["slug"], "+".join(w["causes"])[:40], w["channel"], w["cls"], " ".join(w["why"]) or "-"))
+    return ws, rows, per
 
 
 def message_stats(evs):
@@ -477,7 +472,8 @@ def ledger_signatures(evs, wake_per, msgs_by_to, view_lint):
     contested = sum(1 for c, _ in view_lint if c == "E2")
     viol = sum(1 for c, _ in view_lint if c == "E1")
     return [
-        ("§13 wasted wakes (ledger-wake with no action in 30 min)", f"{wasted} of {wakes}"),
+        ("§13 unproductive wakes (delivered wakes in class A or B: nothing written, or only bookkeeping)",
+         f"{wasted} of {wakes}"),
         ("§14 contested claims (two live claims on one item)", contested),
         ("§15 permission violations (ignored events)", viol),
         ("§16 broadcast msgs (to=*) in window", msgs_by_to.get("*", 0)),
@@ -748,16 +744,16 @@ def build(spec, spec_path, w0, w1, evs, gen_label, opts):
                         for slug, v in sorted(ec["per_role"].items())]))
     else:
         L.append("_no ledger offers/claims in window_")
-    wakes, wrows, wper = wake_efficiency(evs, w1)
+    wakes, wrows, wper = wake_efficiency(evs, w1, getattr(opts, "ledger_evs", None))
     L.append("")
-    L.append("## Wake efficiency (ledger-wake → first action by the woken role)")
+    L.append("## Wake efficiency (delivered wakes, classed by what the woken role wrote before its next wake or 1 h)")
     if wper:
-        L.append(table(["role", "wakes", "wasted (no action ≤30m)", "wake→action median"],
-                       [(slug, p["wakes"], p["wasted"], dur(sorted(p["lat"])[len(p["lat"]) // 2]) if p["lat"] else "—")
+        L.append(table(["role", "wakes", "A (nothing)", "B (bookkeeping)", "C (work)", "unproductive"],
+                       [(slug, p["wakes"], p["A"], p["B"], p["C"], f"{p['wasted'] / p['wakes']:.0%}")
                         for slug, p in sorted(wper.items())]))
-        L.append(table(["ts", "role", "reason", "n", "first action", ""], wrows[-20:]))
+        L.append(table(["ts", "role", "causes", "channel", "class", "why"], wrows[-20:]))
     else:
-        L.append("_no ledger-wake events: watchers never fired (or never emitted) — unobserved_")
+        L.append("_no delivered wakes: watchers never fired (or never emitted), unobserved_")
     msgs, by_kind, by_to, acks, unacked = message_stats(evs)
     L.append("")
     L.append("## Messages (ledger msg)")
@@ -775,7 +771,7 @@ def build(spec, spec_path, w0, w1, evs, gen_label, opts):
         L.append("_az query failed_" if g is None else f"- builds overlapping: {g[0]} · union-busy {dur(g[1])} = {g[2]:.1f}% of window")
     L.extend(ci_wait_section(spec, w0, w1))
     sig = signatures(evs, stale, q, recov)
-    _w, _r, wper2 = wake_efficiency(evs, w1)
+    _w, _r, wper2 = wake_efficiency(evs, w1, getattr(opts, "ledger_evs", None))
     _m, _k, by_to2, _a, _u = message_stats(evs)
     sig += ledger_signatures(evs, wper2, by_to2, getattr(opts, "view_lint", []) or [])
     L.append("")
@@ -794,13 +790,13 @@ def build(spec, spec_path, w0, w1, evs, gen_label, opts):
         hints.append("no reconcile ran: outcomes unverified; check the reconcile timer tick")
     if not any(r[5] for r in rows):
         hints.append("no transitions recorded: the transition primitive was not used; brief it or the incarnation is unmeasurable")
-    _w, _r, wper3 = wake_efficiency(evs, w1)
+    _w, _r, wper3 = wake_efficiency(evs, w1, getattr(opts, "ledger_evs", None))
     tw = sum(p["wakes"] for p in wper3.values())
     ww = sum(p["wasted"] for p in wper3.values())
     if tw and ww / tw > 0.3:
-        hints.append(f"wasted wakes {ww}/{tw} (>30%): tighten actionable rules or raise --interval")
+        hints.append(f"unproductive wakes {ww}/{tw} (>30%): tighten actionable rules for their top causes")
     if not tw:
-        hints.append("no ledger-wake events: watchers unarmed or wake telemetry not written")
+        hints.append("no delivered wakes: watchers unarmed or wake telemetry not written")
     for code, msg in (getattr(opts, "view_lint", []) or []):
         if code == "E2":
             hints.append("contested claim(s) live: a loser must release kind=lost-race")
@@ -898,7 +894,8 @@ def cmd_report(a: argparse.Namespace) -> int:
         if led.exists():
             if not a.no_pull:
                 led.pull()
-            folded, a.twins_dropped = drop_ledger_twins(upto, as_telemetry(led, spec, None, w1), resolve)
+            a.ledger_evs = as_telemetry(led, spec, None, w1)
+            folded, a.twins_dropped = drop_ledger_twins(upto, list(a.ledger_evs), resolve)
             upto.extend(folded)
             upto.sort(key=lambda e: e["ts_utc"])
             a.view_lint = ledger_lint(View(led, spec))

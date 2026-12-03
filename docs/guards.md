@@ -64,8 +64,9 @@ ladders.
   withdrawal of its active item, or a health wake request. Messages are mail and wake nobody,
   broadcasts included; only a maintainer message sent with `--wake` wakes. Each event id is
   delivered at most once (the watcher's sidecar keeps the delivered set).
-- **Signature:** the report's wake-efficiency section: a wake with no ledger action by the woken
-  role within 30 minutes is a wasted wake; message-induced wakes should be zero.
+- **Signature:** the report's wake-efficiency section and §13: a delivered wake after which the woken role wrote
+  nothing (A) or only bookkeeping (B) before its next wake or an hour is unproductive (architecture §9, "Wake
+  economy"); the weekly efficiency review shows them per role-day with their top causes.
 
 ## Mail consumed unseen
 
