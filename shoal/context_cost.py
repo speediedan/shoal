@@ -21,6 +21,11 @@ per session, the figures a limit is set from:
 
 Snapshots (one per host per UTC day, written by the first health run after midnight; `--snapshot` by hand) go to
 <data_root>/_context/<server>-<YYYY-MM-DD>.json, so limits can be tuned on a few days of data, roles included.
+
+A call is one model reply, deduplicated by message id (read_session). Before 2026-12 every transcript record counted, and
+Claude Code writes one per content block with the reply's usage repeated, so reports, snapshots and handover payback
+from then read about 2x high (1.8x to 2.3x measured); those snapshot files (`"v": 1`) are left as written, and
+snapshots since carry `"v": 2`.
 """
 from __future__ import annotations
 
@@ -145,8 +150,13 @@ def _turn_start(d: dict) -> bool:
 
 
 def read_session(path: str, since: dt.datetime, until: dt.datetime) -> tuple[list[tuple], list[dt.datetime]]:
-    """(calls as calls_of gives them, turn start times) in the window, from one pass over the transcript."""
+    """(calls as calls_of gives them, turn start times) in the window, from one pass over the transcript. Claude Code
+    writes one record per content block of a reply, each repeating the reply's usage: a call is one message id (its
+    first record's time, the largest output any of its records gives), so a reply of thinking, text and two tool uses
+    counts once, not four times (counted per record before 2026-12, snapshots from then read about 2x high). A record
+    with no message id counts once."""
     out, turns = [], []
+    seen: dict[str, int] = {}
     try:
         fh = open(path, errors="replace")
     except OSError:
@@ -179,6 +189,15 @@ def read_session(path: str, since: dt.datetime, until: dt.datetime) -> tuple[lis
             w1h, w5m = int(cc.get("ephemeral_1h_input_tokens") or 0), int(cc.get("ephemeral_5m_input_tokens") or 0)
             if not (w1h or w5m) and w_all:
                 w1h = w_all  # older records carry only the total
+            mid = str(m.get("id") or "")
+            if mid and mid in seen:
+                j = seen[mid]
+                o = int(u.get("output_tokens") or 0)
+                if o > out[j][6]:
+                    out[j] = out[j][:6] + (o,) + out[j][7:]
+                continue
+            if mid:
+                seen[mid] = len(out)
             out.append((t, cin + read + w_all, read, w1h, w5m, cin, int(u.get("output_tokens") or 0), str(m.get("model") or "")))
     out.sort()
     turns.sort()
@@ -292,7 +311,7 @@ def report(days: float = 1.0, until: dt.datetime | None = None, everything: bool
         rows.append({"id": sid, "name": n.get("name") or sid[:8], "kind": n.get("kind") or "unknown",
                      "job": n.get("job") or "", **summarize(calls, days, turns, limits)})
     rows.sort(key=lambda r: -r["cost_eq_m"])
-    return {"v": 1, "host": config.server() or os.uname().nodename, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    return {"v": 2, "host": config.server() or os.uname().nodename, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "until": until.strftime("%Y-%m-%dT%H:%M:%SZ"), "days": days, "weights": WEIGHTS,
             "limits_k": list(limits), "fresh_k": FRESH_CTX // 1000, "sessions": rows}
 

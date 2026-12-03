@@ -45,6 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ci_wait  # noqa: E402
 import role_time  # noqa: E402
+import wake_economy  # noqa: E402
 
 ROW_V = 1
 DAY_S = 86400.0
@@ -516,18 +517,22 @@ def role_time_day(obs, mem, day):
             "eligible_population": _round(s["eligible_population"])}
 
 
-def shoal_day(sid, day, rt, repos, repo_rows, now=None, min_coverage=MIN_COVERAGE):
+def shoal_day(sid, day, rt, repos, repo_rows, now=None, min_coverage=MIN_COVERAGE, wakes=None):
     """The snapshot row for one shoal and UTC day: its role time (`role_time_day`, None without a
     journal) and the merged lines of the shoal's repositories per role CI and lease wait hour. A
     repository with no counted row that day (not configured for ci-wait, or GitHub unreadable) is
-    listed in `repos_uncounted`, so a sum over fewer repositories is never mistaken for the whole."""
+    listed in `repos_uncounted`, so a sum over fewer repositories is never mistaken for the whole. `wakes` is the
+    day's wake economy (wake_economy.day_block), kept as the row's `wakes` when given."""
     got = [r for r in repo_rows if r.get("repo") in repos and r.get("merged")]
     row = {"v": ROW_V, "kind": "shoal", "shoal": sid, "day": day, "repos": sorted(repos),
            "repos_uncounted": sorted(set(repos) - {r["repo"] for r in got}),
            "computed_at": round(time.time() if now is None else float(now), 1), "role_time": rt,
            "merged_lines": sum(r["merged"]["lines"] for r in got) if got else None,
            "merged_prs": sum(r["merged"]["prs"] for r in got) if got else None}
+    if wakes is not None:
+        row["wakes"] = wakes
     row["ratios"] = shoal_ratios(rt, row["merged_lines"], min_coverage)
+    row["ratios"].update(wake_economy.ratios(wakes))
     return row
 
 
@@ -593,9 +598,9 @@ def save_rows(path, rows, new):
 
 # ---- the snapshot ------------------------------------------------------------------
 
-def snapshot(days, repos_cfg, s, gh, shoals=(), now=None):
+def snapshot(days, repos_cfg, s, gh, shoals=(), now=None, wakes=None):
     """Rows for every configured repository and shoal over `days`, written into `s["out"]`. `shoals` is
-    [(sid, journal, repos)]. A day whose GitHub read fails keeps a row already stored for it with its
+    [(sid, journal, repos)]; `wakes(sid, days)` gives {day: wake economy block} (wake_economy.spec_days). A day whose GitHub read fails keeps a row already stored for it with its
     merges counted. Returns (every row, the rows written now, [(repo, day)] GitHub could not read)."""
     rows = load_rows(s["out"])
     have = {row_key(r): r for r in rows}
@@ -616,12 +621,13 @@ def snapshot(days, repos_cfg, s, gh, shoals=(), now=None):
                                 gh_ok=prs is not None, now=now))
     for sid, journal, repos in shoals:
         obs, mem = load_days(journal, days) if journal else ({}, {})
+        wk = wakes(sid, days) if wakes else {}
         for day in days:
             rr = {row_key(r): r for r in rows if r["kind"] == "repo" and r["day"] == day}
             rr.update({row_key(r): r for r in new if r["kind"] == "repo" and r["day"] == day})
             rt = role_time_day(obs[day], mem, day) if journal else None
             new.append(shoal_day(sid, day, rt, repos, list(rr.values()), now=now,
-                                 min_coverage=s.get("min_coverage", MIN_COVERAGE)))
+                                 min_coverage=s.get("min_coverage", MIN_COVERAGE), wakes=wk.get(day)))
     return save_rows(s["out"], rows, new), new, failed
 
 
@@ -677,8 +683,9 @@ def rollup(rows, days, all_rows=None, bounds=DEFAULT_BUCKETS, min_coverage=MIN_C
                 a["guard"][k] = a["guard"].get(k, 0) + (g.get(k) or 0)
         elif r["kind"] == "shoal":
             a = out["shoals"].setdefault(r["shoal"], {"days": 0, "low_coverage_days": 0, "rt": None, "lines": None,
-                                                      "lines_paired": None})
+                                                      "lines_paired": None, "wake_days": []})
             a["days"] += 1
+            a["wake_days"].append(r.get("wakes"))
             rt = r.get("role_time")
             if rt and (_coverage(rt) or 0) < min_coverage:
                 a["low_coverage_days"] += 1
@@ -707,6 +714,8 @@ def rollup(rows, days, all_rows=None, bounds=DEFAULT_BUCKETS, min_coverage=MIN_C
         guard["reverted_prs"] = sum(1 for p in prs if p.get("revert") or p["n"] in rev.get(repo, set()))
     for sid, a in out["shoals"].items():
         a["ratios"] = shoal_ratios(a["rt"], a.pop("lines_paired"), min_coverage)
+        a["wakes"] = wake_economy.rollup(a.pop("wake_days"))  # rows are in day order (load_rows)
+        a["ratios"].update(wake_economy.ratios(a["wakes"]))
     return out
 
 
@@ -836,7 +845,10 @@ def cmd_snapshot(a):
         return 2
     s = settings(out=a.out, store=a.store, role_time_dir=a.role_time_dir, cache_dir=a.cache_dir)
     shoals = _shoals(a.role_time_spec or [], s["role_time_dir"])
-    rows, new, failed = snapshot(_days(a), repos_cfg, s, GitHubReader(), shoals)
+    import roles
+    specs = {sp.sid: sp for sp in (roles.ShoalSpec.load(p) for p in a.role_time_spec or [])}
+    rows, new, failed = snapshot(_days(a), repos_cfg, s, GitHubReader(), shoals,
+                                 wakes=lambda sid, days: wake_economy.spec_days(specs[sid], days) if sid in specs else {})
     if a.prom_out:
         _write(a.prom_out, render_prometheus(rows, bounds=s["buckets"], min_coverage=s["min_coverage"]))
     if a.json:
@@ -862,7 +874,9 @@ def line(r):
         return (f"{r['day']} {r['shoal']}: CI and lease share {_num(x['ci_lease_share'], '{:.3f}')}, AAR {_num(x['AAR'], '{:.2f}')}, "
                 f"RWF {_num(x['RWF'], '{:.3f}')}, coverage {_num(rt.get('coverage'), '{:.3f}')}, "
                 f"{_num(r.get('merged_lines'), '{}')} merged lines, {_num(x['lines_per_role_ci_wait_hour'])} per role CI wait hour"
-                + (f" [not counted: {', '.join(un)}]" if un else "") + ("" if rt else " [no role-time journal]"))
+                + (f" [not counted: {', '.join(un)}]" if un else "") + ("" if rt else " [no role-time journal]")
+                + (f"; wakes {x['wakes_per_role_day']} per role-day, unproductive {x['unproductive_wakes_per_role_day']}"
+                   if x.get("wakes_per_role_day") is not None else ""))
     m, x, g, ci = r.get("merged") or {}, r["ratios"], r["guardrails"], r["ci"]
     return (f"{r['day']} {r['repo']}: {m.get('prs', '-')} merged PRs, {m.get('lines', '-')} lines "
             f"({' '.join(f'{k}:{v}' for k, v in (m.get('buckets') or {}).items())}); {ci['job_minutes']:.0f} job-min, "

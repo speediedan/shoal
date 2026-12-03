@@ -1164,7 +1164,8 @@ def as_telemetry(ledger: Ledger, spec=None, since=None, until=None) -> list[dict
                 "channel": "ledger"}
         if e["type"] == "state":
             ev = dict(base, type="session_transition", from_state="", to_state=e.get("state", ""),
-                      to_sub=e.get("sub", ""), holder=e.get("holder", ""), monitor=e.get("monitor", ""),
+                      to_sub=e.get("sub", ""), holder=e.get("holder", ""), target=e.get("target", ""),
+                      monitor=e.get("monitor", ""),
                       rescan_min=e.get("rescan_min", ""), note=e.get("note", ""), via="ledger")
         else:
             ev = dict(base, type=f"ledger_{e['type']}")

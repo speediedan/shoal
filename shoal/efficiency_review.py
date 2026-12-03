@@ -41,6 +41,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import efficiency as ef  # noqa: E402
+import wake_economy  # noqa: E402
 
 WINDOW_DAYS = 7
 NOISE = 0.10          # a relative change smaller than this is not evidence either way
@@ -99,6 +100,14 @@ SHOAL_METRICS = {
     "AAR": ("up", "Average Active Roles", "AAR"),
     "RWF": ("up", "Role Work Fraction", "RWF"),
     "coverage": ("up", "role-time coverage", "coverage"),
+    # the wake economy (wake_economy.py): ledger-only but for the two cost rows, which need the harness's transcripts
+    "wakes_per_role_day": ("down", "delivered wakes per role-day", "wakes_per_role_day"),
+    "unproductive_wakes_per_role_day": ("down", "unproductive (A+B) wakes per role-day", "unproductive_wakes_per_role_day"),
+    "unproductive_share": ("down", "unproductive share of delivered wakes", "unproductive_share"),
+    "cold_wake_cost_m_per_role_day": ("down", "cold-wake cost per role-day, M cost-eq (harnesses with a reader)",
+                                      "cold_wake_cost_m_per_role_day"),
+    "fresh_first_turn_k": ("down", "tokens read fresh in a new incarnation's first turn, k", "fresh_first_turn_k"),
+    "startdocs_over_cap": ("down", "role start docs over the header cap (newest day)", "startdocs_over_cap"),
 }
 # a guardrail worse than its tolerance (absolute) keeps a ratio's improvement from counting
 GUARDRAILS = {"rerun_share": 0.05, "failed_gate_share": 0.10, "revert_share": 0.05, "unleased_cpu_jobs_per_day": 1.0}
@@ -298,6 +307,7 @@ def review(rows, end, baseline=None, exps=None, verdicts=None, bounds=ef.DEFAULT
                              "shoals": {s: (a["days"], a["low_coverage_days"]) for s, a in u["shoals"].items()}}
                          for k, u in ups.items()},
             "waste": waste(ups), "experiments": states,
+            "wake_causes": {sid: wake_economy.top_causes(a.get("wakes")) for sid, a in ups["current"]["shoals"].items()},
             "verdicts_new": [{k: v for k, v in s.items() if k != "state"} for s in states if s.get("state") == "judged"]}
 
 
@@ -358,6 +368,14 @@ def render(doc):
             if has_base:
                 row += f" {_fmt(v.get('baseline'))} | {_delta(v['current'], v.get('baseline'))} |"
             L.append(row)
+        L.append("")
+    causes = {s: c for s, c in (doc.get("wake_causes") or {}).items() if c}
+    if causes:
+        L += ["## Unproductive wakes by cause (current window)", "",
+              "A wake is unproductive when the woken role wrote nothing to the ledger (A) or only bookkeeping (B) "
+              "before its next wake or an hour. A wake with several causes counts under each.", "",
+              "| shoal | cause | A+B wakes |", "|---|---|---:|"]
+        L += [f"| {_md(s)} | {_md(c)} | {n} |" for s, cs in sorted(causes.items()) for c, n in cs]
         L.append("")
     for kind, title in (("cost", "CI time"), ("wait", "waits")):
         L += [f"## Largest sources of waste: {title} (current window)", "",
