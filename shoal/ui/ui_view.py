@@ -706,7 +706,7 @@ def stub(sid: str, slug: str, spec_path: str = "") -> int:
             sys.stdout.flush()
             _marks(ui_app, {ui_app.NEED_LABEL: "", ui_app.ASKS_LABEL: "", ui_app.ASKS_BADGE_LABEL: "",
                             ui_app.GROUP_LABEL: "", ui_app.STATE_LABEL: "", ui_app.DETAIL_LABEL: "",
-                            ui_app.STALE_LABEL: "", ui_app.ASOF_LABEL: ""})
+                            ui_app.STALE_LABEL: "", ui_app.ASOF_LABEL: "", ui_app.UPDATED_LABEL: ""})
 
 
 def _stub_loop(sid: str, slug: str, spec_path: str, watch, ui_app) -> int:
@@ -788,15 +788,17 @@ def _stub_loop(sid: str, slug: str, spec_path: str, watch, ui_app) -> int:
 
 def _card_labels(ui_app, row: dict, ahead: str = "") -> dict:
     """The labels a role card keeps on its terminal for the agents list: its badge's cause and asks, its derived
-    group, state and detail, and why that state is not live yet ("" when it is): `ahead` when the card shows the row
-    ahead of its status (`ui_status.card_view`), else the row's own reason."""
+    group, state and detail, why that state is not live yet ("" when it is): `ahead` when the card shows the row
+    ahead of its status (`ui_status.card_view`), else the row's own reason, and when the role last wrote its state
+    or queue (an absolute UTC time, so the list counts it up between reads)."""
     import ui_status
     rep = ui_app.card_report(row, "")
     group, state, detail = ui_app.role_agent(row)
     return {ui_app.NEED_LABEL: rep.get("need", ""), ui_app.ASKS_LABEL: str(rep.get("asks") or ""),
             ui_app.ASKS_BADGE_LABEL: "1" if rep.get("asks_badge") else "", ui_app.GROUP_LABEL: group,
             ui_app.STATE_LABEL: state, ui_app.DETAIL_LABEL: detail,
-            ui_app.STALE_LABEL: ahead or ui_status.row_stale(row), ui_app.HOST_LABEL: str(row.get("host") or "")}
+            ui_app.STALE_LABEL: ahead or ui_status.row_stale(row), ui_app.HOST_LABEL: str(row.get("host") or ""),
+            ui_app.UPDATED_LABEL: str(row.get("status_ts") or "")}
 
 
 def _card_row(sid: str, slug: str, spec_path: str, row: dict, client: dict | None = None) -> tuple[dict, str]:

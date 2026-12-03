@@ -522,6 +522,8 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
         "session_id": role.session or None,
         "status": role_status if role.session else "parked", "sub": sub or None,
         "status_age_s": age_s(boundary, now) if boundary else None,
+        # when it last wrote its state or queue (UTC): the agents list counts its age up between reads (`shoal.updated`)
+        "status_ts": boundary or None,
         "wait": ({"sub": sub, "target": st.get("target") or None, "holder": _short(st.get("holder"), 120) or None,
                   "rescan_utc": st.get("rescan_utc") or None, "blocked_on": st.get("blocked_on") or None}
                  if role_status == "wait" else None),

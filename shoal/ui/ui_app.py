@@ -121,6 +121,9 @@ STALE_LABEL = "shoal.stale"
 # when the status a card read was built (UTC, the status cache's `ts`): set by the first card on a host to read each
 # rebuild (`ui_status.claim_asof`), so the agents list's header can say how old the status on each machine is
 ASOF_LABEL = "shoal.asof"
+# when the role last wrote its state or queue (UTC, the row's `status_ts`): the agents list shows its age beside the
+# row's time in its group, and starts that time no earlier than it (a write means a turn ran, `shoalWhen`)
+UPDATED_LABEL = "shoal.updated"
 AGENT_GROUPS = ("needs-you", "working", "waiting", "blocked", "held")
 
 
@@ -804,7 +807,7 @@ def _is_shell(argv) -> bool:
 
 # the labels a card keeps on its terminal while it runs; one leaving with `q` clears the status ones on its way out
 CARD_LABELS = ("shoal.attached", "shoal.need", "shoal.asks", "shoal.asks-badge", "shoal.group", "shoal.state",
-               "shoal.detail", "shoal.stale", "shoal.asof", "shoal.host")
+               "shoal.detail", "shoal.stale", "shoal.asof", "shoal.host", "shoal.updated")
 
 
 def foreground_kind(t: dict) -> str:
@@ -1946,8 +1949,50 @@ function shoalTrackKey(a) {
   const g = shoalGroup(a);
   return g ? `shoal:${g}` : a.status === "done" ? "idle" : a.status;
 }
-function shoalWhenTip(section, dur) {
-  return `${dur} in ${section ?? "this state"}: since this list saw the row move there`;
+// The role's last ledger update: when it last wrote its state or queue (its card's shoal.updated label, UTC), in ms;
+// 0 for a row without one (a seat, Herdr's own agents, a card on a host that does not set it yet).
+function shoalUpdated(a) {
+  const t = Date.parse(shoalLabel(a, "shoal.updated"));
+  return Number.isFinite(t) ? t : 0;
+}
+// Since when this list has been looking without a break: its stamps are only as good as its looks. A role's turn can
+// move it to Working and back between two card reads, and a laptop asleep or an app not running sees none of it: the
+// maintainer came back after 14 h to rows reading "Waiting 13h" that had run many turns overnight (2026-12-03), since
+// the list kept the stamp it made before it slept. The tick (every half second) and each render note the time; a
+// pause longer than SHOAL_GAP_MS (the machine slept, the app was stopped) starts the watch again.
+const SHOAL_GAP_MS = 120000;
+let SHOAL_WATCHED = Date.now(), SHOAL_LOOKED = SHOAL_WATCHED;
+function shoalWatch(now) {
+  if (now - SHOAL_LOOKED > SHOAL_GAP_MS) SHOAL_WATCHED = now;
+  SHOAL_LOOKED = Math.max(SHOAL_LOOKED, now);
+}
+// When a row's time in its section starts: {at, ledger, upd}. The rule: a role writes its state or queue only in a
+// turn, and a turn is Working, so a write newer than this list's stamp means the role left its section and came back
+// after it (unseen: the list was asleep, or the turn fell between two reads). Outside Working the time starts at the
+// later of the stamp and the last write (`ledger` when it is the write). In Working a write comes inside the turn and
+// moves nothing, so the stamp stands while the list has watched without a break since it made it; a stamp from before
+// the watch (before a sleep or the app's start) may be from a stint that ended unseen, so there too the later of the
+// two. The time is then how long the row has certainly been there. A row without the label keeps the stamp.
+function shoalWhen(a, stamp) {
+  const upd = shoalUpdated(a);
+  if (!upd || upd <= stamp || (shoalGroup(a) === "working" && stamp >= SHOAL_WATCHED)) return { at: stamp, ledger: false, upd };
+  return { at: upd, ledger: true, upd };
+}
+function shoalWhenTip(section, dur, w = null, upd = "") {
+  const head = `${dur} in ${section ?? "this state"}: ` + (w?.ledger
+    ? "since its last ledger update, which the list uses because it did not see the change itself"
+    : "since this list saw the row move there");
+  return w?.upd ? `${head} · last ledger update ${upd} ago: its last state or queue write` : head;
+}
+// The row's times: its time in its section, then, for a role, its last ledger update in a form of its own (`upd 16m`),
+// both from absolute times, so each render counts them up; the tooltip says what each is. `fmt` is the list's own
+// duration format.
+function shoalWhenEl(t, a, section, stamp, now, fmt) {
+  const w = shoalWhen(a, stamp);
+  const dur = fmt(now - w.at), upd = w.upd ? fmt(now - w.upd) : "";
+  return h_flex().id(`shoal-when-${a.address}`).flex_none().gap(4).items_center().tooltip(shoalWhenTip(section, dur, w, upd))
+    .child(div().text_size(11).text_color(t.dim).child(dur))
+    .when(Boolean(upd), (el) => el.child(div().text_size(10).text_color(t.dim).child(`· upd ${upd}`)));
 }
 // How old the status is: each card on a machine reads one status, rebuilt there every SHOAL_FEED_S plus the time a
 // rebuild takes, and re-reads it every SHOAL_CARD_S; the first card to read a rebuild labels its time (shoal.asof).
@@ -2008,6 +2053,7 @@ function shoalHead(t, now, view) {
 // that it stopped counting (Herdr's 30 s tick and label writes move it there). Checked every SHOAL_TICK_MS (half a
 // second, so no second is skipped), it redraws at most once a second, and once a minute past the first minute.
 function shoalTickStep(view, now, cx) {
+  shoalWatch(now);
   if (view.shoalDrawn == null || view.shoalPending || narrow() || find(layout(), "sidebar")?.hidden === true) return false;
   const ticking = shoalTicks(view);
   const key = shoalHeadKey(shoalFresh(now, ticking, view.shoalAsofs ?? []), ticking);
@@ -2080,9 +2126,13 @@ CLONES = {
         # a row's time: how long it has been in its section (shoalTrackKey), and its tooltip says so
         ('      const s = a.status === "done" ? "idle" : a.status;\n', '      const s = shoalTrackKey(a);\n'),
         ('el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))',
-         'el.child(div().id(`shoal-when-${a.address}`).flex_none().text_size(11).text_color(t.dim)'
-         '.tooltip(shoalWhenTip(byPriority ? SHOAL_SECTION[rankOf(a) || HERDR_RANK[RANK.idle]] : null, duration(now - when)))'
-         '.child(duration(now - when))))'),
+         'el.child(shoalWhenEl(t, a, byPriority ? SHOAL_SECTION[rankOf(a) || HERDR_RANK[RANK.idle]] : null, '
+         'this.changed[a.address]?.at ?? 0, now, duration)))'),
+        # it starts no earlier than the role's last ledger update where the list could not have seen the role move
+        # (shoalWhen), in the sort within a section too; the render notes that the list is looking (shoalWatch)
+        ("  since(a) {\n    return this.changed[a.address]?.at ?? 0;\n  }\n",
+         "  since(a) {\n    return shoalWhen(a, this.changed[a.address]?.at ?? 0).at;\n  }\n"),
+        ("    this.track(list, now);\n", "    shoalWatch(now);\n    this.track(list, now);\n"),
         # the header says how old the status is
         ('            .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Agents"))\n',
          '            .child(shoalHead(t, now, this))\n'),

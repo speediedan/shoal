@@ -53,7 +53,7 @@ reader ignores fields it does not know.
    "roles": [{
      "slug": "<role>", "tag": "<role>-r3", "harness": "claude", "model": "<model>", "fill": "self",
      "server": "", "aux": false, "session_id": "<id>",
-     "status": "active|wait|idle|offline|parked", "sub": "local-ci", "status_age_s": 600,
+     "status": "active|wait|idle|offline|parked", "sub": "local-ci", "status_age_s": 600, "status_ts": "<utc>",
      "wait": {"sub": "...", "target": "...", "holder": "...", "rescan_utc": "..."},
      "active": "<repo>#<n>:fix",
      "next": [{"item": "<repo>#<m>:review", "blocker": "<role>:<repo>#<k>", "stale": true}],
@@ -818,6 +818,24 @@ shoal ui queue --shoal ID --role R [--json]        # one role's queue and its ca
   again). Herdr keyed it on the reported status, so a row moving between sections with the same status (needs you as
   asked, then as a question) kept its time. Its tooltip says what it is. A row with no group keeps Herdr's key. The
   first app start after the change starts every role row's clock once.
+- **A role row's last ledger update** (`7h · upd 16m`). After the section time, a role's row shows how long ago the
+  role last wrote its state or queue, as `upd 16m`. Its card labels that time as an absolute UTC time (`shoal.updated`,
+  from the row's `status_ts`: the later of its queue's and its state's `ts`, the same boundary `status_age_s` counts
+  from), so the list counts both up between reads. A list only sees what happens while it looks: a turn moves a role
+  to Working and back, but a laptop asleep or an app not running sees none of it, and a short turn can fall between
+  two card reads. The maintainer came back after 14 h to three rows reading "Waiting 13h" and "14h" whose roles had
+  run 30 to 60 ledger events overnight, their current waits begun hours later (2026-12-03): the list kept the stamp it
+  made before it slept. So the section time follows one rule (`shoalWhen`): a role writes its state or queue only in a
+  turn, and a turn is Working, so outside Working a write newer than the list's stamp means the role left its section
+  and came back after it, and the time starts at the later of the two. In Working a write comes inside the turn and
+  moves nothing, so the stamp stands while the list has watched without a break since it made it; a stamp from before
+  that watch (the list notes each tick and render, and a pause of more than 2 minutes, a sleep or a stopped app, starts
+  the watch again: `shoalWatch`) gets the later of the two as well. The time is then how long the row has certainly
+  been in its section; it can read short (a write by the role that did not move it), never 14 h long. The sort within
+  a section uses the same start. The tooltip says which it is: `7h in Waiting: since its last ledger update, which the
+  list uses because it did not see the change itself` or `16m in Waiting: since this list saw the row move there`,
+  then `last ledger update 16m ago: its last state or queue write`. A row without the label (a seat, Herdr's own
+  agents, a card on a host whose shoal does not set it yet) keeps the list's stamp and one time, as before.
 - **How old the status is.** The list's header says `status 20s ago`: the first card on a machine to read each status
   rebuild labels its time (`shoal.asof`, `ui_status.claim_asof`: one label per machine per rebuild, since each label
   written redraws the app), and the header shows the oldest machine's newest, in the warning color past 90 s; its
