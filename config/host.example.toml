@@ -198,3 +198,10 @@
 # report_dir = "/path/to/reports"        # where the dated review reports go (default: <out dir>/reports)
 # baseline = ["2026-01-05", "2026-01-11"]   # a fixed window every review compares against (default: none)
 # review_seat = "<seat label>"           # wake this saved standalone seat after a review (default: none, off)
+
+# Operator seats: saved standalone seats (`shoal/standalone.py`) that act for the maintainer while they are offline.
+# `offline on` without `--proxy` records these in its ledger event, so every host sees them, and `offline off` tells
+# each one of the return once (a seat on another host is told by that host, over its `[hosts.<server>]` route).
+# Each entry is `<label>` (a seat saved on this host) or `<label>@<server>`. Default: none.
+# [offline]
+# operator_seats = ["<seat label>", "<seat label>@<server>"]

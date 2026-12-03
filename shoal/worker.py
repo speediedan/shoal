@@ -92,7 +92,17 @@ def offline_banner(view: View) -> str:
             f"question now (merge asks included). Record each blocking auth/design ask with `queue --ask`, stack "
             f"PRs where the work depends on an unmerged one, and proceed with unblocked items. A role holding asks "
             f"(or waiting on the maintainer) is woken when they return; every other role reads the return in its "
-            f"mail.")
+            f"mail." + proxy_clause(m))
+
+
+def proxy_clause(m: dict) -> str:
+    """The offline banner's line naming the operator seats recorded with the mode (`offline on --proxy`, or the
+    host's `[offline] operator_seats`): mail meant for one goes to `ext:<label>`, which its mail watch reads."""
+    labels = sorted({str(s.get("label")) for s in (m.get("proxy") or []) if isinstance(s, dict) and s.get("label")})
+    if not labels:
+        return ""
+    return (f" Operator seat(s) acting for them: {', '.join('ext:' + x for x in labels)}; mail meant for a seat goes "
+            f"`msg --to ext:<label>`, never `--to user`.")
 
 
 RETURN_MAIL = ("USER-ONLINE: the maintainer is back. Roles holding asks or waiting on them were woken to raise them; "
@@ -1155,13 +1165,19 @@ def cmd_offline_all(a) -> int:
         print("offline --all: no live shoals in view on this host")
         return 0
     print(f"offline {a.state} --all: {len(paths)} shoal(s) in view")
-    rc = 0
+    rc, plan = 0, {}
     for p in paths:
         one = copy.copy(a)
         one.sid = os.path.basename(os.path.dirname(p))
         one.spec = p
+        one.seat_plan = plan  # every shoal's operator seats, told once below
         print(f"-- {one.sid}")
         rc |= _offline_one(one)
+    told = tell_seats(plan, config.server(), not getattr(a, "no_sync", False))
+    if told:
+        print("-- operator seats (one message each, naming every shoal it acted for)")
+    for name, said in told:
+        print(f"  seat {name}: {said}", flush=True)
     return rc
 
 
@@ -1231,13 +1247,18 @@ REMOTE_WAKE_TIMEOUT_S = 300  # another host's wakes: a few Claude stop+resumes o
 def wakes_on_host(host: str, sid: str, state: str) -> str:
     """Ask `host` to wake its own roles for the toggle just recorded (`offline <state> --wakes-here`, which pulls the
     ledger first). Returns what it printed, or why it could not; its quorum still wakes them on a failure."""
+    return _on_host(host, ["offline", state, "--shoal", sid, "--wakes-here"], "its quorum wakes them within minutes")
+
+
+def _on_host(host: str, args: list[str], later: str) -> str:
+    """Run one shoal command on `host` over its route. Returns what it printed, or why it could not (`later`: what
+    happens instead)."""
     import subprocess
     import routes
-    later = "its quorum wakes them within minutes"
     r = routes.route(host)
     if r is None:
         return f"no route to {host} (`[hosts.{host}]` in the host config); {later}"
-    argv = routes.ssh_argv(r) + [routes.remote_cmd(r, "offline", state, "--shoal", sid, "--wakes-here")]
+    argv = routes.ssh_argv(r) + [routes.remote_cmd(r, *args)]
     try:
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=REMOTE_WAKE_TIMEOUT_S)
@@ -1295,7 +1316,8 @@ def _wakes_here(a) -> int:
 
 def proxy_seats(view, since: str) -> list[str]:
     """Saved standalone seats on this host that wrote to this shoal (as `ext:<label>`) since `since`: the seats that
-    acted for the maintainer while they were offline."""
+    acted for the maintainer while they were offline, found without a registration. A seat that signs its proxy
+    actions `--by user` is not found here: register it (`offline on --proxy`, `[offline] operator_seats`)."""
     from standalone import load_standalone
     labels = {e["label"] for e in load_standalone() if e.get("label") and not e.get("host") and not e.get("dismissed")}
     wrote = {str(e.get("by"))[4:] for e in view.ledger.events()
@@ -1303,22 +1325,132 @@ def proxy_seats(view, since: str) -> list[str]:
     return sorted(labels & wrote)
 
 
-def tell_seats(spec, view, since: str, at: str) -> list[tuple[str, str]]:
-    """`offline off`: one message to each proxy seat (proxy_seats), between its turns, so an operator seat that kept
-    the group overnight learns of the return. A seat is no shoal role, so the return wake and mail never reached one
-    (2026-11-30: the toggle at 15:53Z registered on both shoals; the operator seat learned of it only from the
-    maintainer). [(label, what happened)]."""
+SEAT_LABEL_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")  # a seat label, as `ext:<label>` takes it
+
+
+def parse_seat(text, here: str) -> dict | None:
+    """{"label", "host"} for `<label>[@<host>]` (an `ext:` prefix is allowed) or a recorded {"label", "host"}, the
+    host defaulting to `here`. None when the label is not one an outside seat can write as (`ext:<label>`)."""
+    if isinstance(text, dict):
+        label, host = str(text.get("label") or ""), str(text.get("host") or "")
+    else:
+        label, _, host = str(text or "").strip().partition("@")
+    label, host = label.strip(), host.strip()
+    label = label[4:] if label.startswith("ext:") else label
+    if not SEAT_LABEL_RE.match(label) or len(label) > 32:
+        return None
+    return {"label": label, "host": host or here}
+
+
+def seat_name(s: dict, here: str) -> str:
+    return s["label"] if s["host"] == here else f"{s['label']}@{s['host']}"
+
+
+def proxy_record(a, here: str) -> tuple[list[dict], str]:
+    """(the seats `offline on` records, error): `--proxy` as given, else this host's `[offline] operator_seats` (an
+    entry that is not `<label>[@<host>]` is skipped with a note). In the ledger, every host sees them."""
+    given = list(getattr(a, "proxy", None) or [])
+    out, seen = [], set()
+    for text in given or config.operator_seats():
+        s = parse_seat(text, here)
+        if s is None:
+            if given:
+                return [], f"--proxy {text!r} is not <label>[@<host>] (a seat label: lowercase words joined by -)"
+            print(f"  [offline] operator_seats: {text!r} skipped (not <label>[@<host>])")
+            continue
+        if (s["label"], s["host"]) not in seen:
+            seen.add((s["label"], s["host"]))
+            out.append(s)
+    return out, ""
+
+
+def seats_to_tell(view, cur: dict, here: str) -> list[dict]:
+    """Every operator seat the return tells, each once: the union of the seats recorded with the offline mode
+    (`offline on --proxy`, or the config of the host that ran it), this host's `[offline] operator_seats`, and the
+    saved seats here that wrote to the shoal as `ext:<label>` while the maintainer was away (proxy_seats). A seat
+    acting for the maintainer signs `--by user`, so only its registration finds it (2026-12-03)."""
+    found: dict[tuple[str, str], dict] = {}
+    texts = list(cur.get("proxy") or []) + config.operator_seats() + proxy_seats(view, str(cur.get("ts") or ""))
+    for text in texts:
+        s = parse_seat(text, here)
+        if s is not None:
+            found.setdefault((s["label"], s["host"]), s)
+    return sorted(found.values(), key=lambda s: (s["host"] != here, s["host"], s["label"]))
+
+
+def seat_return_text(sids: list[str], at: str, label: str) -> str:
+    return (f"SHOAL {', '.join(sids)}: the maintainer is back (offline off at {at}). You acted for them while they "
+            f"were away: report what you did and what is left to them now, and treat any overnight latitude as ended "
+            f"unless they renew it. Roles' mail for you: `shoal show --shoal <id> --slug ext:{label}`.")
+
+
+def tell_seat_here(label: str, sids: list[str], at: str) -> str:
+    """One return message to a seat saved on this host, only between its turns (handoff_flow.wake_seat)."""
     import handoff_flow
-    out = []
-    for label in proxy_seats(view, since):
-        text = (f"SHOAL {spec.sid}: the maintainer is back (offline off at {at}). You wrote to this shoal while they "
-                f"were away: report what you did and what is left to them now, and treat any overnight latitude as "
-                f"ended unless they renew it.")
-        try:
-            out.append((label, handoff_flow.wake_seat(label, text)))
-        except Exception as exc:  # noqa: BLE001 - a seat that cannot be told never fails the toggle
-            out.append((label, f"not woken: {short(str(exc), 120)}"))
+    try:
+        return handoff_flow.wake_seat(label, seat_return_text(sids, at, label))
+    except Exception as exc:  # noqa: BLE001 - a seat that cannot be told never fails the toggle
+        return f"not woken: {short(str(exc), 120)}"
+
+
+def tell_on_host(host: str, label: str, sids: list[str], at: str) -> str:
+    """Ask `host` to tell its own saved seat `label` of the return (`offline off --wakes-here --tell-seat`): a seat is
+    woken only by its own host's harness, as a role is."""
+    return _on_host(host, ["offline", "off", "--shoal", sids[0], "--wakes-here", "--tell-seat", label,
+                           "--seat-shoals", ",".join(sids), "--at", at], "the seat is not told")
+
+
+def note_seats(plan: dict, seats: list[dict], sid: str, at: str) -> None:
+    """Add this shoal's return to `plan` ({(label, host): {"sids", "at"}}), so `offline off --all` tells each seat
+    once, naming every shoal it acted for."""
+    for s in seats:
+        row = plan.setdefault((s["label"], s["host"]), {"sids": [], "at": at})
+        if sid not in row["sids"]:
+            row["sids"].append(sid)
+        row["at"] = max(row["at"], at)
+
+
+def tell_seats(plan: dict, here: str, sync: bool = True) -> list[tuple[str, str]]:
+    """`offline off`: one message to each operator seat in `plan` (note_seats), wherever it lives: a seat here through
+    handoff_flow.wake_seat, one on another host by that host (tell_on_host). A seat is no shoal role, so the return
+    wakes and mail never reach one (2026-11-30: the operator seat learned of a 15:53Z return only from the
+    maintainer; 2026-12-03: a seat signing `--by user`, the toggle on another host). [(seat, what happened)]; a seat
+    that cannot be told never fails the toggle."""
+    from concurrent.futures import ThreadPoolExecutor
+    if not plan:
+        return []
+    out, jobs = [], {}
+    with ThreadPoolExecutor(max_workers=min(OFFLINE_WAKES_AT_ONCE, len(plan))) as pool:
+        for (label, host), row in sorted(plan.items(), key=lambda kv: (kv[0][1] != here, kv[0][1], kv[0][0])):
+            name = seat_name({"label": label, "host": host}, here)
+            if host == here:
+                jobs[name] = pool.submit(tell_seat_here, label, row["sids"], row["at"])
+            elif sync:
+                jobs[name] = pool.submit(tell_on_host, host, label, row["sids"], row["at"])
+            else:
+                jobs[name] = None
+        for name, f in jobs.items():
+            if f is None:
+                said = "not told: --no-sync, so its host is not asked"
+            else:
+                try:
+                    said = f.result()
+                except Exception as exc:  # noqa: BLE001 - a seat that cannot be told never fails the toggle
+                    said = f"not told: {short(str(exc), 120)}"
+            out.append((name, said))
     return out
+
+
+def _tell_seats_here(a) -> int:
+    """`offline off --wakes-here --tell-seat <label>`: this host's half of a return recorded on another host, for a
+    seat saved here, on a host that may have no role to wake. It records nothing and wakes no role."""
+    sids = [x for x in str(getattr(a, "seat_shoals", "") or a.sid or "").split(",") if x]
+    for label in a.tell_seat:
+        if a.dry_run:
+            print(f"[dry-run] would tell seat {label} of the return to {', '.join(sids)}")
+            continue
+        print(f"seat {label}: {tell_seat_here(label, sids, getattr(a, 'at', '') or 'now')}", flush=True)
+    return 0
 
 
 def deferred_reminders(spec: ShoalSpec, view: View, now: datetime.datetime | None = None) -> list[str]:
@@ -1341,13 +1473,20 @@ def deferred_reminders(spec: ShoalSpec, view: View, now: datetime.datetime | Non
 def _offline_one(a) -> int:
     from concurrent.futures import ThreadPoolExecutor, as_completed, wait
     if getattr(a, "wakes_here", False):
-        return _wakes_here(a)
+        return _tell_seats_here(a) if getattr(a, "tell_seat", None) else _wakes_here(a)
+    on, me = a.state == "on", config.server()
+    if getattr(a, "proxy", None) and not on:
+        print("ERROR: --proxy registers operator seats with `offline on`; `offline off` tells every registered seat")
+        return 1
+    proxies, err = proxy_record(a, me) if on else ([], "")
+    if err:
+        print(f"ERROR: {err}")
+        return 1
     try:
         spec, led, view = _load(a)
     except (LedgerError, OSError) as exc:
         print(f"ERROR: {exc}")
         return 1
-    on = a.state == "on"
     cur = view.user_offline()
     if on and cur is not None and not a.force:
         print(f"already offline since {cur['ts']} (pass --force to restate)")
@@ -1360,12 +1499,13 @@ def _offline_one(a) -> int:
     asks = [] if on else [(r.slug, i, ask) for r in spec.roles
                           for i, ask in enumerate((view.current_queue(r.slug) or {}).get("asks") or [], 1)]
     deferred = [] if on else deferred_reminders(spec, view)
+    seats = [] if on or cur is None else seats_to_tell(view, cur, me)
     if a.dry_run:
         print(f"[dry-run] user-offline {a.state}; would wake {here or 'nobody'}"
               + "".join(f"; would ask {h} to wake {', '.join(ss)}" for h, ss in sorted(remote.items()))
               + (f"; would list {len(asks)} recorded ask(s)" if asks else "")
-              + (f"; would tell seat(s) {', '.join(seats)}" if (seats := ([] if on or cur is None else
-                                                                         proxy_seats(view, cur.get("ts", "")))) else ""))
+              + (f"; would record operator seat(s) {', '.join(seat_name(s, me) for s in proxies)}" if proxies else "")
+              + (f"; would tell seat(s) {', '.join(seat_name(s, me) for s in seats)}" if seats else ""))
         for slug in parked:
             print(f"  {slug}: {parked_note(spec, view, slug, on)}")
         return 0
@@ -1377,7 +1517,8 @@ def _offline_one(a) -> int:
     pending = {ref: reads.submit(ref_state, ref) for ref in refs} if reads else {}
     try:
         # the record first: every wake below reads, and a role woken by it finds, the new mode in the ledger
-        ev = led.append("user", "system", mode="user-offline", state=a.state, until=a.until or None, note=a.note or None)
+        ev = led.append("user", "system", mode="user-offline", state=a.state, until=a.until or None, note=a.note or None,
+                        proxy=proxies or None)
         if not on and (getattr(spec, "features", None) or {}).get("workwake"):
             # mail, never a wake (features.workwake): the roles not woken re-verify what they deferred at their next
             # boundary. Without workwake every msg wakes its role, so none is sent
@@ -1400,10 +1541,16 @@ def _offline_one(a) -> int:
                 print(f"  on {h} ({', '.join(remote[h])}): {f.result()}", flush=True)
         woke = here + [s for h in sorted(remote) for s in remote[h]]
         print(f"user-offline {a.state} [{ev['id']}]; woke {woke or 'nobody'}"
-              + (f"; parked, not woken: {parked}" if parked else ""), flush=True)
-        if not on and cur is not None:
-            for label, said in tell_seats(spec, view, cur.get("ts", ""), ev.get("ts") or "now"):
-                print(f"  seat {label}: {said}", flush=True)
+              + (f"; parked, not woken: {parked}" if parked else "")
+              + (f"; operator seat(s) {', '.join(seat_name(s, me) for s in proxies)}" if proxies else ""), flush=True)
+        if seats:
+            # each seat once per toggle: `offline off --all` passes one plan for every shoal and tells it at the end
+            shared = getattr(a, "seat_plan", None)
+            plan = {} if shared is None else shared
+            note_seats(plan, seats, spec.sid, ev.get("ts") or "now")
+            if shared is None:
+                for name, said in tell_seats(plan, me, led.sync):
+                    print(f"  seat {name}: {said}", flush=True)
         if asks:
             wait(list(pending.values()), timeout=HINT_BUDGET_S)
             late = {ref for ref, f in pending.items() if not f.done()}
@@ -1520,5 +1667,13 @@ def add_parsers(sub) -> None:
     p.add_argument("--force", action="store_true")
     p.add_argument("--no-sync", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--proxy", action="append", default=[], metavar="LABEL[@HOST]",
+                   help="with `on`: a saved standalone seat acting for you while you are away (repeatable; HOST "
+                        "defaults to this host). Recorded in the ledger, so `offline off` from any host tells it of "
+                        "your return. Default: the host config's [offline] operator_seats")
     p.add_argument("--wakes-here", action="store_true", help=argparse.SUPPRESS)  # this host's half of a remote toggle
+    # with --wakes-here: tell this host's saved seat of the return (no role is woken by that call)
+    p.add_argument("--tell-seat", action="append", default=[], help=argparse.SUPPRESS)
+    p.add_argument("--seat-shoals", default="", help=argparse.SUPPRESS)  # every shoal the seat acted for
+    p.add_argument("--at", default="", help=argparse.SUPPRESS)  # the return's time, for the seat's message
     p.set_defaults(func=cmd_offline)

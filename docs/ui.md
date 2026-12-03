@@ -44,7 +44,7 @@ reader ignores fields it does not know.
 {"v": 1, "host": "<host>", "ts": "<utc>",
  "shoals": [{
    "id": "<id>", "spec": "<path>", "incarnation": 2, "gen": "r3", "retired": false, "dir": "<path>",
-   "mode": {"offline": false, "offline_until": null, "freeze": false},
+   "mode": {"offline": false, "offline_until": null, "offline_proxy": ["<seat label>[@<host>]"], "freeze": false},
    "pages_24h": 0, "last_page": null,
    "asks_open": 0, "needs_you": 1, "stalled": 1, "violations": 0, "contested": 0,
    "tooling": {"sha": "<12>", "head": "<12>", "current": true}, "features": ["..."],

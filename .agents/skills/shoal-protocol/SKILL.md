@@ -36,7 +36,9 @@ per decision. That is stigmergy: coordination through the traces each agent leav
 3. **Only work wakes you.** New work while idle, a change to your active item, a wait you armed, or
    a health wake. Mail never wakes you (except a peer's `--kind request --ack`, which wakes you between turns:
    ack it with `msg --re <id>`); read it at the boundary. So a notice that a resource a waiting peer needs is
-   free (a GPU, a reservation you released) goes as `msg --kind request --ack`, never plain mail. In a GPU
+   free (a GPU, a reservation you released) goes as `msg --kind request --ack`, never plain mail. Mail
+   meant for an operator seat (a session outside the shoal acting for the maintainer, named in the USER
+   OFFLINE banner) goes `msg --to ext:<seat label>`, never `--to user`, which only the maintainer reads. In a GPU
    wait you are also woken once when GPUs you could use free anywhere on the pool (`capacity-freed`): judge
    it, then reserve and re-point your wait, or keep it. To get a peer to do something, the
    maintainer offers it as work, or you hand your claim over with `release --kind handoff --to

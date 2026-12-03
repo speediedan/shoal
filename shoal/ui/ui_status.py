@@ -684,10 +684,17 @@ def shoal_doc(spec_path: str, rows: list[dict], with_conditions: bool = False, p
              and (age_s(m.get("ts", ""), now) if age_s(m.get("ts", ""), now) is not None else 10**9)
              < PAGE_WINDOW_H * 3600]
     off, frz = view.user_offline(), view.freeze()
+
+    def proxy_names(m: dict | None) -> list[str]:
+        here = config.server()
+        return [str(p["label"]) + ("" if not p.get("host") or p["host"] == here else f"@{p['host']}")
+                for p in ((m or {}).get("proxy") or []) if isinstance(p, dict) and p.get("label")]
     doc = {
         "id": spec.sid, "spec": spec_path, "incarnation": spec.incarnation,
         "gen": f"r{spec.incarnation + 1}", "retired": bool(spec.retired_utc), "dir": spec.dir,
         "mode": {"offline": bool(off), "offline_until": (off or {}).get("until"),
+                 # the operator seats recorded with the mode (`offline on --proxy`), as <label> or <label>@<host>
+                 "offline_proxy": proxy_names(off),
                  "freeze": bool(frz), "limit_until": limit_until(spec.sid)},
         "pages_24h": len(pages),
         "last_page": _short(pages[-1].get("text"), 160) if pages else None,
@@ -1191,6 +1198,8 @@ def render_text(doc: dict, width: int = 0, usage: bool = True) -> str:
             continue
         m = s["mode"]
         head = [s["id"], f"gen {s['gen']}"] + [x for x, on in (("OFFLINE", m["offline"]), ("FREEZE", m["freeze"])) if on]
+        if m.get("offline_proxy"):
+            head.append("proxy " + ", ".join(m["offline_proxy"]))
         if s.get("multi_host") or s.get("home"):
             here = s.get("this_host", "")
             hosts = sorted({r["host"] for r in s["roles"]} | ({s["home"]} if s.get("home") else set()))

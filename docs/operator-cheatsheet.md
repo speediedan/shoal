@@ -151,6 +151,21 @@ export S=<id> SPEC=<path to the group's spec>
   From the app (Actions, Offline), the change runs in the background: close the dialog if you like, and open
   Offline again on the same shoal or scope to follow it or read who was woken and the asks.
 
+  An operator seat (a saved standalone seat acting for you while you are away) is told of your return only if
+  `offline off` can find it. Register it when you leave, or once in the host config:
+
+    ```bash
+    shoal offline on --shoal $S --until "<when>" --proxy <seat label>              # a seat on this host
+    shoal offline on --all --proxy <seat label> --proxy <other label>@<host>       # repeatable; any host
+    # host.toml, used when `on` has no --proxy:  [offline] operator_seats = ["<seat label>"]
+    ```
+
+  The seats are recorded in the ledger, so `offline off` from any host (the laptop app included) tells each one once,
+  a seat on another host through that host's route, with one message naming every shoal (`--all`). Each seat's outcome
+  is printed (`seat <label>: ...`); one that cannot be told never fails the toggle. A seat that wrote as
+  `ext:<label>` while you were away is found and told even when unregistered. `next` names the seats in its offline
+  banner, and roles send mail meant for a seat `--to ext:<label>`.
+
 - Hand a claimed item from one role to another. The holding role runs this itself:
 
     ```bash

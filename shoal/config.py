@@ -297,6 +297,19 @@ def prune_standalone() -> bool:
     return str(v).strip().lower() not in ("0", "false", "no", "off")
 
 
+def operator_seats() -> list[str]:
+    """`[offline] operator_seats` in the host config: the saved standalone seats that act for the maintainer while
+    they are offline, each `<label>` (a seat on this host) or `<label>@<host>`. `offline on` without `--proxy` records
+    them, and `offline off` tells each one of the return. Default: none."""
+    v = file_values().get("offline") or {}
+    seats = v.get("operator_seats") if isinstance(v, dict) else None
+    if isinstance(seats, str):
+        seats = [seats]
+    if not isinstance(seats, list):
+        return []
+    return [str(x).strip() for x in seats if str(x).strip()]
+
+
 def lease_cmd() -> str:
     return _path(_get("lease_cmd", names("LEASE_CMD") + ("GPU_LEASE_CMD",), ""))
 
