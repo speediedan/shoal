@@ -347,6 +347,11 @@ for r in spec.roles:
     if not r.session or ui_status.is_remote(r):
         continue
     row = ui_status.role_row(spec, view, r, rows, ui_status.utcnow())
+    # its last ledger update as an absolute time (the card's shoal.updated): its last state or queue write
+    want = max((view.current_queue(r.slug) or {}).get("ts", ""), (view.role_state(r.slug) or {}).get("ts", "")) or None
+    assert row["status_ts"] == want and (want is None) == (row["status_age_s"] is None), (r.slug, row["status_ts"], want)
+    if r.slug == "oc":
+        assert want, "a role that wrote its queue has a last update"
     if row["session"] == "dead":
         continue  # the UI reports dead-worker; the quorum's dead-worker path is revive, not these two
     ui |= {(r.slug, c) for c in ("parked-work", "watcher-dead") if c in row["can_progress"]["reasons"]}
@@ -3221,6 +3226,10 @@ assert ui_view._card_labels(ui_app, row)[ui_app.STALE_LABEL] == "unread"
 # and the role's host, for the row while the attach client's report (no host in it) is the terminal's
 assert ui_app.HOST_LABEL in ui_app.CARD_LABELS and ui_view._card_labels(ui_app, row)[ui_app.HOST_LABEL] == "far"
 assert ui_view._card_labels(ui_app, dict(row, session="blocked", remote_status={"ok": True}))[ui_app.STALE_LABEL] == ""
+# and when the role last wrote its state or queue, as an absolute time the list counts up ("" without one)
+assert ui_app.UPDATED_LABEL == "shoal.updated" and ui_app.UPDATED_LABEL in ui_app.CARD_LABELS
+assert ui_view._card_labels(ui_app, dict(row, status_ts="2026-12-03T09:31:00Z"))[ui_app.UPDATED_LABEL] == "2026-12-03T09:31:00Z"
+assert ui_view._card_labels(ui_app, row)[ui_app.UPDATED_LABEL] == ""
 # a card starts `starting` (in the call that clears a stale attached mark: no extra label write) and its first read
 # clears it; `q` clears it too
 marks = []
@@ -3244,6 +3253,7 @@ assert marks[0] == {ui_app.ATTACH_LABEL: "", ui_app.STALE_LABEL: "starting"}, ma
 first = next(m for m in marks[1:] if ui_app.STALE_LABEL in m)
 assert first[ui_app.STALE_LABEL] == "" and first[ui_app.GROUP_LABEL] == "needs-you", marks
 assert marks[-1][ui_app.STALE_LABEL] == "" and marks[-1][ui_app.GROUP_LABEL] == "", "leaving clears every status label"
+assert marks[-1][ui_app.UPDATED_LABEL] == "", "the last update too"
 # the agents list greys a row while its card says it is not live, and its tooltip says why before the last known detail
 helper = ui_app.AGENTS_HELPER
 name = next(n for o, n in ui_app.CLONES["agents"][1] if o.startswith(".text_color(idle ? t.muted"))
@@ -3491,7 +3501,11 @@ assert f"SHOAL_CARD_S = {ui_view.CARD_REFRESH_S}, SHOAL_FEED_S = {int(ui_herdr.F
     "the header's cadence is the code's"
 patches = dict(ui_app.CLONES["agents"][1])
 assert patches['      const s = a.status === "done" ? "idle" : a.status;\n'] == "      const s = shoalTrackKey(a);\n"
-assert any("shoalWhenTip(" in n for n in patches.values()) and any("shoalHead(t, now, this)" in n for n in patches.values())
+assert any("shoalWhenEl(" in n for n in patches.values()) and any("shoalHead(t, now, this)" in n for n in patches.values())
+# the row's start (and the sort within a section) is shoalWhen's, and the render notes that the list is looking
+assert "shoalWhen(a, this.changed[a.address]?.at ?? 0).at" in patches["  since(a) {\n    return this.changed[a.address]?.at ?? 0;\n  }\n"]
+assert patches["    this.track(list, now);\n"].startswith("    shoalWatch(now);\n")
+assert "function shoalTickStep(view, now, cx) {\n  shoalWatch(now);" in helper, "the tick notes it too, before any early return"
 # the tick starts in init, after Herdr's own 30 s redraw, and the copy's close cancels it
 init = patches["    cx.timer.every(30000, (cx) => cx.notify());\n  }\n"]
 assert "    shoalTick(this, cx);\n  }\n" in init and "async close(_cx) {\n    shoalStop(this);\n  }" in init, init
@@ -3538,6 +3552,34 @@ if shutil.which("node"):
           'eq(shoalTrackKey({ address: "r1", status: "blocked" }), "shoal:needs-you", "the clock follows the section");\n'
           'eq(shoalTrackKey({ address: "x", status: "done" }), "idle", "no group: Herdr\'s own key");\n'
           'eq(shoalWhenTip("Needs you", "6m"), "6m in Needs you: since this list saw the row move there", "what the time is");\n'
+          # the row's two times: in its section, and since the role's last ledger update (shoal.updated). Herdr's own
+          # duration format; a row's elements as the stand-ins record them: [its section time, its ledger time], tooltip
+          'const duration = (ms) => { const m = Math.floor(ms / 60000); if (m < 1) return "<1m"; if (m < 60) return `${m}m`;\n'
+          '  const h = Math.floor(m / 60); return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`; };\n'
+          'const at = (s) => Date.parse(`2026-11-24T${s}:00Z`);\n'
+          'const times = (address, section, stamp, status = "idle") => { const e = shoalWhenEl({ dim: "dim" }, { address, status }, section, at(stamp), now, duration);\n'
+          '  return [e.kids.map((k) => k.kids[0]), e.tip]; };\n'
+          'Object.assign(T, { w1: { "shoal.pane": "s1/w", "shoal.group": "waiting", "shoal.updated": "2026-11-24T13:00:00Z" },\n'
+          '  w2: { "shoal.pane": "s1/w", "shoal.group": "waiting", "shoal.updated": "2026-11-24T19:40:00Z" },\n'
+          '  w3: { "shoal.pane": "s1/w", "shoal.group": "waiting" },\n'
+          '  k1: { "shoal.pane": "s1/k", "shoal.group": "working", "shoal.updated": "2026-11-24T19:50:00Z" },\n'
+          '  s8: { "shoal.pane": "standalone/y", "shoal.group": "held" } });\n'
+          'const UPD = (d) => ` \\u00b7 last ledger update ${d} ago: its last state or queue write`;\n'
+          'eq(times("w1", "Waiting", "06:00"), [["7h", "\\u00b7 upd 7h"], "7h in Waiting: since its last ledger update, which the list uses because it did not see the change itself" + UPD("7h")],\n'
+          '   "the overnight case: a stamp older than the last update starts at the update");\n'
+          'eq(shoalWhen({ address: "w1" }, at("06:00")), { at: at("13:00"), ledger: true, upd: at("13:00") }, "the sort uses it too");\n'
+          'eq(times("w2", "Waiting", "19:44"), [["16m", "\\u00b7 upd 20m"], "16m in Waiting: since this list saw the row move there" + UPD("20m")],\n'
+          '   "live: a stamp newer than the last update is the list\'s own, the update beside it");\n'
+          'eq(times("w3", "Waiting", "06:00"), [["14h"], "14h in Waiting: since this list saw the row move there"], "no update label: as before");\n'
+          'eq(times("s8", "Held", "06:00"), [["14h"], "14h in Held: since this list saw the row move there"], "a seat: as before");\n'
+          'eq(times("zz", null, "06:00"), [["14h"], "14h in this state: since this list saw the row move there"], "Herdr\'s own agent: as before");\n'
+          # Working: a write comes inside the turn, so the stamp stands while the list watched without a break since it
+          'SHOAL_WATCHED = at("12:00"); SHOAL_LOOKED = at("19:00");\n'
+          'eq(times("k1", "Working", "19:00", "working"), [["1h", "\\u00b7 upd 10m"], "1h in Working: since this list saw the row move there" + UPD("10m")],\n'
+          '   "a write in a turn the list watched start moves nothing");\n'
+          'shoalWatch(at("19:01")); eq(SHOAL_WATCHED, at("12:00"), "a look within the gap keeps the watch");\n'
+          'shoalWatch(at("19:55")); eq(SHOAL_WATCHED, at("19:55"), "a pause past the gap (asleep) starts it again");\n'
+          'eq(times("k1", "Working", "19:00", "working")[0], ["10m", "\\u00b7 upd 10m"], "after a sleep: since the last update");\n'
           'const f = shoalFresh(now);\n'
           'eq(f.text, "status 30s ago", "the oldest machine\'s newest status");\n'
           'eq(f.old, false, "within the limit");\n'
