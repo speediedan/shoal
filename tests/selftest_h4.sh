@@ -807,6 +807,18 @@ check "handed app#9401 to tl" $H release --shoal $SID --spec "$SPEC" --slug up -
    --reason "maintainer ruling: tl owns it" --no-sync
 check "OFFER app#9401.* by=up" $H next --shoal $SID --spec "$SPEC" --slug tl --no-sync --peek
 check "claimed app#9401" $H claim --shoal $SID --spec "$SPEC" --slug tl --item app#9401:fix --no-sync
+# a wait on a peer, recorded with an item the waiter holds itself, waits on the peer (an approval), not on its queue:
+# the peer is never told to schedule it (then told TAKEN, drop it), and health never wakes it for it
+check "status=waiting/session-blocked" $H queue --shoal $SID --spec "$SPEC" --slug tl --wait session-blocked --holder "up's slot" \
+   --blocked-on up:app#9401 --no-sync
+check "BLOCKING tl since .* on its own app#9401: it waits on you" $H next --shoal $SID --spec "$SPEC" --slug up --no-sync --peek
+$H next --shoal $SID --spec "$SPEC" --slug up --no-sync --peek | grep -q "app#9401 -- NOT in your queue" \
+  && fail "a peer's own claim was put to the role it waits on to schedule"
+check "BLOCKING tl on its own app#9401" $H show --shoal $SID --spec "$SPEC" --slug up --no-sync
+env SHOAL_HEALTH_SHIFT_MIN=31 $H health --spec "$SPEC" --instance a --dry-run | grep -q "up blocking-unscheduled" \
+  && fail "health woke a role for a peer's own claim"
+check "status=waiting/session-blocked" $H queue --shoal $SID --spec "$SPEC" --slug tl --wait session-blocked --holder "up #9301" \
+   --blocked-on up:app#9301 --no-sync
 
 echo "== 12b GPU waits: another role's reservation, a time guess that outlives it, a request of one's own"
 # a synthetic reservation on this host held by another shoal's role: its holder pidfile names this shell (alive)

@@ -846,13 +846,23 @@ class View:
 
     def blocked_by(self, slug: str) -> list[dict]:
         """Roles whose latest state waits on `slug` (state `blocked_on` = `<slug>[:item]`):
-        [{role, item, since, holder}]. The blocker's `next` and the health quorum read this."""
+        [{role, item, since, holder, own}]. The blocker's `next` and the health quorum read this.
+        An item the waiter itself holds is not the blocker's to schedule: the waiter waits on the blocker (an
+        approval, a slot), not on its work. That entry has no item, and `own` names it (measured 2026-12-03: a peer
+        recorded `<slug>:<its own claim>`, and the blocker's `next` asked it to schedule an item it would then be told
+        to drop as TAKEN, while health woke it for not scheduling it)."""
         out = []
+
+        def entry(r: str, b: str, since: str, holder: str) -> dict:
+            item = b.split(":", 1)[1] if ":" in b else ""
+            w = self.winner(item_key(item)) if item else None
+            if w is not None and w.get("by") == r:
+                return {"role": r, "item": "", "own": item, "since": since, "holder": holder}
+            return {"role": r, "item": item, "own": "", "since": since, "holder": holder}
         for r, st in self.states.items():
             b = str(st.get("blocked_on") or "")
             if st.get("state") == "waiting" and b and b.split(":", 1)[0] == slug and r != slug:
-                out.append({"role": r, "item": b.split(":", 1)[1] if ":" in b else "",
-                            "since": st["ts"], "holder": st.get("holder", "")})
+                out.append(entry(r, b, st["ts"], st.get("holder", "")))
         # next items a peer recorded as blocked on this role (`queue --blocked ITEM=<slug>:<item>`)
         for r, q in self.queues.items():
             if r == slug:
@@ -860,8 +870,7 @@ class View:
             for waiting_item, b in (q.get("next_blocked") or {}).items():
                 b = str(b)
                 if b.split(":", 1)[0] == slug:
-                    out.append({"role": r, "item": b.split(":", 1)[1] if ":" in b else "",
-                                "since": q.get("ts", ""), "holder": f"{r}'s {waiting_item} waits on it"})
+                    out.append(entry(r, b, q.get("ts", ""), f"{r}'s {waiting_item} waits on it"))
         return out
 
     def held_unscheduled(self, slug: str) -> list[str]:
@@ -978,7 +987,8 @@ def render_role(view: View, slug: str, candidates: list[dict] | None = None,
     for h in view.held_unscheduled(slug):
         L.append(f"HELD-UNSCHEDULED {h}: claimed but in neither active nor next (schedule or release it)")
     for b in view.blocked_by(slug):
-        L.append(f"BLOCKING {b['role']} on {b['item'] or '(unnamed item)'} since {b['since']}")
+        L.append(f"BLOCKING {b['role']} on " + (b['item'] or (f"its own {b['own']}" if b.get('own') else '(unnamed item)'))
+                 + f" since {b['since']}")
     act = view.active(slug)
     L.append("claims: " + (", ".join(fmt_item(c) + (" [CONTESTED: lost]" if c.get("contested") else "")
                                      + (f" base={c['base']}" if c.get("base") else "") for c in act) or "none"))

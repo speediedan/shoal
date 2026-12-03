@@ -525,8 +525,13 @@ def cmd_next(a) -> int:
         out.append(f"HOLD UNREFERENCED {', '.join(holds)}: {HOLD_ADVICE}. Re-record it at this boundary if one fits")
     for b in view.blocked_by(slug):
         mine = b["item"] and item_key(b["item"]) in {item_key(x) for x in [active] + nxt if x}
+        if b.get("own"):
+            # the waiter holds the item itself and waits on this role (an approval, a slot): nothing to schedule here
+            out.append(f"BLOCKING {b['role']} since {b['since']} on its own {b['own']}: it waits on you, not on your "
+                       f"queue (answer it, or tell it what it waits for); do not schedule its item")
+            continue
         out.append(f"BLOCKING {b['role']} since {b['since']} on {b['item'] or '(item unnamed)'}"
-                   + ("" if mine else " -- NOT in your queue: schedule it (active or next) or say why in a pass"))
+                   + ("" if mine or not b["item"] else " -- NOT in your queue: schedule it (active or next) or say why in a pass"))
     st = view.role_state(slug) or {}
     import state as _st
     proven = (st.get("state") == "waiting" and st.get("rescan_utc") and st["rescan_utc"] < now_iso()

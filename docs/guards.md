@@ -143,7 +143,10 @@ ladders.
   `blocking-unscheduled` wakes the blocker when the item is not in its queue. `next`, `show` and
   `queue` flag `HELD-UNSCHEDULED` claims, which the holder schedules or releases with `--kind
   handoff`. With the matcher on, an item named by a peer's `--blocked-on` is lifted to the top of
-  the effective priority.
+  the effective priority. An item the waiter holds itself is not the blocker's to schedule (A waits on B for an
+  approval or a slot, not on B's work): `next` prints `BLOCKING <role> ... on its own <item>: it waits on you`, with
+  nothing to schedule, health raises no `blocking-unscheduled` for it, and the matcher does not lift it. Before this,
+  B was told to schedule the item and then, once it had, that the item was TAKEN, so no queue satisfied both.
 - **Signature:** `BLOCKING` or `HELD-UNSCHEDULED` lines in `next`; `blocking-unscheduled` wakes.
 
 ## Transfer attempted by mail
