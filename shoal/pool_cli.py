@@ -472,7 +472,8 @@ def inner_script(marker: str, claim: str, out: str, dev_env: dict, envname: str 
     lines = [f"mkdir {q(claim)} 2>/dev/null || {{ echo 'shoal: start claim already taken (the job moved); "
              f"not starting' >&2; exit 75; }}",
              f"date -u +%Y-%m-%dT%H:%M:%SZ > {q(marker)}", f"mkdir -p {q(out)}", f"export SHOAL_JOB_OUT={q(out)}"]
-    lines += [f"export {k}={q(v)}" for k, v in dev_env.items()]
+    # None unsets a selector: the job must not inherit one that hides its own devices
+    lines += [f"unset {k}" if v is None else f"export {k}={q(v)}" for k, v in dev_env.items()]
     if envname:
         lines.append(f"export SHOAL_CI_ENV={q(envname)}")
         py = (envd or {}).get("python") or ""
@@ -486,12 +487,20 @@ def inner_script(marker: str, claim: str, out: str, dev_env: dict, envname: str 
 
 
 def reservation_env(res: dict) -> dict:
-    """Device selectors for work inside a research reservation: its own devices, nothing else."""
+    """Device selectors for work inside a research reservation: its own devices, nothing else. Each vendor's selector is
+    set only when the reservation holds that vendor's devices, and the other is unset (None), never set empty: ROCm
+    PyTorch reads CUDA_VISIBLE_DEVICES as HIP does, so an empty one hid every device of an AMD-only reservation
+    (measured 2026-12-03: a job in a one-R9700 reservation saw torch.cuda.device_count() == 0 and the slot was spent).
+    HIP_VISIBLE_DEVICES is unset beside ROCR_VISIBLE_DEVICES: its indices would count the devices ROCR leaves."""
     devs = res.get("devices") or []
     if not devs:
         return dict(pool.CPU_ONLY_ENV)
     nv = [d["uuid"] for d in devs if d.get("vendor") != "amd"]
     amd = [d["uuid"] for d in devs if d.get("vendor") == "amd"]
+    if amd and not nv:
+        return {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": None, "ROCR_VISIBLE_DEVICES": ",".join(amd)}
+    if nv and not amd:
+        return {"CUDA_VISIBLE_DEVICES": ",".join(nv), "ROCR_VISIBLE_DEVICES": None}
     return {"CUDA_VISIBLE_DEVICES": ",".join(nv), "ROCR_VISIBLE_DEVICES": ",".join(amd)}
 
 

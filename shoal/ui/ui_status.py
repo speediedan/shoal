@@ -359,9 +359,13 @@ def _ctx_restart(spec, role) -> tuple[str, bool] | None:
 
 
 def ledger_explains_stop(hstatus: str, q: dict) -> bool:
-    """True when the ledger says why a role is not working: a recorded wait, or no active item and a recorded blocker on
-    every next item."""
+    """True when the ledger says why a role is not working: a recorded wait, no active item and a recorded blocker on
+    every next item, or no active item and no open ask with only asks the maintainer held (measured 2026-12-03: a role
+    whose only asks were deferred by the maintainer ended its turn naming them, and read says-waiting in Needs you with
+    nothing to answer; a held ask is listed in Held, and raised again when its hold ends)."""
     if hstatus == "waiting":
+        return True
+    if q.get("asks_held") and not q.get("asks") and not q.get("active"):
         return True
     from ledger import item_key
     nxt = [item_key(x) for x in q.get("next") or []]

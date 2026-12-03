@@ -410,6 +410,12 @@ class AgentState(unittest.TestCase):
         self.assertFalse(f("idle", dict(both, next_blocked={"a#1": "upstream:gh-issue:o/r#2"})), "one item is free")
         self.assertFalse(f("idle", dict(both, active="a#3:fix")), "an active item it stopped on")
         self.assertFalse(f("idle", {}), "nothing recorded: Claude's reading stands")
+        held = {"asks_held": [{"ask": "Post the draft?", "until": "maintainer"}]}
+        self.assertTrue(f("idle", held), "only asks the maintainer held: nothing to answer now")
+        self.assertFalse(f("idle", dict(held, asks=["Merge 95?"])), "an open ask beside them still needs you")
+        self.assertFalse(f("idle", dict(held, active="a#3:fix")), "an active item it stopped on")
+        s = self.state(role_status="idle", sub="", q=held, sess="blocked")
+        self.assertNotEqual(s["group"], "needs-you", s)
 
     def test_a_restart_ready_role_in_auto_mode_needs_nobody(self):
         import context
