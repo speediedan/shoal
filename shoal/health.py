@@ -44,6 +44,10 @@ boundary), so a new instance restarts the ladder and one instance never escalate
                      (jobs.THROTTLE_FULL_PCT): a WARN line when first seen, a page if it stays so    page@30
   claude-daemon      a Claude daemon or session a closing Herdr terminal would end (its HC_SCOPE)  page@10
 
+A service maintenance window on this host (`maintenance --service`, opened by `host-restart`) holds every ladder of the
+roles whose sessions it covers (their harness and account): no wake, restart, re-arm, respawn, park, unpark or page for
+them until it ends, and each ladder counts from its end.
+
 Wakes go through direct session wake (backends.Backend.wake), one implementation per
 ecosystem: opencode -> a send to the session; Claude with a live ledger-watch -> a wake
 request file the watcher delivers (/tmp/<id>/wake-<slug>); Claude with a dead watcher -> a
@@ -1409,7 +1413,8 @@ def claude_roster() -> dict:
     return out
 
 
-def stale_worker_upkeep(spec: ShoalSpec, acts: list, dry_run: bool = False, state: dict | None = None) -> None:
+def stale_worker_upkeep(spec: ShoalSpec, acts: list, dry_run: bool = False, state: dict | None = None,
+                       skip: set | None = None) -> None:
     """Respawn this host's idle Claude role workers that run an older Claude Code than the installed one (no turn:
     `claude respawn` brings a new worker on the same conversation, idle at its prompt). An old worker's own updater
     keeps reinstalling the current version, and every reinstall restarts the background service and drops every
@@ -1425,7 +1430,7 @@ def stale_worker_upkeep(spec: ShoalSpec, acts: list, dry_run: bool = False, stat
     be = get_backend("claude")
     rows = list((fake_sessions() or {}).get("claude") or []) if fake_sessions() is not None else be._agents(True)
     for role in spec.roles:
-        if role.ecosystem != "claude" or not role.session or not is_local(role, spec):
+        if role.ecosystem != "claude" or not role.session or not is_local(role, spec) or role.slug in (skip or ()):
             continue
         e = claude_find(rows, role.session)
         job = str((e or {}).get("id") or "")
@@ -2108,6 +2113,17 @@ def maintenance_window(led, server: str) -> dict | None:
         return None
 
 
+def service_holds(spec: ShoalSpec) -> dict[str, str]:
+    """{slug: `maintenance:<service>`} for this host's roles whose sessions a service maintenance window covers
+    (maintenance.service_hold, `shoal host-restart`). Never raises: no window read holds nothing."""
+    try:
+        import maintenance
+        out = {r.slug: maintenance.service_hold(r, spec) for r in spec.roles}
+        return {k: v for k, v in out.items() if v}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def host_instance() -> str:
     """A stable, non-identifying id for THIS machine (a hash of /etc/machine-id, else of the hostname and
     data root): beats carry it so two hosts that chose the same `server` name can be told apart. Server
@@ -2221,8 +2237,11 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 acts.append(("health", "context snapshot", p_))
         except Exception as exc:  # noqa: BLE001 - a snapshot never breaks a health run
             acts.append(("health", "context snapshot", f"skipped ({str(exc)[:80]})"))
+    # a service maintenance window (`shoal host-restart`) covers these roles' sessions: their dead workers, silence and
+    # dead watchers are expected until it ends, so nothing here wakes, restarts, re-arms, respawns, parks or pages them
+    svc_held = service_holds(spec)
     try:
-        stale_worker_upkeep(spec, acts, dry_run, state)
+        stale_worker_upkeep(spec, acts, dry_run, state, skip=set(svc_held))
     except Exception as exc:  # noqa: BLE001 - upkeep never breaks a health run
         acts.append(("health", "stale worker", f"upkeep skipped ({str(exc)[:80]})"))
     if view.freeze() is None:
@@ -2294,6 +2313,15 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             steps = LADDERS[c["condition"]]
         if c["condition"] in wake_off:  # features.health.wake_off: this condition pages, never wakes
             steps = [x for x in steps if x[1] != "wake"]
+        if c["slug"] in svc_held:
+            # the service its session runs on is being replaced: every condition of the role is expected (its worker is
+            # stopped, its watcher holds its wakes). The ladder waits, and counts from the window's end
+            lad["held_by"] = svc_held[c["slug"]]
+            if lad.get("held_said") != svc_held[c["slug"]]:
+                lad["held_said"] = svc_held[c["slug"]]
+                acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}",
+                             f"held (service maintenance window: {svc_held[c['slug']].split(':', 1)[1]})"))
+            continue
         hold = hold_of(c["slug"]) if c["condition"] not in HOLD_EXEMPT else {}
         if hold.get("attached"):
             # the role's watcher holds every wake for an attached client: a wake from here would be held too, and a page
@@ -2525,7 +2553,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             touched = {s for s, ts in (lim.get("affected") or {}).items() if ts >= floor} | set(lim.get("held") or [])
             for s in sorted(touched):
                 r_ = spec.role(s)
-                if r_ is None or not r_.session or accounts.name("claude", r_.account) != acct_name:
+                if r_ is None or not r_.session or accounts.name("claude", r_.account) != acct_name or s in svc_held:
                     continue
                 acts.append((s, "usage-limit reset:wake", request_wake(
                     spec, s, f"the {acct_name} account's usage limit reset at {r_reset}: a turn that errored, a turn you "
@@ -2540,7 +2568,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         touched = {s for s, ts in (lim.get("affected") or {}).items() if ts >= floor} | set(lim.get("held") or [])
         for s in sorted(touched):
             r_ = spec.role(s)
-            if r_ is None or not r_.session:
+            if r_ is None or not r_.session or s in svc_held:
                 continue
             acts.append((s, "usage-limit reset:wake", request_wake(
                 spec, s, f"the account usage limit reset at {lim['reset']}: a turn that errored, a turn you "
@@ -2576,7 +2604,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     if view.freeze() is None:
         try:  # after the ladders: a condition raised this run keeps its role out, and nothing above acts on a stopped session
             import park
-            park.auto_park(spec, spec_path, view, conds, state, acts, dry_run)
+            park.auto_park(spec, spec_path, view, conds + [{"slug": s_} for s_ in svc_held], state, acts, dry_run)
         except Exception as exc:  # noqa: BLE001 - never breaks a health run
             acts.append(("health", "auto-park", f"skipped ({str(exc)[:80]})"))
     if not dry_run:

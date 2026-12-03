@@ -30,6 +30,8 @@ Subcommands:
   brief         print/write one role's first prompt (restart uses this).
   install-systemd / uninstall-systemd   watcher units per shoal generation.
   claude-daemon  run each Claude account's daemon as a durable systemd --user service (claude_daemon.py).
+  host-restart  replace a host service (a Claude account's daemon) between turns and resume every session it
+                ends; previews unless --go (host_restart.py).
   spec absolutize-docs   rewrite relative role docs to absolute paths under --base.
   spec sources           list, add or remove a live shoal's priority-table sources (a board, a label).
   ledger verbs  offer | withdraw | claim | release | done | msg | show | fill |
@@ -92,6 +94,7 @@ import refs as _refs  # noqa: E402
 import logentry as _logentry  # noqa: E402
 import lifecycle as _lifecycle  # noqa: E402
 import claude_daemon as _claude_daemon  # noqa: E402
+import host_restart as _host_restart  # noqa: E402
 import archive as _archive  # noqa: E402
 import resource_usage as _resource_usage  # noqa: E402
 import pool_cli as _pool_cli  # noqa: E402
@@ -1499,6 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
     _logentry.add_parser(sub)
     _lifecycle.add_parser(sub)
     _claude_daemon.add_parser(sub)
+    _host_restart.add_parser(sub)
     _archive.add_parser(sub)
     _resource_usage.add_parser(sub)
     _pool_cli.add_parsers(sub)

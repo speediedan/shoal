@@ -420,7 +420,8 @@ def cmd_next(a) -> int:
         prio = priority.banner(slug)
     except Exception:  # noqa: BLE001 - the window's banner never breaks `next`
         prio = ""
-    for banner in (freeze_banner(view), offline_banner(view), maintenance.banner(view), prio):
+    for banner in (freeze_banner(view), offline_banner(view), maintenance.banner(view), maintenance.service_banner(view),
+                   prio):
         if banner:
             out.append(banner)
     try:

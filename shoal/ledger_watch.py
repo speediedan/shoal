@@ -30,6 +30,9 @@ session at an open question) it also records held_since=, held_reason=
 (`attached:<pid>` or `question`), held_events= and held_client=; they are
 cleared once it delivers, or once nothing is held. `health` pages a hold for
 an attached client once (`wakes-held`), and `next --peek` and `show` print it.
+In a service maintenance window that covers its role's sessions (maintenance.py,
+`shoal host-restart`) every watcher holds its new events the same way, with
+held_reason=`maintenance:<service>`, and delivers them once the window ends.
 A persistent watcher also records scope= (the `shoal-watch-*.scope` it moved
 into, watch_scope.py) or scope_note= (why it runs where it started).
 """
@@ -333,10 +336,11 @@ HOLD_KEYS = ("held_since", "held_reason", "held_events", "held_client")
 
 
 def note_hold(sc: dict[str, str], reason: str, n: int, client: str = "") -> None:
-    """Record (or clear) why a detached watcher holds n new events. Only a person at the session is recorded: an
-    attached client (`attached:<pid>`) or an open question (`question`); a turn in flight ends by itself and is not.
-    The since time is kept while the reason stays the same."""
-    if not (reason.startswith("attached:") or reason == "question"):
+    """Record (or clear) why a detached watcher holds n new events. Only a person at the session, or a window, is
+    recorded: an attached client (`attached:<pid>`), an open question (`question`), or a service maintenance window
+    (`maintenance:<service>`); a turn in flight ends by itself and is not. The since time is kept while the reason
+    stays the same."""
+    if not (reason.startswith(("attached:", "maintenance:")) or reason == "question"):
         if sc.get("held_reason"):
             print(f"{now_iso()} hold ended ({sc['held_reason']}, since {sc.get('held_since', '?')})", flush=True)
         for k in HOLD_KEYS:
@@ -349,9 +353,9 @@ def note_hold(sc: dict[str, str], reason: str, n: int, client: str = "") -> None
             sc["held_client"] = client
         else:
             sc.pop("held_client", None)
-        print(f"{now_iso()} HOLDING {n} event(s): "
-              + (f"an interactive client ({client}) is attached" if client else "the session is at an open question")
-              + "; delivered once it is gone", flush=True)
+        why = (f"a service maintenance window ({reason.split(':', 1)[1]}) is on" if reason.startswith("maintenance:")
+               else f"an interactive client ({client}) is attached" if client else "the session is at an open question")
+        print(f"{now_iso()} HOLDING {n} event(s): {why}; delivered once it is gone", flush=True)
     sc["held_events"] = str(n)
 
 
@@ -386,6 +390,8 @@ def hold_text(h: dict) -> str:
     at = since[11:16] + "Z" if since[:10] == now_iso()[:10] else since[5:16] + "Z"
     if h.get("attached"):
         return f"holding {h['events']} event(s) for an attached client pid {h['pid']} since {at}"
+    if str(h.get("reason", "")).startswith("maintenance:"):
+        return f"holding {h['events']} event(s) for a service maintenance window ({h['reason']}) since {at}"
     return f"holding {h['events']} event(s) at an open question since {at}"
 
 
@@ -462,6 +468,16 @@ def claude_session_hold(session: str) -> str:
     except Exception:  # noqa: BLE001
         return ""
     return "busy" if st == "busy" else ""
+
+
+def service_window(role, spec) -> str:
+    """`maintenance:<service>` while a service maintenance window on this host covers the role (maintenance.service_hold),
+    else ''. Never raises."""
+    try:
+        import maintenance
+        return maintenance.service_hold(role, spec)
+    except Exception:  # noqa: BLE001 - an unreadable marker never holds a wake
+        return ""
 
 
 def hold_reason(wake: str, session: str, ecosystem: str, repo_dir: str) -> str:
@@ -707,6 +723,13 @@ def cmd_ledger_watch(a) -> int:
         sc["fetch_fail"] = str(fails)
         if not new:
             note_hold(sc, "", 0)
+            save_sidecar(sc_path, sc)
+            continue
+        window = service_window(role, spec) if a.wake != "print" else ""
+        if window:
+            # the service this role's session runs on is being replaced (`shoal host-restart`): a wake now would start a
+            # turn the replacement has to wait for, or land in a daemon going away. Held, and delivered once it ends
+            note_hold(sc, window, len(new))
             save_sidecar(sc_path, sc)
             continue
         held = hold_reason(a.wake, session, role.ecosystem if role else "muse", repo_dir) if persistent else ""

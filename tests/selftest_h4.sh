@@ -79,6 +79,11 @@ python3 "$TESTD/test_resume_missing_cwd.py" || fail "resume restores a missing s
 python3 "$TESTD/test_claude_daemon.py" || fail "the durable Claude daemon service (tests/test_claude_daemon.py)"
 python3 "$TESTD/test_ask_answers.py" || fail "answers name their asks by id and reach a role at an open question (tests/test_ask_answers.py)"
 python3 "$TESTD/test_held_asks.py" || fail "an ask the maintainer deferred is held, never raised, and still shown (tests/test_held_asks.py)"
+python3 "$TESTD/test_host_restart.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_host_restart.py"; fail "a host service replaced between turns, every session resumed (tests/test_host_restart.py)"; }
+# a harness with no host service of its own is refused with what it has; a preview never needs one to exist
+check "REFUSED: codex has no restartable host service" $H host-restart --service codex
+check "muse has no restartable host service" $H host-restart --service muse --json
+check "ERROR: --go needs --reason" $H host-restart --service claude --go
 
 echo "== 1 working context: scope derives, migrate converts and removes scope"
 check '"tl-4-migration": 3.0' $H context show --shoal $SID --spec "$SPEC" --slug tl

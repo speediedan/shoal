@@ -206,12 +206,19 @@ def relaunch_accounts(spec, slugs: list[str], say=print) -> list[str]:
 
 def due(spec) -> list:
     """Parked local roles whose --until target has resolved (False from its provider; unknown never unparks)."""
+    import maintenance
     import providers
     from roles import is_local
     out = []
+    try:  # a service window (`host-restart`) on the role's harness and account: no new session there until it ends
+        windows = maintenance.read_services()
+    except Exception:  # noqa: BLE001
+        windows = {}
     for r in spec.roles:
         u = (getattr(r, "parked", None) or {}).get("until", "")
         if r.session or not u or not is_local(r, spec):
+            continue
+        if windows and maintenance.service_of(r.ecosystem, getattr(r, "account", "") or "") in windows:
             continue
         pending, why = providers.resolve(u, r.slug, spec.sid)
         if pending is False:
