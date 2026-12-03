@@ -262,10 +262,24 @@ skipping a role that has written since the toggle, and prints each host's answer
 to that host's quorum (`asks-on-return`, after its 3 min grace and its next tick) the return reached two roles 7
 min late (2026-11-27); the quorum stays the fallback when a host cannot be reached. A parked role holding asks has no
 session to wake: the toggle names it with the `unpark` line that brings it back to raise them. A saved standalone seat
-is no role, so neither the wakes nor the return mail reach one: `offline off` also tells each seat saved on this host
-that wrote to the shoal (as `ext:<label>`) since the offline record (`worker.proxy_seats`, `tell_seats`), one message
-through `handoff_flow.wake_seat` and only between its turns, so an operator seat that kept the group overnight reports
-to the maintainer (2026-11-30: the operator seat learned of a 15:53Z return only from the maintainer). "Between its
+is no role, so neither the wakes nor the return mail reach one. **Operator seats** (saved standalone seats that act
+for the maintainer while they are away) are registered with the mode, by the maintainer's choice: `offline on --proxy
+<label>[@<host>]` (repeatable; the host defaults to the one running the command), or, without `--proxy`, the host
+config's `[offline] operator_seats` (`config.operator_seats`, empty by default). The seats go into the `user-offline`
+event as `proxy: [{"label", "host"}]` (`worker.proxy_record`), so every host sees them; the offline banner in `next`
+and in every wake names them, with the rule that mail meant for a seat goes `msg --to ext:<label>`, never `--to user`
+(`worker.proxy_clause`; `ui status --json` carries them as `mode.offline_proxy`). `offline off` tells each operator
+seat once (`worker.seats_to_tell`, `tell_seats`): the union of the seats recorded with the `on` event, this host's
+configured ones, and the saved seats on this host that wrote to the shoal as `ext:<label>` since the offline record
+(`proxy_seats`, kept for an unregistered seat). A seat on this host gets one message through `handoff_flow.wake_seat`,
+only between its turns; a seat on another host is told by that host over its route (`tell_on_host`: `offline off
+--shoal <id> --wakes-here --tell-seat <label> --seat-shoals <ids> --at <ts>`, which wakes no role and records nothing,
+so it works on a host with no role of the shoal). `offline off --all` collects every shoal's seats into one plan and
+tells each seat once at the end, naming every shoal it acted for. Each seat's outcome is printed (`seat <label>[@<host>]:
+...`); a seat that cannot be told (not saved there, mid-turn, no route, `--no-sync`) never fails the toggle. Detection
+alone missed the return twice: 2026-11-30 (the operator seat learned of a 15:53Z return only from the maintainer), and
+2026-12-03, when the seat signed its proxy actions `--by user` (grants, mail), so it never wrote as `ext:<label>`,
+and a toggle from another host could not read this host's registry. "Between its
 turns" (`handoff_flow.between`, also the handoff's gate) includes a Claude background seat whose worker has exited:
 the live listing omits such a job and `--all` lists it with no pid (`health.claude_worker_gone`), and the wake
 resumes it. Read as unknown, it refused every wake and handoff to an idled-out seat (2026-12-01). `wake_seat` answers
@@ -1251,6 +1265,7 @@ generic default.
 | `skill_homes` | `SHOAL_SKILL_HOMES` (path-separated) | the existing standard homes: `~/.claude/skills`, `~/.agents/skills`, `~/.config/opencode/skills` |
 | `[tool_env]` | an exported variable of the same name wins | none: extra variables for every tool call and generated systemd unit (e.g. `OPENCHAMBER_DATA_DIR` for a server kept apart from a desktop app) |
 | `[accounts.<name>]` | (file only) | none: another account of a provider (`provider`, `env`, optional `badge`); see below |
+| `[offline] operator_seats` | (file only) | none: saved standalone seats (`<label>` here, or `<label>@<host>`) that `offline on` records as acting for the maintainer when it has no `--proxy`, and `offline off` tells of the return (section 4) |
 
 **Provider accounts** (`shoal/accounts.py`). An account is a way to run one provider's CLI: the same CLI with an
 environment overlay (`[accounts.claude-2] provider = "claude"`, `env = { CLAUDE_CONFIG_DIR = "~/.claude-2" }`). Every

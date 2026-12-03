@@ -67,6 +67,19 @@ Before you leave: `shoal offline on --shoal <id> --until "<when>"`. Roles then r
 and keep working, and pages are held. When you return: `shoal offline off --shoal <id>`, then
 answer the question sets each role raises (stale asks are dropped first).
 
+**An operator seat acting as proxy.** A saved standalone seat that keeps the group for the
+maintainer while they are away is told of their return only if `offline off` can find it, so
+register it when they leave: `shoal offline on ... --proxy <your label>` (`<label>@<host>` for a
+seat on another host; repeatable), or once in the host config, `[offline] operator_seats =
+["<your label>"]`, which `offline on` records when it has no `--proxy`. The registration is in the
+ledger, so a return toggled from any host (the laptop app included) tells the seat once, between
+its turns, naming every shoal. Registered, the seat may sign the maintainer's actions it carries out
+`--by user` (grants, mail) without losing the return message; an unregistered seat is found only
+when it wrote as `ext:<label>`. Roles send mail meant for the seat to `ext:<label>`, and the
+offline banner says so: read it with `shoal show --shoal <id> --slug ext:<label>` (or your mail
+watch). On the return message, report to the maintainer what you did and what is left, and treat
+any overnight latitude as ended unless they renew it.
+
 ## Freeze for a window
 
 Before a restart or maintenance window: `shoal freeze on --shoal <id> --note "<why>"`. Every role

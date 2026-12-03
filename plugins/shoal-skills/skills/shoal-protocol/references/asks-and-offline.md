@@ -97,6 +97,10 @@ The maintainer runs `shoal offline on` before stepping away and `shoal offline o
 - Do not wait on the maintainer and raise no prompted question.
 - Record each blocking ask with `queue --ask`, stack PRs where work depends on an unmerged one,
   and take the next unblocked item.
+- An operator seat may act for the maintainer while they are away (the banner names it:
+  `Operator seat(s) acting for them: ext:<label>`). A report or reply meant for that seat goes
+  `shoal msg --to ext:<label> --by <you>`, plain mail, which its mail watch reads. Never send it
+  `--to user`: only the maintainer reads that, and the seat never sees it.
 
 **On return** (and whenever `next` prints ASKS TO RAISE). A role holding asks, or waiting on the
 maintainer, is woken for this; every other role gets the return as mail, no wake, and at its next

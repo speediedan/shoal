@@ -124,12 +124,14 @@ class DetachedOfflineTests(unittest.TestCase):
 
 
 class FakeView:
-    def __init__(self, asks, offline=True, states=None, events=None):
-        self.asks, self.offline, self.done, self.states = asks, offline, {}, states or {}
+    def __init__(self, asks, offline=True, states=None, events=None, proxy=None):
+        self.asks, self.offline, self.done, self.states, self.proxy = asks, offline, {}, states or {}, proxy
         self.ledger = types.SimpleNamespace(events=lambda: list(events or []))
 
     def user_offline(self):
-        return {"ts": "2026-11-20T00:00:00Z"} if self.offline else None
+        if not self.offline:
+            return None
+        return {"ts": "2026-11-20T00:00:00Z", **({"proxy": self.proxy} if self.proxy else {})}
 
     def current_queue(self, slug):
         return {"asks": self.asks.get(slug, [])}
@@ -142,15 +144,19 @@ class OfflineOffTests(unittest.TestCase):
     """`offline off` on a synthetic shoal: the record first, the wakes a few at a time, the listing bounded."""
 
     def run_off(self, asks, wake, states, budget=5.0, dry_run=False, role_states=None, features=None, roles=None,
-                remote=None, sync=True, ledger_events=None, seats=None, seat_wake=None):
+                remote=None, sync=True, ledger_events=None, seats=None, seat_wake=None, state="off", proxy=None,
+                cur_proxy=None, config_seats=None, seat_hosts=None):
         events, lock = [], threading.Lock()
+        self.records = []
         roles = roles or [types.SimpleNamespace(slug=s) for s in ("r1", "r2", "r3", "r4", "idle")]
         spec = types.SimpleNamespace(sid="alpha-20261101-000000", ledger_dir="", effective_repos=["example/app"],
                                      roles=roles, features=features or {}, path="/specs/alpha/shoal.json")
 
         def append(by, typ, **k):
             events.append(("record", k.get("state")) if typ == "system" else (typ, by, k.get("to"), k.get("wake")))
-            return {"id": "ev1"}
+            if typ == "system":
+                self.records.append(k)
+            return {"id": "ev1", "ts": "2026-11-20T16:09:00Z"}
         led = types.SimpleNamespace(append=append, sync=sync)
 
         def wakes_on_host(host, sid, state):
@@ -172,23 +178,34 @@ class OfflineOffTests(unittest.TestCase):
             with lock:
                 events.append(("wake", slug))
             return wake(slug)
-        a = types.SimpleNamespace(sid=spec.sid, spec="", state="off", until="", note="", force=False, dry_run=dry_run,
-                                  no_sync=True, ledger_dir="")
+        a = types.SimpleNamespace(sid=spec.sid, spec="", state=state, until="", note="", force=False, dry_run=dry_run,
+                                  no_sync=True, ledger_dir="", proxy=list(proxy or []))
         out = io.StringIO()
         import handoff_flow
         import standalone
 
         def wake_seat(label, text, dry_run=False):
-            events.append(("seat", label, text))
-            return (seat_wake or {}).get(label, "woken: deliver")
-        with patch.object(worker, "_load", return_value=(spec, led, FakeView(asks, states=role_states,
-                                                                              events=ledger_events))), \
+            with lock:
+                events.append(("seat", label, text))
+            got = (seat_wake or {}).get(label, "woken: deliver")
+            if isinstance(got, Exception):
+                raise got
+            return got
+
+        def tell_on_host(host, label, sids, at):
+            with lock:
+                events.append(("seat-host", host, label, tuple(sids)))
+            return (seat_hosts or {}).get(host, f"seat {label}: woken: deliver")
+        view = FakeView(asks, offline=state == "off", states=role_states, events=ledger_events, proxy=cur_proxy)
+        with patch.object(worker, "_load", return_value=(spec, led, view)), \
              patch.object(standalone, "load_standalone", return_value=list(seats or [])), \
              patch.object(handoff_flow, "wake_seat", side_effect=wake_seat), \
              patch.object(worker, "View", return_value=FakeView({}, offline=False)), \
              patch.object(worker, "known_repos", return_value={}), patch.object(worker, "ref_state", side_effect=ref_state), \
              patch.object(worker, "HINT_BUDGET_S", budget), patch.object(health, "request_wake", side_effect=request_wake), \
              patch.object(worker, "wakes_on_host", side_effect=wakes_on_host), \
+             patch.object(worker, "tell_on_host", side_effect=tell_on_host), \
+             patch.object(worker.config, "operator_seats", return_value=list(config_seats or [])), \
              patch.object(worker.config, "server", return_value="host-a"), contextlib.redirect_stdout(out):
             t = time.monotonic()
             rc = worker._offline_one(a)
@@ -269,6 +286,149 @@ class OfflineOffTests(unittest.TestCase):
         _, out, events, _ = self.run_off({}, lambda s: "wake-file", {}, ledger_events=ev, seats=seats, dry_run=True)
         self.assertEqual(events, [])
         self.assertIn("would tell seat(s) ops", out)
+
+    def test_offline_on_records_each_proxy_seat_named_on_the_command_line(self):
+        # 2026-12-03: the operator seat that kept the group overnight was told nothing at the return; registered with
+        # the mode, every host's `offline off` finds it in the ledger
+        rc, out, _events, _ = self.run_off({}, lambda s: "wake-file", {}, state="on",
+                                           proxy=["ops", "ext:night@host-b", "ops@host-a"], config_seats=["cfg"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.records[0]["proxy"], [{"label": "ops", "host": "host-a"},
+                                                    {"label": "night", "host": "host-b"}],
+                         "host defaults to this one, ext: is allowed, a repeat is recorded once, the config not read")
+        self.assertIn("; operator seat(s) ops, night@host-b", out)
+        rc, out, _events, _ = self.run_off({}, lambda s: "wake-file", {}, state="on", proxy=["Not A Label"])
+        self.assertEqual((rc, self.records), (1, []), "a bad --proxy records nothing")
+        self.assertIn("ERROR: --proxy 'Not A Label' is not <label>[@<host>]", out)
+        rc, out, _events, _ = self.run_off({}, lambda s: "wake-file", {}, proxy=["ops"])
+        self.assertEqual((rc, self.records), (1, []), "--proxy belongs to `on`")
+        _, out, events, _ = self.run_off({}, lambda s: "wake-file", {}, state="on", proxy=["ops"], dry_run=True)
+        self.assertEqual(events, [])
+        self.assertIn("would record operator seat(s) ops", out)
+
+    def test_offline_on_without_proxy_records_the_hosts_configured_operator_seats(self):
+        rc, out, _events, _ = self.run_off({}, lambda s: "wake-file", {}, state="on",
+                                           config_seats=["ops", "night@host-b", "Bad Entry"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.records[0]["proxy"], [{"label": "ops", "host": "host-a"},
+                                                    {"label": "night", "host": "host-b"}])
+        self.assertIn("operator_seats: 'Bad Entry' skipped", out)
+        self.run_off({}, lambda s: "wake-file", {}, state="on")
+        self.assertNotIn("proxy", {k for k, v in self.records[0].items() if v is not None}, "none configured: no field")
+
+    def test_the_return_tells_the_union_of_registered_configured_and_detected_seats_once_each(self):
+        ev = [{"ts": "2026-11-20T09:12:00Z", "by": "ext:ops"}, {"ts": "2026-11-20T09:13:00Z", "by": "ext:scribe"}]
+        seats = [{"label": "ops", "session": "s1"}, {"label": "scribe", "session": "s2"}]
+        rc, out, events, _ = self.run_off({}, lambda s: "wake-file", {}, ledger_events=ev, seats=seats,
+                                          cur_proxy=[{"label": "ops", "host": "host-a"},
+                                                     {"label": "night", "host": "host-b"}],
+                                          config_seats=["ops", "desk", "night@host-b"])
+        self.assertEqual(rc, 0, out)
+        here = sorted(e[1] for e in events if e[0] == "seat")
+        self.assertEqual(here, ["desk", "ops", "scribe"], "recorded, configured and detected, each told once")
+        self.assertEqual([e[1:] for e in events if e[0] == "seat-host"],
+                         [("host-b", "night", ("alpha-20261101-000000",))], "a seat elsewhere is asked of its host once")
+        text = [e[2] for e in events if e[0] == "seat" and e[1] == "ops"][0]
+        self.assertIn("SHOAL alpha-20261101-000000: the maintainer is back (offline off at 2026-11-20T16:09:00Z)", text)
+        self.assertIn("--slug ext:ops", text)
+        self.assertIn("  seat night@host-b: seat night: woken: deliver", out)
+        _, out, events, _ = self.run_off({}, lambda s: "wake-file", {}, ledger_events=ev, seats=seats, dry_run=True,
+                                         cur_proxy=[{"label": "night", "host": "host-b"}], config_seats=["desk"])
+        self.assertEqual(events, [])
+        self.assertIn("would tell seat(s) desk, ops, scribe, night@host-b", out)
+
+    def test_a_proxy_that_signed_as_user_is_still_told(self):
+        # the seat acted for the maintainer, so it wrote `--by user` (grants, mail): detection by `ext:` found nothing
+        ev = [{"ts": "2026-11-20T09:12:00Z", "by": "user"}]
+        rc, out, events, _ = self.run_off({}, lambda s: "wake-file", {}, ledger_events=ev,
+                                          seats=[{"label": "ops", "session": "s1"}],
+                                          cur_proxy=[{"label": "ops", "host": "host-a"}])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([e[1] for e in events if e[0] == "seat"], ["ops"])
+        self.assertIn("  seat ops: woken: deliver", out)
+
+    def test_a_seat_that_cannot_be_told_never_fails_the_toggle(self):
+        rc, out, events, _ = self.run_off({"r1": ["merge #1"]}, lambda s: "wake-file", {},
+                                          cur_proxy=[{"label": "ops", "host": "host-a"},
+                                                     {"label": "night", "host": "host-b"}],
+                                          seat_wake={"ops": RuntimeError("registry unreadable")},
+                                          seat_hosts={"host-b": "FAILED rc=255 (ssh: connect refused); the seat is not told"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("  seat ops: not woken: registry unreadable", out)
+        self.assertIn("  seat night@host-b: FAILED rc=255", out)
+        self.assertIn("ASK r1 [1]: merge #1", out, "the listing still follows")
+        # an unpushed record: the other host is not asked for its seat either
+        rc, out, events, _ = self.run_off({}, lambda s: "wake-file", {}, sync=False,
+                                          cur_proxy=[{"label": "night", "host": "host-b"}])
+        self.assertEqual(rc, 0, out)
+        self.assertFalse([e for e in events if e[0] == "seat-host"], events)
+        self.assertIn("  seat night@host-b: not told: --no-sync", out)
+
+    def test_offline_off_all_tells_each_seat_once_naming_every_shoal(self):
+        import ui_status
+        import handoff_flow
+        ns = types.SimpleNamespace
+        told, asked = [], []
+
+        def load(a, pull=True):
+            spec = ns(sid=a.sid, ledger_dir="", effective_repos=["example/app"], roles=[ns(slug="r1")], features={},
+                      path=a.spec)
+            led = ns(append=lambda by, typ, **k: {"id": f"ev-{a.sid}", "ts": f"2026-12-03T16:0{len(told)}:00Z"},
+                     sync=True)
+            return spec, led, FakeView({}, proxy=[{"label": "ops", "host": "host-a"},
+                                                  {"label": "night", "host": "host-b"}])
+        a = ns(sid="", all_shoals=True, spec="", state="off", until="", note="", force=False, dry_run=False,
+               no_sync=False, ledger_dir="", proxy=[])
+        out = io.StringIO()
+        with patch.object(ui_status, "discover_all", return_value=["/l/shoals/alpha/shoal.json",
+                                                                   "/l/shoals/beta/shoal.json"]), \
+             patch.object(worker, "_load", side_effect=load), \
+             patch.object(worker, "View", return_value=FakeView({}, offline=False)), \
+             patch.object(handoff_flow, "wake_seat", side_effect=lambda label, text, dry_run=False:
+                          told.append((label, text)) or "woken: deliver"), \
+             patch.object(worker, "tell_on_host", side_effect=lambda host, label, sids, at:
+                          asked.append((host, label, tuple(sids))) or "woken: deliver"), \
+             patch.object(worker.config, "operator_seats", return_value=[]), \
+             patch.object(worker, "known_repos", return_value={}), \
+             patch.object(worker, "offline_defaults", lambda a: None), \
+             patch.object(worker.config, "server", return_value="host-a"), contextlib.redirect_stdout(out):
+            self.assertEqual(worker.cmd_offline(a), 0)
+        self.assertEqual(len(told), 1, told)
+        self.assertTrue(told[0][1].startswith("SHOAL alpha, beta: the maintainer is back"), told[0][1])
+        self.assertEqual(asked, [("host-b", "night", ("alpha", "beta"))])
+        self.assertIn("-- operator seats", out.getvalue())
+
+    def test_wakes_here_tells_a_seat_saved_on_this_host_with_no_role_to_wake(self):
+        import handoff_flow
+        told = []
+        a = types.SimpleNamespace(sid="alpha", spec="", state="off", dry_run=False, no_sync=False, ledger_dir="",
+                                  wakes_here=True, tell_seat=["night"], seat_shoals="alpha,beta",
+                                  at="2026-12-03T16:09:00Z")
+        out = io.StringIO()
+        with patch.object(worker, "_load", side_effect=AssertionError("a seat's tell reads no shoal")), \
+             patch.object(worker, "_wake_here", side_effect=AssertionError("and wakes no role")), \
+             patch.object(handoff_flow, "wake_seat", side_effect=lambda label, text, dry_run=False:
+                          told.append((label, text)) or "woken: resume"), contextlib.redirect_stdout(out):
+            self.assertEqual(worker._offline_one(a), 0)
+        self.assertEqual([x[0] for x in told], ["night"])
+        self.assertIn("SHOAL alpha, beta: the maintainer is back (offline off at 2026-12-03T16:09:00Z)", told[0][1])
+        self.assertIn("seat night: woken: resume", out.getvalue())
+
+    def test_another_hosts_seat_is_told_by_its_own_offline_over_its_route(self):
+        import routes
+        seen = {}
+
+        def run(argv, **kw):
+            seen["argv"] = argv
+            return types.SimpleNamespace(returncode=0, stdout="seat night: woken: resume\n", stderr="")
+        with patch.object(routes, "route", return_value={"ssh": "user@host-b"}), \
+             patch.object(routes, "resolve_host", return_value=""), patch("subprocess.run", side_effect=run):
+            got = worker.tell_on_host("host-b", "night", ["alpha", "beta"], "2026-12-03T16:09:00Z")
+        self.assertEqual(got, "seat night: woken: resume")
+        self.assertIn("offline off --shoal alpha --wakes-here --tell-seat night --seat-shoals alpha,beta --at "
+                      "2026-12-03T16:09:00Z", seen["argv"][-1])
+        with patch.object(routes, "route", return_value=None):
+            self.assertIn("no route to host-b", worker.tell_on_host("host-b", "night", ["alpha"], "now"))
 
     def roles_across_hosts(self):
         ns = types.SimpleNamespace

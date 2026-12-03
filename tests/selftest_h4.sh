@@ -665,11 +665,18 @@ check "user-offline on" env SHOAL_UI_LEDGER_ROOTS="$ROOT" XDG_CONFIG_HOME="$S/xd
 OUT=$($H next --shoal $SID --spec "$SPEC" --slug tl --peek --no-sync 2>&1)
 grep -q "until cfg-until (cfg-note)" <<<"$OUT" || fail "offline config defaults did not reach the mode event :: $OUT"
 check "user-offline off" $H offline off --shoal $SID --spec "$SPEC" --no-sync
-check "user-offline on" $H offline on --shoal $SID --spec "$SPEC" --until tomorrow --note "travel" --no-sync
+[ "$(rc_of $H offline on --shoal $SID --spec "$SPEC" --proxy "Not A Label" --force --no-sync)" = 1 ] \
+  || fail "offline on accepted a --proxy that is no seat label"
+[ "$(rc_of $H offline off --shoal $SID --spec "$SPEC" --proxy ops --no-sync)" = 1 ] || fail "offline off accepted --proxy"
+# an operator seat registered with the mode (on another host, so no seat on this one is woken here)
+check "operator seat(s) ops@far-host" $H offline on --shoal $SID --spec "$SPEC" --until tomorrow --note "travel" \
+  --proxy ext:ops@far-host --no-sync
 LONGMSG="RULES UPDATE selftest: $(printf 'word%.0s ' $(seq 1 60))END-OF-MAINTAINER-TEXT"
 $H msg --shoal $SID --spec "$SPEC" --by user --to tl --text "$LONGMSG" --no-sync >/dev/null
 OUT=$($H next --shoal $SID --spec "$SPEC" --slug tl --no-sync 2>&1)
 grep -q "USER OFFLINE since" <<<"$OUT" || fail "no offline banner :: $OUT"
+grep -q "Operator seat(s) acting for them: ext:ops; mail meant for a seat goes" <<<"$OUT" \
+  || fail "the offline banner does not name the registered operator seat :: $OUT"
 grep -q "END-OF-MAINTAINER-TEXT" <<<"$OUT" || fail "maintainer mail was shortened :: $OUT"
 ML=$(grep -n "^MAIL " <<<"$OUT" | cut -d: -f1); QL=$(grep -n "^QUEUE v" <<<"$OUT" | cut -d: -f1)
 [ -n "$ML" ] && [ "$ML" -lt "$QL" ] || fail "MAIL must print before QUEUE (a piped next consumed mail unseen) :: $OUT"
@@ -687,6 +694,7 @@ grep -q "ASK tl \[1\]: merge app#9201 (PR green) (LIKELY STALE: app#9201 merged)
 grep -q "ASK tl \[2\]: ruling on #9202 scope$" <<<"$OUT" || fail "open ask mislabelled :: $OUT"
 grep -q "2 recorded ask(s), 1 likely stale" <<<"$OUT" || fail "no return count :: $OUT"
 grep -q "^  woke tl: " <<<"$OUT" || fail "offline off does not say how each role was woken :: $OUT"
+grep -q "^  seat ops@far-host: not told: --no-sync" <<<"$OUT" || fail "offline off did not account for its seat :: $OUT"
 OUT=$($H next --shoal $SID --spec "$SPEC" --slug tl --peek --no-sync 2>&1)
 grep -q "ASKS TO RAISE: the maintainer is online" <<<"$OUT" && grep -q "at most 4 questions each" <<<"$OUT" \
   || fail "next lacks the return protocol :: $OUT"
