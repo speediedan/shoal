@@ -694,7 +694,9 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   freeing event, kept while one of its devices stays free (at most 12 h); an unread host keeps its last reading and
   frees nothing. A role is raised `capacity-freed` for an event newer than its wait, on a host other than the one
   its own request waits on (the pool grants it there in order), when enough devices stand free there for its need
-  (its waiting request's GPU count, else one), and for devices neither its own reservation nor its `resv:` target
+  (its waiting request's GPU count, else one), counting only cards with at least the memory of the smallest card on
+  the host its request waits on (a request waiting for a 32 GB card is not woken by a 24 GB one freeing elsewhere;
+  with no memory reported, count alone), and for devices neither its own reservation nor its `resv:` target
   or named reservations held (`wait-resolved` covers those). The condition is keyed by role and event, wakes once
   and is not held by `wake_gap_min`, so one freeing event wakes each waiting role at most once, through the usual
   delivery (a Claude role's watcher, never mid-turn). The wake names the host, how many devices of which
@@ -845,7 +847,7 @@ run takes at most one step per instance, and a cleared condition resets its ladd
 | --- | --- | --- |
 | `unacked-work` | an unacknowledged operational request in any status, an offer to an idle role, a `--now` offer, or an outstanding wake request | wake 10, wake 30, page 60 |
 | `wait-resolved` | a checkable wait target is no longer pending, or every reservation a research wait on a `time:` target names in its holder has ended (`state.named_ended`); a `job:` wait whose job ended while the role's other jobs run here names them (`jobs.running_siblings`), so the role re-points its wait | wake 15, restart 60 |
-| `capacity-freed` | a role in a GPU wait, and a device another role's reservation, a lease holder or a queued ticket held at the last run is free now on a pool host where enough stand free for its need (§6, "GPU capacity freed elsewhere"); keyed by role and freeing event, live while a freed device stays free; not held by `wake_gap_min` | wake at sighting, once |
+| `capacity-freed` | a role in a GPU wait, and a device another role's reservation, a lease holder or a queued ticket held at the last run is free now on a pool host where enough stand free for its need, counting only cards as large as those on the host its own request waits on (§6, "GPU capacity freed elsewhere"); keyed by role and freeing event, live while a freed device stays free; not held by `wake_gap_min` | wake at sighting, once |
 | `wait-validity` | any CI, lease or job wait (not `upstream`, and under wait discipline not one whose target is confirmed pending), every `validity_wake_min` (default 90); the ladder is keyed by the target, so re-declaring the same wait keeps escalating | wake, wake, restart, one interval apart |
 | `lease-orphan` (when `watch_leases` is on) | a lease its provider marks `orphan` (the holder's owner is gone, such as an abandoned CI build whose container still holds the lock), one per holder, counted from when the owner ended; the provider's reaper had its window | page 30 |
 
