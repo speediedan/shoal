@@ -641,6 +641,22 @@ class Builders(unittest.TestCase):
         self.assertIn("VIRTUAL_ENV=/v/e1", gpu[8])
         self.assertEqual(scope, "gpu:1 min-vram 16GiB")
 
+    def test_reservation_env_sets_only_its_vendors_selector(self):
+        # measured 2026-12-03: an empty CUDA_VISIBLE_DEVICES hid the one R9700 of an AMD-only reservation from ROCm PyTorch
+        amd = self.pc.reservation_env({"devices": [{"uuid": "GPU-a1", "vendor": "amd"}]})
+        self.assertEqual(amd, {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": None, "ROCR_VISIBLE_DEVICES": "GPU-a1"})
+        nv = self.pc.reservation_env({"devices": [{"uuid": "GPU-n1", "vendor": "nvidia"}, {"uuid": "GPU-n2"}]})
+        self.assertEqual(nv, {"CUDA_VISIBLE_DEVICES": "GPU-n1,GPU-n2", "ROCR_VISIBLE_DEVICES": None})
+        self.assertEqual(self.pc.reservation_env({}), dict(pool.CPU_ONLY_ENV), "no devices: CPU only, every selector empty")
+        with tempfile.TemporaryDirectory() as d:
+            m, c, o = (os.path.join(d, x) for x in ("granted", "claim", "out"))
+            inner = self.pc.inner_script(m, c, o, amd)
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="0")
+            r = subprocess.run(["/bin/bash", "-c", inner, "x", "/bin/sh", "-c",
+                                'echo "${CUDA_VISIBLE_DEVICES-unset}|${HIP_VISIBLE_DEVICES-unset}|$ROCR_VISIBLE_DEVICES"'],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "unset|unset|GPU-a1"), r.stderr)
+
     def test_inner_script_claim_and_marker(self):
         with tempfile.TemporaryDirectory() as d:
             m, c, o = (os.path.join(d, x) for x in ("granted", "claim", "out"))

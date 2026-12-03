@@ -755,7 +755,9 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   another host can run it. CI never queues behind a research hold. A `research` job placed with
   `--place` must run inside a granted reservation its role owns (`--reservation <id>` picks one of several),
   on that host, with no lease of its own and only the reservation's devices visible
-  (`CUDA_VISIBLE_DEVICES` for NVIDIA, `ROCR_VISIBLE_DEVICES` for AMD); without one it is refused, and
+  (`CUDA_VISIBLE_DEVICES` for NVIDIA, `ROCR_VISIBLE_DEVICES` for AMD; the other vendor's selector, and
+  `HIP_VISIBLE_DEVICES` beside ROCR, are unset, never set empty: ROCm PyTorch reads an empty
+  `CUDA_VISIBLE_DEVICES` and sees no device); without one it is refused, and
   it never moves.
 - **Azure agent rotation** (`shoal/agent_rotation.py`, `[azure_agent]` in the host config; on wherever
   `azure_org` is set). An Azure Pipelines self-hosted agent on a reserved host is outside the planner: its
