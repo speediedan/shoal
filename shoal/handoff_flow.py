@@ -77,7 +77,8 @@ def between(entry: dict) -> bool:
 
 def wake_seat(label: str, text: str, dry_run: bool = False) -> str:
     """Deliver `text` to a saved standalone seat on this host, the way an operator handoff asks one for a checkpoint,
-    only when it is between turns and never to the caller's own seat. Returns what happened."""
+    only when it is between turns and never to the caller's own seat. Returns what happened. A seat whose service is in a
+    maintenance window (`host-restart`) is not woken: its mail waits for the window's end."""
     here = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, os.path.join(here, "ui"))
     import backends
@@ -87,6 +88,10 @@ def wake_seat(label: str, text: str, dry_run: bool = False) -> str:
         return f"not woken: {exc}"
     if is_self(entry):
         return "not woken: it is the seat running this command"
+    import maintenance
+    win = maintenance.read_services().get(maintenance.service_of(entry["harness"], entry.get("account", "")))
+    if win:
+        return f"not woken: {maintenance.describe_service(win)} (its mail waits for the window's end)"
     if not between(entry):
         return "not woken: the seat is mid-turn (it reads the ledger when it finishes)"
     if dry_run:

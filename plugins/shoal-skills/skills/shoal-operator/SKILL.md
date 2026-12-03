@@ -82,6 +82,21 @@ hold is not enough on its own: each one dies at the host's first reboot. Still h
 `gpu` and `cpu-heavy` leases for the CI agent, and take them again after every boot in the window.
 End it with `shoal maintenance off --server <host>`, then wake any role that did not come back.
 
+## Replacing a Claude account's daemon
+
+A change to the daemon's own environment (a token, an MCP setting, an update that needs a fresh
+daemon) means replacing the process, and that ends every session of the account. Restarting
+`shoal-claude-daemon@<account>.service` does not replace it, and `claude daemon stop` by hand cuts
+turns short. Use `shoal host-restart --service claude:<account> --reason "<why>"` and read its
+preview: each session, its owner, its state and what holds the drain. A priority window warns and
+names whom it protects: do it outside such a window unless its owner agrees. Then add `--go`
+(`--checkpoint` to ask each role and seat for a checkpoint first; `--through-question` only when an
+open question may be dropped). It holds the affected wakes and health ladders in a service window,
+waits until every session is between turns, replaces the daemon and resumes each session by its id
+with its context. When the preview says your own session is a worker of that daemon, `--go` runs
+as a transient unit: end your turn at once, and you are resumed with a note naming its log. A run
+that ended midway is named by the next preview: finish it with `--resume-from <state file>`.
+
 ## Inbox
 
 Health pages are ledger messages to `user`, and, when the spec sets

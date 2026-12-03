@@ -15,6 +15,18 @@ before the planned reset). A window is therefore recorded where reboots cannot e
     shoal maintenance status [--server S] [--json]
 
 A window ends at `off` or at `--until`, whichever comes first, so a forgotten `off` does not hold a host for good.
+
+A SERVICE window (`--service <harness>:<account>`, what `shoal host-restart` opens while it replaces that service) is
+narrower: the host stays eligible for jobs, reservations and placement (a job is a unit of its own and survives the
+service), and only the sessions of that service on the host are affected. Every watcher of an affected local role holds
+its wakes (`maintenance:<service>`, shown by `next` and `show`) instead of delivering into a daemon going away, and the
+health quorum treats the role's dead worker, silence and dead watcher as expected (no wake, restart, re-arm or page)
+until the window ends. Its marker is `<data root>/_pool/service-maintenance.json` (one record per service), and each
+shoal ledger gets a `service-maintenance:<server>/<service>` mode event.
+
+    shoal maintenance on --service claude:<account> [--server S] --until <ISO|+30m> --note "<why>"
+    shoal maintenance off --service claude:<account> [--server S]
+    shoal maintenance status --service claude:<account> [--server S] [--json]
 """
 from __future__ import annotations
 
@@ -31,6 +43,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config  # noqa: E402
 
 MODE_PREFIX = "maintenance:"
+SERVICE_MODE_PREFIX = "service-maintenance:"  # not under MODE_PREFIX: a service window never reads as a host window
+HOLD_PREFIX = "maintenance:"  # a watcher's hold reason in a service window: `maintenance:<service>`
 
 
 def utc(t: float) -> str:
@@ -151,6 +165,136 @@ def refusal(view, target: str = "", now: float | None = None) -> str:
     return f"{describe(rec)} (`shoal maintenance status`)" if rec else ""
 
 
+# ---- service windows ------------------------------------------------------------------------------
+
+def parse_service(text: str, normalize: bool = True) -> str:
+    """`<harness>:<account>` as a canonical service key: the harness, and the account as `accounts.name` shows it (the
+    harness's own name for its default account). A bare harness means its default account. `normalize`: check the
+    account against this host's declared accounts (a remote host's are its own). Raises ValueError."""
+    harness, _, acct = (text or "").strip().partition(":")
+    harness, acct = harness.strip(), acct.strip()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", harness):
+        raise ValueError(f"--service {text!r}: give <harness>:<account>, as `claude:<account>`")
+    if normalize:
+        import accounts
+        acct = accounts.name(harness, accounts.normalize(harness, acct))
+    acct = acct or harness
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", acct):
+        raise ValueError(f"--service {text!r}: the account is not a plain name")
+    return f"{harness}:{acct}"
+
+
+def service_of(ecosystem: str, account: str = "") -> str:
+    """The service key the sessions of `ecosystem` on `account` belong to (`claude:<account>`)."""
+    import accounts
+    return f"{ecosystem}:{accounts.name(ecosystem, account or '')}"
+
+
+def service_marker_path() -> str:
+    return os.path.join(config.data_root(), "_pool", "service-maintenance.json")
+
+
+def _service_doc() -> dict:
+    try:
+        with open(service_marker_path()) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_services(now: float | None = None) -> dict[str, dict]:
+    """This host's service windows while they are on: {service: record}."""
+    return {k: v for k, v in sorted(_service_doc().items()) if active(v, now)}
+
+
+def write_service(service: str, state: str, until: str = "", note: str = "", by: str = "user") -> dict:
+    """Turn one service window on or off in this host's marker (ended windows are dropped as it is written)."""
+    rec = {"server": config.server(), "service": service, "state": state, "until": until, "note": note, "by": by,
+           "ts": utc(time.time())}
+    d = {k: v for k, v in _service_doc().items() if active(v) and k != service}
+    if state == "on":
+        d[service] = rec
+    p = service_marker_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".tmp", "w") as fh:
+        json.dump(d, fh, indent=1)
+    os.replace(p + ".tmp", p)
+    return rec
+
+
+def describe_service(rec: dict) -> str:
+    note = f": {rec['note']}" if rec.get("note") else ""
+    return (f"{rec.get('service') or '?'} on {rec.get('server') or '?'} under service maintenance until "
+            f"{rec.get('until') or '(no end)'}{note}")
+
+
+def service_hold(role, spec=None, now: float | None = None) -> str:
+    """`maintenance:<service>` while a service window on this host covers the role's sessions (its harness and account),
+    else "": its watcher holds its wakes, and health holds its ladders. Never raises."""
+    try:
+        if role is None or not getattr(role, "session", "") or not getattr(role, "ecosystem", ""):
+            return ""
+        if spec is not None:
+            from roles import is_local
+            if not is_local(role, spec):
+                return ""
+        wins = read_services(now)
+        key = service_of(role.ecosystem, getattr(role, "account", "") or "") if wins else ""
+        return HOLD_PREFIX + key if key in wins else ""
+    except Exception:  # noqa: BLE001 - an unreadable marker never holds a wake
+        return ""
+
+
+def service_banner(view, now: float | None = None) -> str:
+    lines = [f"SERVICE MAINTENANCE: {describe_service(e)}. Its sessions there are stopped between turns and resumed with "
+             f"their context; jobs and reservations go on. End your turn at a clean boundary"
+             for k, e in sorted((getattr(view, "modes", None) or {}).items())
+             if k.startswith(SERVICE_MODE_PREFIX) and active(e, now)]
+    return "\n".join(lines)
+
+
+def set_service(server: str, service: str, state: str, until: str = "", note: str = "", by: str = "user",
+                local_only: bool = False, no_sync: bool = False, say=print) -> int:
+    """A service window on or off: the marker on `server` (through its route when it is another host), then a mode event
+    in every shoal ledger of this clone. 0, or 2 when the marker could not be set."""
+    if server == config.server():
+        write_service(service, state, until, note, by=by)
+    else:
+        args = ["maintenance", state, "--service", service, "--server", server, "--local"] + (
+            ["--until", until, "--note", note] if state == "on" else [])
+        rc, out = _remote(server, args)
+        if rc != 0:
+            say(f"ERROR: could not set the service window on {server}: {out[-300:]}")
+            return 2
+    if local_only:
+        return 0
+    _ledger_events(by, SERVICE_MODE_PREFIX + f"{server}/{service}", f"service maintenance {state} {server} {service}",
+                   no_sync, say, server=server, service=service, state=state, until=until or None, note=note or None)
+    return 0
+
+
+def _ledger_events(by: str, mode: str, subject: str, no_sync: bool, say, wake_text: str = "", **fields) -> bool:
+    """One `system` mode event in every live shoal ledger of this clone (and a woken broadcast with `wake_text`)."""
+    from ledger import Ledger, LedgerError, sync_push
+    from roles import ShoalSpec
+    roots = set()
+    for path in _specs():
+        try:
+            spec = ShoalSpec.load(path)
+            if getattr(spec, "retired_utc", ""):
+                continue
+            led = Ledger(spec.sid, root=spec.ledger_dir)
+            led.append(by, "system", mode=mode, _commit=False, **fields)
+            if wake_text:
+                led.append(by, "msg", to="*", kind="info", wake=True, _commit=False, text=wake_text)
+            led.commit_own(by, f"{spec.sid} {subject}")
+            roots.add(led.root if led.sync else "")
+        except (LedgerError, OSError, ValueError) as exc:
+            say(f"WARNING: {os.path.basename(os.path.dirname(path))}: {exc}")
+    return all(sync_push(r) for r in roots if r) if not no_sync else True
+
+
 # ---- the command --------------------------------------------------------------------------------
 
 def _specs() -> list[str]:
@@ -177,6 +321,8 @@ def cmd_maintenance(a) -> int:
     now = time.time()
     server = a.server or config.server()
     local = server == config.server()
+    if getattr(a, "service", ""):
+        return cmd_service(a, server, local, now)
     if a.state == "status":
         if a.local or local:
             rec = read_local(now)
@@ -243,10 +389,63 @@ def cmd_maintenance(a) -> int:
     return 0
 
 
+def cmd_service(a, server: str, local: bool, now: float) -> int:
+    """`maintenance on|off|status --service <harness>:<account>`: a service window (module docstring)."""
+    try:
+        service = parse_service(a.service, normalize=local)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    if a.state == "status":
+        if a.local or local:
+            rec = read_services(now).get(service)
+            if a.json:
+                print(json.dumps(rec or {"server": config.server(), "service": service, "state": "off"}))
+            else:
+                print(describe_service(rec) if rec else f"{config.server()}: no service window for {service}")
+            return 0
+        rc, out = _remote(server, ["maintenance", "status", "--service", service, "--local", "--json"])
+        try:
+            rec = json.loads(out.splitlines()[-1]) if rc == 0 and out else None
+        except ValueError:
+            rec, rc = None, 2
+        if a.json or rc != 0:
+            print(out if rc == 0 else f"ERROR: could not read {server}'s service window: {out[-300:]}")
+        else:
+            print(describe_service(rec) if active(rec) else f"{server}: no service window for {service}")
+        return 0 if rc == 0 else 2
+    until = ""
+    if a.state == "on":
+        try:
+            until = parse_until(a.until, now)
+        except ValueError as exc:
+            print(f"ERROR: {exc}")
+            return 1
+        if not a.note:
+            print("ERROR: maintenance on needs --note (what the window is for)")
+            return 1
+    what = (f"service maintenance on {server} for {service} until {until}: {a.note}" if a.state == "on"
+            else f"service maintenance off on {server} for {service}")
+    if a.dry_run:
+        print(f"[dry-run] {what}: marker on {server}" + ("" if a.local else f", mode event in {len(_specs())} shoal(s)"))
+        return 0
+    if a.local:
+        write_service(service, a.state, until, a.note or "", by="user")
+        print(f"{what} (marker only)")
+        return 0
+    rc = set_service(server, service, a.state, until, a.note or "", no_sync=a.no_sync)
+    if rc == 0:
+        print(what)
+    return rc
+
+
 def add_parser(sub) -> None:
     p = sub.add_parser("maintenance", help="a host maintenance window (a deliberate reboot, reset or hang test): "
-                                           "on|off|status; jobs, reservations and placement refuse the host")
+                                           "on|off|status; jobs, reservations and placement refuse the host. With "
+                                           "--service: one service's window (its roles' wakes and health held)")
     p.add_argument("state", choices=["on", "off", "status"])
+    p.add_argument("--service", default="", help="a service window, not a host one: <harness>:<account> "
+                                                 "(claude:<account>); the host stays eligible for jobs")
     p.add_argument("--server", default="", help="the host (a server name; default this one)")
     p.add_argument("--until", default="", help="on: when it ends at the latest (ISO UTC, or +90m / +2h)")
     p.add_argument("--note", default="", help="on: what the window is for")

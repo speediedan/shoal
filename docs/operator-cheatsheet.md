@@ -244,6 +244,18 @@ export S=<id> SPEC=<path to the group's spec>
     shoal claude-daemon takeover --account <account>   # move an on-demand daemon that is live now; sessions keep running
     ```
 
+- Replace a Claude account's daemon (a token, an MCP setting, an update that needs a fresh daemon) without losing any
+  role's work. Restarting the unit does not do it. Preview first; `--go` waits until every session is between turns,
+  stops and restarts the daemon, and resumes each session by its id with its context. From a session on that account it
+  runs as a transient unit: end your turn when it says so.
+
+    ```bash
+    shoal host-restart --service claude:<account> --reason "<why>"                 # preview: sessions, owners, states, blockers
+    shoal host-restart --service claude:<account> --reason "<why>" --go --checkpoint
+    shoal host-restart --resume-from <state file>      # a run that ended midway (the preview names it)
+    shoal maintenance status --service claude:<account>   # the window it holds meanwhile (jobs go on)
+    ```
+
 - Upgrade a running group. It prints each change's rollout class (live, re-arm, brief, restart),
   runs the tests, and applies feature edits:
 

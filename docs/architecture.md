@@ -96,6 +96,7 @@ to match against), so a group can work from other trackers or a plain file.
 | host instruments | `shoal/psi_watch.py`, `shoal/kill_audit.py` (`kill-audit`) | run by the operator | memory-pressure fires and harness reaps, joined |
 | timers | `shoal/systemd.py` (`install-systemd`, `uninstall-systemd`) | per spec | systemd `--user` units named `shoal-<id>-<job>` |
 | Claude daemon service | `shoal/claude_daemon.py` (`claude-daemon`, `install-systemd --claude-daemon`) | per host, by hand | one durable `claude daemon` per Claude account as a systemd `--user` service (section 7) |
+| host service restart | `shoal/host_restart.py` (`host-restart`), service windows in `shoal/maintenance.py` (`maintenance --service`) | run by the operator; previews unless `--go` | replace a host service (a Claude account's daemon) between turns and resume every session it ends, by its id and with its context (section 7) |
 | preflight | `shoal/doctor.py` (`doctor`) | always | host checks, and group checks with `--spec` |
 | state primitive | `shoal/state.py` (`transition`) | always | heartbeat, wait proof and telemetry in one command |
 | operator UI | `shoal/ui/` (`ui status`, `ui line`, `view`, `ui open`, `ui feed`, `ui menu`), `plugins/shoal-herdr/` | run by the operator | a read-only status contract for every shoal on a host, a viewer that never resumes, and the Herdr adapter (section 12) |
@@ -357,6 +358,22 @@ A window ends at `maintenance off` or at `--until`, whichever comes first, so a 
 good. A remote host's marker is set through its route, and the command refuses when that host cannot be reached. What a
 window does not stop: work already running, and anything that does not go through shoal (the CI agent's own jobs, a raw
 lease): a test still holds the host's leases, and takes them again after each reboot.
+
+**Service windows** (`maintenance on|off|status --service <harness>:<account>`). Narrower than a host window: one service
+on one host (a Claude account's daemon, §7), opened by `host-restart` while it replaces that service. The host stays
+eligible for jobs, reservations and placement, since a job is a unit of its own and survives the service. The marker is
+`<data root>/_pool/service-maintenance.json` (one record per service, each with its own `--until`), and each shoal
+ledger gets a `service-maintenance:<server>/<service>` mode event (outside the `maintenance:` prefix, so no host window
+reads it). While it is on, a local role whose harness and account it covers (`maintenance.service_hold`):
+
+- has its watcher hold every new event with `held_reason=maintenance:<service>`, shown by `next` and `show` like any hold,
+  and delivered at the first tick after the window ends;
+- has every health ladder held: no wake, restart, re-arm, stale-worker respawn, auto-park, unpark or page, since its dead
+  worker, silence and dead watcher are expected. Each ladder then counts from the window's end, as after a hold for an
+  attached client;
+- and, for a standalone seat on that account, its mail wake waits (`handoff_flow.wake_seat`).
+
+`next` prints `SERVICE MAINTENANCE` on every host. A whole-host window is unchanged by any of this.
 
 **Priority windows** (`shoal/priority.py`). For a while the pool's GPUs and heavy CPU/memory belong to one role's program
 (Looped Lens phase 1, 2026-12-02 to 12-05). Measured 2026-12-02: a role outside that program took speediedl's 4090
@@ -904,7 +921,10 @@ from it would be held too, and its page would say "woken Nx without effect" of w
 (measured 2026-11-22: a user offer sat 6 h behind a client opened from a card and left open, paged as just that). When
 the client exits, each held ladder starts over from that moment, so it counts only wakes the role actually received.
 An open question is the role's own ask, which the daily digest already carries, so it pages nothing of its own; a page
-that falls due while one holds the wakes says they wait undelivered at the question instead of "without effect".
+that falls due while one holds the wakes says they wait undelivered at the question instead of "without effect". A
+service window (`host-restart`, §4 "Service windows") is the third recorded hold (`held_reason=maintenance:<service>`):
+every watcher of a role it covers holds, whatever its wake mode, and the quorum holds every ladder of that role, the
+exempt ones included, and pages nothing for it; each ladder starts over when the window ends.
 
 **The maintainer's answer goes through an open question.** A Claude role raises its recorded asks as an in-chat
 question, and the maintainer may answer the same asks from the Asks dialog. That answer is a woken `user` msg, which a
@@ -1113,6 +1133,53 @@ and the scope is collected when the watcher exits. A move never stops a watcher:
 container) or a failed call it runs on where it is, and the sidecar's `scope_note=` says why. `status` prints each live
 watcher's `scope=<unit>`, or `cgroup=<unit>` and the note. Off with `watch_scope = false` in the host config or
 `SHOAL_WATCH_SCOPE=0`; off under `SHOAL_FAKE_SESSIONS` unless `SHOAL_WATCH_SCOPE=1`.
+
+**Replacing a host service (`shoal host-restart`).** Applying a change to the daemon's own environment (a token, an MCP
+setting, an update that needs a fresh daemon) means replacing that process, which ends every session of the account;
+restarting the unit does not do it (KillMode=process restarts only `run`). Unplanned, the replacement cuts turns short.
+`shoal host-restart --service claude:<account> --reason <why> [--go]` does it between turns, in five steps
+(`shoal/host_restart.py`):
+
+1. **Preview** (the default, read-only): the daemon (pid, origin, cgroup, unit: `claude_daemon.holder`, `report`); every
+   session that is a worker of it, mapped to its owner (a local role of a live spec, a saved standalone seat, or
+   unmanaged; an interactive terminal session is no worker and is left alone); each one's state (mid-turn, at an open
+   question, in-session work in flight, only job or CI waiters, idle: `health.claude_liveness`, `claude_prompt_open`,
+   `claude_job_state`, `backends.work_in_flight`, `only_waiters`); its watcher (in its own scope or not), job units and
+   attached clients; then the refusals (the unit not installed, another run holding the per-service lock, a harness with
+   no service), the warnings (the caller's own session is a worker; a priority or host maintenance window is on, naming
+   whom it protects; an earlier run did not finish) and the steps `--go` would take.
+2. **Hold:** a service window (§4, "Service windows") until the drain deadline plus 15 min: affected watchers hold their
+   wakes, health holds the affected roles' ladders, and jobs run on.
+3. **Drain:** wait up to `--wait-seconds` (default 1800) until every affected session is between turns on two passes in a
+   row. With `--checkpoint` each role and seat is first asked, straight to its session past the hold, for a restart-ready
+   checkpoint, in the shape of a prepared handoff's request but saying the same session is resumed with its context. A
+   session at an open question holds the drain unless `--through-question`; in-session work that is not only job or CI
+   waiters holds it. At the deadline the run aborts: the window is released, nothing was stopped, and the record names
+   what held it.
+4. **Replace:** the session list (owner, session and job ids, account, cwd) goes to a state file under
+   `<data root>/_pool/host-restart/` first. Then the unit is stopped (its supervisor only, so it cannot start a daemon
+   while the workers end), the daemon stopped with `claude daemon stop --any` under the account's environment, every
+   recorded worker verified ended from `/proc` and the daemon lock (a `claude agents` listing would start a daemon on
+   demand), and the unit started until a new daemon of origin foreground holds the account in its cgroup (an on-demand one
+   that won the race is taken over). A worker that outlives the stop is reported and not resumed.
+5. **Resume and release:** each recorded session is resumed by its id (`ClaudeBackend._resume`) with a note: the
+   service, host, time and reason, that it was stopped between turns and resumed with its context, and that any
+   in-session task it held ended, so it re-checks its waits (a role is told to run `next`; a session resumed through its
+   question gets `QUESTION_CLOSED_NOTE` first). Each is verified live, a dead watcher is re-armed the way health does it
+   (`rearm_watcher`), the window is released, and the outcome per session goes to each affected shoal's ledger (a msg to
+   `user`, kind info), telemetry (`kind=host-restart`) and the host's `history.jsonl`. A session that did not resume is
+   reported, and health recovery owns it from there. `--resume-from <state file>` finishes a run that ended midway (or
+   releases one that ended before any stop).
+
+The caller's own session is usually a worker of the daemon it replaces (an operator seat on the default account), and it
+cannot wait for its own turn to end: `--go` then starts the protocol as a transient user unit
+(`shoal-host-restart-<account>-<stamp>`, outside the daemon's cgroup, with the caller's tool path and `SHOAL_*` settings
+but no per-account home), puts the caller's session in the resume list, prints the progress log, and tells the caller to
+end its turn. `--host H` runs the command on H over its route (`--go` there always detaches). The harness-specific steps
+sit behind a small adapter (status, sessions, stop all, start, verify, resume); Claude's is the one implemented. Codex
+and Muse run one process per turn (Codex's `app-server` lives for one call), so they have no host service to replace;
+opencode's server is OpenChamber's, which shoal neither starts nor supervises. Each is refused with that, so adding one
+later is one adapter.
 
 ### When roles wake, and what that costs
 
