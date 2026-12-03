@@ -164,9 +164,10 @@ class GpuWaits(unittest.TestCase):
                          ["r11260730-15d1", self.RID])
 
 
-def probe(gpus, leases=(), res=(), queue=(), ok=True):
-    """A synthetic `pool probe`: devices, the lease helper's status and the host's reservations."""
-    return {"gpus": [{"uuid": u} for u in gpus], "lease": {"ok": ok, "leases": list(leases), "queue": list(queue)},
+def probe(gpus, leases=(), res=(), queue=(), ok=True, vram=None):
+    """A synthetic `pool probe`: devices (with `vram` MiB each when given), the lease helper's status and the host's
+    reservations."""
+    return {"gpus": [dict({"uuid": u}, **({"vram_total_mib": vram} if vram else {})) for u in gpus], "lease": {"ok": ok, "leases": list(leases), "queue": list(queue)},
             "reservations": [dict({"alive": True, "state": "held"}, **r) for r in res]}
 
 
@@ -284,6 +285,26 @@ class CapacityFreed(unittest.TestCase):
         self.run_({"hosta": probe(["GPU-a0", "GPU-a1", "GPU-a2"], res=[mine, z]), "hostb": two})
         c = self.run_({"hosta": probe(["GPU-a0", "GPU-a1", "GPU-a2"], res=[mine]), "hostb": two})
         self.assertTrue(c and not [x for x in c if x["key"].startswith("free:hosta")], c)
+
+    def test_a_smaller_card_elsewhere_does_not_wake_a_request_for_a_larger_one(self):
+        # measured 2026-12-03: two roles waiting on a 32 GB card were woken over and over by 24 GB and 8 GB cards freeing
+        # on another host, none of which could hold their work
+        mine = resv(self.MINE, "example/role", state="waiting", want="gpus:1")
+        big = lambda res: probe(["GPU-a0", "GPU-a1"], res=res, vram=32624.0)  # noqa: E731
+        a_res = [resv(self.X, "example/peer", "GPU-a0", "GPU-a1"), mine]
+        small = lambda res: probe(["GPU-b0", "GPU-b1"], res=res, vram=24564.0)  # noqa: E731
+        self.run_({"hosta": big(a_res), "hostb": small([resv(self.Y, "other/peer", "GPU-b0", "GPU-b1")])})
+        self.assertEqual(self.run_({"hosta": big(a_res), "hostb": small([])}), [], "24 GB freed, 32 GB asked")
+        same = lambda res: probe(["GPU-c0"], res=res, vram=32624.0)  # noqa: E731
+        self.run_({"hosta": big(a_res), "hostb": small([]), "hostc": same([resv(self.Y, "other/peer", "GPU-c0")])})
+        c = self.run_({"hosta": big(a_res), "hostb": small([]), "hostc": same([])})
+        self.assertEqual([x["key"].split("@")[0] for x in c], ["free:hostc"], "a card as large as its host's wakes it")
+        self.assertIn("1 of 1 GPU(s)", c[0]["detail"])
+        # no memory reported anywhere: count only, as before
+        self.state.clear()
+        self.run_({"hosta": probe(["GPU-a0", "GPU-a1"], res=a_res),
+                   "hostb": probe(["GPU-b0"], res=[resv(self.Y, "other/peer", "GPU-b0")])})
+        self.assertEqual(len(self.run_({"hosta": probe(["GPU-a0", "GPU-a1"], res=a_res), "hostb": probe(["GPU-b0"])})), 1)
 
     def test_an_unread_host_keeps_its_last_reading_and_frees_nothing(self):
         self.run_(self.pool(b_res=[resv(self.Y, "other/peer", "GPU-b0", "GPU-b1")]))

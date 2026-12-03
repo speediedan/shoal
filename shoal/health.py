@@ -1294,6 +1294,8 @@ def capacity_freed(spec: ShoalSpec, view, state: dict, probes: dict | None = Non
                              and (e["host"] not in views or free_now(e))]
     rows = [dict(r, host=h) for h, p in probes.items() for r in ((p or {}).get("reservations") or [])
             if isinstance(r, dict) and r.get("alive", True)]
+    vram = {h: {str(g["uuid"]): float(g.get("vram_total_mib") or 0) for g in (p or {}).get("gpus") or []
+                if isinstance(g, dict) and g.get("uuid")} for h, p in probes.items()}
     out = []
     for slug, wt in sorted(cands.items()):
         owner = f"{spec.sid}/{slug}"
@@ -1304,18 +1306,27 @@ def capacity_freed(spec: ShoalSpec, view, state: dict, probes: dict | None = Non
             continue  # a scheduled window, or a run of its own: no wait on GPUs
         need = _gpu_need(mine)
         skip = {r["host"] for r in mine}
+        # a request waiting on a host asks for a card like that host's: a smaller one elsewhere cannot serve it
+        # (measured 2026-12-03: two roles waiting for a 32 GB card were woken over and over by 24 GB and 8 GB cards
+        # freeing on another host)
+        floor = min((m for h in skip for m in (vram.get(h) or {}).values() if m), default=0.0)
+
+        def fits(h: str, u: str) -> bool:
+            return not floor or (vram.get(h) or {}).get(u, 0.0) >= floor
         for ev in events:
             v = views.get(ev["host"])
             if v is None or ev["ts"] < wt["since"] or ev["host"] in skip:
                 continue
             ended = {}
             for u in free_now(ev):
+                if not fits(ev["host"], u):
+                    continue
                 x = ev["freed"][u]
                 if x.get("for") == owner or (x.get("resv") and x["resv"] in covered):
                     continue
                 what = f"reservation {x['resv']} ({x.get('for')})" if x.get("resv") else f"lease holder {x.get('who')}"
                 ended[what] = ended.get(what, 0) + 1
-            nfree = len(v["gpus"]) - len(v["busy"])
+            nfree = sum(1 for u in v["gpus"] if u not in v["busy"] and fits(ev["host"], u))
             if not ended or nfree < need:
                 continue
             h = ev["host"]
