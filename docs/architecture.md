@@ -2577,8 +2577,8 @@ status is (the oldest machine's newest, each on its tooltip), counting up by the
 only when the header changes and only at the lattice's full and balanced motion tiers (`shoalTick`, `motion.js` copied
 beside the clone); a row's time is its time in its section (`shoalTrackKey`
 keys Herdr's stamp on `shoal.group`), started no earlier than the role's last state or queue write where the list could
-not have seen it move (`shoalWhen`: the card's `shoal.updated`, from the row's `status_ts`), and a role row shows that
-last ledger update beside it (`upd 16m`); a role row's badge opens the actions dialog on that role's Asks whatever made it
+not have seen it move (`shoalWhen`: the card's `shoal.updated`, from the row's `status_ts`), and a role row's tooltip
+adds that last ledger update; a role row's badge opens the actions dialog on that role's Asks whatever made it
 ask (ledger asks, an open question, a user wait), and the dialog falls back to its actions, saying so, only when there
 is nothing there (`asksFallback`; its reopen at the remembered size keeps the verb, `resizeVerb`); and a role that finished an item and rests says
 `done` once (`DoneLatch`, from the row's `last_done`), which the app holds until someone looks. A card reports its

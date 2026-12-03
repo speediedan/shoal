@@ -818,8 +818,9 @@ shoal ui queue --shoal ID --role R [--json]        # one role's queue and its ca
   again). Herdr keyed it on the reported status, so a row moving between sections with the same status (needs you as
   asked, then as a question) kept its time. Its tooltip says what it is. A row with no group keeps Herdr's key. The
   first app start after the change starts every role row's clock once.
-- **A role row's last ledger update** (`7h · upd 16m`). After the section time, a role's row shows how long ago the
-  role last wrote its state or queue, as `upd 16m`. Its card labels that time as an absolute UTC time (`shoal.updated`,
+- **A role row's last ledger update** (in the row's tooltip). A role row shows one time, its time in its section; its
+  tooltip adds how long ago the role last wrote its state or queue (`last ledger update 16m ago`), kept out of the row
+  so the two are not read as one. Its card labels that time as an absolute UTC time (`shoal.updated`,
   from the row's `status_ts`: the later of its queue's and its state's `ts`, the same boundary `status_age_s` counts
   from), so the list counts both up between reads. A list only sees what happens while it looks: a turn moves a role
   to Working and back, but a laptop asleep or an app not running sees none of it, and a short turn can fall between
