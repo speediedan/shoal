@@ -585,6 +585,20 @@ own cgroup and of its parent slice (`some` and `full`, avg10/avg60, from the uni
 verdict. Health raises `job-throttled` for a throttled job of the group on its own host: a WARN line at first sight,
 a page if it is still throttled 30 min later.
 
+**A job that stops working without exiting raises an alert.** A fit that catches and logs a device fault, a pool whose
+one card ran out of memory while the rest of its chain runs on, or a hung collective leaves its unit `active`, and a
+`job:` wait reads it as pending until its budget runs out (measured 2026-12-04: a fit's out-of-memory stop went unseen
+about 4 h). `job run --alert-re REGEX --stall-min N [--stall-paths ...]` starts a scanner (`shoal/job_alert.py`, standard
+library only, copied beside the log on another host) inside the job's unit, beside its command: one JSON record per
+alert in `<unit>.alert` beside the rc file, for new log lines matching REGEX (one per poll, with the first line and the
+count) or for N minutes with nothing written to the log or under the stall paths (once per quiet spell; a placed job's
+clock starts at its lease grant). The wrapper stops the scanner when the command ends and waits for its last read, so a
+fault printed in the final seconds is still recorded. `job wait` prints `JOB-ALERT <unit> ...` and exits 7 for a record
+it has not reported, recording the highest reported number for that run in `<unit>.alert-seen`, so a re-armed wait
+continues after it; the verdict notes records nobody reported. The ledger watcher of a role whose wait targets the job
+emits a `JOB-ALERT` wake for unreported records on its second tick (a session's own waiter reports first), and a
+delivered wake marks them reported. The remote state read carries the newest records for a job on another host.
+
 **A `job:` wait is verified where the job runs.** `providers.job` reads the job's record on this host (`jobs.job_host`:
 its `host`, or its placement's host) and, for a job on another host, reads its unit and rc file there over the same
 route (`jobs.remote_state_cached`: one ssh read per host and unit per minute in a process, an unreachable answer

@@ -79,7 +79,12 @@ you no longer need, run `shoal pool release <id> --host <host>` on it (its `pool
 operator rather than waiting it out. Never run research as a `ci` job or under the host's lease directly: in the lease's
 first-come queue it sits ahead of CI builds, whose acquire steps then time out (measured 2026-11-08:
 three chains of recovery runs held a CI GPU for six hours ahead of two gated builds). Wait on research
-runs as `research-proto` (`--wait research-proto --target job:<name>`).
+runs as `research-proto` (`--wait research-proto --target job:<name>`). A run that can stop working without
+exiting (a fault it catches and logs, one card of a pool out of memory, a hang) takes `--alert-re '<regex>'` and
+`--stall-min <N> [--stall-paths <dir>[:<dir>...]]` on its `job run`: a new log line matching the regex, or N minutes
+with nothing written to the log or under those paths, ends your `job wait` with `JOB-ALERT` (exit 7) while the job
+runs on, and your watcher wakes you for one no waiter reported. Act on it (stop the job, fix and re-run, or let it run
+and re-arm the wait, which continues after that alert); do not write your own log-polling watcher for this.
 
 **Write the wait in one `queue` call, with a checkable target** (`--wait local-ci --holder "job
 <name>" --target job:<name>`). Do not follow it with a separate `shoal transition`: re-declaring a

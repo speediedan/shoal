@@ -364,7 +364,8 @@ def h4_disciplines(role: Role, spec: ShoalSpec) -> str:
                f"--shoal {sid} --slug {role.slug} --name <short> [--memory-high 24G] -- <cmd>` (wrap GPU work in "
                f"gpu_lease.sh inside <cmd>; a CPU-only suite takes `--cpu-light --place auto --repo <your checkout>` "
                f"after pushing its commit, so the pool runs it on the host that finishes it first instead of queueing "
-               f"behind this host's leases), ")
+               f"behind this host's leases; a run that can stop working without exiting adds `--alert-re '<regex>' "
+               f"--stall-min <N>`, so a fault line or N quiet minutes wakes you with JOB-ALERT while it runs on), ")
         if headless:
             # an in-turn `job wait` dies with the exec process (measured 2026-11-18: a Codex role's three waiters each
             # ended `Failed (exit -1)`); the watcher shoal runs already wakes it on the job's verdict
