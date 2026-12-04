@@ -4353,6 +4353,21 @@ assert rec._relayout(more, held, {"local/tag": ui_app.TABS_V}) and not calls and
 dry = ui_app.Reconciler(None, dry_run=True)
 assert dry._relayout(more, got, {"local/tag": ui_app.TABS_V}) and not calls, calls
 assert "[dry-run] tag: add s/t3 in a new tab roles 2 (the tabs in use stay as they are)" in dry.out, dry.out
+# every role parked: shoal closes the roles tabs and records that it did; the quiet sync reopens them once a role is
+# back (unparked), while roles tabs a person closed stay closed (measured 2026-12-04: a group parked whole, then two of
+# its roles unparked, showed none of them)
+calls.clear(); fg.update(t1="card", t2="card")
+emptied = {}
+assert rec._relayout(dict(space, tabs=[]), got, emptied) and ("tab.close", {"id": "tb", "confirmed": True}) in calls, calls
+assert emptied["local/tag"] == ui_app.EMPTIED and not any(c == "tab.new" for c, _ in calls), (emptied, calls)
+calls.clear()
+bare = {"id": "sp", "tabs": []}
+assert rec._relayout(space, bare, {"local/tag": ui_app.TABS_V}, sync=True) is True and not calls, "closed by a person: left closed"
+assert rec._relayout(space, bare, emptied, sync=True) and any(c == "tab.new" for c, _ in calls), calls
+assert emptied["local/tag"] == ui_app.TABS_V, "reopened once: the record is back to a normal build"
+calls.clear()
+assert rec._relayout(space, bare, {}, sync=True) is True and not calls, "no record at all: a quiet sync still leaves it"
+calls.clear(); fg["t2"] = "other"  # back to the card in use the cases below hold
 # the new tab takes no name the plan or the space already uses, and the apply pass adds no planned roles tab by name
 fg.update(t4="card", t5="card")
 split = dict(space, tabs=[{"name": "roles", "layout": "grid", "panes": [pane("t1"), pane("t2")]},
