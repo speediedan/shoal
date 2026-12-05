@@ -158,6 +158,13 @@ def privileged(rec: dict, slug: str) -> bool:
     return bool(slug) and (slug == owner_slug(rec) or slug in (rec.get("allow") or []))
 
 
+def role_slug(name) -> str:
+    """The role an approval names: `--to` takes a bare slug or `<shoal>/<slug>`, and the gate and `job run` look roles up by
+    their bare slug, so the shoal prefix is dropped. Measured 2026-12-05: an operator approved `<shoal>/<slug>`; the record
+    read fine in `status` but every `job run` of that role was still refused, so the approval did nothing."""
+    return str(name or "").rsplit("/", 1)[-1]
+
+
 def approval(rec: dict, slug: str, want: str, now: float | None = None, host: str | None = None) -> dict | None:
     """The owner's approval of `want` ("gpu" or "cpu-heavy") for `slug` on `host` while it lasts, else None. An approval
     that names hosts covers only those; one that names none covers every host. `host` defaults to this one; "*" asks
@@ -165,7 +172,7 @@ def approval(rec: dict, slug: str, want: str, now: float | None = None, host: st
     now = time.time() if now is None else now
     host = config.server() if host is None else host
     for ap in rec.get("approvals") or []:
-        if ap.get("slug") != slug or want not in (ap.get("what") or []):
+        if role_slug(ap.get("slug")) != slug or want not in (ap.get("what") or []):
             continue
         hosts = [h for h in ap.get("hosts") or [] if h]
         if hosts and host != "*" and host not in hosts:
@@ -540,7 +547,10 @@ def cmd_priority(a) -> int:
     if not a.to:
         print("ERROR: --to <slug> is required")
         return 1
-    aps = [x for x in cur.get("approvals") or [] if x.get("slug") != a.to]
+    if role_slug(a.to) != a.to:
+        print(f"(--to {a.to}: approvals name the role by its bare slug; recorded as {role_slug(a.to)})", file=sys.stderr)
+        a.to = role_slug(a.to)
+    aps = [x for x in cur.get("approvals") or [] if role_slug(x.get("slug")) != a.to]
     if a.state == "approve":
         what = [w for w in (a.what or "").split(",") if w]
         bad = [w for w in what if w not in WANTS]
