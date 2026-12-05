@@ -12,8 +12,10 @@ blocks was. Nothing is lost: each moved span sits in the log between `<!-- doc-t
 `<!-- doc-trim end <id> -->`, and `restore` puts every span back where its pointer is, byte for byte.
 
 Incarnation tags: `r65`, `C72`, `<role>-r65` (one family per doc, `r` or `C`: the one the `Last updated` line names,
-else the commoner one). The current incarnation is the tag on the newest `Last updated` line, else the highest tag in
-the doc, else `--current`. A block is led by a tag:
+else the commoner one). The current incarnation is `--current`, else the tag shoal recorded for the role whose start
+doc this is (its latest ledger state's `tag`), else the tag on the newest `Last updated` line, else the highest tag in
+the doc. That last guess is refused when it is above every block's own tag by more than one: a start doc names other
+roles' tags too (measured 2026-12-05: a lane at r19 mentioning a peer's `r38` read as r37). A block is led by a tag:
   - a heading below level 2 whose title names a tag: the heading and everything to the next heading at its level or above;
   - a list item at column 0 (`- `, `* `, `1. `) or a paragraph at column 0 whose lead names a tag. The lead is the first
     bold span (`**...**`), else a leading parenthesis (`(r64) ...`), else the first word (`r64:`, `lane-a-r64`).
@@ -63,8 +65,9 @@ def pointer_line(line: str) -> bool:
     return bool(POINTER.match(line))
 
 
-def incarnation(text: str, override: str = "") -> tuple[str, int] | None:
-    """(family, number) of the doc's current incarnation, or None when the doc names none."""
+def incarnation(text: str, override: str = "", guessed: list | None = None) -> tuple[str, int] | None:
+    """(family, number) of the doc's current incarnation, or None when the doc names none. `guessed` (a list) gets an
+    entry when the answer is the highest tag anywhere in the text, with no override and no tagged `Last updated` line."""
     if override:
         m = re.fullmatch(r"(?:.*-)?([rC])(\d{1,4})", override.strip())
         if not m:
@@ -89,6 +92,8 @@ def incarnation(text: str, override: str = "") -> tuple[str, int] | None:
         if newest:
             fam = newest[-1][0]
             return fam, max(n for f, n in newest if f == fam)
+    if guessed is not None:
+        guessed.append(True)  # the weakest source: the highest tag anywhere, peers' mentions included
     if not seen:
         return None
     fam = max(seen, key=lambda f: (len(seen[f]), f == "r"))
@@ -117,7 +122,8 @@ def plan(text: str, current: str = "") -> dict:
     the previous incarnation ({start, end, lead, tag, section}, 0-based line ranges, end exclusive); `spans` merge blocks
     that only blank lines separate (one pointer each)."""
     lines = text.splitlines(keepends=True)
-    inc = incarnation(text, current)
+    guessed: list = []
+    inc = incarnation(text, current, guessed)
     out = {"family": inc[0] if inc else None, "current": inc[1] if inc else None, "blocks": [], "spans": [],
            "lines": len(lines), "bytes": len(text.encode())}
     if inc is None:
@@ -180,6 +186,7 @@ def plan(text: str, current: str = "") -> dict:
         return j
 
     blocks = []
+    lead_tags: list[int] = []  # every block lead's own tag, moved or not (the refusal guard below)
     section = ""
     # the header (above the first ## section) never moves
     i = next((j for j in sorted(heads) if heads[j][0] == 2), n)
@@ -193,6 +200,7 @@ def plan(text: str, current: str = "") -> dict:
                 continue
             if level >= 3:
                 got = [t for f, t in tags(title, fam)]
+                lead_tags.extend(got)
                 if got and max(got) < cur - 1:
                     blocks.append({"start": i, "end": head_end(i), "lead": title, "tag": max(got), "section": section})
                     i = head_end(i)
@@ -212,12 +220,21 @@ def plan(text: str, current: str = "") -> dict:
         label = bool(LABEL.match(line.strip())) and not ITEM.match(line)
         end = body_end(i, label)
         got = [t for f, t in tags(lead, fam)]
+        lead_tags.extend(got)
         if got and max(got) < cur - 1:
             blocks.append({"start": i, "end": end, "lead": lead, "tag": max(got), "section": section})
         i = end
     # a block that holds a Last updated stamp stays: the stamp is the handover's proof of refresh. One that holds an
     # earlier trim's pointer moves with it (the log then holds that pointer, and the earlier span is still in the log)
     blocks = [b for b in blocks if not any(startdoc.STAMP.match(lines[k]) for k in range(b["start"], b["end"]))]
+    # guessed from the text (no --current, no recorded tag): when the current incarnation is above every block's own lead
+    # tag by more than one, the guess came from a mention, not from this doc's blocks, and trimming would move the doc's
+    # newest blocks. Refuse (measured 2026-12-05: a lane at r19 whose doc mentions a peer's `r38` read as current r37,
+    # and its own r18 and r19 blocks would have moved).
+    if guessed and lead_tags and max(lead_tags) < cur - 1:
+        out["refused"] = (f"the current incarnation {fam}{cur} was guessed from the text and is above every block's own "
+                          f"tag (newest {fam}{max(lead_tags)}): likely another role's tag; pass --current <your tag>")
+        return out
     spans = []
     for b in blocks:
         if spans and all(blank(k) for k in range(spans[-1]["end"], b["start"])) and spans[-1]["section"] == b["section"]:
@@ -324,6 +341,28 @@ def log_path(doc: str) -> str | None:
     return None
 
 
+def recorded_current(doc: str) -> str:
+    """The incarnation tag shoal itself recorded for the role whose start doc this is (its latest ledger state's `tag`,
+    such as `<slug>-r19`), or "" when no role names this doc or its ledger cannot be read. Authoritative where the text
+    is not: a start doc names other roles' tags too."""
+    try:
+        import refs
+        from ledger import Ledger, View
+        from roles import ShoalSpec, find_spec
+        path = os.path.normpath(os.path.abspath(os.path.expanduser(doc)))
+        for w in refs.roots()["roots"].get(path, []):
+            if w.get("kind") != "role":
+                continue
+            spec = ShoalSpec.load(find_spec(w["shoal"]))
+            st = View(Ledger(w["shoal"], root=spec.ledger_dir, sync=False), spec).role_state(w["slug"]) or {}
+            m = re.search(r"(?:^|-)([rC]\d{1,4})$", str(st.get("tag") or ""))
+            if m:
+                return m.group(1)
+    except Exception:  # noqa: BLE001 - no record: the text decides, under the refusal guard
+        return ""
+    return ""
+
+
 def cmd_doc_trim(a) -> int:
     doc = os.path.abspath(os.path.expanduser(a.path))
     try:
@@ -333,11 +372,20 @@ def cmd_doc_trim(a) -> int:
         print(f"doc-trim: cannot read {doc}: {exc}")
         return 2
     try:
-        p = plan(text, a.current)
+        current, source = a.current, "--current" if a.current else ""
+        if not current:
+            current = recorded_current(doc)
+            source = "the owning role's recorded incarnation" if current else ""
+        if source:
+            print(f"doc-trim: current incarnation {current} (from {source})", file=sys.stderr)
+        p = plan(text, current)
     except ValueError as exc:
         print(f"doc-trim: {exc}")
         return 2
     log = os.path.abspath(os.path.expanduser(a.log)) if a.log else log_path(doc)
+    if p.get("refused"):
+        print(f"doc-trim: refused: {p['refused']}")
+        return 2
     if p["current"] is None:
         print(f"doc-trim: {doc} names no incarnation tag (r65, C72): nothing to trim; --current names one")
         return 0 if not a.json else (print(json.dumps({"ok": True, "moved": 0})) or 0)
