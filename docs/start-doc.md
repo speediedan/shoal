@@ -66,7 +66,9 @@ previous incarnation goes, verbatim, to the companion log, and one pointer line 
 
 - **Tags**: `r65`, `C72` and `<role>-r65`; one family per doc (the one the `Last updated` line names, else the commoner
   one). Job names (`ab-r55-fit2`), paths (`tools_r55/`), request ids and card names are not tags. The current
-  incarnation is the tag on the newest `Last updated` line, else the highest tag; `--current r67` names it.
+  incarnation is `--current r67` when given, else the tag shoal recorded for the role whose start doc it is, else the tag on
+  the newest `Last updated` line, else the highest tag; that last guess is refused when it is above every block's own tag
+  by more than one (a doc names other roles' tags too).
 - **Blocks**: a subheading (level 3 or deeper) whose title names a tag, with everything to the next heading at its level
   or above; a column-0 paragraph or list item whose lead names a tag (the lead is the first `**bold**` span, else a
   leading parenthesis such as `(r64)`, else the first word such as `r64:`), with its indented continuation. A lead that
