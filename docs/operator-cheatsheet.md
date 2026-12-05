@@ -354,6 +354,13 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   `THROTTLED` when its own `full` avg60 is 50% or more: it reads `active` but stalls on memory. `job wait` prints
   `JOB-THROTTLED` once; health logs a WARN (`job-throttled`) and pages if it lasts 30 min. Stop a job sharing the
   slice, or raise `[jobs] slice_memory_high` in the host config.
+- `job run --alert-re REGEX --stall-min N [--stall-paths DIR[:DIR...]]` watches a job that can stop working without
+  exiting (a fault caught and logged, one card of a pool out of memory, a hang). A scanner inside the unit records an
+  alert on a new log line matching REGEX, or after N minutes with nothing written to the log or under the paths (a
+  placed job's clock starts at its lease grant). `job wait` exits 7 with `JOB-ALERT <unit> ...` while the job runs on,
+  and a re-armed wait continues after it; the watcher of a role waiting on `job:<name>` wakes it for an alert no waiter
+  reported. `job status` shows each such job's alert count and newest alert; alerts nobody saw are noted beside the
+  verdict. The scanner is copied to another host with the job, so it needs only `python3` there.
 - A host whose probe fails or is stale is ineligible, never an error: check it with
   `ssh <route> shoal pool probe --json`.
 - A research reservation takes the host's Azure agent out of rotation (`ci-any-vendor` removed, so

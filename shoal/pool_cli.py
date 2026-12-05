@@ -586,7 +586,8 @@ def launch(req: dict, target: dict, unit: str, p: dict, home: str, dry_run: bool
                             cwd=cwd, env=list(req.get("env") or []) + [f"GPU_LEASE_PROJECT={unit}"],
                             memory_high=req.get("memory_high", ""), memory_max=req.get("memory_max", ""),
                             job_slice=req.get("job_slice"), dry_run=dry_run, spec="", job_class=req.get("class") or "ci",
-                            no_swap=bool(req.get("no_swap")), swap_reason=req.get("swap_reason") or "")
+                            no_swap=bool(req.get("no_swap")), swap_reason=req.get("swap_reason") or "",
+                            alert=req.get("alert") or {}, placed=True)
     rc = jobs._run_remote(ns, wrapped, unit, p) if remote else jobs._run_local(ns, wrapped, unit, p)
     return rc, info
 
@@ -687,7 +688,7 @@ def run_placed(a, cmd: list[str], unit: str, p: dict) -> int:
            "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
            "cwd": os.path.abspath(a.cwd or src["path"] or os.getcwd()), "repo_path": src["path"], "url": src["url"],
            "sha": src["sha"], "repo": src["identity"], "ci_env": a.ci_env, "demand": dem, "class": a.job_class,
-           "stage_home": bool(a.ref and src["url"])}
+           "stage_home": bool(a.ref and src["url"]), "alert": getattr(a, "alert", None) or {}}
     rc, info = launch(req, target, unit, p, home, a.dry_run)
     if rc != 0 or a.dry_run:
         return rc
@@ -702,7 +703,8 @@ def run_placed(a, cmd: list[str], unit: str, p: dict) -> int:
         "claim": info["claim"], "out": info["out"], "worktree": info["worktree"], "mirror": info.get("mirror", ""),
         "decision": decision,
         "request": {k: req[k] for k in ("cmd", "env", "memory_high", "memory_max", "job_slice", "no_swap", "swap_reason",
-                                         "cwd", "repo_path", "url", "sha", "repo", "ci_env", "class", "stage_home")}})
+                                         "cwd", "repo_path", "url", "sha", "repo", "ci_env", "class", "stage_home",
+                                         "alert")}})
     save_meta(a.sid, unit, meta)
     jobs._emit(a.sid, a.slug, "placed", f"{unit} on {res['host']} ({res['reason']}) scope={info['scope']}",
                {"placement": decision})
@@ -757,7 +759,7 @@ def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
            "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
            "cwd": os.path.abspath(a.cwd or src["path"] or os.getcwd()), "repo_path": src["path"], "url": src["url"],
            "sha": src["sha"], "repo": src["identity"], "ci_env": a.ci_env, "demand": dem, "class": "research",
-           "reservation": res, "stage_home": bool(a.ref and src["url"])}
+           "reservation": res, "stage_home": bool(a.ref and src["url"]), "alert": getattr(a, "alert", None) or {}}
     rc, info = launch(req, target, unit, p, home, a.dry_run)
     if rc != 0 or a.dry_run:
         return rc
@@ -772,7 +774,8 @@ def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
         "max_moves": 0, "reservation": res["id"], "marker": info["marker"], "claim": info["claim"],
         "out": info["out"], "worktree": info["worktree"], "mirror": info.get("mirror", ""), "decision": decision,
         "request": {k: req[k] for k in ("cmd", "env", "memory_high", "memory_max", "job_slice", "no_swap", "swap_reason",
-                                         "cwd", "repo_path", "url", "sha", "repo", "ci_env", "class", "stage_home")}})
+                                         "cwd", "repo_path", "url", "sha", "repo", "ci_env", "class", "stage_home",
+                                         "alert")}})
     save_meta(a.sid, unit, meta)
     _attach(target["name"], home, res["id"], unit)
     jobs._emit(a.sid, a.slug, "placed", f"{unit} on {target['name']} ({reason})", {"placement": decision})

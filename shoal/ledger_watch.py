@@ -95,6 +95,49 @@ def now_iso() -> str:
 
 
 _RESOLVED_SEEN: set[str] = set()  # wait keys seen resolved on an earlier tick (the waittargets grace)
+_ALERTS_SEEN: set[str] = set()  # job-alert keys seen on an earlier tick (the same grace)
+
+
+def job_alert_wakes(sid: str, slug: str, target: str, sub: str) -> list[tuple[str, str]]:
+    """A wake for alerts of the job a role waits on (`job run --alert-re/--stall-min`, jobs.py) that no waiter has
+    reported, while the job still runs. Emitted on the second tick that sees them, like a resolved wait, so a session's
+    own `job wait` reports first; a delivered wake marks them reported (mark_alert_wakes), so the role's re-armed
+    `job wait` continues after them."""
+    import json as _json
+    import jobs
+    ref = target[len("job:"):]
+    unit = ref.removesuffix(".service") if ref.startswith("shoal-") else jobs.find_unit(sid, slug, ref)
+    try:
+        with open(jobs.paths(sid, unit)["meta"]) as fh:
+            meta = _json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(meta, dict) or not meta.get("alert"):
+        return []
+    host = jobs.job_host(sid, unit)
+    alerts = jobs.job_alerts(sid, unit, meta, jobs.remote_state_cached(host, unit) if host else None)
+    new = jobs.new_alerts(sid, unit, meta, alerts)
+    if not new:
+        return []
+    key = f"jobalert:{unit}@{meta.get('started_utc', '')}#{new[-1]['n']}"
+    if key not in _ALERTS_SEEN:
+        _ALERTS_SEEN.add(key)
+        return []
+    return [(key, f"JOB-ALERT {target} ({len(new)} new; the job is still running): {short(jobs.alert_text(new[-1]), 300)}"
+                  f": your {sub} wait still holds; act on it (stop the job, fix and re-run, or keep waiting), "
+                  f"then write one `queue`")]
+
+
+def mark_alert_wakes(sid: str, ids: list[str]) -> None:
+    """Record the job alerts a delivered wake carried as reported (see job_alert_wakes)."""
+    import jobs
+    for i in ids:
+        if not i.startswith("jobalert:"):
+            continue
+        rest, _, n = i[len("jobalert:"):].rpartition("#")
+        unit, _, started = rest.partition("@")
+        if n.isdigit() and unit:
+            jobs.mark_alert_seen(sid, unit, started, int(n))
 
 
 def peer_request_wakes(view: View, slug: str, m: dict) -> bool:
@@ -173,6 +216,8 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
                     _RESOLVED_SEEN.add(key)
                 else:
                     _RESOLVED_SEEN.discard(key)
+                    if pending is True and target.startswith("job:"):
+                        out += job_alert_wakes(view.ledger.sid, slug, target, w.get("sub", ""))
         except Exception as exc:  # noqa: BLE001 - a wait check never breaks (or wakes) the watcher
             print(f"{now_iso()} wait-check error: {short(str(exc), 120)}", file=sys.stderr)
     # an idle role with only blocked next items is as starved as one with none (features.blockers):
@@ -785,6 +830,11 @@ def cmd_ledger_watch(a) -> int:
                 save_sidecar(sc_path, sc)
         if a.wake == "print":
             continue
+        if fired:
+            try:
+                mark_alert_wakes(sid, ids)
+            except Exception as exc:  # noqa: BLE001 - never lose a delivered wake over this record
+                print(f"{now_iso()} alert-mark error: {short(str(exc), 120)}", file=sys.stderr)
         if persistent:
             # an opencode lane is woken by the send itself, so the watcher stays: no re-arm to forget
             # (measured 2026-10-12: shoal-aux took its wake, did not re-arm, and had no watcher for 20 min)

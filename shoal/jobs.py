@@ -34,6 +34,14 @@ avg10/avg60) is shown by `status`, and a job whose cgroup's full pressure averag
 reads `active` (measured 2026-11-25: the slice sat above its MemoryHigh for an hour at full avg10 65 to 80%, and a
 small GPU training job read 3 MB/s in D state while its reservation sat idle). `wait` prints one `JOB-THROTTLED`
 line when it first sees it, and notes it again beside the verdict; health raises `job-throttled` (health.py).
+
+A job that can stop doing useful work without exiting (a fault caught and logged, one card of a pool out of memory, a
+hung collective) is run with `--alert-re REGEX` and/or `--stall-min N [--stall-paths DIR[:DIR...]]`: a scanner inside
+its unit (job_alert.py) records an alert on a new matching log line, or on N minutes with nothing written. `wait` then
+prints `JOB-ALERT <unit> ...` and exits ALERT_RC while the job runs on; a re-armed `wait` continues after it. A role
+waiting on the job (`queue --wait ... --target job:<name>`) is woken by its watcher for an alert no waiter reported
+(ledger_watch.py), so a headless role with no in-session waiter hears it too (measured 2026-12-04: a fit's
+out-of-memory stop went unseen about 4 h while the rest of its chain ran on).
 """
 from __future__ import annotations
 
@@ -106,7 +114,10 @@ def paths(sid: str, unit: str) -> dict[str, str]:
             "meta": os.path.join(sdir, f"{unit}.json"), "jdir": jdir, "sdir": sdir,
             # a placed job's grant-time marker, its start claim (a move takes it first) and its outputs
             "granted": os.path.join(sdir, f"{unit}.granted"), "claim": os.path.join(sdir, f"{unit}.claim"),
-            "out": os.path.join(jdir, f"{unit}.out")}
+            "out": os.path.join(jdir, f"{unit}.out"),
+            # the alert scanner's output and spec (job_alert.py), and how much of it a waiter or watcher here reported
+            "alert": os.path.join(sdir, f"{unit}.alert"), "alert_spec": os.path.join(sdir, f"{unit}.alert-spec"),
+            "alert_seen": os.path.join(sdir, f"{unit}.alert-seen")}
 
 
 def _systemctl(*argv: str) -> subprocess.CompletedProcess:
@@ -312,10 +323,12 @@ def remote_paths(unit: str, home: str = "") -> dict[str, str]:
     base = f"{home}/shoal-jobs" if home else REMOTE_DIR
     return {"log": f"{base}/{unit}.log", "rc": f"{base}/{unit}.rc", "result": f"{base}/{unit}.result",
             "granted": f"{base}/{unit}.granted",
-            "claim": f"{base}/{unit}.claim", "out": f"{base}/{unit}.out"}
+            "claim": f"{base}/{unit}.claim", "out": f"{base}/{unit}.out",
+            "alert": f"{base}/{unit}.alert", "alert_spec": f"{base}/{unit}.alert-spec",
+            "alert_py": f"{base}/{unit}.alert.py"}
 
 
-HOST_KEYS = ("log", "rc", "result", "granted", "claim", "out")
+HOST_KEYS = ("log", "rc", "result", "granted", "claim", "out", "alert")
 
 
 def _newest(d: dict) -> float:
@@ -350,6 +363,108 @@ def remote_home(host: str) -> str:
         return ""
 
 
+# ---- alerts (job_alert.py) ----------------------------------------------------------------------------
+# `job run --alert-re REGEX --stall-min N [--stall-paths DIR[:DIR...]]` starts a scanner inside the job's unit. It
+# writes one record per alert beside the rc file; `job wait` returns JOB-ALERT on a record it has not reported
+# (the job keeps running), and the watcher wakes the role whose `job:` wait names the job (ledger_watch.py). Each
+# reader records the highest sequence number reported for the run in `<unit>.alert-seen`, so a re-armed `job wait`
+# continues after the alert that woke the role instead of returning on it again.
+ALERT_TAIL = 5      # records a remote state read carries (the newest)
+ALERT_RC = 7        # `job wait`'s exit code on a JOB-ALERT
+SCANNER = os.path.join(HERE, "job_alert.py")
+
+
+def alert_spec(a) -> tuple[dict, str]:
+    """({"re", "stall_min", "stall_paths"} or {}, error) from `job run`'s alert options."""
+    rx = getattr(a, "alert_re", "") or ""
+    stall = getattr(a, "stall_min", None)
+    raw_paths = [x for v in (getattr(a, "stall_paths", None) or []) for x in str(v).split(":") if x]
+    if stall is not None and stall <= 0:
+        return {}, "--stall-min must be a positive number of minutes"
+    if not rx and not stall:
+        return {}, ("--stall-paths needs --stall-min (minutes of silence that raise a stall alert)"
+                    if raw_paths else "")
+    if rx:
+        try:
+            re.compile(rx)
+        except re.error as exc:
+            return {}, f"--alert-re {rx!r} is not a Python regular expression: {exc}"
+    if raw_paths and not stall:
+        return {}, "--stall-paths needs --stall-min (minutes of silence that raise a stall alert)"
+    return {"re": rx, "stall_min": float(stall or 0), "stall_paths": raw_paths}, ""
+
+
+def wrapper_script(rc_path: str, alert: dict | None = None) -> str:
+    """The unit's bash -c script: the command, then its exit code to `rc_path`. With `alert` ({"py", "log", "file",
+    "spec"} paths), the scanner runs beside the command; when the command ends it is stopped and waited for (it reads
+    the log's last lines first, about a second), so the exit code is written after its last alert. Its failure never
+    touches the command or its exit code. Only `$@`, `$?`, `$!` and `$x` inside the one script word: systemd expands
+    `${NAME}` and `$$` in a transient unit's command (result_hook), never these."""
+    q = shlex.quote
+    if not alert:
+        return f'"$@"; rc=$?; echo "$rc" > {q(rc_path)}; exit "$rc"'
+    return (f'python3 {q(alert["py"])} {q(alert["log"])} {q(alert["file"])} {q(alert["spec"])} </dev/null & s=$!; '
+            f'"$@"; rc=$?; kill "$s" 2>/dev/null; wait "$s" 2>/dev/null; echo "$rc" > {q(rc_path)}; exit "$rc"')
+
+
+def parse_alerts(text: str) -> list[dict]:
+    """Alert records from an alert file's text (malformed lines skipped), in order."""
+    out = []
+    for line in str(text or "").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and isinstance(d.get("n"), int):
+            out.append(d)
+    return out
+
+
+def read_alerts(path: str) -> list[dict]:
+    return parse_alerts(_read_raw(path))
+
+
+def alert_seen(sid: str, unit: str, started: str) -> int:
+    """The highest alert number reported for the run that started at `started` (0 for another run, or none)."""
+    w = _read_raw(paths(sid, unit)["alert_seen"]).split()
+    return int(w[1]) if len(w) == 2 and w[0] == (started or "-") and w[1].isdigit() else 0
+
+
+def mark_alert_seen(sid: str, unit: str, started: str, n: int) -> None:
+    p = paths(sid, unit)
+    if n <= alert_seen(sid, unit, started):
+        return
+    try:
+        os.makedirs(p["sdir"], exist_ok=True)
+        with open(p["alert_seen"], "w") as fh:
+            fh.write(f"{started or '-'} {int(n)}\n")
+    except OSError:
+        pass
+
+
+def job_alerts(sid: str, unit: str, meta: dict | None = None, rstate: dict | None = None) -> list[dict]:
+    """The alert records of `unit`'s current run as a reader here sees them: the newest few from the remote state read
+    for a job on another host (`rstate`), else the alert file under host_paths()."""
+    if rstate is not None:
+        return list(rstate.get("alerts") or [])
+    return read_alerts(host_paths(unit, paths(sid, unit)).get("alert", ""))
+
+
+def new_alerts(sid: str, unit: str, meta: dict, alerts: list[dict]) -> list[dict]:
+    seen = alert_seen(sid, unit, (meta or {}).get("started_utc", ""))
+    return [x for x in alerts if x["n"] > seen]
+
+
+def alert_text(rec: dict) -> str:
+    """One alert as words."""
+    if rec.get("kind") == "stall":
+        return (f"stall: nothing written to the log or the stall paths for {rec.get('idle_min', '?')} min "
+                f"(at {rec.get('ts', '?')})")
+    cnt = int(rec.get("count") or 1)
+    return (f"match: {cnt} new log line{'s' if cnt != 1 else ''} matched (first, at {rec.get('ts', '?')}: "
+            f"{str(rec.get('line', ''))[:200]})")
+
+
 def remote_state(host: str, unit: str) -> dict[str, str]:
     """{ActiveState, LoadState, rc, granted, rc_mtime, boot_id, result} for a remote unit in one ssh call; {}
     when unreachable. `granted` is a placed job's grant-time marker (empty until its lease is granted); `result`
@@ -364,14 +479,16 @@ def remote_state(host: str, unit: str) -> dict[str, str]:
               f"echo ---; cg=$(systemctl --user show -p ControlGroup --value {shlex.quote(unit)}.service 2>/dev/null); "
               f'echo "$cg"; r="${{SHOAL_CGROUP_ROOT:-/sys/fs/cgroup}}"; '
               f'echo ---; if [ -n "$cg" ]; then cat "$r$cg/memory.pressure" 2>/dev/null; fi; '
-              f'echo ---; if [ -n "$cg" ]; then cat "$r$(dirname "$cg")/memory.pressure" 2>/dev/null; fi; true')
+              f'echo ---; if [ -n "$cg" ]; then cat "$r$(dirname "$cg")/memory.pressure" 2>/dev/null; fi; '
+              # the alert scanner's file: its last records (job_alert.py); each carries its own sequence number
+              f"echo ---; tail -n {ALERT_TAIL} {rp['alert']} 2>/dev/null; true")
     try:
         r = _ssh(host, script, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     if r.returncode != 0:
         return {}
-    parts = (r.stdout.split("---\n") + [""] * 9)[:9]
+    parts = (r.stdout.split("---\n") + [""] * 10)[:10]
     d = {}
     for line in parts[0].splitlines():
         k, _, v = line.partition("=")
@@ -381,6 +498,7 @@ def remote_state(host: str, unit: str) -> dict[str, str]:
     d["result"] = parts[5].strip()
     d["ControlGroup"] = parts[6].strip()
     d["pressure"] = pressure_from(d["ControlGroup"], parts[7], parts[8]) if d["ControlGroup"] else {}
+    d["alerts"] = parse_alerts(parts[9])
     return d
 
 
@@ -619,7 +737,19 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
         print(f"JOB-ALREADY-RUNNING {unit} on {host} (follow it with `shoal job wait --shoal {a.sid} --slug {a.slug} --name {a.name}`)")
         return 4
     boot_id = st.get("boot_id", "")  # the wait tells a reboot from a local loss by comparing it
-    inner = f'"$@"; rc=$?; echo "$rc" > {rp["rc"]}; exit "$rc"'
+    spec = dict(getattr(a, "alert", None) or {})
+    if spec and getattr(a, "placed", False):
+        spec["gate"] = rp["granted"]  # a placed job's stall clock starts at its lease grant, not while it queues
+    inner = wrapper_script(rp["rc"], {"py": rp["alert_py"], "log": rp["log"], "file": rp["alert"],
+                                      "spec": rp["alert_spec"]} if spec else None)
+    stage_alert = ""
+    if spec:  # the scanner and its spec travel with the job: the other host needs no shoal checkout for them
+        import base64
+        with open(SCANNER, "rb") as fh:
+            src = base64.b64encode(fh.read()).decode()
+        js = base64.b64encode(json.dumps(spec).encode()).decode()
+        stage_alert = (f"echo {src} | base64 -d > {shlex.quote(rp['alert_py'])} && "
+                       f"echo {js} | base64 -d > {shlex.quote(rp['alert_spec'])} && ")
     high, mx = _slice_limits(a)
     slice_sh = ensure_slice_script(high, mx)
     rargv = ["systemd-run", "--user", "--unit", unit, "--collect", "--quiet",
@@ -631,7 +761,8 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
     rargv += ["/bin/bash", "-c", inner, "shoal-job"] + cmd
     launch = " ".join(shlex.quote(x) for x in rargv)
     script = (f"test -d {shlex.quote(cwd)} || {{ echo 'no such remote cwd: {cwd}' >&2; exit 3; }}; "
-              f"mkdir -p {shlex.quote(os.path.dirname(rp['log']))} && rm -rf {rp['rc']} {rp['result']} {rp['granted']} {rp['claim']} && "
+              f"mkdir -p {shlex.quote(os.path.dirname(rp['log']))} && rm -rf {rp['rc']} {rp['result']} {rp['granted']} {rp['claim']} {rp['alert']} && "
+              f"{stage_alert}"
               f"printf '\\n### job {unit} start on %s\\n' \"$(date -u +%FT%TZ)\" >> {rp['log']} && {slice_sh + ' && ' if slice_sh else ''}{launch}")
     if a.dry_run:
         print(f"[dry-run] ssh {host} {script}")
@@ -650,8 +781,12 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
             "memory_high": a.memory_high, "memory_max": a.memory_max, "class": getattr(a, "job_class", "ci"),
             "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
             "slice": {"name": JOBS_SLICE, "high": high, "max": mx} if slice_sh else {}, "boot_id": boot_id}
+    if spec:
+        meta["alert"] = spec
     with open(p["meta"], "w") as fh:
         json.dump(meta, fh, indent=1)
+    if os.path.exists(p["alert_seen"]):
+        os.remove(p["alert_seen"])
     _emit(a.sid, a.slug, "job-start", f"{unit} on {host} {' '.join(cmd)[:100]}")
     print(f"JOB-STARTED {unit} on {host} log={host}:{rp['log']}\n"
           f"follow with (background command, re-arm freely): "
@@ -663,6 +798,10 @@ def cmd_run(a) -> int:
     cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
     if not cmd:
         print("ERROR: job run needs a command after --")
+        return 1
+    a.alert, why = alert_spec(a)
+    if why:
+        print(f"ERROR: {why}")
         return 1
     _view = None
     try:  # a freeze (before a restart or maintenance window) starts no new jobs
@@ -740,7 +879,11 @@ def cmd_run(a) -> int:
 
 def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
     cwd = os.path.abspath(a.cwd or os.getcwd())
-    wrapper = ["/bin/bash", "-c", f'"$@"; rc=$?; echo "$rc" > {shlex.quote(p["rc"])}; exit "$rc"', "shoal-job"]
+    spec = dict(getattr(a, "alert", None) or {})
+    if spec and getattr(a, "placed", False):
+        spec["gate"] = p["granted"]  # a placed job's stall clock starts at its lease grant, not while it queues
+    wrapper = ["/bin/bash", "-c", wrapper_script(p["rc"], {"py": SCANNER, "log": p["log"], "file": p["alert"],
+                                                            "spec": p["alert_spec"]} if spec else None), "shoal-job"]
     high, mx = _slice_limits(a)
     slice_name = JOBS_SLICE if slice_unit_text(high, mx) else ""
     argv = ["systemd-run", "--user", "--unit", unit, "--collect", "--quiet",
@@ -760,11 +903,14 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
     os.makedirs(p["sdir"], exist_ok=True)
     if slice_name:
         ensure_slice(high, mx)
-    for f in (p["rc"], p["result"], p["granted"]):
+    for f in (p["rc"], p["result"], p["granted"], p["alert"], p["alert_seen"]):
         if os.path.exists(f):
             os.remove(f)
     if os.path.isdir(p["claim"]):
         os.rmdir(p["claim"])
+    if spec:
+        with open(p["alert_spec"], "w") as fh:
+            json.dump(spec, fh)
     with open(p["log"], "a") as fh:
         fh.write(f"\n### {now_iso()} job {unit} start: {' '.join(shlex.quote(x) for x in cmd)} (cwd {cwd})\n")
     r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
@@ -776,6 +922,8 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
             "memory_high": a.memory_high, "memory_max": a.memory_max, "class": getattr(a, "job_class", "ci"),
             "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
             "slice": {"name": JOBS_SLICE, "high": high, "max": mx} if slice_name else {}}
+    if spec:
+        meta["alert"] = spec
     with open(p["meta"], "w") as fh:
         json.dump(meta, fh, indent=1)
     _emit(a.sid, a.slug, "job-start", f"{unit} {' '.join(cmd)[:120]}")
@@ -851,6 +999,38 @@ def _placed_verdict(a, unit: str, meta: dict, rc, granted: str, end_ts) -> None:
         pool_cli.on_verdict(a, unit, meta, rc, granted, end_ts)
 
 
+def _alerted(a, unit: str, meta: dict, alerts: list[dict], where: str = "") -> bool:
+    """Print a JOB-ALERT verdict for alerts this run has not reported, record them as reported, True if any."""
+    if not meta.get("alert"):
+        return False
+    new = new_alerts(a.sid, unit, meta, alerts)
+    if not new:
+        return False
+    started = meta.get("started_utc", "")
+    first_n = new[0]["n"]
+    seen = alert_seen(a.sid, unit, started)
+    skipped = first_n - seen - 1  # a remote read carries only the newest few
+    print(f"JOB-ALERT {unit}{where} ({len(new) + max(skipped, 0)} new; the job is still running): "
+          + alert_text(new[-1]))
+    for rec in new[:-1][-3:]:
+        print(f"  earlier: {alert_text(rec)}")
+    print(f"act on it (stop the job, fix and re-run, or let it run), then re-arm `{config.cli()} job wait "
+          f"--shoal {a.sid} --slug {a.slug} --name {meta.get('name') or a.name}`: it continues after this alert")
+    mark_alert_seen(a.sid, unit, started, new[-1]["n"])
+    _emit(a.sid, a.slug or "?", "job-alert", f"{unit}: {alert_text(new[-1])}"[:200])
+    return True
+
+
+def _alert_note(a, unit: str, meta: dict, alerts: list[dict]) -> None:
+    """Beside a verdict: the alerts of the run nobody reported before it ended (then recorded as reported)."""
+    if not meta.get("alert"):
+        return
+    new = new_alerts(a.sid, unit, meta, alerts)
+    if new:
+        print(f"alerts during the run not reported before it ended: {len(new)} (last: {alert_text(new[-1])})")
+        mark_alert_seen(a.sid, unit, meta.get("started_utc", ""), new[-1]["n"])
+
+
 def _wait_remote(a, unit: str, meta: dict) -> int:
     host = meta["host"]
     rp = {"log": meta.get("log") or remote_paths(unit)["log"]}
@@ -872,6 +1052,8 @@ def _wait_remote(a, unit: str, meta: dict) -> int:
                 watch.see(st.get("pressure") or {})
                 if _placed_poll(a, unit, meta, st.get("granted", "")):
                     return MOVED
+                if _alerted(a, unit, meta, job_alerts(a.sid, unit, meta, st), f" on {host}"):
+                    return ALERT_RC
             else:
                 gone = _placed_gone(a, unit, meta) if not st.get("rc") else ""
                 if gone == "moved":
@@ -899,6 +1081,7 @@ def _wait_remote(a, unit: str, meta: dict) -> int:
                 print(verdict)
                 if watch.verdict_note():
                     print(watch.verdict_note())
+                _alert_note(a, unit, meta, job_alerts(a.sid, unit, meta, st))
                 try:
                     r = _ssh(host, f"tail -n {int(a.tail)} {rp['log']} 2>/dev/null", timeout=30)
                     print(f"--- log tail ({host}:{rp['log']}):\n{r.stdout.rstrip() or '(no log)'}")
@@ -939,6 +1122,8 @@ def _wait_local(a, unit: str, p: dict, meta: dict) -> int:
             watch.see(pressure_of(st.get("ControlGroup", "")))
         if active and _placed_poll(a, unit, meta, _read(p.get("granted"))):
             return MOVED
+        if active and _alerted(a, unit, meta, read_alerts(p.get("alert", ""))):
+            return ALERT_RC
         if not active:
             rc = None
             try:
@@ -966,6 +1151,7 @@ def _wait_local(a, unit: str, p: dict, meta: dict) -> int:
             print(verdict)
             if watch.verdict_note():
                 print(watch.verdict_note())
+            _alert_note(a, unit, meta, read_alerts(p.get("alert", "")))
             print(f"--- log tail ({p['log']}):\n{tail(p['log'], a.tail)}")
             if meta.get("placement"):
                 end = os.path.getmtime(p["rc"]) if rc is not None else None
@@ -1048,7 +1234,8 @@ def cmd_status(a) -> int:
             pr = st.get("pressure") or {}
             print(f"{m['unit']}{where}: {st.get('ActiveState', 'unreachable')}{' THROTTLED' if pr.get('throttled') else ''} "
                   f"rc={st.get('rc') or '-'} started={m['started_utc']}{granted}{_swap_text(m)} :: {' '.join(m['cmd'])[:80]}"
-                  + (f"\n    {pressure_text(pr)}" if pr and st.get("ActiveState") == "active" else ""))
+                  + (f"\n    {pressure_text(pr)}" if pr and st.get("ActiveState") == "active" else "")
+                  + _status_alerts(m, st.get("alerts") or []))
             continue
         st = unit_state(m["unit"])
         rc = "-"
@@ -1063,8 +1250,21 @@ def cmd_status(a) -> int:
         pr = pressure_of(st.get("ControlGroup", "")) if st.get("ActiveState") == "active" else {}
         print(f"{m['unit']}: {st.get('ActiveState', '?')}/{st.get('SubState', '?')}{' THROTTLED' if pr.get('throttled') else ''} "
               f"rc={rc} started={m['started_utc']}{granted}{_swap_text(m)} :: {' '.join(m['cmd'])[:80]}"
-              + (f"\n    last: {last}" if last else "") + (f"\n    {pressure_text(pr)}" if pr else ""))
+              + (f"\n    last: {last}" if last else "") + (f"\n    {pressure_text(pr)}" if pr else "")
+              + _status_alerts(m, job_alerts(a.sid, m["unit"], m)))
     return 0
+
+
+def _status_alerts(m: dict, alerts: list[dict]) -> str:
+    """`status`'s alert line for a job started with alert options: what it watches, and its newest alert."""
+    spec = m.get("alert") or {}
+    if not spec:
+        return ""
+    what = ", ".join(x for x in (f"re={spec['re']!r}" if spec.get("re") else "",
+                                 f"stall={spec['stall_min']:g} min" if spec.get("stall_min") else "") if x)
+    if not alerts:
+        return f"\n    alerts: none ({what})"
+    return f"\n    alerts: {alerts[-1]['n']} ({what}); newest: {alert_text(alerts[-1])}"
 
 
 def _stop_note(meta: dict) -> str:
@@ -1156,10 +1356,19 @@ def add_parsers(sub) -> None:
     g.add_argument("--priority", type=int, default=0, help="planning order: lower places first (default 0)")
     g.add_argument("--reservation", default="", metavar="ID",
                    help="--class research: the reservation to run in (needed when the role owns several)")
+    al = q.add_argument_group("alerts (the job keeps running; `job wait` returns JOB-ALERT and the watcher wakes the "
+                              "role waiting on job:<name>)")
+    al.add_argument("--alert-re", default="", metavar="REGEX",
+                    help="a new log line matching this Python regex raises an alert (e.g. 'Traceback|Error|OOM|NaN')")
+    al.add_argument("--stall-min", type=float, default=None, metavar="N",
+                    help="nothing written to the log (or under --stall-paths) for N minutes raises a stall alert")
+    al.add_argument("--stall-paths", action="append", default=None, metavar="DIR[:DIR...]",
+                    help="paths whose writes also count as progress for --stall-min (repeatable, ':'-separated)")
     q.add_argument("cmd", nargs="...")
     q.set_defaults(func=cmd_run)
 
-    q = jsub.add_parser("wait", help="follow a job to its verdict (safe to re-arm)")
+    q = jsub.add_parser("wait", help="follow a job to its verdict, or to a JOB-ALERT (exit 7) for a job run with "
+                                     "--alert-re/--stall-min (safe to re-arm: it continues after reported alerts)")
     config.add_id_arg(q, required=True)
     q.add_argument("--slug", default="")
     q.add_argument("--name", default="")
