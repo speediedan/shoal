@@ -24,7 +24,7 @@ shoal states what it must hold and checks it: `shoal doc-check <path>`.
 
 **An append-only companion log** with the same file stem is recommended for everything that is history: session
 narratives, negative results with their measurements, superseded state. Moving history there keeps the start doc short, which
-is what makes a handover cheap. Shoal does not read the log.
+is what makes a handover cheap. Shoal appends to the log only through `shoal doc-trim`, and reads only its deep-pass markers.
 
 **The header** is everything above the first `##` section: the title, the `Last updated` stamp and a few lines of current
 state (status, the active item and its blocker, open asks). A peer that needs only a role's state reads just this, with
@@ -35,6 +35,80 @@ against its cap.
 
 Sections are found by keyword in the headings, case-insensitive. `Mission and deliverables`, `Current state (2026-10-22)` and
 `Grants-needed` all qualify.
+
+## Contract v2: a doc that stays small
+
+A long-running role's start doc grows without bound when each incarnation adds its own block and none is taken out. On
+2026-12-03, 3 of 13 role start docs were over the header cap; the largest was 113 KB and 885 lines, with 16 to 30
+incarnation tags, and its handovers read 125k to 230k tokens in their first turn. Contract v2 keeps the doc to the
+present and sends history to the companion log.
+
+**Fixed sections, overwritten, never appended to.** One `Last updated: <UTC> (<incarnation>)` line, then:
+
+| Section | What it holds |
+|---|---|
+| NOW | At most about 15 lines: running jobs, the recorded wait, the watcher, a one-line state |
+| NEXT | Ordered steps, each an exact command or a pointer |
+| DECISIONS IN FORCE | One line each, with a pointer to the file that holds the reasoning |
+| POINTERS | The topic homes in the role directory: timeline, decisions, one file per experiment |
+| GRANTS-NEEDED | As in contract v1 |
+| MISSION | As in contract v1 |
+
+No incarnation tags inside the sections: a successor needs what is true now, not which incarnation found it. Contract
+v1's keyword matching still applies, so `## NOW` counts as the current state and `## NEXT` as the next steps.
+
+**`shoal doc-trim <doc>`** moves the history out, deterministically (no model): every incarnation block older than the
+previous incarnation goes, verbatim, to the companion log, and one pointer line takes its place:
+
+```
+(doc-trim 2026-12-05T04:17Z: 3 blocks of r54 to r57, 91 lines, moved verbatim to `lane_log.md` ("FIRST (r57): ...") as dt-20261205T041743Z-3)
+```
+
+- **Tags**: `r65`, `C72` and `<role>-r65`; one family per doc (the one the `Last updated` line names, else the commoner
+  one). Job names (`ab-r55-fit2`), paths (`tools_r55/`), request ids and card names are not tags. The current
+  incarnation is the tag on the newest `Last updated` line, else the highest tag; `--current r67` names it.
+- **Blocks**: a subheading (level 3 or deeper) whose title names a tag, with everything to the next heading at its level
+  or above; a column-0 paragraph or list item whose lead names a tag (the lead is the first `**bold**` span, else a
+  leading parenthesis such as `(r64)`, else the first word such as `r64:`), with its indented continuation. A lead that
+  is a whole line ending in a colon (`**r53 (on 06:2xZ):**`) labels the list under it, which moves with it. A block's
+  incarnation is the highest tag in its lead, and it moves when that is older than the previous incarnation (at `r67`,
+  `r65` and older move; `r66` and `r67` stay). Blocks that only blank lines separate move as one span, under one pointer.
+- **Never moved**: the header (everything above the first `##` section); any section or subsection whose heading names
+  mission, decisions, pointers, grants-needed, running or monitors; a block that holds a `Last updated` line; a `##`
+  section's own heading and its untagged text. Text in fenced blocks is never a lead.
+- **Nothing is lost**: the log entry (`## r67 doc-trim (<UTC>): N spans moved verbatim from <doc>`) holds each span between
+  `<!-- doc-trim begin <id> -->` and `<!-- doc-trim end <id> -->`, so the pointers and the log restore the original
+  byte for byte (the test checks this property over generated docs). The log is written before the doc, so a failure
+  between the two leaves a second copy, never a lost block. Read one back with `shoal log-entry <log> r67 --any`.
+- **The log**: `<stem>_log.md` beside `<stem>_plan_state.md` or `<stem>_start*.md`; for a bare `plan_state.md` the
+  directory's only `*_log.md`; else a log the doc names (`Companion log: <name>_log.md`); else `--log <path>`.
+
+```bash
+shoal doc-trim <doc> --dry-run    # what would move, span by span; writes nothing
+shoal doc-trim <doc>              # move it; prints each span's id; commit the doc and the log by exact path
+shoal doc-trim <doc> --json
+```
+
+A role runs it at its restart-ready checkpoint, after `--dry-run`: anything still pending in a block it would move goes
+into NEXT first, in the present tense, without a tag.
+
+**doc-check's v2 warnings** are advisory, like the header cap: they print as notes and never fail the check.
+
+- Incarnation tags older than the previous incarnation, with how many blocks `doc-trim` would move.
+- A monitor that names a dead pid (`pid <n>` in the header, a NOW section, or a section about running work or monitors,
+  checked with `os.kill(pid, 0)` on this host), or, with `--shoal <id>`, a `job:<name>` there whose shoal job has
+  recorded its exit code.
+- The live-doc budget: a start doc over `[tiers] doc_max_bytes` (default 40960 bytes,
+  [`lifecycle.md`](lifecycle.md)).
+
+**Staged enforcement.** The existing rule stands: advisory until measured. For one measured week the v2 checks only warn,
+with the weekly efficiency review's metrics (first-turn fresh tokens per handover, docs over the header cap). Then
+`--restart-ready` and the automatic handover may refuse an over-cap header or dead monitors; never total size alone.
+
+**The RUNNING block (designed, not built).** A fenced block that shoal regenerates from its own job, watcher and
+reservation records (`<!-- shoal:running begin -->` to `<!-- shoal:running end -->`), refreshed in place by `doc-check
+--shoal <id> --slug <role> --refresh-running` at each checkpoint, so dead pids and finished jobs cannot accumulate in it.
+doc-trim and the v2 warnings already treat a section named RUNNING as fixed.
 
 ## How shoal uses it
 
@@ -59,6 +133,8 @@ shoal doc-init <path> --role <slug> --mission "<guidance>"   # a starter doc; --
 shoal doc-check <path>                          # ok, or each missing section
 shoal doc-check <path> --since 2026-10-22T19:00Z   # also: stamped at or after this time
 shoal doc-check <path> --json
+shoal doc-check <path> --shoal <id>             # also: job: monitors whose job has finished
+shoal doc-trim <path> [--dry-run]               # old incarnation blocks to the companion log (contract v2)
 shoal doc-head <path>                           # the header only (a role's state, cheaply)
 shoal doc-head --all                            # every root start doc's header against its cap
 ```

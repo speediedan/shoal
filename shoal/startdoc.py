@@ -126,12 +126,14 @@ def header_stats(path: str, text: str) -> dict:
     n, b = len(h.rstrip("\n").splitlines()), len(h.encode())
     summary = [x for x in h.splitlines() if x.strip() and not x.startswith("# ") and not STAMP.match(x)]
     return {"lines": n, "bytes": b, "max_lines": tiers["header_max_lines"], "max_bytes": tiers["header_max_bytes"],
-            "over": n > tiers["header_max_lines"] or b > tiers["header_max_bytes"], "summary": bool(summary)}
+            "max_doc_bytes": tiers["doc_max_bytes"], "over": n > tiers["header_max_lines"] or b > tiers["header_max_bytes"],
+            "summary": bool(summary)}
 
 
-def check(path: str, since: datetime.datetime | None = None, now: datetime.datetime | None = None) -> dict:
+def check(path: str, since: datetime.datetime | None = None, now: datetime.datetime | None = None, sid: str = "") -> dict:
     """{ok, problems, warnings, last_updated, path, header}. `since`: the stamp must be at or after it (the refresh
-    proof). The header cap is advisory: it warns, never fails, until a measured period shows few docs over it."""
+    proof). The header cap is advisory: it warns, never fails, until a measured period shows few docs over it. So are
+    contract v2's checks (`v2_warnings`); `sid` lets them read that shoal's job records."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     out = {"path": path, "ok": False, "problems": [], "warnings": [], "last_updated": None}
     try:
@@ -164,7 +166,105 @@ def check(path: str, since: datetime.datetime | None = None, now: datetime.datet
     if not hs["summary"]:
         out["warnings"].append("the header holds only the title and stamp (advisory): a few lines of current state there "
                                "are what `shoal doc-head` shows a peer")
+    try:
+        out["warnings"] += v2_warnings(path, text, sid, hs["max_doc_bytes"])
+    except Exception as exc:  # noqa: BLE001 - an advisory check never fails the doc
+        out["warnings"].append(f"contract v2 checks unavailable: {str(exc)[:150]}")
     out["ok"] = not out["problems"]
+    return out
+
+
+PID = re.compile(r"\bpid\s*[:=#]?\s*(\d{2,8})\b", re.I)
+JOB_REF = re.compile(r"\bjob:([A-Za-z0-9][\w.@-]*[A-Za-z0-9])")
+MONITOR_SECTIONS = ("monitor", "running")
+
+
+def monitor_lines(text: str) -> list[tuple[int, str]]:
+    """(line number, line) of the parts of a doc that name what is running now: the header, a `## NOW` section and any
+    section whose heading names monitors or running work (the generated RUNNING block among them)."""
+    lines = text.splitlines()
+    ok = prose(lines)
+    out, take, seen_section = [], True, False
+    for i, (line, p) in enumerate(zip(lines, ok)):
+        if p and SECTION.match(line):
+            title = line[2:].strip().lower()
+            take = any(k in title for k in MONITOR_SECTIONS) or re.match(r"now\b", title) is not None
+            seen_section = True
+            continue
+        if take or not seen_section:
+            out.append((i + 1, line))
+    return out
+
+
+def pid_alive(pid: int) -> bool | None:
+    """True when a process with this pid runs on this host, False when none does, None when it cannot be told."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):
+        return None
+    return True
+
+
+def finished_job(sid: str, name: str) -> str | None:
+    """The exit code a shoal job of this name recorded when it ended on this host, or None when it runs, is placed on
+    another host, or is not known here (cheap: the job's meta and rc file under the shoal's state dir, no systemctl)."""
+    import jobs
+    meta = jobs.job_meta(sid, name)
+    if not meta or meta.get("host") or not meta.get("unit"):
+        return None
+    rc = meta.get("rc_file") or jobs.paths(sid, meta["unit"])["rc"]
+    try:
+        with open(rc) as fh:
+            return fh.read().strip() or "?"
+    except OSError:
+        return None
+
+
+def v2_warnings(path: str, text: str, sid: str = "", cap: int | None = None) -> list[str]:
+    """Contract v2's advisory checks (docs/start-doc.md): incarnation tags older than the previous incarnation, monitors
+    that name a dead pid or a finished job, and the live-doc budget. Warnings only, never problems: staged enforcement
+    waits for a measured week."""
+    import doctrim
+    import lifecycle
+    out: list[str] = []
+    p = doctrim.plan(text)
+    if p["current"] is not None:
+        fam, cur = p["family"], p["current"]
+        lines = text.splitlines()
+        old = sorted({n for line, ok in zip(lines, prose(lines)) if ok and not doctrim.pointer_line(line)
+                      for f, n in doctrim.tags(line, fam) if n < cur - 1})
+        if old:
+            moves = (f"`shoal doc-trim {path}` moves the {len(p['blocks'])} block{'' if len(p['blocks']) == 1 else 's'} "
+                     "they lead (--dry-run shows them); rewrite the rest without a tag" if p["blocks"] else
+                     "none leads a block doc-trim moves: rewrite them without a tag, or move them to the log")
+            out.append(f"{len(old)} incarnation tag{'' if len(old) == 1 else 's'} older than the previous incarnation "
+                       f"{fam}{cur - 1} ({fam}{old[0]}{'' if len(old) == 1 else f' to {fam}{old[-1]}'}; advisory): "
+                       f"history belongs in the log; {moves}")
+    pids, jobs_named = {}, {}
+    for n, line in monitor_lines(text):
+        for m in PID.finditer(line):
+            pids.setdefault(int(m.group(1)), n)
+        for m in JOB_REF.finditer(line):
+            jobs_named.setdefault(m.group(1), n)
+    for pid, n in sorted(pids.items()):
+        if pid_alive(pid) is False:
+            out.append(f"monitor pid {pid} (line {n}) is not running on this host (advisory): re-arm it or drop it from "
+                       "the doc")
+    if sid:
+        for name, n in sorted(jobs_named.items()):
+            rc = finished_job(sid, name)
+            if rc is not None:
+                out.append(f"job:{name} (line {n}) has finished (exit {rc}) but is still named as running (advisory): "
+                           "record its result and drop it")
+    cap = cap or lifecycle.load(path)["values"]["tiers"]["doc_max_bytes"]
+    size = len(text.encode())
+    if size > cap:
+        out.append(f"the start doc is {size // 1024} KB, over the {cap // 1024} KB live-doc budget (advisory): move "
+                   "history to the log (`shoal doc-trim`) and detail into the files POINTERS names")
     return out
 
 
@@ -173,7 +273,7 @@ def cmd_doc_check(a) -> int:
     if a.since and since is None:
         print(f"doc-check: --since {a.since!r} is not a timestamp (use UTC, for example 2026-10-22T19:05Z)")
         return 2
-    r = check(a.path, since)
+    r = check(a.path, since, sid=getattr(a, "sid", "") or "")
     if getattr(a, "sid", "") and getattr(a, "slug", ""):
         try:
             import grants as _g

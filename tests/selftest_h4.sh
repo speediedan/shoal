@@ -2876,6 +2876,7 @@ python3 "$TESTD/test_release_fill.py" || fail "release work first, lane work off
 python3 "$TESTD/test_handoff_respawn.py" || fail "a handoff that a background task would undo (tests/test_handoff_respawn.py)"
 check "name a start doc" $H doc-head
 python3 "$TESTD/test_log_entry.py" || fail "log-entry (tests/test_log_entry.py)"
+python3 "$TESTD/test_doc_trim.py" || fail "doc-trim and contract v2 doc-check warnings (tests/test_doc_trim.py)"
 check "name a key" $H log-entry /dev/null
 
 echo "== 40 archive: reference-aware warm archive, restore and cold, one commit of exactly its paths, undone on a refused hook"

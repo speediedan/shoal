@@ -29,6 +29,7 @@ history = ["*_log.md", "*_log_*.md"]   # documents that record what was true whe
 exclude = ["archive/*"]                # trees never scanned
 header_max_lines = 40                  # the start-doc header cap (advisory)
 header_max_bytes = 3072
+doc_max_bytes = 40960                  # the live-doc budget: a start doc over it gets an advisory doc-check note
 
 [checkpoint]
 archive = "propose"                    # auto | propose | off, or per role: { "*" = "propose", "<slug>" = "auto" }
@@ -38,6 +39,7 @@ cross_owner = "notify"                 # notify | rewrite | keep: a candidate an
 [deep_pass]
 every_days = 3
 every_restarts = 3
+read_and_superseded = ["point_in_time/already_read/*"]  # globs under the role directory: archive candidates at any age
 
 [cold]
 warm_days = 90                         # warm in the tree, then deleted with a manifest event naming its last commit
@@ -62,7 +64,7 @@ and for a `[layout]` template that is absolute, starts with `~`, or has a `..` s
 repository, and files are moved by it, so where files go never leaves the repository.
 
 Today these settings are read by `shoal refs` (`[tiers]` and `checkpoint.min_age_days`, unless flags name them), by
-`doc-check` and `doc-head` (the header cap), and by `shoal archive` ([`archive.md`](archive.md): `[layout] archive` and
+`doc-check` and `doc-head` (the header cap and the live-doc budget), and by `shoal archive` ([`archive.md`](archive.md): `[layout] archive` and
 `manifest`, `[cold] warm_days`, `[hooks] commit`). `[refs] text_ext` widens the files `refs`, `archive` and the deep pass
 read for references: the built-in set is `.md`, `.sh`, `.py`, `.yaml`, `.yml`, `.json`, `.jsonl`, `.toml`, `.txt`, `.cfg`,
 `.ini`, `.csv` and `.tsv` (a data table's path column is a reference its generator follows). The checkpoint reads `[checkpoint]`; retirement commands read
@@ -106,8 +108,17 @@ holds another role's start doc (directly, by a link there, or as the target of a
 `propose` with a note naming those roles: one writer per directory, so split the role into its own directory first.
 `off` skips the lifecycle check.
 
-The probe runs in a child process with a 15-second timeout. A failed scan, a timeout, a header warning or unresolved
-candidates never reject `restart_ready`, including beyond the context limit. Existing start-doc freshness, required
+The probe runs in a child process with a 15-second timeout, and its reference scan reads for at most 9 seconds: the
+directory's own files first, then the rest of the repository. A scan that reaches that budget stops and the check
+returns `partial: N of M files read for references` (first in its notes and in its summary line) with the counts it
+has, and without archive candidates: a file only an unread one names would look unreferenced, so candidates are
+withheld rather than guessed, and an `auto` role gets no command. `shoal refs <dir>` runs the full scan. On
+2026-12-03 the largest role directory (803 live files, 7 MB) took 20 s, so every restart-ready boundary read "check
+unavailable"; the same directory now takes about 6 s and returns whole (the scan reads each file's path components in
+one regex pass instead of searching it once per target, and the subdirectory pass looks only at tokens with a `/`;
+2026-12-05: a synthetic 800-file, 7 MB directory in a 2,800-file repository went from 12 to 15 s to under 2 s).
+A failed scan, a timeout, a partial scan, a header warning or unresolved candidates never reject `restart_ready`,
+including beyond the context limit. Existing start-doc freshness, required
 sections and durable-job-reference checks still apply. No lifecycle enforcement gate is introduced in this release.
 Measure the model work separately on one or two roles before enabling routine distillation or automatic archival:
 record turn-token counters immediately before and after the pass, separating cached input and output where available.
@@ -129,6 +140,12 @@ shoal lifecycle deep-pass <start-doc> [--json]
 - **Keep reasons to review**: each file whose front matter has `keep:`, with the days since it last changed. Remove a
   reason that no longer holds, and the next checkpoint lists the file as a candidate again.
 - **Consolidation candidates**: the live auxiliary files (not a root, not history), oldest change first, with size.
+- **Archive candidates by rule**: files the directory's layout marks as read and superseded, `[deep_pass]
+  read_and_superseded` (globs relative to the role directory, default `point_in_time/already_read/*`), whatever their
+  age: the 90-day warm window alone found 0 candidates among the largest role directory's 803 files on 2026-12-03. Each
+  lists the live documents that still name it; the `shoal archive` command covers only those none names (drop the
+  reference first, or archive with `--cross-owner rewrite` to point it at the archive). A root or a file with a `keep:`
+  reason is never one. They are not repeated among the consolidation candidates.
 - **Cold candidates**: entries of the directory's manifest whose latest event is `archive` or `migrate`, warm for at
   least `[cold] warm_days`, that no live document names now, with the `shoal archive --cold` command. `archive --cold`
   checks again before it moves anything.

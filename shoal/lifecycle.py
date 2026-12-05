@@ -33,10 +33,11 @@ DEFAULTS: dict[str, dict] = {
     # role_dir "": a role's directory is its start doc's; archive and manifest are templates over the original path
     "layout": {"role_dir": "", "archive": "archive/{path}", "manifest": "archive/{dir}/MANIFEST.jsonl"},
     "tiers": {"history": ["*_log.md", "*_log_*.md"], "exclude": ["archive/*"], "header_max_lines": 40,
-              "header_max_bytes": 3072},
+              "header_max_bytes": 3072, "doc_max_bytes": 40960},
     # archive is one mode for every role, or per role in the context_restart shape: {"*" = "propose", "<slug>" = "auto"}
     "checkpoint": {"archive": "propose", "min_age_days": 7.0, "cross_owner": "notify"},
-    "deep_pass": {"every_days": 3, "every_restarts": 3},
+    # read_and_superseded: globs relative to the role directory whose files are archive candidates whatever their age
+    "deep_pass": {"every_days": 3, "every_restarts": 3, "read_and_superseded": ["point_in_time/already_read/*"]},
     "cold": {"warm_days": 90, "after_checkpoints": 2},
     "instructions": {"every_days": 14},
     "hooks": {"commit": "", "on_retire": ""},
@@ -49,8 +50,8 @@ CHOICES = {("checkpoint", "archive"): ("auto", "propose", "off"),
 KIND = {int: "a whole number", float: "a number", str: "a string", list: "a list of strings", bool: "true or false"}
 # the least value each number may take: a cap or cadence of 0 makes every doc over its cap or every pass due at once, and
 # a negative age floor makes every file a candidate. min_age_days 0 means "now" and is a number of days, so a float.
-FLOORS = {("tiers", "header_max_lines"): 1, ("tiers", "header_max_bytes"): 1, ("checkpoint", "min_age_days"): 0,
-          ("deep_pass", "every_days"): 1, ("deep_pass", "every_restarts"): 1, ("cold", "warm_days"): 1,
+FLOORS = {("tiers", "header_max_lines"): 1, ("tiers", "header_max_bytes"): 1, ("tiers", "doc_max_bytes"): 1,
+          ("checkpoint", "min_age_days"): 0, ("deep_pass", "every_days"): 1, ("deep_pass", "every_restarts"): 1, ("cold", "warm_days"): 1,
           ("cold", "after_checkpoints"): 1, ("instructions", "every_days"): 1, ("refs", "data_max_bytes"): 1}
 
 

@@ -14,13 +14,19 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 TIMEOUT_S = 15
+# the share of the bound the reference scan may read for: the rest covers start-up, git and the deep-pass check. A
+# scan past it stops and the result says `partial` instead of the whole check timing out: on 2026-12-03 the largest role
+# directory (803 live files, 7 MB) took 20 s against the 15 s bound, so every restart-ready boundary read "check
+# unavailable"
+READ_BUDGET_S = 9.0
 
 
-def probe(path: str) -> dict:
+def probe(path: str, budget_s: float | None = None) -> dict:
     import lifecycle
     import refs
     import startdoc
 
+    deadline = time.monotonic() + budget_s if budget_s is not None else None
     path = os.path.abspath(os.path.expanduser(path))
     lc = lifecycle.load(path)
     setting = lc["values"]["checkpoint"]["archive"]
@@ -37,7 +43,8 @@ def probe(path: str) -> dict:
     if mode == "off":
         out["effective_mode"], out["skipped"] = "off", f"checkpoint.archive is off for {', '.join(sorted(names)) or 'this doc'}"
         return out
-    doc = startdoc.check(path)
+    sid = next((w.get("shoal") for w in whos if w.get("kind") == "role" and w.get("shoal")), "")
+    doc = startdoc.check(path, sid=sid)
     out["notes"] += doc["problems"] + doc["warnings"]
     out["notes"] += known["notes"]
     out["hosts"] = known["hosts"]
@@ -59,11 +66,18 @@ def probe(path: str) -> dict:
         else:
             out["effective_mode"] = "auto"
             out["roles"] = sorted(names)
-    scan = refs.scan(scope, docs=[doc_path], known_roots=known["roots"], age_floor_all=auto)
-    out["ok"] = doc["ok"] and scan["ok"] and not scan["candidates"] and not doc["warnings"]
+    scan = refs.scan(scope, docs=[doc_path], known_roots=known["roots"], age_floor_all=auto, deadline=deadline)
+    partial = scan.get("partial")
+    out["ok"] = doc["ok"] and scan["ok"] and not scan["candidates"] and not doc["warnings"] and not partial
     for key in ("candidates", "dangling", "untracked", "deleted"):
+        if key == "candidates" and partial:
+            continue  # a file only an unread one names would read as a candidate: withheld, never guessed
         out["counts"][key] = len(scan[key])
         out["samples"][key] = scan[key][:5]
+    if partial:
+        out["partial"] = f"partial: {partial['read']} of {partial['of']} files read for references"
+        out["notes"].insert(0, f"{out['partial']} within the {budget_s:g} s scan budget; archive candidates withheld "
+                               f"(an unread file may name one); the full scan: shoal refs {scope}")
     # the deep pass is the role's own periodic work: say when it is owed, from the companion log alone (cheap). Its
     # own try: a failure here is a note, never the loss of the checkpoint's counts and samples
     try:
@@ -79,7 +93,7 @@ def probe(path: str) -> dict:
             out["notes"].insert(0, f"deep pass due: shoal lifecycle deep-pass {path} ({d['why']})")
     except Exception as exc:  # advisory: never let the deep-pass check blank the checkpoint
         out["notes"].append(f"deep-pass check unavailable: {str(exc)[:150]}")
-    if auto and scan["candidates"]:
+    if auto and scan["candidates"] and not partial:
         # the role runs these itself, after moving any durable knowledge up a tier (the work loop's auto step)
         policy = lc["values"]["checkpoint"]["cross_owner"]
         # absolute paths, so the command archives the same files from any working directory
@@ -109,7 +123,9 @@ def run(path: str, timeout: float = TIMEOUT_S) -> dict:
     """The entire scan runs in a child: slow git or reference extraction cannot hold a context restart."""
     before = time.monotonic()
     try:
-        p = subprocess.run([sys.executable, __file__, path], capture_output=True, text=True, timeout=timeout)
+        budget = min(READ_BUDGET_S, timeout * READ_BUDGET_S / TIMEOUT_S)
+        p = subprocess.run([sys.executable, __file__, path, str(budget)], capture_output=True, text=True,
+                           timeout=timeout)
         if p.returncode:
             raise RuntimeError(p.stderr.strip() or p.stdout.strip() or f"probe exited {p.returncode}")
         out = json.loads(p.stdout)
@@ -126,7 +142,10 @@ def run(path: str, timeout: float = TIMEOUT_S) -> dict:
 
 def report(out: dict) -> None:
     counts = ", ".join(f"{n} {k}" for k, n in out["counts"].items())
-    print("lifecycle checkpoint (advisory): " + (out.get("skipped") or counts or "check unavailable"))
+    head = out.get("skipped") or counts or "check unavailable"
+    if out.get("partial") and not out.get("skipped"):
+        head = f"{out['partial']}: {head}"
+    print("lifecycle checkpoint (advisory): " + head)
     for key, entries in out["samples"].items():
         for entry in entries:
             print(f"  {key}: {entry}")
@@ -143,4 +162,4 @@ def cmd_checkpoint(a) -> int:
 
 
 if __name__ == "__main__":
-    print(json.dumps(probe(sys.argv[1])))
+    print(json.dumps(probe(sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else None)))

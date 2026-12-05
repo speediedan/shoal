@@ -8,6 +8,9 @@
 - cold candidates are warm manifest entries at least `[cold] warm_days` old that no live document names, with the
   `shoal archive --cold` command, a subdirectory's manifest included; a younger entry and one a live document still
   names are left out;
+- archive candidates by rule: `point_in_time/already_read/` files at any age (or the repository's
+  `[deep_pass] read_and_superseded` globs), each with the live documents that name it, and the `shoal archive` command
+  for those none names;
 - the trend marker line counts what it reports, and the previous marker's numbers come back;
 - a marker inside a fenced block, or one whose time does not parse, is skipped;
 - `lifecycle checkpoint` carries `deep_pass_due`, and its first note starts with the whole command; a failure in the
@@ -16,6 +19,7 @@
 Synthetic paths and ids only."""
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -167,6 +171,34 @@ cp = checkpoint.probe(DOC)
 assert "deep_pass_due" not in cp and "candidates" in cp["counts"], cp
 assert any(n.startswith("deep-pass check unavailable: simulated") for n in cp["notes"]), cp["notes"]
 print("checkpoint ok")
+
+# read-and-superseded material is an archive candidate by rule, whatever its age: `point_in_time/already_read/` by
+# default; the command takes only what no live document names, and a named one is listed with who names it
+write(f"{D}/point_in_time/already_read/answers_old.md", "answers, read\n")
+write(f"{D}/point_in_time/already_read/answers_cited.md", "answers, read, still cited\n")
+write(f"{D}/point_in_time/fresh_answers.md", "not yet read\n")
+with open(DOC, "a") as fh:
+    fh.write("Decided per `point_in_time/already_read/answers_cited.md`.\n")
+git("add", "-A")
+git("commit", "-q", "-m", "point in time")
+deeppass = importlib.reload(deeppass)  # the failure above replaced its `due`
+out = deeppass.probe(DOC)
+rule = {x["path"]: x for x in out["by_rule"]}
+pit = f"{D}/point_in_time/already_read"
+assert set(rule) == {f"{pit}/answers_old.md", f"{pit}/answers_cited.md"}, rule  # fresh_answers.md is not read yet
+assert rule[f"{pit}/answers_cited.md"]["named_by"] == [f"{D}/lane_start.md"] and not rule[f"{pit}/answers_old.md"]["named_by"]
+assert out["by_rule_command"] == (f"shoal archive {REPO}/{pit}/answers_old.md "
+                                  "--reason 'read and superseded (deep pass rule)'"), out["by_rule_command"]
+assert any("1 read-and-superseded file(s) still named by a live document" in n for n in out["notes"]), out["notes"]
+assert f"{pit}/answers_cited.md" not in [c["path"] for c in out["consolidate"]], "listed once, by rule"
+text = shoal("lifecycle", "deep-pass", DOC).stdout
+assert "archive candidates by rule (read and superseded): 2" in text and "archive by rule: shoal archive " in text, text
+os.makedirs(os.path.join(REPO, ".shoal"), exist_ok=True)
+with open(os.path.join(REPO, ".shoal", "lifecycle.toml"), "w") as fh:
+    fh.write('[deep_pass]\nread_and_superseded = ["point_in_time/fresh_*"]\n')
+out = deeppass.probe(DOC)
+assert [x["path"] for x in out["by_rule"]] == [f"{D}/point_in_time/fresh_answers.md"], out["by_rule"]
+print("archive candidates by rule ok")
 
 subprocess.run(["rm", "-rf", T], check=True)
 print("test_deep_pass OK")
