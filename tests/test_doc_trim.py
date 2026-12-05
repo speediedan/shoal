@@ -323,6 +323,26 @@ with open(os.path.join(repo, ".shoal", "lifecycle.toml"), "w") as fh:
     fh.write("[tiers]\ndoc_max_bytes = 0\n")  # below its floor: the default is kept, and reported
 assert "live-doc budget" not in "\n".join(startdoc.check(small)["warnings"])
 
+# 2026-12-05: a lane at r19 whose doc mentions a peer's r38 read as current r37, and its own r18/r19 blocks would have
+# moved. A current guessed from the text above every block's own tag is refused; the role's recorded tag is used first.
+peer_doc = ("# lane plan\n\nLast updated: 2026-12-05T17:00:00Z\n\n## Current state\n\n"
+            "**r19 (now)**: working; asked circuit-tracer-dev r38 about the map.\n\n"
+            "**r18**: the handover.\n\n**r12**: old notes.\n\n## Log pointers\n\nsee the log\n")
+p_guess = doctrim.plan(peer_doc)
+assert p_guess.get("refused") and "pass --current" in p_guess["refused"] and not p_guess["spans"], p_guess
+p_ok = doctrim.plan(peer_doc, "r19")
+assert not p_ok.get("refused") and [b["tag"] for b in p_ok["blocks"]] == [12], p_ok["blocks"]
+import unittest.mock as _mock
+with _mock.patch.object(doctrim, "recorded_current", return_value="r19"):
+    d = os.path.join(T, "peer_plan_state.md")
+    with open(d, "w") as fh:
+        fh.write(peer_doc)
+    r = subprocess.run([sys.executable, os.path.join(SHOALD, "cli.py"), "doc-trim", d, "--dry-run"],
+                       capture_output=True, text=True)
+# the subprocess cannot see the mock: without a recorded tag (no spec names this doc) it refuses, and says how to fix it
+assert r.returncode == 2 and "refused" in r.stdout and "pass --current" in r.stdout, (r.returncode, r.stdout, r.stderr)
+assert doctrim.recorded_current(os.path.join(T, "no-such-doc.md")) == ""
+
 shutil.rmtree(os.path.join("/tmp", sid), ignore_errors=True)
 shutil.rmtree(T, ignore_errors=True)
 print("doc-trim ok")
