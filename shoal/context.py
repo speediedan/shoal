@@ -286,8 +286,8 @@ def advisory(spec, role) -> str:
 # A role on an active critical path (a run it must judge the moment it lands, a decide-and-submit window) may run past
 # its limit for a while instead of being handed over mid-path: one deferral at a time, with a reason and an end, capped
 # in time and in tokens. Asked for on 2026-12-03 by a research role whose handover at its fixed limit could land inside a
-# decide-and-submit window (each of its handovers re-reads a large start doc in the first turn: measured that day), and
-# approved by the maintainer that day. It is not a higher limit for everyone: a deferral grows the context every later
+# decide-and-submit window (each of its handovers re-reads a large start doc in the first turn: measured that day);
+# proposed that day and approved by the maintainer on 2026-12-05. It is not a higher limit for everyone: a deferral grows the context every later
 # cold wake pays for, so it is for an active critical path only.
 
 DEFER_COST = "A deferral grows the context every later cold wake pays for, so it is for an active critical path only."
