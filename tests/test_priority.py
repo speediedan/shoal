@@ -192,6 +192,24 @@ class TestCommand(Base):
         self.assertIsNone(priority.read_local())
         self.assertFalse(gate.exists())
 
+    def test_a_shoal_qualified_approval_names_the_bare_slug(self):
+        """2026-12-05: `--to <shoal>/<slug>` was recorded as given, and `job run` (which looks roles up by bare slug)
+        still refused the role."""
+        rc, out = self.run_cli("priority", "on", "--owner", f"{SID}/looped-lens", "--allow", "jlens-research",
+                               "--until", "+2h", "--note", "phase 1", "--no-event")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_cli("priority", "approve", "--to", "other-shoal/fts-core", "--what", "cpu-heavy",
+                               "--until", "+1h", "--no-event")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("recorded as fts-core", out)
+        rec = priority.read_local()
+        self.assertEqual([x["slug"] for x in rec["approvals"]], ["fts-core"])
+        self.assertEqual(priority.decide(rec, "fts-core", ["cpu-heavy"]), "")
+        # a record an older copy of this code wrote with the prefix still counts, and revoke by either name clears it
+        rec["approvals"][0]["slug"] = "other-shoal/fts-core"
+        self.assertIsNotNone(priority.approval(rec, "fts-core", "cpu-heavy"))
+        self.assertEqual(priority.role_slug("other-shoal/fts-core"), "fts-core")
+
     def test_a_role_other_than_the_owner_cannot_approve(self):
         self.window()
         env = dict(os.environ, CLAUDE_CODE_SESSION_ID="dddd4444-0000")
