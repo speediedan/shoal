@@ -957,7 +957,10 @@ shoal ui queue --shoal ID --role R [--json]        # one role's queue and its ca
   the card as the terminal's foreground under a client, and a rebuild of the roles tabs leaves a labelled pane open. That hold covers every roles tab of the shoal until the last card detaches: a
   removed role's card goes, and the grid is laid out again, at the next sync after that, so the grid can change just after a detach.
   A new role's card (a role unparked, or added) does not wait: it appears at once in a roles tab of its own (the next free
-  `roles N`), and nothing else changes until the detach.
+  `roles N`), and nothing else changes until the detach. When every role of a shoal is parked, the sync closes its roles
+  tabs and records that it did (`EMPTIED` in `app-open.json`'s build record); the first sync after a role comes back lays
+  them out again. Roles tabs you closed stay closed, as before: without that record, a shoal parked whole and later
+  unparked showed none of its roles (measured 2026-12-04, two roles unparked hours earlier with no cards).
 - **Spaces.** `app-open` gives each shoal a space named with its short tag, on its home host (the spec's
   `home`; a shoal with none counts as every host's), with the tabs the 0.9.3 adapter uses: `overview` (the dashboard; its `l` shows the ledger tail in
   place, and `overview_ledger: true` in `ui.json` keeps a tail pane, while with it off the sync closes one), `roles` (four cards a tab

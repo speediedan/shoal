@@ -68,6 +68,9 @@ ROLE_TAB = re.compile(r"^roles( \d+)?$")
 # Bumped when what a tab is built from changes, so a tab made before it is rebuilt once: mod tabs hold no work, and
 # a roles tab is rebuilt only if every card in it is idle. 2: lattice tabs read their own machine's feed; roles in a grid.
 TABS_V = 2
+# A shoal space's build record when shoal closed its roles tabs because no role was left (every role parked): the quiet
+# sync then reopens them when a role comes back, which it never does for tabs a person closed (Reconciler._relayout).
+EMPTIED = "emptied"
 
 
 class AppError(RuntimeError):
@@ -946,13 +949,18 @@ class Reconciler:
         reach, whose tabs may hold anything), keeps every tab as it is. While a readable card in use holds them, a planned
         role whose card is in no roles tab (unparked, or added with `add-role`) gets its card in one new tab of its own
         (`_add_held`), and nothing is closed; once nothing is in use the tabs are laid out to the plan as usual. The quiet
-        `sync` leaves a space with no roles tab alone: someone closed them. True when it dealt with the roles tabs."""
+        `sync` leaves a space with no roles tab alone (someone closed them), except one whose roles tabs this code closed
+        itself because no role was left to show (every role parked): it records that (`EMPTIED`), and the first sync
+        after a role comes back lays its tabs out again. Without the record, a group parked whole and later unparked
+        showed no role in the Agents pane at all, its unparked roles working unseen (measured 2026-12-04: two roles of
+        a group parked on 12-02, unparked on 12-04, had no cards hours later). True when it dealt with the roles tabs."""
         self.rebuilt = False  # True only when the tabs were (or, in a dry run, would be) closed and made again
         planned = [t for t in s["tabs"] if ROLE_TAB.match(t["name"]) and not t.get("mod")]
         existing = [t for t in got.get("tabs", []) if ROLE_TAB.match(t.get("name") or "")]
+        key = f"{self.machine or 'local'}/{s['name']}"
         if not planned and not existing:
             return False
-        if sync and not existing:
+        if sync and not existing and built.get(key) != EMPTIED:
             return True
         have: dict[str, set[str]] = {}
         busy = unread = False
@@ -970,7 +978,6 @@ class Reconciler:
                 busy = busy or not lab or foreground_kind(t) == "other" or bool((t.get("labels") or {}).get(ATTACH_LABEL))
             have[tab["name"]] = labels
         want = {t["name"]: {p["label"] for p in t["panes"]} for t in planned}
-        key = f"{self.machine or 'local'}/{s['name']}"
         if have == want and built.get(key) == TABS_V:
             return False
         if busy:
@@ -992,7 +999,7 @@ class Reconciler:
         tabs = {t.get("name"): t for t in (space or {}).get("tabs", [])}
         for i, name in enumerate((n for n in names if n in tabs), 1):  # new tabs land last: back to the planned order
             app_do("tab.move", {"id": tabs[name]["id"], "index": i})
-        built[key] = TABS_V
+        built[key] = TABS_V if planned else EMPTIED  # emptied by shoal, not closed by a person: a returning role reopens it
         return True
 
     def _add_held(self, s: dict, got: dict, planned: list[dict], shown: set[str]) -> None:
