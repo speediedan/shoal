@@ -655,6 +655,15 @@ def cmd_show(a) -> int:
                 cands = []
                 print(f"(board unavailable: {exc})")
         print(render_role(view, a.slug, cands, age_min(hb_path(a.sid, a.slug))))
+        role = spec.role(a.slug) if spec else None
+        if role is not None:
+            try:  # a handover deferral (context.py `defer`): the active one, else the last one and how it ended
+                import context as _ctx
+                line = _ctx.deferral_line(spec, role)
+                if line:
+                    print(line)
+            except Exception:  # noqa: BLE001 - `show` never fails on an advisory
+                pass
         return 0
     if spec is None:
         print("show --spec needs a spec for the table; give --slug for one role")

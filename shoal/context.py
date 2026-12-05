@@ -9,6 +9,12 @@ it. The handover is the start doc (plan_state): the role refreshes it, marks the
     features.health.context_restart_k   300 (default) | 0 (off) | {"*": 300, "<slug>": 800, "<slug>": 0}
     features.health.context_restart     "page" (default: page the operator) | "auto" (the quorum restarts it)
                                         | {"*": "page", "<slug>": "auto"} (per role)
+    features.health.context_defer_h     6 (default): the longest a handover deferral lasts, in hours
+    features.health.context_defer_k     750 (default): the context size (thousands of tokens) that ends a deferral
+
+A role may defer its handover once at a time (`queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason
+<why>`): the automatic handover then waits until the earliest of that end resolving, `context_defer_h` hours, or the
+context reaching `context_defer_k`, and follows at the first quiet boundary after (`defer`, `deferral`).
 
 Only Claude sessions report their context today (the transcript's last `usage`); other harnesses read
 as unknown and are never advised.
@@ -20,6 +26,9 @@ import os
 
 DEFAULT_K = 300
 TAIL_BYTES = 1048576
+DEFER_H = 6
+DEFER_K = 750
+DEFER_KINDS = ("job", "time")
 
 
 def _cfg(spec) -> dict:
@@ -99,17 +108,26 @@ def handover_path(sid: str, slug: str) -> str:
 
 def _load_handover(sid: str, slug: str) -> dict:
     try:
-        d = json.load(open(handover_path(sid, slug)))
+        with open(handover_path(sid, slug)) as fh:
+            d = json.load(fh)
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def _save_handover(sid: str, slug: str, d: dict) -> None:
+    """Write the role's handover state. A deferral (`deferral`) belongs to the role, not to one phase of one session's
+    handover: a rewrite that does not name it keeps it, so `show` and a successor still see the last one."""
+    if "deferral" not in d:
+        old = _load_handover(sid, slug).get("deferral")
+        if old:
+            d = dict(d, deferral=old)
     try:
         p = handover_path(sid, slug)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        json.dump(d, open(p, "w"))
+        with open(p + ".tmp", "w") as fh:  # whole or not at all: the quorum and a queue write may both rewrite it
+            json.dump(d, fh)
+        os.replace(p + ".tmp", p)
     except OSError:
         pass
 
@@ -236,6 +254,17 @@ def advisory(spec, role) -> str:
     if o is None:
         return ""
     k, lim = o
+    try:
+        d = deferral(spec, role)
+    except Exception:  # noqa: BLE001 - an unreadable deferral reads as none: the handover goes ahead as before
+        d = None
+    if d is not None:
+        then = ("the quorum hands you to a fresh session at your first quiet boundary after it ends"
+                if mode(spec, role.slug) == "auto" else
+                "then refresh your start doc and end with `queue --idle --restart-ready` (or your wait plus it)")
+        return (f"CONTEXT {k}k (limit {lim}k): {deferral_text(spec, role, d)}; {then}. Keep your start doc "
+                f"({role.doc or 'your plan_state'}) current meanwhile. `queue --restart-ready` ends the deferral early. "
+                f"{DEFER_COST}")
     if mode(spec, role.slug) == "auto":
         # no advise-then-refresh round trip (maintainer, 2026-11-11): the quorum hands the role over at its next quiet
         # boundary on the start doc as it stands, so the advice is to bring the doc up to date now
@@ -243,11 +272,165 @@ def advisory(spec, role) -> str:
                 f"fresh session at your next quiet boundary (idle or waiting, between turns) on your start doc "
                 f"({role.doc or 'your plan_state'}) as it stands. Before this turn ends, bring it up to date so a fresh "
                 f"session can continue from it alone (current state, decisions taken, next steps) and update its "
-                f"`Last updated: <UTC>` line. Do not restart yourself.")
+                f"`Last updated: <UTC>` line. Do not restart yourself. {defer_hint(spec, role)}")
     who = "the operator restarts you there"
     return (f"CONTEXT {k}k (limit {lim}k): every cold wake re-reads about {k}k tokens. At your next boundary with "
             f"nothing mid-flight, refresh your start doc ({role.doc or 'your plan_state'}) so a fresh session can "
             f"continue from it alone (current state, decisions taken, next steps) and update its `Last updated: <UTC>` "
             f"line, then end with `queue --idle --restart-ready` (or keep your wait and add `--restart-ready`); "
             f"`--restart-ready` refuses a doc not refreshed since this advisory (`shoal doc-check <doc>` shows why). "
-            f"{who[0].upper() + who[1:]}. Do not restart yourself.")
+            f"{who[0].upper() + who[1:]}. Do not restart yourself. {defer_hint(spec, role)}")
+
+
+# ---- capped handover deferral ----------------------------------------------------------------------
+# A role on an active critical path (a run it must judge the moment it lands, a decide-and-submit window) may run past
+# its limit for a while instead of being handed over mid-path: one deferral at a time, with a reason and an end, capped
+# in time and in tokens. Asked for on 2026-12-03 by a research role whose handover at its fixed limit could land inside a
+# decide-and-submit window (each of its handovers re-reads a large start doc in the first turn: measured that day);
+# proposed that day and approved by the maintainer on 2026-12-05. It is not a higher limit for everyone: a deferral grows the context every later
+# cold wake pays for, so it is for an active critical path only.
+
+DEFER_COST = "A deferral grows the context every later cold wake pays for, so it is for an active critical path only."
+
+
+def _num_cfg(spec, slug: str, key: str, default: float) -> float:
+    v = _cfg(spec).get(key, default)
+    if isinstance(v, dict):
+        v = v.get(slug, v.get("*", default))
+    try:
+        return max(float(v), 0.0)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def defer_caps(spec, slug: str) -> tuple[float, int]:
+    """(hours, context k): a deferral's caps (`context_defer_h`, `context_defer_k`; a dict sets them per role, with "*"
+    as the shoal default). Read when checked, so lowering a cap ends a deferral already past it."""
+    return _num_cfg(spec, slug, "context_defer_h", DEFER_H), int(_num_cfg(spec, slug, "context_defer_k", DEFER_K))
+
+
+def defer_hint(spec, role) -> str:
+    """How to defer, for the advisory: the form, its caps and its cost."""
+    hours, cap_k = defer_caps(spec, role.slug)
+    return (f"Only if a handover now would break an active critical path, defer it once: `queue ... --defer-handover "
+            f"job:<name>|time:<ISO UTC> --defer-reason \"<why>\"` (it ends at the earliest of that, {hours:g} h or "
+            f"{cap_k}k context). {DEFER_COST}")
+
+
+def _ts_add(ts: str, hours: float) -> str:
+    import datetime as _dt
+    try:
+        t = _dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc)
+    except (TypeError, ValueError):
+        return ""
+    return (t + _dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def deferral_record(sid: str, slug: str) -> dict:
+    """The role's last deferral as recorded, active or ended ({} when it never deferred)."""
+    d = _load_handover(sid, slug).get("deferral")
+    return d if isinstance(d, dict) else {}
+
+
+def _deferral_end(spec, role, d: dict) -> str:
+    """Why the deferral `d` is over now ('' while it holds): the session it was set in was handed over, its time cap
+    passed, the context reached its token cap, or its end resolved. An end that cannot be checked holds (the caps
+    still bound it)."""
+    if d.get("session") and role.session and d["session"] != role.session:
+        return "handed over"
+    hours, cap_k = defer_caps(spec, role.slug)
+    if _ts_add(d.get("set", ""), hours) <= _now():
+        return f"time cap ({hours:g} h)"
+    t = tokens(role)
+    if t is not None and t >= cap_k * 1000:
+        return f"token cap ({t // 1000}k, cap {cap_k}k)"
+    import providers
+    pending, why = providers.resolve(d.get("until", ""), role.slug, spec.sid)
+    if pending is False:
+        return f"end resolved ({why})"[:160]
+    return ""
+
+
+def end_deferral(spec, role, reason: str) -> None:
+    """Record the end of the role's active deferral, once: in its handover state and as a `deferral-ended` event."""
+    h = _load_handover(spec.sid, role.slug)
+    d = h.get("deferral")
+    if not isinstance(d, dict) or d.get("ended"):
+        return
+    d = dict(d, ended=_now(), end_reason=reason)
+    _save_handover(spec.sid, role.slug, dict(h, deferral=d))
+    t = tokens(role)
+    emit_handover(spec, role, "deferral-ended", until=d.get("until", ""), reason=reason,
+                  context_k=t // 1000 if t is not None else "", since_set_s=_age_s(d.get("set", "")))
+
+
+def deferral(spec, role, record: bool = True) -> dict | None:
+    """The role's active deferral, or None. One whose end has come is recorded as ended (unless `record` is False: a
+    read model only reads), so the next quiet boundary hands the role over as before."""
+    d = deferral_record(spec.sid, role.slug)
+    if not d or d.get("ended"):
+        return None
+    try:
+        why = _deferral_end(spec, role, d)
+    except Exception:  # noqa: BLE001 - an end that cannot be read holds; the time cap still bounds it
+        why = ""
+    if why:
+        if record:
+            end_deferral(spec, role, why)
+        return None
+    return d
+
+
+def defer(spec, role, until: str, why: str, check_only: bool = False) -> tuple[dict | None, str]:
+    """Set a deferral: (record, a note or '') or (None, why it is refused). Nothing is written on a refusal, nor with
+    `check_only` (the queue verb checks before its ledger write and sets it after)."""
+    import providers
+    why = " ".join(str(why or "").split())
+    if not why:
+        return None, "--defer-handover needs --defer-reason: the critical path a handover now would break"
+    if not limit_k(spec, role.slug):
+        return None, f"{role.slug} has no context limit (context_restart_k 0): there is no handover to defer"
+    canon, err = providers.normalize(until)
+    if err or canon.partition(":")[0] not in DEFER_KINDS:
+        return None, f"--defer-handover {until!r}: want job:<name> or time:<ISO UTC>" + (f" ({err})" if err else "")
+    cur = deferral(spec, role)
+    if cur is not None:
+        return None, (f"a handover deferral is already active (until {cur.get('until')}, set {cur.get('set')}: "
+                      f"{cur.get('why')}): one at a time; a new one is allowed after it ends")
+    hours, cap_k = defer_caps(spec, role.slug)
+    t = tokens(role)
+    if t is not None and t >= cap_k * 1000:
+        return None, f"context {t // 1000}k is already at the deferral cap ({cap_k}k): hand over instead"
+    pending, detail = providers.resolve(canon, role.slug, spec.sid)
+    if pending is False:
+        return None, f"--defer-handover {canon} has already resolved ({detail}): nothing is left to defer for"
+    now = _now()
+    d = {"until": canon, "why": why[:300], "set": now, "session": role.session or "",
+         "set_k": t // 1000 if t is not None else None, "cap_h": hours, "cap_k": cap_k, "expires": _ts_add(now, hours)}
+    note = "" if pending else f"note: {canon} cannot be checked now ({detail}); the deferral still ends at its caps"
+    if check_only:
+        return d, note
+    _save_handover(spec.sid, role.slug, dict(_load_handover(spec.sid, role.slug), deferral=d))
+    emit_handover(spec, role, "deferred", until=canon, why=d["why"], expires=d["expires"], cap_k=cap_k,
+                  context_k=d["set_k"] if d["set_k"] is not None else "", limit_k=limit_k(spec, role.slug))
+    return d, note
+
+
+def deferral_text(spec, role, d: dict) -> str:
+    """An active deferral in one clause: until what, why, and its caps."""
+    hours, cap_k = defer_caps(spec, role.slug)
+    return (f"handover deferred until {d.get('until')} ({d.get('why')}), set {d.get('set')}; it ends at the earliest "
+            f"of that, {_ts_add(d.get('set', ''), hours)} ({hours:g} h cap) or {cap_k}k context")
+
+
+def deferral_line(spec, role) -> str:
+    """For `show` and `next`: the active deferral, else the last one and how it ended ('' when the role never deferred)."""
+    d = deferral(spec, role, record=False)
+    if d is not None:
+        return "HANDOVER DEFERRED: " + deferral_text(spec, role, d)
+    last = deferral_record(spec.sid, role.slug)
+    if not last:
+        return ""
+    return (f"last handover deferral: until {last.get('until')} ({last.get('why')}), set {last.get('set')}, "
+            + (f"ended {last['ended']}: {last.get('end_reason', '')}" if last.get("ended") else "over (its end is recorded "
+               "at the next health run or `next`)"))

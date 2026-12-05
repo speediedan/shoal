@@ -445,6 +445,8 @@ def cmd_next(a) -> int:
             out.append(adv)
             if not getattr(a, "peek", False):
                 _ctx.mark_advised(spec, me)
+        elif _ctx.deferral(spec, me) is not None:  # deferred while under its limit: the advisory names it once past
+            out.append(_ctx.deferral_line(spec, me) + ". " + _ctx.DEFER_COST)
     except Exception:  # noqa: BLE001 - an advisory never breaks `next`
         pass
     # the maintainer's queue order comes first: it changes what the role does next (a request, chased by unacked-work)
@@ -940,6 +942,24 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
         print("ERROR: --restart-ready marks a quiet boundary: idle or waiting, never with an active item "
               "(nothing written)")
         return 3
+    deferral = None
+    defer_until = getattr(a, "defer_handover", "") or ""
+    if getattr(a, "defer_reason", "") and not defer_until:
+        print("ERROR: --defer-reason goes with --defer-handover (nothing written)")
+        return 1
+    if defer_until:
+        # a capped handover deferral (context.py `defer`): checked here, set once the ledger write has landed
+        if a.restart_ready:
+            print("ERROR: --defer-handover and --restart-ready contradict each other: defer the handover, or be ready "
+                  "for it (nothing written)")
+            return 1
+        import context as _ctx
+        deferral, why_d = _ctx.defer(spec, role, defer_until, getattr(a, "defer_reason", ""), check_only=True)
+        if deferral is None:
+            print(f"ERROR: {why_d} (nothing written)")
+            return 3
+        if why_d:
+            print(why_d)
     checkpoint_result = None
     if a.restart_ready:
         # the proof of refresh (docs/start-doc.md): the start doc meets the contract and was stamped since this session
@@ -1028,16 +1048,25 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
                      asks=asks or None, asks_held=held or None, reason=reason or None, status=role_status,
                      session=sess, tag=role.tag,
                      dropped=dropped or None, next_blocked=nb or None, next_blocked_meta=nb_meta or None,
-                     restart_ready=True if a.restart_ready else None, lifecycle_checkpoint=checkpoint_result)
+                     restart_ready=True if a.restart_ready else None, lifecycle_checkpoint=checkpoint_result,
+                     handover_deferral=({k: deferral[k] for k in ("until", "why", "cap_h", "cap_k", "expires")}
+                                        if deferral else None))
     led.commit_own(slug, f"{spec.sid} {slug} queue v{version}")
     pushed = sync_push(led.root) if led.sync else True
     try:  # handover telemetry: a refreshed doc at a restart-ready boundary, and a new incarnation's first turn
         import context as _ctx
         if a.restart_ready:
+            if _ctx.deferral(spec, role) is not None:  # ready for it after all: the deferral ends here
+                _ctx.end_deferral(spec, role, "restart-ready")
             _ctx.note_ready(spec, role)
         _ctx.note_first_turn(spec, role)
     except Exception:  # noqa: BLE001 - telemetry never fails a queue write
         pass
+    if deferral:
+        import context as _ctx
+        got, why_d = _ctx.defer(spec, role, defer_until, getattr(a, "defer_reason", ""))
+        print(f"HANDOVER DEFERRED: {_ctx.deferral_text(spec, role, got)}. {_ctx.DEFER_COST}" if got is not None
+              else f"WARNING: the handover deferral was not recorded: {why_d}")
     # 3. first-landed-wins re-check for the claims just made
     lost = []
     if claims:
@@ -1631,6 +1660,11 @@ def add_parsers(sub) -> None:
     p.add_argument("--restart-ready", action="store_true",
                    help="your start doc is refreshed and nothing is mid-flight: hand over to a fresh session here "
                         "(asked for by a CONTEXT line in `next` or a wake)")
+    p.add_argument("--defer-handover", default="", metavar="job:<name>|time:<ISO UTC>",
+                   help="hold your context handover until this end, for an active critical path only (a deferral grows "
+                        "the context every later cold wake pays for): one at a time, ending at the earliest of this end, "
+                        "features.health.context_defer_h (6 h) or context_defer_k (750k); needs --defer-reason")
+    p.add_argument("--defer-reason", default="", help="why the handover cannot happen now (with --defer-handover)")
     p.add_argument("--no-sync", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_queue)

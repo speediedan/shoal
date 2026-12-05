@@ -463,8 +463,12 @@ def handovers(days: float = 1.0, until: dt.datetime | None = None) -> dict:
             h["fresh_k"] = _num(e.get("fresh_context_k"))
         elif ph == "condition-close":
             h["condition_min"] = _num(e.get("duration_min"))
+        elif ph == "deferral-ended":
+            h["deferral_end"] = e.get("reason", "")
     rows = []
     for h in hs.values():
+        if not {"advised", "doc-refreshed", "restart", "first-turn", "condition-open", "condition-close"} & set(h):
+            continue  # a handover deferral (`deferred`, `deferral-ended`) with no handover of that session: none to cost
         h["status"] = ("failed" if h.get("outcome") == "failed" else "complete" if "first-turn" in h else
                        "restarted" if "restart" in h else "ready" if "doc-refreshed" in h else "advised")
         h["day"] = (h.get("restart") or h.get("advised") or h.get("condition-open") or "")[:10]

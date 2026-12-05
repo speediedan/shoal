@@ -480,6 +480,7 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
             # wakes it; measured 2026-10-13: shoal-aux re-wrote active and stopped, again)
             reasons.append("stopped-active")
     ctx_k = None
+    deferred = None
     if role.session and not remote:
         try:
             import context as _ctx
@@ -487,6 +488,11 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
             ctx_k = None if t is None else t // 1000
             if _ctx.over(spec, role) is not None:
                 reasons.append("context-large")
+            d = _ctx.deferral(spec, role, record=False)  # read only: the quorum records its end
+            if d is not None:
+                hours, cap_k = _ctx.defer_caps(spec, slug)
+                deferred = {"until": d.get("until"), "why": _short(d.get("why"), 160), "set": d.get("set"),
+                            "ends_by": _ctx._ts_add(d.get("set", ""), hours) or None, "cap_k": cap_k}
         except Exception:  # noqa: BLE001 - a read model never fails on an advisory
             pass
     wait_done = (not remote and role_status == "wait" and sub in CI_SUBS and job_ended(st.get("target") or "", slug, spec.sid))
@@ -548,6 +554,8 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
         "last_write_age_s": age_s(last, now) if last else None,
         "heartbeat_age_s": int(hb * 60) if hb is not None else None,
         "context_k": ctx_k,
+        # an active handover deferral (`queue --defer-handover`): {until, why, set, ends_by (its time cap), cap_k}
+        "handover_deferred": deferred,
         "can_progress": {"ok": not blocking, "reasons": reasons},
         "needs_you": agent["group"] == "needs-you" and not dismissed,
         "dismissed": dismissed,

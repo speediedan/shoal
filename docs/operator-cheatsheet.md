@@ -213,6 +213,17 @@ export S=<id> SPEC=<path to the group's spec>
     shoal remove-session --session <label> [--force] [--dry-run]           # a saved standalone session, out for good
     ```
 
+- A role past its context limit may defer its own handover once at a time, for an active critical path only (a
+  deferral grows the context every later cold wake pays for). It ends at the earliest of its end resolving,
+  `features.health.context_defer_h` (6 h) or `context_defer_k` (750k); the handover follows at the first quiet boundary
+  after. The quorum prints a `handover-deferred` NOTE (no wake, no page) and the role's card names it:
+
+    ```bash
+    shoal queue --shoal <id> --slug <role> ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"
+    shoal show --shoal <id> --slug <role>         # HANDOVER DEFERRED: until what, why, the caps (or the last one)
+    shoal handoff --spec <spec> --only <role>     # an operator's handoff is not held by a deferral
+    ```
+
 - Restart into the next incarnation (all roles, or `--only` some); add a role; retire:
 
     ```bash
