@@ -1190,6 +1190,8 @@ session at a quiet boundary rather than carried forward (`shoal/context.py`).
 | --- | --- | --- |
 | `context_restart_k` | 300 | the context size, in thousands of tokens, past which a role is advised to hand over; 0 is off. A dict sets it per role, with `"*"` as the default: `{"*": 300, "<slug>": 0}` exempts a session that needs a large context |
 | `context_restart` | `page` | `page`: the quorum pages the operator to restart a restart-ready role. `auto`: the quorum stops the old session and its detached watcher, then runs `restart --only <role>`. While a client is attached to a Claude role's session (a card's `claude attach`), the restart is held rather than tried: an attached client keeps the worker alive, so the stop would fail and the ladder would move on to its page with no retry. It restarts once the client detaches, and pages once if the hold lasts 30 minutes; while the maintainer is offline, a card's client is ended after 60 minutes (15 at 1.3x the limit: `detach_cards`). At 1.3x the limit the hold is bounded online too: one page that the restart is pending, and a card's client ended 15 minutes after it. A dict sets it per role: `{"*": "page", "<slug>": "auto"}` |
+| `context_defer_h` | 6 | the longest a handover deferral lasts, in hours from when it was set. A dict sets it per role |
+| `context_defer_k` | 750 | the context size, in thousands of tokens, that ends a handover deferral. A dict sets it per role |
 
 1. Past the limit, `next` and every wake carry a `CONTEXT <n>k (limit <m>k)` line (`next` records when the session was first
    shown it). No extra wake is spent on it. In `auto` it says the handover comes at the next quiet boundary on the start
@@ -1204,6 +1206,30 @@ session at a quiet boundary rather than carried forward (`shoal/context.py`).
    its session. A later queue write without the flag clears it.
 3. The new incarnation reads that start doc: the doc each boundary leaves is the handoff.
 4. The overview row carries `context_k`, and `context-large` is an informational reason.
+
+**Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
+handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on
+2026-12-03 by a research role whose handover at its fixed limit could land inside a decide-and-submit window, and
+approved by the maintainer that day. It is not a higher limit: a deferral grows the context every later cold wake pays
+for, so it is for an active critical path only, and the advisory says so.
+
+- The end is a wait target shoal already resolves (`providers.resolve`). The deferral ends at the earliest of that end
+  resolving, `context_defer_h` hours after it was set, or the context reaching `context_defer_k`; a handover of its session
+  (a new session on the role) or a `queue --restart-ready` ends it too. An end that cannot be checked holds it, within the caps.
+- Refused, with nothing written: a second while one is active (a new one after it ends is allowed), no `--defer-reason`, an
+  end of another kind or already resolved, a role with no limit, a context already at the token cap, and together with
+  `--restart-ready`. The check runs before the queue's ledger write; the deferral is set after it lands.
+- While it holds, the quorum raises neither `context-restart` nor `context-doc` for the role, and the `CONTEXT` line says
+  the handover is deferred (until what, why, and the caps). The quorum's run records the end once it comes; the handover
+  then follows at the first quiet boundary after, exactly as without one. `quota-handoff` is not held by it.
+- Visible: the quorum raises `handover-deferred`, a note with an empty ladder (no wake, no page; its open and close are
+  `health_condition` events, and a run prints it as a NOTE when first seen); `next` and `show --slug` print it (and `show`
+  the last one and how it ended); the status row carries `handover_deferred` and the role's card message names it.
+- Recorded in the role's handover state (`/tmp/<id>/handover-<slug>`, key `deferral`: until, why, set, session, caps,
+  and on its end `ended` and `end_reason`), which the other handover phases' rewrites keep, so a successor and `show`
+  see the last deferral; as `handover` telemetry phases `deferred` and `deferral-ended`; and on the queue event that set it
+  (`handover_deferral` in the ledger). A host reboot clears `/tmp`, and with it an active deferral: the handover then
+  goes ahead as without one.
 
 Today only Claude reports its context (the transcript's last `usage`).
 

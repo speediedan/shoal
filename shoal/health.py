@@ -129,6 +129,9 @@ LADDERS = {
     "context-restart": [(0, "page")],
     # past its limit in `auto`, at a quiet boundary, with a start doc that fails its contract: the role fixes it first
     "context-doc": [(0, "wake"), (60, "page")],
+    # a role's handover deferral (context.py `defer`): a note, never a wake or a page. It holds context-restart and
+    # context-doc while it lasts, its open and close are health_condition events, and a run prints it when first seen
+    "handover-deferred": [],
     # the maintainer's return (user-offline off): a role holding asks raises them. `offline off` wakes only the roles of
     # the host it ran on, so each host's quorum wakes its own, once per return, after RETURN_GRACE_MIN
     "asks-on-return": [(0, "wake")],
@@ -160,7 +163,7 @@ CONTEXT_AUTO_LADDER = [(0, "restart"), (30, "page")]
 RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
 HOLD_EXEMPT = ("wakes-held", "watcher-dead", "host-silent", "host-name-clash", "checkout-stuck", "lease-orphan",
-               "harness-missing", "job-throttled", "claude-daemon")
+               "harness-missing", "job-throttled", "claude-daemon", "handover-deferred")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -1156,11 +1159,20 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
         # bounded context: past its limit at a quiet boundary. In `page` mode the role marks that boundary itself
         # (restart-ready); in `auto` any quiet boundary counts, with no advise-then-refresh round trip (maintainer,
         # 2026-11-11): a role keeps its start doc current at every boundary, so it is handed over on the doc as it stands,
-        # once that doc meets its contract (else it is woken to fix it: no blind handover)
+        # once that doc meets its contract (else it is woken to fix it: no blind handover). A handover deferral
+        # (context.py `defer`) holds both while it lasts; this run records its end once its end resolves or a cap is
+        # reached, and the handover follows at the first quiet boundary after, as without one
+        import context as _ctx
+        try:
+            dfr = _ctx.deferral(spec, role)
+        except Exception:  # noqa: BLE001 - an unreadable deferral is none: the handover is not held
+            dfr = None
+        if dfr is not None:
+            out.append({"slug": slug, "condition": "handover-deferred", "key": f"deferral:{dfr.get('set', '')}",
+                        "since": dfr.get("set") or iso(), "detail": _ctx.deferral_text(spec, role, dfr)})
         if role_status in ("idle", "waiting") and between:
-            import context as _ctx
             auto = _ctx.mode(spec, slug) == "auto"
-            o = _ctx.over(spec, role) if (q.get("restart_ready") or auto) else None
+            o = _ctx.over(spec, role) if (q.get("restart_ready") or auto) and dfr is None else None
             doc = None
             if o is not None and auto and not q.get("restart_ready"):
                 import startdoc as _sd
@@ -2276,6 +2288,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     for c in conds:
         if c["condition"] == "job-throttled" and f"{c['slug']}|{c['condition']}|{c['key']}" not in prev_keys:
             acts.append((c["slug"], "job-throttled", f"WARN {c['detail']}"))  # a page follows only if it lasts
+        if c["condition"] == "handover-deferred" and f"{c['slug']}|{c['condition']}|{c['key']}" not in prev_keys:
+            acts.append((c["slug"], "handover-deferred", f"NOTE {c['detail']}"))  # no wake, no page
     live_keys = set()
     holds: dict[str, dict] = {}
 

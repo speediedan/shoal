@@ -60,7 +60,8 @@ reader ignores fields it does not know.
      "last_done": {"item": "<repo>#<j>:fix", "ts": "<utc>"},
      "blocker_stale": true, "offers_open": 0, "mail_since_boundary": 1, "asks": ["..."],
      "watcher": "alive|dead|none", "session": "working|blocked|idle|dead|unknown|parked",
-     "answered": null, "last_write_age_s": 900, "heartbeat_age_s": 60,
+     "answered": null, "last_write_age_s": 900, "heartbeat_age_s": 60, "context_k": 410,
+     "handover_deferred": {"until": "job:<name>", "why": "...", "set": "<utc>", "ends_by": "<utc>", "cap_k": 750},
      "can_progress": {"ok": false, "reasons": ["blocked-on-question"]}, "needs_you": true,
      "agent": {"group": "needs-you|working|waiting|blocked|held", "state": "asked", "detail": "..."},
      "view": ["shoal", "view", "<id>", "<role>"]}]}]}
@@ -88,6 +89,11 @@ watcher pulls every 120 s, so something holds it, and the detail says when you a
 it (`ANSWER_HOLDS`: parked, a dead worker, a held wake, a question open in its session). A turn running reads
 `working` as before, and the role's next write (its `queue --answered`, or a new ask) ends `answered`: a new or
 unanswered ask reads `asked` again.
+
+**Handover deferred.** `handover_deferred` is set while the role holds an active handover deferral (`queue
+--defer-handover`, architecture doc, "Bounding context"): until what, why, when it was set, and its caps (`ends_by`, the
+time cap, and `cap_k`). It is no need and changes no group; the role's card message says `handover deferred until
+<end> (caps <time>, <k>k)`. The row only reads it: the health quorum records its end.
 
 `needs_you` is `group == "needs-you"` and not dismissed. A dismissal is keyed on the needs fingerprint, which
 includes `agent.state`, so a dismissed row keeps its group and state (shown apart, under Dismissed) and comes back

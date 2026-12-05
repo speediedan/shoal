@@ -125,6 +125,14 @@ since that folder goes when your incarnation is pruned: keep anything the doc na
 as `tools/` beside the doc, not under `$CLAUDE_JOB_DIR`. The operator, or the quorum in `auto` mode, restarts you on that doc. Never restart
 yourself, and never mark `--restart-ready` with an item active.
 
+If a handover now would break an active critical path (a run whose result you must act on the moment it lands, a
+decide-and-submit window), you may defer it once: add `--defer-handover job:<name>|time:<ISO UTC> --defer-reason
+"<why>"` to a queue write. It ends at the earliest of that end resolving, about 6 h, or about 750k tokens (the group's
+`context_defer_h` and `context_defer_k`), and the handover follows at your first quiet boundary after; until then the
+`CONTEXT` line says it is deferred, until what and why. One at a time: a second is refused while one is active.
+`--restart-ready` ends it early. A deferral grows the context every later cold wake pays for, so use it for an active
+critical path only, never to put off refreshing your doc; keep the doc current meanwhile.
+
 At that checkpoint, keep your start doc focused on current guidance: append completed details and obsolete decisions
 to your append-only log, refresh the header, and append the session entry and snapshot. Work only in your own role
 directory and commit by exact path. `queue --restart-ready` adds bounded, read-only lifecycle advice (header, dangling

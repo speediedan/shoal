@@ -359,6 +359,10 @@ def card_report(r: dict, tag: str) -> dict:
         # a held ask is no need, but it stays findable: the card names it and how it is held (its role view has the text)
         bits.append(f"{held[0].get('label') or 'held'}: {str(held[0].get('ask') or '')[:60]}"
                     + (f" (+{len(held) - 1} held)" if len(held) > 1 else ""))
+    hd = r.get("handover_deferred") or {}
+    if hd.get("until"):
+        # a role running past its context limit on purpose: the card says until what, and its caps
+        bits.append(f"handover deferred until {str(hd['until'])[:40]} (caps {hd.get('ends_by') or '?'}, {hd.get('cap_k')}k)")
     # every ask the role has, for the row's right-click; whether they are the badge's question, for its click
     n_asks = len(asks) if asks and state == "blocked" else 0
     asks_badge = bool(n_asks) and kind == "question" and "blocked-on-question" not in reasons
