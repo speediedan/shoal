@@ -13,6 +13,8 @@ act on:
 - **keep reasons** to review: each file whose front matter has `keep:`, with the days since it last changed;
 - **consolidation candidates**: live auxiliary files (not a root, not history), oldest change first (one not yet
   committed last), to fold into the start doc, design doc or log when concluded;
+- **archive candidates by rule**: files under `[deep_pass] read_and_superseded` (default `point_in_time/already_read/*`,
+  relative to the directory), whatever their age, with the `shoal archive` command for those no live document names;
 - **cold candidates**: archived entries of the directory's manifest warm for at least `[cold] warm_days` with no live
   reference now, each with its `shoal archive --cold` command (which checks again before it moves anything);
 - **the trend**: a marker line for the role to append to its log snapshot, and the previous marker's numbers.
@@ -20,6 +22,7 @@ act on:
 from __future__ import annotations
 
 import datetime
+import fnmatch
 import json
 import os
 import posixpath
@@ -111,9 +114,27 @@ def probe(path: str, now: float | None = None) -> dict:
                    for f in scan["files"] if f.get("keep")]
     aux = [f["path"] for f in scan["files"] if f["class"] == "live" and f["path"] != log
            and not refs._matches(f["path"], history)]
+    # archive candidates by rule: material the directory's own layout marks as read and superseded
+    # (`point_in_time/already_read/`), whatever its age. The 90-day warm window alone left 0 candidates among 803 files of
+    # the largest role directory (2026-12-03), most of them point-in-time notes long since read
+    rules = v["deep_pass"]["read_and_superseded"]
+    inside = (lambda p: p[len(d) + 1:]) if d else (lambda p: p)
+    by_rule = [f for f in scan["files"] if f["class"] != "root" and not f.get("keep") and f["path"] != log
+               and any(fnmatch.fnmatchcase(inside(f["path"]), g) for g in rules)]
+    out["by_rule"] = [{"path": f["path"], "days_since_change": age.get(f["path"]), "bytes": size.get(f["path"], 0),
+                       "named_by": sorted({e["file"] for e in f["referrers"] if e["tier"] in ("live", "symlink")})}
+                      for f in by_rule]
+    free = [x["path"] for x in out["by_rule"] if not x["named_by"]]
+    if free:
+        out["by_rule_command"] = ("shoal archive " + " ".join(shlex.quote(os.path.join(repo.root, p)) for p in free)
+                                  + " --reason " + shlex.quote("read and superseded (deep pass rule)"))
+    if len(free) < len(out["by_rule"]):
+        out["notes"].append(f"{len(out['by_rule']) - len(free)} read-and-superseded file(s) still named by a live "
+                            "document: drop the reference, or archive with --cross-owner rewrite to point it at the archive")
+    ruled = {x["path"] for x in out["by_rule"]}
     # oldest change first; a file with no commit yet (age None) sorts last, as the newest
-    out["consolidate"] = sorted(({"path": p, "days_since_change": age.get(p), "bytes": size.get(p, 0)} for p in aux),
-                                key=lambda x: -(x["days_since_change"] or 0))
+    out["consolidate"] = sorted(({"path": p, "days_since_change": age.get(p), "bytes": size.get(p, 0)}
+                                 for p in aux if p not in ruled), key=lambda x: -(x["days_since_change"] or 0))
 
     # cold candidates: every manifest under the directory's archive mirror (a subdirectory's files keep their own
     # manifest), latest event per original path
@@ -163,6 +184,9 @@ def report(out: dict) -> None:
             ("keep reasons to review", "keep", lambda x: f"{x['path']}: keep: {x['keep']} ({x['days_since_change']} d)"),
             ("consolidation candidates, oldest change first", "consolidate",
              lambda x: f"{x['path']} ({x['days_since_change']} d, {x['bytes']} B)"),
+            ("archive candidates by rule (read and superseded)", "by_rule",
+             lambda x: f"{x['path']} ({x['days_since_change']} d, {x['bytes']} B)"
+             + (f"; named by {', '.join(x['named_by'][:3])}" if x["named_by"] else "")),
             ("cold candidates", "cold", lambda x: f"{x['path']} (warm {x['warm_days']} d at {x['archive_path']})")):
         items = out[key]
         print(f"  {title}: {len(items)}")
@@ -170,6 +194,8 @@ def report(out: dict) -> None:
             print(f"    {fmt(x)}")
         if len(items) > LIST_MAX:
             print(f"    ({len(items) - LIST_MAX} more; --json lists all)")
+    if out.get("by_rule_command"):
+        print(f"  archive by rule: {out['by_rule_command']}")
     if out.get("cold_command"):
         print(f"  go cold: {out['cold_command']}")
     print(f"  record in the log snapshot: {out['marker']}")

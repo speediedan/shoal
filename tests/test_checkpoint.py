@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Checkpoint advice is read-only and bounded, with a real repo and queue integration in selftest_h4."""
+"""Checkpoint advice is read-only and bounded, with a real repo and queue integration in selftest_h4. A scan past its
+budget returns `partial` with candidates withheld, never a timeout."""
 from __future__ import annotations
 
 import contextlib
@@ -10,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shoal"))
@@ -96,6 +98,22 @@ with tempfile.TemporaryDirectory(prefix="shoal-checkpoint-") as tmp:
     assert r["effective_mode"] == "auto" and r["roles"] == ["lane"], r
     assert r["commands"] and r["commands"][0].split()[2].endswith("/lane/result.md"), r["commands"]
     assert checkpoint.shared_with(linked["roots"], str(hub), {"lane"}) == ["role x of g9"], "the hub itself is shared"
+    # a scan past its budget stops reading and says partial: candidates withheld (never guessed), no auto command, and
+    # the rest of the check (dangling, untracked, doc notes) still reported, well inside the child's bound
+    with mock.patch.object(refs, "roots", return_value=linked):
+        r = checkpoint.probe(str(hub / "lane_link.md"), budget_s=0)
+    assert r["partial"].startswith("partial: 0 of ") and r["partial"].endswith(" files read for references"), r
+    assert "candidates" not in r["counts"] and "candidates" not in r["samples"] and "commands" not in r, r
+    assert "untracked" in r["counts"] and not r["ok"], r
+    assert any(n.startswith(r["partial"] + " within the 0 s scan budget; archive candidates withheld") for n in r["notes"])
+    with contextlib.redirect_stdout(io.StringIO()) as stream:
+        checkpoint.report(r)
+    assert stream.getvalue().startswith("lifecycle checkpoint (advisory): partial: 0 of "), stream.getvalue()
+    full = refs.scan(str(lane), docs=[str(doc)])
+    cut = refs.scan(str(lane), docs=[str(doc)], deadline=0.0)
+    assert "partial" not in full and cut["partial"] == {"read": 0, "of": cut["partial"]["of"]} and cut["partial"]["of"] > 0
+    roomy = refs.scan(str(lane), docs=[str(doc)], deadline=time.monotonic() + 60)
+    assert "partial" not in roomy and roomy["candidates"] == full["candidates"], "a budget that suffices changes nothing"
     config.write_text('[checkpoint]\narchive = "off"\n')
     with mock.patch.object(refs, "scan", side_effect=AssertionError("off must not scan")):
         assert checkpoint.probe(str(doc))["skipped"]

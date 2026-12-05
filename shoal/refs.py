@@ -38,6 +38,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -287,16 +288,34 @@ def candidates(token: str, here: str, repo: Repo) -> set[str]:
     return {c.rstrip("/") for c in out if not c.startswith("..") and c != "."}
 
 
-def edges_to(repo: "Repo", targets: list[str], referrers: list[str], tier) -> dict[str, list[dict]]:
+def edges_to(repo: "Repo", targets: list[str], referrers: list[str], tier,
+             progress: dict | None = None) -> dict[str, list[dict]]:
     """{target: [{file, line, tier}]}: where each target path is named, by the extraction contract (module docstring),
-    among the `referrers` (text files) and every tracked symlink that is not excluded. `tier(path)` classes a referrer."""
+    among the `referrers` (text files) and every tracked symlink that is not excluded. `tier(path)` classes a referrer.
+    `progress`: a scan budget (`reference_spans`)."""
     edges: dict[str, list[dict]] = {p: [] for p in targets}
-    for s in reference_spans(repo, targets, referrers, tier):
+    for s in reference_spans(repo, targets, referrers, tier, progress=progress):
         edges[s["target"]].append({"file": s["file"], "line": s["line"], "tier": s["tier"]})
     return edges
 
 
-def reference_spans(repo: "Repo", targets: list[str], referrers: list[str], tier, dirs: frozenset = frozenset()):
+# a run of the characters a path component uses: TOKEN's characters without `/`
+COMPONENT = re.compile(r"[A-Za-z0-9_.~+@%-]+")
+COMPONENT_TAIL = ".~+@%-"  # what TOKEN drops from a token's end (it ends on a letter, digit, `_` or `/`)
+
+
+def _components(text: str) -> set[str]:
+    """Every path component any token of `text` can have: each run of component characters, and the run without the
+    trailing characters a token cannot end on. A token that names a target resolves to a path whose basename is one of
+    its components, so this set holds every basename the text can name, from one regex pass in C instead of a
+    substring search per target (800 targets took 4 s over a 2,800-file synthetic repository, 2026-12-05)."""
+    out = set(COMPONENT.findall(text))
+    out |= {c.rstrip(COMPONENT_TAIL) for c in out if c[-1] in COMPONENT_TAIL}
+    return out
+
+
+def reference_spans(repo: "Repo", targets: list[str], referrers: list[str], tier, dirs: frozenset = frozenset(),
+                    progress: dict | None = None):
     """Every reference to a target, one dict each: `file`, `line`, `tier`, `target`, `form`, `written`, `ambiguous`.
 
     A text reference also has `start` and `end`, character offsets into the file's text of the token's path part (the
@@ -307,7 +326,11 @@ def reference_spans(repo: "Repo", targets: list[str], referrers: list[str], tier
     rewrite` share this one extraction, so what counts as a reference and what gets rewritten cannot disagree.
 
     A target in `dirs` is a directory: it is named only by a token written with a `/` (`archive/`, `x/archive`), since a
-    bare word (prose's "archive") would resolve beside the naming file and has no extension to tell it from a name."""
+    bare word (prose's "archive") would resolve beside the naming file and has no extension to tell it from a name.
+
+    `progress` ({"deadline": monotonic time}) bounds the read: referrers are read in order until the deadline passes,
+    then the rest are skipped; it records `read` (referrers read, summed over calls) and `stopped` (True once any were
+    skipped), so the caller can say its result is partial."""
     # every way of naming a target contains its basename, so one search skips the files, lines and tokens that cannot
     # hold a reference before any path is resolved (substring tests, not one regex alternation: Python's re tries every
     # alternative at every position, which cost 10 s on a 55-file directory against a 28 MB repository; `in` takes 1)
@@ -321,9 +344,21 @@ def reference_spans(repo: "Repo", targets: list[str], referrers: list[str], tier
     suffixes = {"/".join(p.split("/")[-k:]): p for p in targets for k in range(2, len(p.split("/")))
                 if tails.get("/".join(p.split("/")[-k:])) == 1}
     wanted = set(targets)
+    # every target a directory (scan's subdirectory pass): only a token with a `/` can name one outside a data table.
+    # Their basenames are short common words (`tools`, `a`), so without this every token of every file was resolved:
+    # 17 of 22 s of a checkpoint on a synthetic 800-file, 7 MB role directory (2026-12-05)
+    only_dirs = bool(wanted) and wanted <= set(dirs)
+    name_set = set(names)
+    # few names (the subdirectory pass): a substring test per name is cheaper than splitting the text
+    few = len(names) <= 64
     for src in referrers:
+        if progress is not None:
+            if progress.get("stopped") or time.monotonic() > progress["deadline"]:
+                progress["stopped"] = True
+                break
+            progress["read"] = progress.get("read", 0) + 1
         text = repo.read(src)
-        present = [x for x in names if x in text]
+        present = [x for x in names if x in text] if few else sorted(name_set & _components(text))
         if not present:
             continue
         here = posixpath.dirname(src)
@@ -331,12 +366,16 @@ def reference_spans(repo: "Repo", targets: list[str], referrers: list[str], tier
         offset = 0
         for n, line in enumerate(text.splitlines(True), 1):
             at, offset = offset, offset + len(line)
+            if only_dirs and not data and "/" not in line:
+                continue
             if not any(x in line for x in present):
                 continue
             for m in TOKEN.finditer(line):
                 if line[m.end():m.end() + 1] in ("<", "{", "*", "$"):
                     continue  # a placeholder or glob continues the token
                 tok = m.group(0)
+                if only_dirs and not data and "/" not in tok:
+                    continue  # a bare word names no directory (below), so it cannot name any of these targets
                 if not any(x in tok for x in present):
                     continue
                 written = tok.split("#", 1)[0].rstrip(".,:;")
@@ -397,10 +436,16 @@ def companion_log(root: str, tracked) -> str | None:
 
 def scan(directory: str, docs: list[str] | None = None, extra_roots: list[str] | None = None, scope: str = "repo",
          min_age_days: float | None = None, history: list[str] | None = None, exclude: list[str] | None = None,
-         known_roots: dict | None = None, now: float | None = None, age_floor_all: bool = False) -> dict:
+         known_roots: dict | None = None, now: float | None = None, age_floor_all: bool = False,
+         deadline: float | None = None) -> dict:
     """Classify a role directory's files and list its archive candidates (docs/refs.md). `age_floor_all` applies
     `min_age_days` to every candidate class, not only `unreferenced`: an automatic pass must not take a history-only
-    file of work still running (a script written hours ago is history-only too)."""
+    file of work still running (a script written hours ago is history-only too).
+
+    `deadline` (a `time.monotonic()` value) bounds reading referrers: the directory's own files first, then the rest
+    of the repository. When it passes, the scan stops reading and returns `partial` ({read, of}); its classes and
+    candidates then rest on the files read, so a file only an unread one names reads as unreferenced: a caller treats a
+    partial scan's candidates as unknown."""
     repo = Repo(directory)
     d = repo.rel(os.path.abspath(directory))
     if d is None:
@@ -459,12 +504,21 @@ def scan(directory: str, docs: list[str] | None = None, extra_roots: list[str] |
     referrers = sorted(p for p in repo.mode if (scope == "repo" or inside(p)) and repo.mode[p] != "120000"
                        and posixpath.splitext(p)[1].lower() in exts and tier(p) != "excluded")
     referrers, skipped = readable(repo, referrers, lc["values"])
-    edges = edges_to(repo, files, referrers, tier)
+    subdirs = sorted(x for x in repo.dirs if x.startswith(d + "/")) if d else []  # not at the repository root
+    progress = second = None
+    if deadline is not None:
+        # the directory's own files first: under a deadline they are what reaches its files from its roots. The file
+        # pass gets most of the time; the subdirectory pass (only tokens with a `/`) rereads what it read
+        referrers = sorted(referrers, key=lambda p: not inside(p))
+        start = time.monotonic()
+        progress = {"deadline": start + (deadline - start) * (0.85 if subdirs else 1.0), "read": 0}
+        second = {"deadline": deadline, "read": 0}
+    edges = edges_to(repo, files, referrers, tier, progress)
+    read = referrers[:progress["read"]] if progress else referrers
     # a reference to a subdirectory reaches every file under it: a data table's data_dir column, or `runs/r1/`, keeps
     # the run's files live as surely as naming each one would (the directory rules of reference_spans apply)
-    subdirs = sorted(x for x in repo.dirs if x.startswith(d + "/")) if d else []  # not at the repository root
     if subdirs:
-        for s in reference_spans(repo, subdirs, referrers, tier, frozenset(subdirs)):
+        for s in reference_spans(repo, subdirs, read, tier, frozenset(subdirs), progress=second):
             for f in files:
                 if f.startswith(s["target"] + "/") and s["file"] != f:
                     edges[f].append({"file": s["file"], "line": s["line"], "tier": s["tier"], "dir": s["target"]})
@@ -551,7 +605,9 @@ def scan(directory: str, docs: list[str] | None = None, extra_roots: list[str] |
             "tiers": {"history": history, "exclude": exclude, "min_age_days": min_age_days},
             "roots": sorted(root_paths), "files": out_files,
             "candidates": candidates_out, "dangling": dangling, "untracked": untracked, "deleted": deleted,
-            "skipped": skipped, "ok": not (dangling or untracked or deleted)}
+            "skipped": skipped, "ok": not (dangling or untracked or deleted),
+            **({"partial": {"read": second["read"] if subdirs else progress["read"], "of": len(referrers)}}
+               if progress and (progress.get("stopped") or second.get("stopped")) else {})}
 
 
 def _owner(owners: dict[str, list[str]], doc_owner: dict[str, str], path: str, d: str) -> str:

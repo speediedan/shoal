@@ -88,6 +88,7 @@ import context_cost as _context_cost  # noqa: E402
 import park as _park  # noqa: E402
 import grants as _grants  # noqa: E402
 import startdoc as _startdoc  # noqa: E402
+import doctrim as _doctrim  # noqa: E402
 import refs as _refs  # noqa: E402
 import logentry as _logentry  # noqa: E402
 import lifecycle as _lifecycle  # noqa: E402
@@ -1495,6 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
     _park.add_parser(sub)
     _grants.add_parsers(sub)
     _startdoc.add_parser(sub)
+    _doctrim.add_parser(sub)
     _refs.add_parser(sub)
     _logentry.add_parser(sub)
     _lifecycle.add_parser(sub)

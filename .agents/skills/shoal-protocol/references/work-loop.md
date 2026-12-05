@@ -126,7 +126,10 @@ as `tools/` beside the doc, not under `$CLAUDE_JOB_DIR`. The operator, or the qu
 yourself, and never mark `--restart-ready` with an item active.
 
 At that checkpoint, keep your start doc focused on current guidance: append completed details and obsolete decisions
-to your append-only log, refresh the header, and append the session entry and snapshot. Work only in your own role
+to your append-only log, refresh the header, and append the session entry and snapshot. Then run `shoal doc-trim
+<doc> --dry-run`, carry anything still pending in a block it lists into NEXT (present tense, no incarnation tag), and
+run `shoal doc-trim <doc>`: it moves every block older than your previous incarnation to the log, verbatim, with a
+pointer line, so your successor reads the present and not every incarnation (shoal `docs/start-doc.md`, contract v2). Work only in your own role
 directory and commit by exact path. `queue --restart-ready` adds bounded, read-only lifecycle advice (header, dangling
 references, untracked files and archive candidates), recorded in its queue event. Standalone sessions can run
 `shoal lifecycle checkpoint <start-doc>` explicitly. In this advisory rollout, unresolved advice and scan timeouts

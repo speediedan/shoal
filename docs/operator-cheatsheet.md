@@ -236,6 +236,19 @@ export S=<id> SPEC=<path to the group's spec>
   new one; every guard applies; log `/tmp/_host/prune-seat-<label>.log`). Host config `prune_standalone = false` or
   `SHOAL_PRUNE_STANDALONE=0` turns that off.
 
+- Keep a long-running role's start doc small, so a handover reads the current state and not every incarnation's
+  ([`start-doc.md`](start-doc.md#contract-v2-a-doc-that-stays-small)). The role runs `doc-trim` at its restart-ready
+  checkpoint; run it yourself for a role that does not (the role's own directory, then commit both files by path):
+
+    ```bash
+    shoal doc-check <doc> [--shoal <id>]            # advisory notes: old incarnation tags, dead monitor pids, finished
+                                                    # job: monitors (with --shoal), over the 40 KB live-doc budget
+    shoal doc-trim <doc> --dry-run                  # the incarnation blocks older than the previous one it would move
+    shoal doc-trim <doc> [--log <log>]              # move them to the companion log, a pointer line in each place
+    shoal lifecycle checkpoint <doc>                # bounded (15 s); a large directory reads "partial: N of M files"
+    shoal lifecycle deep-pass <doc>                 # includes point_in_time/already_read/ files as archive candidates
+    ```
+
 - The residual lane, started alone (no incarnation bump):
 
     ```bash

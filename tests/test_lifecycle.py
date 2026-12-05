@@ -102,7 +102,8 @@ for want in ("checkpoint.archive = 'sometimes' is not one of", "checkpoint.min_a
 assert v["hooks"]["on_retire"] == "", "an untrusted repository's hook is not taken"
 assert v["layout"] == {"role_dir": "", "archive": "archive/{path}", "manifest": "archive/{dir}/MANIFEST.jsonl"}, \
     "a layout that leaves the repository is refused, even from a file whose other values are read: %r" % v["layout"]
-assert v["deep_pass"] == {"every_days": 3, "every_restarts": 3} and v["cold"]["after_checkpoints"] == 2, v
+assert v["deep_pass"] == {"every_days": 3, "every_restarts": 3, "read_and_superseded": ["point_in_time/already_read/*"]} \
+    and v["cold"]["after_checkpoints"] == 2, v
 open(HOST, "w").write(f'[lifecycle]\ntrusted_repos = ["{REPO}"]\n')
 r = js("lifecycle", "show", REPO)
 assert r["trusted"] and r["values"]["hooks"]["on_retire"] == "scripts/retire.sh", r
