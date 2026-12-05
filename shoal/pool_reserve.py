@@ -814,24 +814,60 @@ def running_jobs(rec: dict) -> list[str]:
     return out
 
 
+def _same_grant(rec: dict) -> bool:
+    """Is `rec` still recorded here, held, under the same grant? Read under the lock: a sweep's copy of the file can be
+    minutes old by the time it acts (a re-hold blocks up to its timeout), and in that time the reservation can be
+    released, or a waiting request granted (measured 2026-12-04, see expire)."""
+    with _locked():
+        cur = load().get(rec.get("id") or "")
+    return cur is not None and state_of(cur) == "held" and cur.get("granted_utc") == rec.get("granted_utc")
+
+
 def _rehold(rec: dict, lease_cmd: str) -> str:
-    """Take again, at once, each hold of `rec` whose holder is gone. Returns "" when all are held again, else why."""
+    """Take again, at once, each hold of `rec` whose holder is gone. Returns "" when all are held again, else why.
+
+    Only while `rec` is still recorded under the same grant, checked before each take and again after it: a hold taken
+    for a reservation released meanwhile is released at once, as is one whose take failed or timed out (a holder the
+    helper started late would otherwise keep the device with no record: measured 2026-12-04, a re-hold for a
+    reservation its role was releasing timed out after 120 s and left a holder on the card for about 7 minutes)."""
     gpus = {d["uuid"]: {"vram_total_mib": 0} for d in rec.get("devices") or []}
     whys = []
     for n, h in enumerate(rec.get("holds") or []):
         if _pid_alive(h["pidfile"]):
             continue
+        if not _same_grant(rec):
+            return "the reservation was released or replaced meanwhile"
         item = {"kind": "cpu"} if h.get("kind") == "cpu" else {"kind": "device", "uuid": h.get("device")}
         argv, env = hold_argv(lease_cmd, item, h["pidfile"], str(rec.get("for")), gpus, 0, scope_argv(rec["id"], n))
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=env, stdin=subprocess.DEVNULL)
             if r.returncode == 0 and _pid_alive(h["pidfile"]):
+                if not _same_grant(rec):
+                    _release_hold(lease_cmd, h)
+                    return "the reservation was released meanwhile (the new hold was released)"
                 continue
+            _release_hold(lease_cmd, h)
             whys.append(f"{'cpu-heavy' if item['kind'] == 'cpu' else 'gpu@' + str(item['uuid'])}: "
                         f"{((r.stderr or r.stdout).strip().splitlines() or ['not granted'])[-1][:120]}")
         except (OSError, subprocess.SubprocessError) as exc:
+            _release_hold(lease_cmd, h)  # a holder granted after the timeout must not outlive the attempt
             whys.append(str(exc)[:120])
     return "; ".join(whys)
+
+
+def _drop_abandoned(rid: str, seen: dict) -> dict | None:
+    """Drop a request whose `pool reserve` is gone, only if, read again under the lock, it is still that same request
+    (same process) and still not held. The sweep's copy may predate its grant: dropping on it killed the hold of a
+    reservation granted meanwhile, under a job running on the card (see expire)."""
+    with _locked():
+        d = load()
+        cur = d.get(rid)
+        if cur is None or state_of(cur) == "held" or alive(cur) or \
+                (cur.get("pid"), cur.get("pid_start")) != (seen.get("pid"), seen.get("pid_start")):
+            return None
+        d.pop(rid)
+        _save(d)
+    return cur
 
 
 def _update(rid: str, **fields) -> None:
@@ -852,17 +888,27 @@ def expire(now: float | None = None, emit=True, peers: bool = False) -> list[dic
     placed in it still runs here is kept (and its hold taken again if its holder died) until that job ends: its
     device must not go to anyone else under a running job. Each release is a `released` event in the owner's
     shoal telemetry. `peers`: the agent rotation tick may read the other pool hosts' probes (the `resources
-    watch` sample only)."""
+    watch` sample only).
+
+    Each record is read again just before it is acted on, and the drop of an abandoned request is decided under the
+    lock: a sweep acts on one record at a time, and one step (a re-hold) can block for minutes, so the copy read at the
+    start goes stale. Measured 2026-12-04 on a pool host: a sweep's re-hold blocked 2 minutes; meanwhile a waiting
+    request was granted a card and its `pool reserve` exited as designed; the sweep then read its stale copy (waiting,
+    process gone), dropped the now-held reservation and killed its hold, with no event, under the job running on that
+    card, and the pool granted the card to two more requests whose jobs ran out of memory at load."""
     now = time.time() if now is None else now
     out = []
     lease_cmd = config.lease_cmd()
     import pool_cli
-    for rid, rec in list(load().items()):
+    for rid in list(load()):
+        rec = load().get(rid)
+        if rec is None:
+            continue
         if state_of(rec) != "held":
             if not alive(rec):
-                gone = _drop(rid)
-                _release_rid_files(rid, lease_cmd)
+                gone = _drop_abandoned(rid, rec)
                 if gone is not None:
+                    _release_rid_files(rid, lease_cmd)
                     gone["released"] = "abandoned (its pool reserve process is gone; it held nothing)"
                     out.append(gone)
             continue
