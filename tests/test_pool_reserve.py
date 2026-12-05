@@ -480,6 +480,98 @@ class AllOrNothing(unittest.TestCase):
         self.assertEqual([g["id"] for g in gone], [rec["id"]])
         self.assertIn("job:vanished ended with no status", gone[0]["released"])
 
+    # ---- a sweep acting on a stale copy (measured 2026-12-04 on a pool host) ----
+
+    def _dead_pid(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        return p.pid
+
+    def _lose_holder(self, rec):
+        for h in rec["holds"]:
+            os.killpg(int(Path(h["pidfile"]).read_text().strip()), signal.SIGKILL)
+        wait_for(lambda: not self.h.pr.holders_alive(self.h.records()[rec["id"]]))
+
+    def test_a_request_granted_during_a_sweep_is_not_dropped_as_abandoned(self):
+        """The sweep's re-hold of one reservation blocked minutes; meanwhile a waiting request was granted and its
+        `pool reserve` exited. The sweep's stale copy read it waiting and abandoned: it dropped the held record and
+        killed its hold under the job running on the card, and the card went to two more requests."""
+        pr = self.h.pr
+        self.job_files("study")
+        a = pr.reserve("gpu@GPU-big", "resvtest/r", "job:study")
+        self._lose_holder(a)  # A: held, holder gone, its job still runs: the sweep re-holds it
+        with pr._locked():
+            d = pr.load()
+            d["rB"] = {"id": "rB", "for": "resvtest/r", "until": "job:other", "state": "waiting", "want": "gpu@GPU-small",
+                       "pid": self._dead_pid(), "pid_start": "", "host": "testhost"}
+            pr._save(d)
+        outside = self.h.outside_hold("GPU-small", "b-grant")  # B's hold, as its grant takes it
+
+        def rehold_meanwhile(rec, lease_cmd):  # while A's re-hold blocks, B is granted and its process is gone
+            with pr._locked():
+                d = pr.load()
+                d["rB"].update(state="held", granted_utc="2026-12-04T23:42:16Z", devices=[{"uuid": "GPU-small"}],
+                               holds=[{"pidfile": outside, "device": "GPU-small"}])
+                pr._save(d)
+            return ""
+
+        with patch.object(pr, "running_jobs", side_effect=lambda r: ["shoal-unit"] if r["id"] == a["id"] else []), \
+                patch.object(pr, "_rehold", side_effect=rehold_meanwhile):
+            gone = pr.expire(emit=False)
+        self.assertNotIn("rB", [g["id"] for g in gone])
+        self.assertIn("rB", self.h.records(), "the granted request survives the sweep")
+        self.assertTrue(pr._pid_alive(outside), "and so does its hold")
+
+    def test_an_abandoned_waiting_request_is_still_dropped(self):
+        pr = self.h.pr
+        with pr._locked():
+            pr._save({"rW": {"id": "rW", "for": "resvtest/r", "until": "job:x", "state": "waiting", "want": "gpus:1",
+                             "pid": self._dead_pid(), "pid_start": "", "host": "testhost"}})
+        gone = pr.expire(emit=False)
+        self.assertEqual([g["id"] for g in gone], ["rW"])
+        self.assertIn("abandoned", gone[0]["released"])
+        self.assertNotIn("rW", self.h.records())
+
+    def test_a_rehold_for_a_reservation_released_meanwhile_releases_its_new_hold(self):
+        """A role released its reservation while a sweep re-held it: the re-hold's new holder stayed on the card
+        with no record for about 7 minutes, blocking the next request."""
+        pr = self.h.pr
+        a = pr.reserve("gpu@GPU-big", "resvtest/r", "job:study")
+        self._lose_holder(a)
+        rec = self.h.records()[a["id"]]
+        with patch.object(pr, "_same_grant", side_effect=[True, False]):  # released between the take and its check
+            why = pr._rehold(rec, config.lease_cmd())
+        self.assertIn("released meanwhile", why)
+        wait_for(lambda: not pr._pid_alive(rec["holds"][0]["pidfile"]))
+        self.assertNotIn("GPU-big", self.h.held_by(), "no holder is left on the card")
+
+    def test_a_rehold_never_starts_for_a_reservation_already_gone(self):
+        pr = self.h.pr
+        a = pr.reserve("gpu@GPU-big", "resvtest/r", "job:study")
+        self._lose_holder(a)
+        rec = self.h.records()[a["id"]]
+        pr.release(a["id"])
+        self.assertIn("released or replaced", pr._rehold(rec, config.lease_cmd()))
+        self.assertNotIn("GPU-big", self.h.held_by())
+
+    def test_a_rehold_that_times_out_releases_a_late_holder(self):
+        pr = self.h.pr
+        a = pr.reserve("gpu@GPU-big", "resvtest/r", "job:study")
+        self._lose_holder(a)
+        rec = self.h.records()[a["id"]]
+        real = subprocess.run
+
+        def slow_hold(argv, *args, **kw):  # the helper grants the hold, but only after the caller gave up
+            r = real(argv, *args, **kw)
+            if "--hold" in argv:
+                raise subprocess.TimeoutExpired(argv, 120)
+            return r
+
+        with patch.object(pr.subprocess, "run", side_effect=slow_hold):
+            why = pr._rehold(rec, config.lease_cmd())
+        self.assertTrue(why, "the failed take is reported")
+        wait_for(lambda: "GPU-big" not in self.h.held_by())
+
     def test_job_stop_names_the_reservation(self):
         import jobs
         meta = {"name": "study", "host": "<pool-host>", "placement": {"reservation": "r12020639-0000"}}
