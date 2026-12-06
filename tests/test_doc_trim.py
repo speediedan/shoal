@@ -6,8 +6,12 @@
 - the blocks it moves (a tagged subheading, a bold-lead paragraph with its indented continuation, a label with the
   list under it, a tagged list item), only those older than the previous incarnation, and never the header, a fixed
   section (mission, decisions, pointers, grants-needed, running, monitors) or a section's own heading;
+- `--bullets`: a fixed section's old list items move too, never from mission or grants-needed, never a section's only
+  item or one holding a stamp, in decisions only those marked out of force (the rest listed as kept, with the reason);
+  the generated RUNNING block never;
 - the property: the trimmed doc plus the moved spans restore the original byte for byte, over many generated docs
-  (CRLF, no final newline, fences holding heading- and tag-shaped lines), and a second trim moves nothing;
+  (CRLF, no final newline, fences holding heading- and tag-shaped lines), and a second trim moves nothing; with
+  `--bullets` too;
 - the command: --dry-run writes nothing, a run appends to the log (its old text kept) and leaves one pointer per span,
   no log found exits 2, --log names one, a doc with no tags moves nothing;
 - doc-check's advisory warnings: old tags, a dead monitor pid, a finished `job:` monitor, the live-doc budget
@@ -181,6 +185,90 @@ both = log1 + log2
 assert doctrim.restore(doctrim.restore(step2, both, [s["id"] for s in s2]), both, [s["id"] for s in s1]) == nested
 assert doctrim.restore(doctrim.restore(step2, both), both) == nested, "all pointers, run after run"
 
+# ---- --bullets: old items inside the fixed sections ---------------------------------------------------------------------
+# measured 2026-12-05: a first adopter's trimmed doc still held 25 old tags in "Decisions in force" and "Running monitors"
+
+FIXED_DOC = HEADER + """## Current state
+
+- (r66) the previous incarnation's state.
+
+## Decisions in force
+
+- (r41) decided X: still in force, so it stays.
+- (r42) decided Y; superseded by r60's rule.
+  Its indented reasoning moves with it.
+- ~~**r43**: an old rule~~ struck through.
+- (r44) we no longer use the remote backend: a decision in force, worded with "no longer".
+- (r45) superseding the 12-01 rule: it replaced another, it is in force.
+- **(r46, not superseded)** still in force.
+- (r66) a recent decision stays.
+
+### Standing rules
+
+- (r30, retired) the only item of its section stays.
+
+## Running monitors
+
+- **r52**: watcher pid 4194302, long gone
+  with an indented continuation.
+- **r53 job**: `job:fit-old` ended.
+- **r66 watcher**: the previous incarnation's watcher stays.
+- **r50 (stamped)**: a block that holds a stamp stays,
+  Last updated: 2026-12-01T00:00Z (lane-a-r50)
+<!-- shoal:running begin -->
+- **r12 generated**: never read as an item.
+<!-- shoal:running end -->
+
+### Running now
+
+- **r20 (watcher)**: the only item of its section stays.
+
+## Pointers
+
+- (r40) `fits/r40.md`: a pointer of r40.
+- `timeline.md`: untagged, stays.
+
+## Mission
+
+- (r3) a mission item never moves.
+- (r4) nor this one.
+
+## grants-needed
+
+- (r10) a grant item never moves.
+- (r11) nor this one.
+"""
+
+assert [b["lead"] for b in doctrim.plan(FIXED_DOC)["blocks"]] == [], "without --bullets the fixed sections stay whole"
+pb = doctrim.plan(FIXED_DOC, bullets=True)
+assert [b["lead"] for b in pb["blocks"]] == ["r42", "~~**r43**:", "r52", "r53 job", "r40"], pb["blocks"]
+assert all(b["fixed"] for b in pb["blocks"])
+kept = {b["lead"]: b["reason"] for b in pb["kept"]}
+assert kept == {"r41": "decision still in force", "r44": "decision still in force", "r45": "decision still in force",
+                "(r46, not superseded)": "decision still in force", "r30, retired": "the only item of its section",
+                "r50 (stamped)": "holds the Last updated stamp", "r20 (watcher)": "the only item of its section"}, kept
+assert not {b["tag"] for b in pb["blocks"] + pb["kept"]} & {3, 4, 10, 11, 12}, "mission, grants, the generated block"
+# r42 and r43 sit next to each other (one span), r52 and r53 too
+assert [len(s["blocks"]) for s in pb["spans"]] == [2, 2, 1], pb["spans"]
+fl = FIXED_DOC.splitlines(keepends=True)
+r42 = pb["blocks"][0]
+assert "".join(fl[r42["start"]:r42["end"]]).rstrip().endswith("moves with it."), "an item takes its indented lines"
+newb, addb, sb = doctrim.apply(FIXED_DOC, "", pb, "lane_log.md", "lane_plan_state.md", NOW)
+assert doctrim.restore(newb, addb) == FIXED_DOC
+untouched = lambda t: [startdoc.header(t)] + [x for x in t.split("\n## ")[1:] if x.lower().startswith(("mission", "grants"))]
+assert untouched(newb) == untouched(FIXED_DOC), "the header, mission and grants-needed are never touched"
+for kept_text in ("- (r41) decided X", "- (r44) we no longer", "- (r45) superseding", "- **(r46, not superseded)**",
+                  "- (r66) a recent", "- (r30, retired)", "- **r66 watcher**", "- **r50 (stamped)**", "- **r12 generated**",
+                  "- **r20 (watcher)**", "- `timeline.md`"):
+    assert kept_text in newb, kept_text
+assert "\n- (doc-trim 2026-12-05T04:10Z: 2 blocks of r42 to r43, 3 lines" in newb, newb
+assert doctrim.plan(newb, bullets=True)["spans"] == [], "a second trim moves nothing"
+assert len(doctrim.plan(newb, bullets=True)["kept"]) == len(pb["kept"]), "and keeps the same items"
+for line, want in (("- (r9, superseded) x", True), ("- **r9 (retired 12-01)**", True), ("- (r9) replaced by Z", True),
+                   ("- (r9) no longer in force", True), ("- ~~(r9) x~~", True), ("- (r9) superseding W", False),
+                   ("- (r9) we no longer do V", False), ("- (r9, not superseded)", False), ("- (r9) we replaced V", False)):
+    assert doctrim.retired(line) is want, (line, want)
+
 # ---- the property: moved spans plus pointers restore the original, over many generated docs -----------------------------
 
 PIECES = [
@@ -198,6 +286,9 @@ PIECES = [
     lambda r, t: f"### r{t} subheading\n\nbody of r{t}.\n",
     lambda r, t: f"(doc-trim 2026-12-01T00:00Z: 1 block of r{t}, 3 lines, moved verbatim to `x_log.md` (\"y\") as dt-20261201T000000Z-1)\n",
     lambda r, t: "plain prose with no tag at all\n",
+    lambda r, t: f"- (r{t}, superseded by a later rule) an old decision\n  its reasoning.\n",
+    lambda r, t: f"- ~~(r{t}) a struck rule~~\n",
+    lambda r, t: f"<!-- shoal:running begin -->\n- **r{t} generated**: x\n\n- `job:a-r{t}-b` running\n<!-- shoal:running end -->\n",
 ]
 SECTIONS = ["Mission", "Current state", "Next steps", "Decisions in force", "Running monitors", "Pointers", "Timeline",
             "NOW", "grants-needed", "Collaborators"]
@@ -221,21 +312,36 @@ def generate(r: random.Random) -> str:
 
 
 rng = random.Random(20261205)
-moved_any = 0
+moved_any = moved_bullets = 0
 for case in range(400):
     doc = generate(rng)
     p = doctrim.plan(doc)
-    if not p["spans"]:
-        continue
-    moved_any += 1
     old_log = rng.choice(("", "# log\n\n## r1 start\n", "# log without a final newline"))
-    new, add, spans = doctrim.apply(doc, old_log, p, "lane_log.md", "lane_plan_state.md", NOW)
-    assert doctrim.restore(new, old_log + add, [s["id"] for s in spans]) == doc, (case, doc)
-    assert fixed_sections(new.replace("\r\n", "\n")) == fixed_sections(doc.replace("\r\n", "\n")), case
-    for b in p["blocks"]:
-        assert b["tag"] < p["current"] - 1, (case, b)
-    assert doctrim.plan(new)["spans"] == [], (case, doc)
-assert moved_any > 200, moved_any
+    if p["spans"]:
+        moved_any += 1
+        new, add, spans = doctrim.apply(doc, old_log, p, "lane_log.md", "lane_plan_state.md", NOW)
+        assert doctrim.restore(new, old_log + add, [s["id"] for s in spans]) == doc, (case, doc)
+        assert fixed_sections(new.replace("\r\n", "\n")) == fixed_sections(doc.replace("\r\n", "\n")), case
+        for b in p["blocks"]:
+            assert b["tag"] < p["current"] - 1, (case, b)
+            assert "generated" not in b["lead"], (case, b)
+        assert doctrim.plan(new)["spans"] == [], (case, doc)
+    # --bullets: the same property, and the header, mission and grants-needed untouched, a decision moved only when
+    # marked out of force, the generated block never
+    pb = doctrim.plan(doc, bullets=True)
+    if pb["spans"]:
+        moved_bullets += len(pb["blocks"]) > len(p["blocks"])
+        new, add, spans = doctrim.apply(doc, old_log, pb, "lane_log.md", "lane_plan_state.md", NOW)
+        assert doctrim.restore(new, old_log + add, [s["id"] for s in spans]) == doc, (case, doc)
+        assert untouched(new.replace("\r\n", "\n")) == untouched(doc.replace("\r\n", "\n")), case
+        dl = doc.splitlines(keepends=True)
+        for b in pb["blocks"]:
+            assert b["tag"] < pb["current"] - 1, (case, b)
+            assert "generated" not in b["lead"], (case, b)
+            if b.get("fixed") and "decision" in b["section"].lower():
+                assert doctrim.retired(dl[b["start"]]), (case, b)
+        assert doctrim.plan(new, bullets=True)["spans"] == [], (case, doc)
+assert moved_any > 200 and moved_bullets > 100, (moved_any, moved_bullets)
 
 # ---- the command ----------------------------------------------------------------------------------------------------
 
@@ -276,6 +382,23 @@ with open(bare, "w") as fh:
     fh.write("# x\n\nLast updated: 2026-12-05T00:00Z\n\n## Mission\n\nno tags.\n")
 rc, out = run("doc-trim", bare)
 assert rc == 0 and "names no incarnation tag" in out, out
+# --bullets: the old items in the fixed sections, and what it keeps there and why
+fdoc = os.path.join(d, "fixed_plan_state.md")
+with open(fdoc, "w") as fh:
+    fh.write(FIXED_DOC)
+rc, out = run("doc-trim", fdoc, "--log", os.path.join(d, "fixed_log.md"), "--dry-run")
+assert rc == 0 and "nothing to move" in out and "kept" not in out, out
+rc, out = run("doc-trim", fdoc, "--log", os.path.join(d, "fixed_log.md"), "--bullets", "--dry-run")
+assert rc == 0 and "would move 3 spans" in out and "kept 7 old items in fixed sections" in out, out
+assert "Decisions in force, r41: kept: decision still in force" in out and "kept: the only item of its section" in out, out
+rc, out = run("doc-trim", fdoc, "--log", os.path.join(d, "fixed_log.md"), "--bullets", "--dry-run", "--json")
+j = json.loads(out)
+assert j["bullets"] and len(j["spans"]) == 3 and len(j["kept"]) == 7 and j["kept"][0]["reason"] == "decision still in force", j
+rc, out = run("doc-trim", fdoc, "--log", os.path.join(d, "fixed_log.md"), "--bullets")
+assert rc == 0 and "moved 3 spans" in out, out
+assert doctrim.restore(open(fdoc).read(), open(os.path.join(d, "fixed_log.md")).read()) == FIXED_DOC
+w = "\n".join(startdoc.v2_warnings("x.md", FIXED_DOC, cap=10 ** 6))
+assert "`--bullets` also moves 5 old items from the fixed sections" in w, w
 
 # ---- doc-check warnings (advisory) ----------------------------------------------------------------------------------
 

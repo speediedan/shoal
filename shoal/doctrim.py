@@ -2,7 +2,7 @@
 """`shoal doc-trim`: move a start doc's old incarnation blocks to its companion log (docs/start-doc.md, "doc-trim").
 Deterministic: no model calls, no git, no network.
 
-    shoal doc-trim <doc> [--log PATH] [--current rNN] [--dry-run] [--json]
+    shoal doc-trim <doc> [--log PATH] [--current rNN] [--bullets] [--dry-run] [--json]
 
 A long-running role's start doc collects one block per incarnation (`**r53 (2026-12-02 06:2xZ on):**`, `### r58
 (took over 00:20Z)`, `- **FIRST (r56): ...**`), and a successor re-reads all of them at every handover (2026-12-03: one
@@ -26,8 +26,16 @@ A block's incarnation is the highest tag in its lead; it moves when that is olde
 
 Never moved: the header (everything above the first `##` section: the doc's current state), any section or subsection
 whose heading names a fixed section (mission, decisions, pointers, grants-needed, running or monitors), the generated
-RUNNING block, a block holding a `Last updated` line, and a `##` section's heading or untagged text (only tagged blocks
-inside a section move, never the section).
+RUNNING block (between its `shoal:running` markers, wherever it sits), a block holding a `Last updated` line, and a `##`
+section's heading or untagged text (only tagged blocks inside a section move, never the section).
+
+`--bullets` (opt-in) also moves, from the fixed sections, the column-0 list items whose lead names a tag older than the
+previous incarnation (`- (r41) decided X`, `- **r52**: watcher pid ...`), the same way: measured 2026-12-05, a first
+adopter's trimmed doc still held 25 old tags inside "Decisions in force" and "Running monitors". Never from a MISSION or
+GRANTS-NEEDED section (or a subsection under one), never the only item of its section, never one holding a `Last
+updated` line. In a decisions section an old item is a decision still in force unless its first line marks it
+superseded, retired, replaced by another, reversed, withdrawn or no longer in force (or strikes it through), so only
+those move; the rest are reported as kept. Only list items: a fixed section's subheadings and paragraphs stay.
 """
 from __future__ import annotations
 
@@ -48,8 +56,13 @@ TAG = re.compile(r"(?<![A-Za-z0-9_./-])(?:[a-z][a-z0-9]*(?:-[a-z0-9]+)*-)?([rC])
 HEAD = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 ITEM = re.compile(r"^(?:[-*+]|\d{1,3}[.)])\s+")
 LABEL = re.compile(r"^\*\*[^*\n]+?(?::\*\*|\*\*\s*:)\s*$")
-# headings that name a fixed section: their whole subtree stays
+# headings that name a fixed section: their whole subtree stays (with --bullets, all but its old list items)
 FIXED = ("mission", "decision", "pointer", "grants", "running", "monitor")
+# fixed sections --bullets never takes an item from
+NO_BULLETS = ("mission", "grants")
+# a decision item's first line that marks it out of force; "superseding" (it replaced another) and "not superseded" do not
+RETIRED = re.compile(r"(?i)(?<!not )(?<!never )\b(?:superseded|retired|reversed|withdrawn|rescinded|revoked|obsolete|"
+                     r"replaced by|no longer (?:in force|applies|apply|holds|stands|current|valid|true|needed))\b")
 POINTER = re.compile(r"^\s*(?:(?:[-*+]|\d{1,3}[.)])\s+)?\(doc-trim (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z): .*\bas (dt-\d{8}T\d{6}Z-\d+)\)\s*$")
 BEGIN = "<!-- doc-trim begin {id}{flag} -->\n"
 END = "<!-- doc-trim end {id} -->\n"
@@ -117,15 +130,23 @@ def _fixed(title: str) -> bool:
     return any(k in t for k in FIXED)
 
 
-def plan(text: str, current: str = "") -> dict:
-    """{family, current, keep_from, blocks, spans}: what doc-trim would move. `blocks` are the tagged blocks older than
-    the previous incarnation ({start, end, lead, tag, section}, 0-based line ranges, end exclusive); `spans` merge blocks
-    that only blank lines separate (one pointer each)."""
+def retired(line: str) -> bool:
+    """Whether a decision item's first line marks it out of force (superseded, retired, replaced by another, reversed,
+    withdrawn, no longer in force, or struck through)."""
+    body = ITEM.sub("", line.strip(), count=1)
+    return body.startswith("~~") or bool(RETIRED.search(body))
+
+
+def plan(text: str, current: str = "", bullets: bool = False) -> dict:
+    """{family, current, keep_from, blocks, spans, kept}: what doc-trim would move. `blocks` are the tagged blocks older
+    than the previous incarnation ({start, end, lead, tag, section, fixed}, 0-based line ranges, end exclusive); `spans`
+    merge blocks that only blank lines separate (one pointer each). `bullets`: also the fixed sections' old list items
+    (the module doc); `kept` lists the old ones it leaves there, each with its reason."""
     lines = text.splitlines(keepends=True)
     guessed: list = []
     inc = incarnation(text, current, guessed)
     out = {"family": inc[0] if inc else None, "current": inc[1] if inc else None, "blocks": [], "spans": [],
-           "lines": len(lines), "bytes": len(text.encode())}
+           "kept": [], "lines": len(lines), "bytes": len(text.encode())}
     if inc is None:
         return out
     fam, cur = inc
@@ -164,6 +185,8 @@ def plan(text: str, current: str = "") -> dict:
         column-0 items and tables after it)."""
         j = i + 1
         while j < n and j not in heads:
+            if lines[j].strip() in (startdoc.RUN_BEGIN, startdoc.RUN_END):
+                break  # the generated RUNNING block is never part of a block
             if not ok[j]:  # a fence: part of the block when indented under it, else the block ended
                 if indented(j):
                     j = fence_run(j)
@@ -185,8 +208,58 @@ def plan(text: str, current: str = "") -> dict:
             j += 1  # a lazy continuation of the paragraph
         return j
 
+    def running_end(i: int) -> int:
+        """The end (exclusive) of the generated RUNNING block whose begin marker is line i (the doc's end when it has
+        no end marker: nothing after a broken block is trusted to move)."""
+        return next((j + 1 for j in range(i + 1, n) if ok[j] and lines[j].strip() == startdoc.RUN_END), n)
+
     blocks = []
+    kept: list[dict] = []
     lead_tags: list[int] = []  # every block lead's own tag, moved or not (the refusal guard below)
+
+    def fixed_items(h: int, section: str) -> None:
+        """--bullets: the old column-0 list items in the subtree of the fixed section headed at line h."""
+        stop = head_end(h)
+        decision = "decision" in heads[h][1].lower()
+        inner, inner_dec = h, decision
+        found = []  # (start, end, lead, tag, innermost heading, in a decisions section)
+        count: dict[int, int] = {}  # column-0 items under each innermost heading
+        j = h + 1
+        while j < stop:
+            if j in heads:
+                t = heads[j][1].lower()
+                if any(k in t for k in NO_BULLETS):
+                    j = head_end(j)
+                    continue
+                inner, inner_dec = j, decision or "decision" in t
+                j += 1
+                continue
+            if not ok[j]:
+                j = fence_run(j)
+                continue
+            if lines[j].strip() == startdoc.RUN_BEGIN:
+                j = running_end(j)
+                continue
+            if ITEM.match(lines[j]) and not indented(j) and not pointer_line(lines[j]):
+                end = body_end(j, False)
+                count[inner] = count.get(inner, 0) + 1
+                lead = _lead(lines[j])
+                got = [t for f, t in tags(lead, fam)]
+                lead_tags.extend(got)
+                if got and max(got) < cur - 1:
+                    found.append((j, end, lead, max(got), inner, inner_dec))
+                j = end
+                continue
+            j += 1
+        for start, end, lead, tag, region, dec in found:
+            b = {"start": start, "end": end, "lead": lead, "tag": tag, "section": section, "fixed": True}
+            why = ("the only item of its section" if count[region] == 1 else
+                   "decision still in force" if dec and not retired(lines[start]) else "")
+            if why:
+                kept.append(dict(b, reason=why))
+            else:
+                blocks.append(b)
+
     section = ""
     # the header (above the first ## section) never moves
     i = next((j for j in sorted(heads) if heads[j][0] == 2), n)
@@ -196,7 +269,9 @@ def plan(text: str, current: str = "") -> dict:
             if level <= 2:
                 section = title
             if _fixed(title):
-                i = head_end(i)  # a fixed section's whole subtree stays
+                if bullets and not any(k in title.lower() for k in NO_BULLETS):
+                    fixed_items(i, section)
+                i = head_end(i)  # a fixed section's whole subtree stays (with --bullets, all but its old items)
                 continue
             if level >= 3:
                 got = [t for f, t in tags(title, fam)]
@@ -210,6 +285,9 @@ def plan(text: str, current: str = "") -> dict:
         line = lines[i]
         if not ok[i]:
             i = fence_run(i)
+            continue
+        if line.strip() == startdoc.RUN_BEGIN:
+            i = running_end(i)  # the generated RUNNING block is shoal's, rewritten in place, never moved
             continue
         starts = line.strip() and not indented(i) and not pointer_line(line) and (
             ITEM.match(line) or blank(i - 1) or (i - 1) in heads or line.startswith("**"))
@@ -226,7 +304,10 @@ def plan(text: str, current: str = "") -> dict:
         i = end
     # a block that holds a Last updated stamp stays: the stamp is the handover's proof of refresh. One that holds an
     # earlier trim's pointer moves with it (the log then holds that pointer, and the earlier span is still in the log)
-    blocks = [b for b in blocks if not any(startdoc.STAMP.match(lines[k]) for k in range(b["start"], b["end"]))]
+    stamped = [b for b in blocks if any(startdoc.STAMP.match(lines[k]) for k in range(b["start"], b["end"]))]
+    kept += [dict(b, reason="holds the Last updated stamp") for b in stamped if b.get("fixed")]
+    blocks = [b for b in blocks if b not in stamped]
+    out["kept"] = sorted(kept, key=lambda b: b["start"])
     # guessed from the text (no --current, no recorded tag): when the current incarnation is above every block's own lead
     # tag by more than one, the guess came from a mention, not from this doc's blocks, and trimming would move the doc's
     # newest blocks. Refuse (measured 2026-12-05: a lane at r19 whose doc mentions a peer's `r38` read as current r37,
@@ -378,7 +459,7 @@ def cmd_doc_trim(a) -> int:
             source = "the owning role's recorded incarnation" if current else ""
         if source:
             print(f"doc-trim: current incarnation {current} (from {source})", file=sys.stderr)
-        p = plan(text, current)
+        p = plan(text, current, bullets=bool(getattr(a, "bullets", False)))
     except ValueError as exc:
         print(f"doc-trim: {exc}")
         return 2
@@ -410,7 +491,9 @@ def cmd_doc_trim(a) -> int:
     moved_b = sum(s["bytes"] for s in p["spans"])
     summary = {"doc": doc, "log": log, "current": f"{fam}{p['current']}", "keep_from": f"{fam}{p['current'] - 1}",
                "spans": rows, "moved_lines": sum(s["lines"] for s in p["spans"]), "moved_bytes": moved_b,
-               "doc_bytes": p["bytes"], "dry_run": bool(a.dry_run)}
+               "doc_bytes": p["bytes"], "dry_run": bool(a.dry_run), "bullets": bool(getattr(a, "bullets", False)),
+               "kept": [{"section": b["section"], "line": b["start"] + 1, "tag": f"{fam}{b['tag']}",
+                         "lead": _excerpt(b["lead"], 80), "reason": b["reason"]} for b in p["kept"]]}
     if p["spans"] and not a.dry_run:
         new, add, spans = apply(text, log_text, p, os.path.relpath(log, os.path.dirname(doc)), os.path.basename(doc), now)
         assert restore(new, log_text + add, [s["id"] for s in spans]) == text, "doc-trim: the trimmed doc and the log would not restore the original"
@@ -434,6 +517,7 @@ def cmd_doc_trim(a) -> int:
     if not p["spans"]:
         print(f"doc-trim: nothing to move in {doc} (current {fam}{p['current']}; blocks of {fam}{p['current'] - 1} and "
               f"later stay)")
+        _print_kept(summary["kept"])
         return 0
     print(f"doc-trim: {verb} {len(p['spans'])} spans ({summary['moved_lines']} of {len(lines)} lines, {moved_b} of "
           f"{p['bytes']} bytes) of incarnations older than {fam}{p['current'] - 1} to {log}")
@@ -442,9 +526,19 @@ def cmd_doc_trim(a) -> int:
         print(f"  line {r['line']}, {r['section'] or 'top'}: {r['lines']} lines, {', '.join(r['tags'])}{ident}")
         for lead in r["leads"]:
             print(f"    {lead}")
+    _print_kept(summary["kept"])
     if not a.dry_run:
         print(f"  the doc is now {summary['doc_bytes_after']} bytes; commit both files by exact path")
     return 0
+
+
+def _print_kept(rows: list[dict]) -> None:
+    """--bullets: the old items it left in the fixed sections, each with its reason."""
+    if not rows:
+        return
+    print(f"  kept {len(rows)} old item{'' if len(rows) == 1 else 's'} in fixed sections:")
+    for r in rows:
+        print(f"    line {r['line']}, {r['section'] or 'top'}, {r['tag']}: kept: {r['reason']} ({r['lead']})")
 
 
 def add_parser(sub) -> None:
@@ -454,6 +548,9 @@ def add_parser(sub) -> None:
     p.add_argument("--log", default="", help="the log to append to (default: the doc's companion log)")
     p.add_argument("--current", default="", help="the current incarnation tag (default: from the Last updated line, "
                                                  "else the highest tag)")
+    p.add_argument("--bullets", action="store_true",
+                   help="also move old-tagged list items from the fixed sections (never mission or grants-needed, never "
+                        "a section's only item; in decisions, only items marked superseded or retired)")
     p.add_argument("--dry-run", action="store_true", help="print what would move, write nothing")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_doc_trim)

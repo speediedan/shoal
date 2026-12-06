@@ -2877,6 +2877,7 @@ python3 "$TESTD/test_handoff_respawn.py" || fail "a handoff that a background ta
 check "name a start doc" $H doc-head
 python3 "$TESTD/test_log_entry.py" || fail "log-entry (tests/test_log_entry.py)"
 python3 "$TESTD/test_doc_trim.py" || fail "doc-trim and contract v2 doc-check warnings (tests/test_doc_trim.py)"
+python3 "$TESTD/test_running_block.py" || fail "a start doc's RUNNING block (tests/test_running_block.py)"
 check "name a key" $H log-entry /dev/null
 
 echo "== 40 archive: reference-aware warm archive, restore and cold, one commit of exactly its paths, undone on a refused hook"
@@ -3484,7 +3485,7 @@ p = jobs.paths(sid, unit)
 os.makedirs(p["sdir"], exist_ok=True)
 READS, LOCAL = [], []
 STATE = {}
-jobs.remote_state = lambda host, u: READS.append((host, u)) or dict(STATE)
+jobs.remote_state = lambda host, u, **kw: READS.append((host, u)) or dict(STATE)
 jobs.unit_state = lambda u: LOCAL.append(u) or {"LoadState": "not-found", "ActiveState": "inactive"}
 def meta(**kw):
     json.dump(dict({"unit": unit, "shoal": sid, "slug": "up", "name": "gpu1"}, **kw), open(p["meta"], "w"))
