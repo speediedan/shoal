@@ -4096,6 +4096,11 @@ elif me == "hc" and args[:1] == ["get"]:
     if os.environ.get("STUB_CREATED_" + args[1]):
         doc["created_ms"] = int(os.environ["STUB_CREATED_" + args[1]])
     print(json.dumps(doc))
+elif me == "hc" and args[:1] == ["ls"]:
+    k, v = args[args.index("--label") + 1].split("=", 1)
+    live = {x["terminal"] for s in st["spaces"] for tb in s["tabs"] for x in tb["terminals"]}
+    print(json.dumps({"terminals": [{"address": t, "agent": "shoal-ui"} for t, d in st["terms"].items()
+                                    if t in live and d.get("labels", {}).get(k) == v]}))
 elif me == "hc" and args[:1] == ["label"]:
     for kv in args[2:]:
         if "=" in kv:
@@ -4146,6 +4151,19 @@ assert cmds.count("space.new") == 1 and "space.select" in cmds and "tab.select" 
 assert not any(c in ("pane.close", "space.close", "tab.close", "terminal.kill") for c in cmds), cmds
 print("app open ok")
 PY4
+# the roles tabs closed by hand: `ui status`, `shoal status` and the overview say which live roles have no card, and how
+# to open them; with the tabs open they say nothing
+OUT=$(env $AENV $H ui status --shoal "$SID" --ledger-root "$ROOT" --no-opencode-probe --width 200)
+! grep -q "no card in the Herdr app" <<<"$OUT" || fail "every role has its card :: $OUT"
+cp "$S/app.json" "$S/app-keep.json"
+python3 -c 'import json,sys;p=sys.argv[1];st=json.load(open(p));[x.update(tabs=[t for t in x["tabs"] if t["name"]!="roles"]) for x in st["spaces"] if x["name"]==sys.argv[2]];json.dump(st,open(p,"w"))' "$S/app.json" "$SID"
+OUT=$(env $AENV $H ui status --shoal "$SID" --ledger-root "$ROOT" --no-opencode-probe --width 200)
+grep -q "live roles\? ha.* no card in the Herdr app (.*cl.*): shoal ui app-open --shoal $SID" <<<"$OUT" || fail "ui status hides a role with no card :: $OUT"
+OUT=$(env $AENV $H status --spec "$ROOT/shoals/$SID/shoal.json" 2>&1)
+grep -q "no card in the Herdr app (.*cl.*): shoal ui app-open --shoal $SID" <<<"$OUT" || fail "status hides a role with no card :: $OUT"
+mv "$S/app-keep.json" "$S/app.json"
+python3 "$TESTD/test_hidden_roles.py" >"$S/hidden-roles.out" 2>&1 || fail "live roles without a card (tests/test_hidden_roles.py): $(tail -c 1200 "$S/hidden-roles.out")"
+echo "live roles without a card are said ok"
 # a lattice tab shoal made in a shoal's space before the top bar's Lattice: closed once; one shoal did not make, left
 for made in 1 0; do
 python3 - "$S/app.json" "$S/state-app/shoal/app-open.json" "$SID" "$made" <<'PY4b' || fail "old lattice tab setup"
@@ -4353,20 +4371,20 @@ assert rec._relayout(more, held, {"local/tag": ui_app.TABS_V}) and not calls and
 dry = ui_app.Reconciler(None, dry_run=True)
 assert dry._relayout(more, got, {"local/tag": ui_app.TABS_V}) and not calls, calls
 assert "[dry-run] tag: add s/t3 in a new tab roles 2 (the tabs in use stay as they are)" in dry.out, dry.out
-# every role parked: shoal closes the roles tabs and records that it did; the quiet sync reopens them once a role is
-# back (unparked), while roles tabs a person closed stay closed (measured 2026-12-04: a group parked whole, then two of
-# its roles unparked, showed none of them)
+# every role parked: shoal closes the roles tabs and leaves no card recorded as shown; the quiet sync reopens them once a
+# role is back (unparked), while roles tabs a person closed stay closed (measured 2026-12-04: a group parked whole, then
+# two of its roles unparked, showed none of them). More in tests/test_hidden_roles.py
 calls.clear(); fg.update(t1="card", t2="card")
-emptied = {}
-assert rec._relayout(dict(space, tabs=[]), got, emptied) and ("tab.close", {"id": "tb", "confirmed": True}) in calls, calls
-assert emptied["local/tag"] == ui_app.EMPTIED and not any(c == "tab.new" for c, _ in calls), (emptied, calls)
+built = {"local/tag": ui_app.TABS_V}
+assert rec._relayout(dict(space, tabs=[]), got, built) and ("tab.close", {"id": "tb", "confirmed": True}) in calls, calls
+assert rec.cards["local/tag"] == {"shown": {}, "closed": {}} and not any(c == "tab.new" for c, _ in calls), (rec.cards, calls)
 calls.clear()
-bare = {"id": "sp", "tabs": []}
-assert rec._relayout(space, bare, {"local/tag": ui_app.TABS_V}, sync=True) is True and not calls, "closed by a person: left closed"
-assert rec._relayout(space, bare, emptied, sync=True) and any(c == "tab.new" for c, _ in calls), calls
-assert emptied["local/tag"] == ui_app.TABS_V, "reopened once: the record is back to a normal build"
+bare = {"id": "sp", "tabs": [{"id": "ov", "name": "overview", "terminals": []}]}
+assert rec._relayout(space, bare, built, sync=True) and any(c == "tab.new" for c, _ in calls), calls
+assert rec.cards["local/tag"]["shown"] == {"s/t1": "", "s/t2": ""}, rec.cards
 calls.clear()
-assert rec._relayout(space, bare, {}, sync=True) is True and not calls, "no record at all: a quiet sync still leaves it"
+assert rec._relayout(space, bare, built, sync=True) is True and not calls, "closed by a person: left closed"
+assert rec.closed == {"s/t1", "s/t2"}, "and known as closed, so it is said"
 calls.clear(); fg["t2"] = "other"  # back to the card in use the cases below hold
 # the new tab takes no name the plan or the space already uses, and the apply pass adds no planned roles tab by name
 fg.update(t4="card", t5="card")
@@ -4397,7 +4415,8 @@ assert rec._relayout(more, got, {"local/tag": ui_app.TABS_V}) and not calls and 
 fg["t1"] = "card"
 ui_app.hc_get = real_get
 # someone closed every roles tab: the quiet sync leaves that, an explicit open brings them back
-closed = {"id": "sp", "tabs": []}
+closed = bare
+rec.cards["local/tag"] = {"shown": {"s/t1": "", "s/t2": ""}, "closed": {}}
 assert rec._relayout(space, closed, {}, sync=True) and not calls, "the sync reopened closed roles tabs"
 assert rec._relayout(space, closed, {}) and any(c == "tab.new" for c, _ in calls), "app-open restores them"
 calls.clear()

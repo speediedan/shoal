@@ -4,12 +4,13 @@
 // needs-you count, goes to the next agent that needs you, in the lattice pulse's order. Reads usage from the cached
 // `shoal ui usage --json` (no model turns) of every machine at once, saying `usage …` until a reading lands and drawing
 // no percentage from a reading over an hour old, and on a slow timer runs `shoal ui app-sync`, so roles tabs follow the roles.
+// Live roles that no card shows (their tabs were closed) are counted in the bar, and a click on the count opens their cards.
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, agents, machines, terminals, panes, theme, run, exec, nextCommand, props, setShared } from "herdr";
 import { parseUsage, usageMachines, usageComplete, bestUsage, usageShown, usageRetry, USAGE_RETRY_MS, USAGE_WARM_MS, usageTip, nextNeedsYou, latticeTab, homeTab,
-  shoalInView } from "./model.js";
+  shoalInView, parseHidden, hiddenText, hiddenTip, openCardsArgv } from "./model.js";
 
 const USAGE_MS = 60000;
 const SYNC_MS = 120000;
@@ -28,6 +29,7 @@ export default class ShoalStatus extends View {
     this.born = Date.now();
     this.reading = 0;  // when the pass in flight started
     this.note = null;
+    this.hidden = [];  // the live roles no card shows, by space (the sync says)
     this.readUsage(cx);
     cx.timer.every(USAGE_MS, (cx) => this.readUsage(cx));
     cx.timer.every(SYNC_MS, (cx) => this.sync(cx));
@@ -82,12 +84,44 @@ export default class ShoalStatus extends View {
   }
 
   sync(cx) {
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
+      let hidden = null;
       try {
-        await exec("shoal", ["ui", "app-sync"]);
+        hidden = parseHidden(await exec("shoal", ["ui", "app-sync", "--json"]));
       } catch (_e) {
         // the next tick tries again; `shoal ui app-open` does the same by hand
       }
+      if (hidden) {
+        this.hidden = hidden;
+        cx.notify();
+      }
+    });
+  }
+
+  /** Opens the cards of every live role that has none, then reads again what is still not shown. */
+  openCards(cx) {
+    const todo = this.hidden;
+    if (!todo.length) return;
+    this.hidden = [];
+    this.note = "opening the cards";
+    cx.spawn(async (cx) => {
+      const failed = [];
+      for (const h of todo) {
+        let r = null;
+        try {
+          r = await exec("shoal", openCardsArgv(h));
+        } catch (e) {
+          r = { code: 1, stderr: String(e) };
+        }
+        if (r?.code !== 0) {
+          failed.push(h);
+          this.note = `cards: ${String(r?.stdout || r?.stderr || "failed").trim().slice(-90)}`;
+        }
+      }
+      if (failed.length) this.hidden = failed;
+      else this.note = null;
+      cx.notify();
+      this.sync(cx);
     });
   }
 
@@ -204,6 +238,8 @@ export default class ShoalStatus extends View {
       .child(h_flex().flex_none().gap(6).items_center().child(`${list.length} agents`)
         .when(needs > 0, (el) => el.child(div().id("to-next").cursor_pointer().text_color(t.blocked).tooltip("the next one (Ctrl+Alt+N)")
           .on_click((_e, cx) => { this.nextNeedsYou(); cx.notify(); }).child(`· ${needs} need you`))))
+      .when(this.hidden.length > 0, (el) => el.child(div().id("no-card").flex_none().cursor_pointer().text_color(t.blocked)
+        .tooltip(hiddenTip(this.hidden)).on_click((_e, cx) => { this.openCards(cx); cx.notify(); }).child(hiddenText(this.hidden))))
       // Home and Lattice live in the top bar (shoal-tabs); here only when that copy is not in the layout (a Herdr release moved it)
       .when(!topBar, (el) => el
         .child(this.button("to-home", "⌂ Home", "the SHOAL-home space on this computer", (_e, cx) => { this.home(cx); cx.notify(); }, t))

@@ -1337,7 +1337,8 @@ def cmd_dash(a) -> int:
         watch.check()
         cols, rows = ui_term.screen_size()
         try:
-            doc = ui_status.cached_status(a.ids or None)
+            import ui_app
+            doc = ui_app.note_no_card(ui_status.cached_status(a.ids or None))
             # the meters live in the app's Usage tab (and the status bar): the overview stays about the shoal
             body = ui_status.render_text(doc, width=cols, usage=False)
         except Exception as exc:  # noqa: BLE001
@@ -1362,8 +1363,11 @@ def cmd_dash(a) -> int:
 
 
 def _fmt_event(sid: str, e: dict) -> str:
+    from ledger import PARK_EVENTS, park_line
     t = e.get("ts", "")[11:19]
     what = e.get("type", "?")
+    if what == "system" and e.get("event") in PARK_EVENTS:
+        return f"{t} {sid[:14]:<14} {e.get('by', '?')[:22]:<22} {what:<7} {park_line(e)}"
     bits = [e.get("item") or "", ("->" + e["to"]) if e.get("to") else "", e.get("kind") or "",
             e.get("state") or e.get("status") or e.get("posture") or "", e.get("active") or ""]  # posture: before 2026-11-11
     text = e.get("text") or e.get("reason") or e.get("note") or ""

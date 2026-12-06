@@ -2,14 +2,15 @@
 """Park a role: no session, so no wakes, conditions or pages, while its queue, offers, claims and blockers are kept.
 
     shoal park   --spec S --only ROLE[,ROLE] [--note TEXT] [--until <kind>:<ref>] [--force] [--dry-run]
-    shoal unpark --spec S --only ROLE[,ROLE] [--dry-run]
+    shoal unpark --spec S --only ROLE[,ROLE] [--by WHO] [--note TEXT] [--account NAME] [--dry-run]
     shoal handoff --spec S --only ROLE [--model M] [--effort X] [--ecosystem E] [--force] [--dry-run]
     shoal remove-role --spec S --only ROLE [--force] [--dry-run]
     shoal remove-session --session LABEL [--force] [--dry-run]
 
 Park, in an order that wakes nothing:
-  1. refuse a remote role (park it on its own host) and a role with an active item unless --force (its
-     work would stop mid-item);
+  1. refuse a remote role (park it on its own host) and, unless --force, a role with an active item (its work would
+     stop mid-item) or one whose Codex, Muse or OpenCode session a turn or client holds (nothing here can stop it, so
+     the role would go on working while it reads as parked);
   2. stop its session through its backend (Claude: every job on its conversation, watched so a respawned worker is
      stopped again);
   3. end every ledger-watch still running for it with SIGKILL, so no exit path can deliver a wake to the stopped
@@ -20,6 +21,15 @@ Park, in an order that wakes nothing:
 Unpark is `restart --only ROLE`, which clears `parked`; a full restart keeps parked roles parked. With `--until`, the
 health quorum unparks the role itself once that wait target resolves (any provider kind: job:, lease:, gh-run:, gh-pr:,
 gh-issue:, az-build:), so a hold that ends on a known event needs nobody to remember it.
+
+Every path that ends a park writes a `role-unparked` system event (`note_unparked`): who (`unparked_by`), what ended it
+(`cause`: `unpark`, `restart`, `aux-launch`, or the quorum's `until` and `offer`) and the note. The maintainer gets one plain
+message about roles the quorum brought back by itself (`tell_unparked`). Without either, two roles came back when their
+parks' end time passed and nothing said so (measured 2026-12-06).
+
+Parked means no session: the role takes no wake, does no work and raises no question until it is unparked. What can still
+break that is found, not assumed: `live_while_parked` names a session or watcher a parked role still has, and the health
+quorum pages it (`parked-live`).
 
 Auto-park (`features.autopark`, off unless set): a role that holds nothing and has been quiet for a grace period is parked
 `--until offer:<role>` by the quorum, and the next offer to it relaunches it. An empty queue is time the role waits on
@@ -34,6 +44,7 @@ waiting on a `hold:` instead would have been paged as stale after `hold_ttl_min`
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime
 import os
 import shlex
@@ -47,6 +58,8 @@ import config  # noqa: E402
 
 UNPARK_RETRY_MIN = 30  # a quorum run that started an unpark does not start another for this long
 AUTOPARK_AFTER_MIN = 60.0
+AUTO_CAUSES = ("until", "offer")  # `role-unparked` causes that nobody asked for at that moment: the maintainer is told
+UNPARK_MAIL_WAIT_MIN = 15  # the message waits this long for other unparks the quorum started, to name them together
 
 
 def utcnow() -> str:
@@ -135,10 +148,22 @@ def park(spec, spec_path: str, slugs: list[str], note: str = "", until: str = ""
         if q.get("active") and not force:
             print(f"park: REFUSED: {s} holds active item {q['active']}; let it finish (or release it), or pass --force")
             return 1
+        if r.session and session_held(r, spec.dir):
+            what = f"a turn or an attached client holds {s}'s {r.ecosystem} session, and nothing here can stop it"
+            if not force:
+                print(f"park: REFUSED: {what}; let the turn end (or detach the client), or pass --force")
+                return 1
+            print(f"{s}: {what}: it is parked once that ends (health pages it if it lasts: parked-live)")
         roles.append(r)
     for r in roles:
-        if not r.session:
+        old = r.session
+        if not old:
             print(f"{r.slug}: already parked (no session); recording the note and condition")
+            old = str((r.parked or {}).get("session") or "")
+            was = copy.copy(r)
+            was.session = old
+            if old and r.ecosystem == "claude" and claude_live(was):  # resumed by hand, or its stop did not take
+                print(f"{r.slug}: the session it was parked with runs again: {stop_session(was, dry_run)}")
         else:
             print(f"{r.slug}: {stop_session(r, dry_run)}")
         if dry_run:
@@ -148,27 +173,90 @@ def park(spec, spec_path: str, slugs: list[str], note: str = "", until: str = ""
         killed, left = end_watchers(spec.sid, r.slug)
         print(f"{r.slug}: ledger-watch ended: {killed or 'none running'}"
               + (f"; STILL RUNNING: {left} (end them by hand: kill -9)" if left else ""))
-        old = r.session
         r.session = ""
         r.parked = {"at": utcnow(), "by": by, "note": note, "until": until, "session": old}
     if dry_run:
         return 0
     from cli import persist_spec
     persist_spec(spec, spec_path, note=f"park {','.join(slugs)}")
+    # a restart that recorded a newer session while this park ran keeps it (cli.merge_spec): that role is not parked
+    back = [r.slug for r in roles if (spec.role(r.slug) or r).session]
+    roles = [r for r in roles if r.slug not in back]
     for r in roles:
         led.append(SYSTEM_WRITER, "system", event="role-parked", role=r.slug, parked_by=by, note=note, until=until,
                    session=r.parked.get("session", ""))
+    if back:
+        print(f"park: NOT parked: {', '.join(back)}: a restart recorded a new session meanwhile; park again to stop it")
+        if not roles:
+            return 1
     print(f"parked {', '.join(r.slug for r in roles)}: `shoal show` reads `parked (no session)`; "
-          f"unpark with `shoal unpark --spec {spec_path} --only {','.join(slugs)}`"
+          f"unpark with `shoal unpark --spec {spec_path} --only {','.join(r.slug for r in roles)}`"
           + (f", or the quorum does once {until} resolves" if until else ""))
-    return 0
+    return 1 if back else 0
+
+
+def note_unparked(led, slug: str, was: dict, by: str, cause: str, note: str = "", session: str = "") -> None:
+    """The `role-unparked` event beside `role-parked`: `was` is the park record that ended."""
+    from ledger import SYSTEM_WRITER
+    led.append(SYSTEM_WRITER, "system", event="role-unparked", role=slug, unparked_by=by, cause=cause, note=note,
+               until=was.get("until"), parked_at=was.get("at"), parked_by=was.get("by"), park_note=was.get("note"),
+               session=session)
+
+
+def unparked_at(sid: str, root: str) -> dict[str, str]:
+    """{slug: when its last park ended}, from the `role-unparked` events. Reads the system writer's file alone: the app's
+    plan asks for it every two minutes."""
+    import json
+    from ledger import SYSTEM_WRITER, Ledger
+    out: dict[str, str] = {}
+    try:
+        with open(Ledger(sid, root=root or "", sync=False).writer_path(SYSTEM_WRITER)) as fh:
+            for line in fh:
+                if '"role-unparked"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("event") == "role-unparked" and e.get("role"):
+                    out[str(e["role"])] = max(out.get(str(e["role"]), ""), str(e.get("ts") or ""))
+    except OSError:
+        pass
+    return out
+
+
+def live_while_parked(spec, role, cbusy: dict) -> str:
+    """What a parked role still has that a park ends, '' when nothing: a worker, a turn or a client on the session it
+    was parked with (someone resumed it, or its stop did not take), or a ledger-watch. `cbusy` is health.claude_busy()."""
+    old = str((role.parked or {}).get("session") or "")
+    found = []
+    if old and role.ecosystem == "claude":
+        turn = next((v for k, v in cbusy.items() if k.startswith(old[:8])), "")
+        if turn:
+            found.append(f"its session {old[:8]} is running ({turn}"
+                         + (", and may hold an open question)" if turn == "blocked" else ")"))
+    elif old:
+        was = copy.copy(role)
+        was.session = old
+        if session_held(was, spec.dir):
+            found.append(f"a turn or an attached client holds its session {old[:12]}")
+    pids = watchers_of(spec.sid, role.slug)
+    if pids:
+        found.append(f"ledger-watch {', '.join(map(str, pids))} is running for it")
+    return "; ".join(found)
 
 
 def unpark_argv(spec_path: str, slugs: list[str]) -> list[str]:
     return shlex.split(config.cli()) + ["restart", "--spec", spec_path, "--only", ",".join(slugs)]
 
 
-def unpark(spec, spec_path: str, slugs: list[str], dry_run: bool = False, account: str = "") -> int:
+def unpark_why(by: str = "", cause: str = "unpark", note: str = "") -> list[str]:
+    """restart's arguments that say in the `role-unparked` event who unparked and why."""
+    return [f"--unpark-cause={cause}"] + ([f"--by={by}"] if by else []) + ([f"--unpark-note={note}"] if note else [])
+
+
+def unpark(spec, spec_path: str, slugs: list[str], dry_run: bool = False, account: str = "", by: str = "",
+           note: str = "") -> int:
     """`account`: relaunch each role on that account of its provider (restart's `--set-account`, which checks it)
     instead of the one it recorded. Without it a role parked to spare a nearly spent account came back on that same
     account and needed a forced handoff at once (measured 2026-11-27: four roles)."""
@@ -180,7 +268,7 @@ def unpark(spec, spec_path: str, slugs: list[str], dry_run: bool = False, accoun
     sets = [f"--set-account={s}:{account}" for s in slugs] if account else relaunch_accounts(spec, slugs)
     argv = base + sets + (["--dry-run"] if dry_run else [])
     print("unpark: " + " ".join(argv[len(base) - 5:]))
-    return subprocess.run(argv).returncode
+    return subprocess.run(argv + unpark_why(by, "unpark", note)).returncode
 
 
 def relaunch_accounts(spec, slugs: list[str], say=print) -> list[str]:
@@ -225,13 +313,16 @@ def auto_unpark(spec, spec_path: str, state: dict, acts: list, dry_run: bool = F
     if not spec_path:
         return
     from health import age_min, iso
+    from ledger import SYSTEM_WRITER
     seen = state.setdefault("unparks", {})
     for r, why in due(spec):
         last = seen.get(r.slug)
         if last and (age_min(last) or 0.0) < UNPARK_RETRY_MIN:
             continue
         notes: list[str] = []
-        argv = unpark_argv(spec_path, [r.slug]) + relaunch_accounts(spec, [r.slug], say=notes.append)
+        until = str(r.parked.get("until") or "")
+        argv = unpark_argv(spec_path, [r.slug]) + relaunch_accounts(spec, [r.slug], say=notes.append) \
+            + unpark_why(SYSTEM_WRITER, "offer" if until.startswith("offer:") else "until", f"{until}: {why}")
         if dry_run:
             acts.append((r.slug, "unpark", f"would restart ({r.parked.get('until')}: {why})"
                          + "".join(f"; {n.removeprefix('unpark: ')}" for n in notes) + " (dry-run)"))
@@ -245,6 +336,44 @@ def auto_unpark(spec, spec_path: str, state: dict, acts: list, dry_run: bool = F
         seen[r.slug] = iso()
         acts.append((r.slug, "unpark", f"{r.parked.get('until')} {why}: restart started (log {log})"
                      + "".join(f"; {n.removeprefix('unpark: ')}" for n in notes)))
+
+
+def tell_unparked(spec, spec_path: str, view, state: dict, acts: list, dry_run: bool = False) -> None:
+    """Health quorum: one plain message to the maintainer about the roles the quorum itself unparked (their `--until`
+    target resolved, or an offer landed), not a page. Told once: the message names the events it covers (`unparks`), so
+    no host and no later run repeats it. It waits while another unpark this host's quorum started is still coming up
+    (UNPARK_MAIL_WAIT_MIN at most), so roles that come back together are one message."""
+    from health import age_min
+    from ledger import SYSTEM_WRITER
+    from roles import is_local
+    events = [e for e in view.ledger.events() if e.get("type") == "system" and e.get("event") == "role-unparked"]
+    told = {i for m in view.msgs if m.get("by") == SYSTEM_WRITER for i in m.get("unparks") or []}
+    new = []
+    for e in events:
+        r = spec.role(str(e.get("role")))
+        if e.get("cause") in AUTO_CAUSES and e["id"] not in told and r is not None and is_local(r, spec):
+            new.append(e)
+    if not new:
+        return
+    for slug, at in (state.get("unparks") or {}).items():
+        age = age_min(at)
+        if age is not None and age < UNPARK_MAIL_WAIT_MIN \
+                and not any(e.get("role") == slug and e["ts"] >= at for e in events):
+            return
+    lines = []
+    for e in new:
+        was = f"parked {e.get('parked_at') or '?'} by {e.get('parked_by') or '?'}" + \
+            (f": {str(e['park_note'])[:80]}" if e.get("park_note") else "")
+        lines.append(f"{e['role']} at {e['ts']} ({str(e.get('note') or e.get('until') or '?')[:120]}; {was})")
+    slugs = list(dict.fromkeys(str(e["role"]) for e in new))
+    many = len(slugs) > 1
+    text = (f"{len(slugs)} parked role{'s' if many else ''} came back without you, because what "
+            f"{'each' if many else 'its'} park waited for happened: {'; '.join(lines)}. {'They have sessions' if many else 'It has a session'}"
+            f" and {'take' if many else 'takes'} work again. To stop {'one' if many else 'it'}: `shoal park --spec "
+            f"{spec_path} --only {','.join(slugs)}`")
+    if not dry_run:
+        view.ledger.append(SYSTEM_WRITER, "msg", to="user", kind="info", text=text, unparks=[e["id"] for e in new])
+    acts.append(("user", "unparked", f"{'would mail' if dry_run else 'mail'}: {', '.join(slugs)}"))
 
 
 def autopark_cfg(spec) -> dict | None:
@@ -427,7 +556,8 @@ def cmd_unpark(a) -> int:
     if not slugs:
         print("unpark: --only ROLE[,ROLE] is required")
         return 2
-    return unpark(spec, a.spec, slugs, dry_run=a.dry_run, account=getattr(a, "account", ""))
+    return unpark(spec, a.spec, slugs, dry_run=a.dry_run, account=getattr(a, "account", ""), by=getattr(a, "by", ""),
+                  note=getattr(a, "note", ""))
 
 
 def session_held(role, repo_dir: str = "") -> bool:
@@ -926,5 +1056,8 @@ def add_parser(sub) -> None:
     p.add_argument("--only", required=True, help="comma slugs")
     p.add_argument("--account", default="", help="relaunch on this account of each role's provider (`shoal accounts`), "
                                                  "not the one it recorded")
+    p.add_argument("--by", default="", help="who unparks it, for the `role-unparked` event: `user`, or the operator seat's "
+                                            "label (default $SHOAL_SLUG, else user)")
+    p.add_argument("--note", default="", help="why, for the `role-unparked` event")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_unpark)

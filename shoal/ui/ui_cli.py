@@ -263,6 +263,7 @@ def add_parsers(sub) -> None:
     q.add_argument("--dry-run", action="store_true", help="print what would be added, change nothing")
     q.set_defaults(func=ui_app.cmd_app_open)
     q = u.add_parser("app-sync", help="Herdr app: keep role tabs in step with the roles, on every machine (the status bar runs it)")
+    q.add_argument("--json", action="store_true", help="also the live roles this app shows no card for (what the bar draws)")
     q.set_defaults(func=ui_app.cmd_app_sync)
     q = u.add_parser("app-lattice", help="Herdr app: show the lattice of the space in view, or the global one, reopening a closed tab")
     q.add_argument("--dry-run", action="store_true")

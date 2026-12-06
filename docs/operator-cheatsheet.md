@@ -224,17 +224,27 @@ export S=<id> SPEC=<path to the group's spec>
     ssh <other host> shoal restart --spec <its ledger clone>/shoals/<id>/shoal.json --only <role>
     ```
 
-- Park a role (dormant on purpose: no session, no wakes, conditions or pages; its queue, offers, claims and blockers
-  are kept), and unpark it. Park stops the session (every Claude job on its conversation, verified), ends any
+- Park a role (dormant on purpose), and unpark it. **Parked means no session: the role takes no wake, does no work and
+  raises no question.** There is no limited work while parked: to have a parked role do something, unpark it (and park it
+  again after). Its queue, offers, claims and blockers are kept, an ask it had already written stays listed, mail to it
+  waits, and a job it started runs to its end. A question from a role you thought was parked means it is not parked:
+  `shoal show` lists the last parks and unparks, with who or what did each.
+  Park stops the session (every Claude job on its conversation, verified), ends any
   ledger-watch still bound to it, clears the session in the spec and writes a `role-parked` ledger event. A role with
-  an active item is refused without `--force`. A full restart keeps parked roles parked. With `--until <target>` the
-  health quorum unparks the role once that wait target resolves:
+  an active item, or a Codex, Muse or OpenCode role mid-turn (nothing can stop that turn), is refused without `--force`.
+  A full restart keeps parked roles parked. With `--until <target>` the
+  health quorum unparks the role once that wait target resolves. Every unpark writes a `role-unparked` event (who, what
+  ended the park, the note), and you get one plain message about roles that came back by themselves. A `parked-live` page
+  means a role recorded as parked still has a running session or watcher: end it (detach any client, then `park` again):
 
     ```bash
     shoal park --spec <spec> --only <role> --note "<why>" [--until gh-pr:<owner/repo>#<n>] [--dry-run]
     # features.autopark parks an idle role with nothing queued, until offer:<role>; offering to it relaunches it
-    shoal unpark --spec <spec> --only <role> [--account <name>]   # restart --only <role>; --account: relaunch on
-                                                  # that account of its provider, not the one it recorded
+    shoal unpark --spec <spec> --only <role> [--account <name>] [--by <seat>] [--note "<why>"]   # restart --only
+                                                  # <role>; --account: relaunch on that account of its provider, not
+                                                  # the one it recorded; --by, --note: for the role-unparked event
+    shoal ui app-open [--machine <host>] --shoal <id>   # cards for live roles the Herdr app does not show (the overview
+                                                  # and `ui status` say when; a click on the status bar's count does it)
     shoal handoff --spec <spec> --only <role> [--ecosystem E] [--model M] [--effort X] [--force] [--dry-run]
                                                   # a fresh session from its start doc, on its own host
     shoal remove-role --spec <spec> --only <role> [--force] [--dry-run]    # out for good; the ledger keeps its history

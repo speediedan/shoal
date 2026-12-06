@@ -1086,6 +1086,11 @@ def render_all(view: View, spec, candidates_for=None, hb_ages: dict[str, float] 
     if pool:
         L.append("")
         L.append(f"pool offers (to=*): " + ", ".join(fmt_item(o) for o in pool))
+    parks = [e for e in view.ledger.events() if e.get("type") == "system" and e.get("event") in PARK_EVENTS][-5:]
+    if parks:
+        L.append("")
+        L.append("parked and unparked (last 5):")
+        L += [f"- {e['ts']} {park_line(e)}" for e in parks]
     to_user = [m for m in view.msgs if m.get("to") == "user"][-5:]
     if to_user:
         L.append("")
@@ -1099,6 +1104,19 @@ def render_all(view: View, spec, candidates_for=None, hb_ages: dict[str, float] 
         L.append("")
         L.append(f"permission violations ignored: {len(view.violations)} (see `shoal ledger-lint`)")
     return "\n".join(L)
+
+
+PARK_EVENTS = ("role-parked", "role-unparked")
+
+
+def park_line(e: dict) -> str:
+    """One park or unpark as `show` and the ledger tail print it: the role, who or what did it, and why."""
+    note = f": {short(str(e['note']), 120)}" if e.get("note") else ""
+    if e.get("event") == "role-parked":
+        return f"{e.get('role')} parked by {e.get('parked_by') or '?'}" + \
+            (f" until {e['until']}" if e.get("until") else "") + note
+    auto = {"until": " (its park's end came)", "offer": " (an offer to it landed)"}.get(str(e.get("cause") or ""), "")
+    return f"{e.get('role')} unparked by {e.get('unparked_by') or '?'}{auto}{note}"
 
 
 # ---- lint --------------------------------------------------------------------

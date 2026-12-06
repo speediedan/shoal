@@ -100,6 +100,9 @@ per decision. That is stigmergy: coordination through the traces each agent leav
   `<slug>-r<N>`; your row label is `<slug> (<slug>-r<N>)`, copied from `next`.
 - **fill:** `self` (you draw from offers, then from the ranked board), `assigned` (offers only),
   `none` (you never claim).
+- **parked:** a role with no session (`shoal show`: `parked (no session)`). It takes no wake, does no work and raises no
+  question, and there is no limited work while parked: for it to do anything, the operator unparks it, and may park it
+  again after. Do not send it requests or wait on it without asking the maintainer. Its queue and claims are kept.
 - **incarnation / generation:** one restart of the group. Sessions change; the ledger and the
   role slugs persist.
 - **item:** `<repo>#<n>:<verb>`, with verb `fix` or `review`.

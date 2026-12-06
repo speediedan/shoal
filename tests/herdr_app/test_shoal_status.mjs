@@ -116,4 +116,20 @@ assert.equal(M.usageShown(null, laptop, true), laptop);
 assert.equal(M.usageShown(remote, null, true), remote, "a failed pass keeps the last good rows");
 assert.ok(M.usageRetry(laptop, 1000) && M.usageRetry(null, 1000), "warming up: a pass with no complete answer is tried again soon");
 assert.ok(!M.usageRetry(remote, 1000) && !M.usageRetry(laptop, M.USAGE_WARM_MS), "a complete answer, or past the warm-up: the timer's pace");
+// live roles with no card: counted in the bar, and a click runs app-open for each space that hides some
+const sync = { code: 0, stdout: JSON.stringify({ v: 1, out: [], hidden: [
+  { shoal: "alpha-20260101-000000", machine: "lane-b", space: "alpha", roles: ["core", "tune"] },
+  { shoal: "beta", machine: null, space: "beta", roles: ["docs"] }, { shoal: "gamma", machine: null, roles: [] }, null] }) };
+const hid = M.parseHidden(sync);
+assert.deepEqual(hid.map((h) => [h.shoal, h.machine, h.roles.length]), [["alpha-20260101-000000", "lane-b", 2], ["beta", null, 1]]);
+assert.equal(M.hiddenText(hid), "3 roles without a card");
+assert.equal(M.hiddenText([hid[1]]), "1 role without a card");
+assert.equal(M.hiddenText([]), "", "nothing hidden: nothing in the bar");
+assert.equal(M.hiddenTip(hid), "live, but not shown here: alpha: core, tune; beta: docs. Click to open their cards");
+assert.deepEqual(M.openCardsArgv(hid[0]), ["ui", "app-open", "--machine", "lane-b", "--shoal", "alpha-20260101-000000", "--no-standalone", "--no-focus"]);
+assert.deepEqual(M.openCardsArgv(hid[1]), ["ui", "app-open", "--shoal", "beta", "--no-standalone", "--no-focus"], "this computer's own");
+assert.equal(M.parseHidden({ code: 1, stdout: "" }), null, "a failed sync keeps what the bar last showed");
+assert.equal(M.parseHidden({ code: 0, stdout: "" }), null, "an older CLI's empty answer too");
+assert.deepEqual(M.parseHidden({ code: 0, stdout: "{}" }), []);
+
 console.log("shoal-status: ok");

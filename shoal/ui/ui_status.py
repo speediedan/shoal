@@ -1229,6 +1229,9 @@ def render_text(doc: dict, width: int = 0, usage: bool = True) -> str:
         out.append("  ".join(head))
         out.append(f"needs you: {s['needs_you']}   stalled: {s['stalled']}   open asks: {s['asks_open']}   "
                    f"pages (24h): {s['pages_24h']}")
+        if s.get("no_card"):  # live roles the Herdr app does not show: they work, and ask, where nobody looks
+            line = s["no_card"]["line"] + "  (run it where the app runs, or click the count in its status bar)"
+            out.append(f"{ORANGE}{line}{RESET}" if use_color() else line)
         rows = []
         for r in s["roles"]:  # parked roles (no session) still show: a held lane must read as held, not vanish
             att = [ATTENTION.get(x, x) for x in r["can_progress"]["reasons"] if x not in ("parked", "waiting-on-you")
@@ -1352,6 +1355,8 @@ def cmd_status(a) -> int:
     if getattr(a, "rows_only", False):
         print(json.dumps(doc, default=str))
         return 0
+    import ui_app
+    ui_app.note_no_card(doc)
     print(json.dumps(doc, indent=1, default=str) if a.json else render_text(doc, getattr(a, "width", 0)))
     return 0 if not any(s.get("error") for s in doc["shoals"]) else 1
 

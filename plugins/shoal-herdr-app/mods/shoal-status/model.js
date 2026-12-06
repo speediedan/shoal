@@ -209,3 +209,36 @@ export function shoalInView(spaces, terminals) {
   }
   return null;
 }
+
+/**
+ * `shoal ui app-sync --json` as the live roles this app shows no card for: [{shoal, machine, roles}], one per space.
+ * Null for a failed or unreadable reply: the bar keeps what it last showed.
+ */
+export function parseHidden(reply) {
+  if (!reply || reply.code !== 0) return null;
+  try {
+    return arr(JSON.parse(reply.stdout)?.hidden).map((h) => ({
+      shoal: typeof h?.shoal === "string" ? h.shoal : "",
+      machine: typeof h?.machine === "string" && h.machine ? h.machine : null,
+      roles: arr(h?.roles).filter((r) => typeof r === "string" && r),
+    })).filter((h) => h.shoal && h.roles.length);
+  } catch (_e) {
+    return null;
+  }
+}
+
+/** The bar's words for them ("" when every live role has its card). */
+export function hiddenText(hidden) {
+  const n = arr(hidden).reduce((k, h) => k + h.roles.length, 0);
+  return n ? `${n} role${n > 1 ? "s" : ""} without a card` : "";
+}
+
+/** The hover: which roles, by shoal, and what a click does. */
+export function hiddenTip(hidden) {
+  const by = arr(hidden).map((h) => `${h.shoal.replace(/-\d{8}-\d{6}$/, "")}: ${h.roles.join(", ")}`);
+  return by.length ? `live, but not shown here: ${by.join("; ")}. Click to open their cards` : "";
+}
+
+/** The command that brings one space's cards back: `shoal ui app-open` for its shoal, taking no focus. */
+export const openCardsArgv = (h) => ["ui", "app-open", ...(h.machine ? ["--machine", h.machine] : []), "--shoal", h.shoal,
+  "--no-standalone", "--no-focus"];

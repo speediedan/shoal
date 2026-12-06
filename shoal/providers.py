@@ -151,7 +151,7 @@ def offer(ref: str, slug: str, sid: str) -> Result:
     from roles import ShoalSpec, find_spec
     spec = ShoalSpec.load(find_spec(sid))
     mine = [o for o in View(Ledger(sid, root=spec.ledger_dir, sync=False), spec).queue(ref) if o.get("to") == ref]
-    return (False, f"offer of {mine[0].get('item')} landed") if mine else (True, "no open offer")
+    return (False, f"offer of {mine[0].get('item')} by {mine[0].get('by')} landed") if mine else (True, "no open offer")
 
 
 def resolve(target: str, slug: str, sid: str = "", upstream: bool = False) -> Result:

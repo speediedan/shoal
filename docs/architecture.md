@@ -973,6 +973,7 @@ attempt(s)"). A restart already under way (the role's restart lock) is not a fai
 | `question-attached` | the maintainer is offline and the role's live watcher holds events at a Claude open question while a `claude attach` client is attached to the session (the watcher records it: `held_pid`, `held_pid_since`), for `features.health.question_attached_min` (default 10) since the watcher first saw that client; keyed by the client and the hold, so one page per hold. Detail: "held: client attached (pid N on <host>) with an open question; user offline", with the remedy `shoal detach --shoal <id> --slug <role>`. Paged to the operator seats `offline on --proxy` recorded (below), never detached from here | page 0, to the seats |
 | `question-held` | the maintainer is offline and the role's live watcher has held events at a Claude open question with no client attached (`held_reason` `question`, no `held_pid`) for `features.health.question_held_min` (default 30) since its hold began; keyed by the hold, so one page per hold. Detail: "held: its session has sat at an open question for N min with no client attached; user offline", whether an answer is pending (`ledger_watch.pending_answers`: an `is_answer` msg its watcher has not delivered and its mail cursor does not cover, with `question_stays` when something keeps it), and the remedy: answer through the Asks path (`shoal msg --wake --text "re ask <n> [<id>] ..."`, the role's asks named), which the watcher delivers through the question, or attach and answer. Paged to the operator seats like `question-attached` | page 0, to the seats |
 | `wakes-deferred` | the role's live watcher has held events for its Claude session's own background work (`deferred (background work in flight)`; the sidecar's `deferred_work_since`) for `features.health.deferred_work_min` (default 60). Detail: how long, how many events, and what Claude lists in flight, each task with shoal's own evidence (running, ended by its record, not verified: `backends.in_flight_text`). Online or offline; one page per episode, also when the role takes a turn in between (`defer_paged` in the health state). Never stops the session (below) | page 0, to the maintainer, or offline to the seats |
+| `parked-live` | a role recorded as parked has, on this host, a running worker on the session it was parked with, a turn or client holding it (Codex, Muse, OpenCode), or a `ledger-watch` of its own; keyed by the park. Parked means no session, so this is work out of sight. An unpark under way has a watcher a moment before the spec says so, hence the grace | page 20 |
 | `turn-ended-active` (`continuation`) | status `active`, session proven between turns | wake at `after_min`, wake 30 later, page 90 later |
 | `checkout-stuck` (when `watch_checkouts` lists it) | a shared checkout has an operation left in progress, a local file differing from one its upstream changed, or commits on both sides; behind alone is not stuck | page 60 |
 | `stale-active` (when `continuation` is off) | status `active`, no ledger write, session between turns | wake 90, page 180 |
@@ -1162,10 +1163,41 @@ started by hand is never ended: the page is all it gets. `detach_cards: false` l
 A role waiting on the maintainer is woken only by `wait-expired`, and the maintainer gets one daily
 digest page listing each role's open ask.
 
-**Parked roles.** A role with no `session` in the spec (parked or retired) raises no condition, is
+**Parked roles.** A role with no `session` in the spec (parked or retired) raises no condition but `parked-live`, is
 left out of the daily digest, and reads `parked (no session)` in the heartbeat classification;
 `doctor` reports its heartbeat and `ledger-watch` rows as INFO, never WARN or FAIL, whatever a
-leftover sidecar says. `shoal park` makes a role so on purpose (`park.py`): it stops the session, ends its
+leftover sidecar says.
+
+Parked means no session: the role takes no wake, does no work and raises no question. There is no limited work while
+parked: to have a parked role do something, unpark it, and park it again after. What it had before stays where it was:
+its queue, offers, claims and blockers are kept, an ask it had already written is still listed for you to answer (the
+role reads the answer once it is back), mail to it waits, and a job it started with `job run` is a systemd unit of its
+own, so it runs to its end and its result waits too. The code holds this in four places:
+
+- `park` stops the session and kills its watchers before it records the park. Only a Claude session can be stopped from
+  here, so a role whose Codex, Muse or OpenCode session a turn or client holds is refused; with `--force` it is parked and
+  that turn runs to its end, which `park` says. A restart that recorded a newer session meanwhile keeps it, and `park`
+  then says the role is NOT parked and writes no event.
+- A park recorded while a restart of that role runs stands (`cli.merge_spec`): the restart does not record the session it
+  launched, and stops it (`cli.settle_parks`). Before, the role read as parked beside a live session.
+- A relaunch of a parked role is saved as soon as the session exists, before its loop is proved (up to 10 minutes a role);
+  until then the role worked while the spec still called it parked. A launch that fails or is deferred keeps the park
+  record, so its `--until` still brings it back. `aux-launch` ends the park of the role it launches.
+- What the code cannot prevent is found: `parked-live` (above) pages when a role recorded as parked has a running session
+  (someone resumed it by hand, or its stop did not take), a turn or client on it, or a `ledger-watch`
+  (`park.live_while_parked`). Parking it again stops a Claude session that runs again.
+
+Both ends of a park are in the ledger, written by `shoal`: `role-parked` {role, parked_by, note, until} and
+`role-unparked` {role, unparked_by, cause, note, until, parked_at, parked_by, park_note, session}. `cause` is what ended it:
+`unpark`, `restart` (`restart --only`), `aux-launch`, `until` (the quorum, its target resolved) or `offer` (the quorum, an
+offer to an auto-parked role). `unparked_by` is `--by` (an operator seat gives its label), else `$SHOAL_SLUG`, else `user`;
+`shoal` for the quorum. `show` lists the last five of both and `ui tail` names them. The maintainer is told of the automatic
+ones (`until`, `offer`) once, as plain mail and not as a page: one `info` message for the roles that came back together
+(`park.tell_unparked` waits up to 15 minutes for the others it started, and the message carries the ids of the events it
+covers, so no run and no host tells them again). Before, nothing said that a park had ended: two roles came back when their
+end time passed, and their questions read as coming from parked roles (measured 2026-12-06).
+
+`shoal park` makes a role so on purpose (`park.py`): it stops the session, ends its
 watchers with SIGKILL (no exit path can deliver a wake to the stopped session) and records `parked` {at, by,
 note, until} beside the empty session, which `show` prints. A full restart keeps a parked role parked; naming
 it (`restart --only`, `unpark`) relaunches it and clears the record. A relaunch starts on the account the role recorded;
@@ -2730,7 +2762,24 @@ repaired pane by pane, never added to; a planned role whose card is in none of t
 nothing closed, so the role reaches the agents list without waiting for every card to detach (measured 2026-11-22: an
 unparked role stayed off the agents list while another card was attached); the next pass finds that card shown and adds
 nothing more, and once nothing is in use the tabs are laid out to the plan again. This happens only when every terminal
-in those tabs was read: one that cannot be read (a machine out of reach) may already hold that card. A role card in a herdr-core terminal (`HC_TERMINAL_ID` set) prints its
+in those tabs was read: one that cannot be read (a machine out of reach) may already hold that card.
+
+**A live role without a card is said, never silent.** A person may close a shoal's roles tabs, and the sync respects it
+card by card (`_relayout`): the app's record (`_cards` in `app-open.json`) holds the cards the last pass left on screen, so
+a space with no roles tab left is one a person closed, and exactly those roles stay closed at every later sync. They closed
+the tabs as they were then, so a role that comes back later gets its card: one added or unparked since is not among the
+closed, and one parked and unparked between two syncs (the app's computer slept) is known by its pane's `since`, the time of
+its last `role-unparked` event, which the plan carries. Only its own card comes back; the closed ones stay closed until
+`ui app-open`, or their own next unpark. Tabs the sync itself closed because every role was parked leave no card recorded,
+so they come back with the first role. A space with no such record and no roles tab (one made before the record, where the
+two cases look the same) is laid out once: closing an unwanted tab is a click, while a hidden role works, and asks, where
+nobody looks (measured 2026-12-06: five live roles with no card for two days). While any live role has no card, its
+shoal says so, with the command that opens them (`ui_app.hidden_roles`): in the overview, `ui status` (and `no_card` in its
+JSON) and `status`, read on the home host from its own herdr-core and on the app's computer from the sync's record
+(`_hidden`); and in the app's status bar, which counts them over every machine (`ui app-sync --json`), a closed space's
+roles included, and opens their cards on a click.
+
+A role card in a herdr-core terminal (`HC_TERMINAL_ID` set) prints its
 own OSC 7501 status each refresh, so the app's agents list, dots, sounds and toasts follow the role without a
 feeder push; through an attach it writes a changed report (a Claude card) and, whatever the harness, writes its report
 again when the core holds none for its terminal (`ui_view._report_during`, reading `hc get` each refresh): Claude Code's
