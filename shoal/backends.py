@@ -1263,6 +1263,10 @@ class ClaudeBackend(Backend):
                 with open(wake_path(spec.sid, role.slug), "a") as fh:
                     fh.write(_json.dumps({"ts": iso(), "condition": condition, "text": text}) + "\n")
             return "wake-file" + (" (dry-run)" if dry_run else "")
+        import offline_return
+        if condition in offline_return.TOGGLE_CONDITIONS and not dry_run:
+            with offline_return.resume_slot():  # an offline toggle wakes several at once: a few resumes at a time
+                return self.deliver(spec, role, role.session, text, dry_run)
         return self.deliver(spec, role, role.session, text, dry_run)
 
     def deliver(self, spec, role, session: str, text: str, dry_run: bool = False, through_question: bool = False,

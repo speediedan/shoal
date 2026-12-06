@@ -46,8 +46,8 @@ APPLY_VERBS = WRITE_VERBS + ("set-fill",)
 SLUG_RE = r"^[a-z0-9][a-z0-9-]{1,47}$"
 SCOPED_VERBS = ("offline", "freeze")  # the verbs `--scope` applies across shoals
 # the verbs the dialog applies detached (`act-apply --background`, ui_runs) and follows with `act-status`: Herdr's exec
-# ends a call at 30 s, and these can run longer (a handoff waits for a checkpoint; `offline off` across shoals wakes every
-# role holding asks and lists the asks, measured past 30 s on 2026-11-20). Each verb's own limit once detached:
+# ends a call at 30 s, and these can run longer (a handoff waits for a checkpoint; `offline off` across shoals pushes its
+# records and reads every ask's GitHub state, `offline on` waits for its wakes). Each verb's own limit once detached:
 DETACHED_TIMEOUT_S = {"handoff": 4800, "offline": 1800, "freeze": 1800}
 # what the Asks view says of a role whose session holds an open question (its watcher's answer path: ledger_watch
 # through_question; the dialog's own line is model.js askWhy)
@@ -390,17 +390,24 @@ def scope_shoals(scope: str) -> list[str]:
 def plan_scope(verb: str, a) -> dict:
     """One verb across shoals, under one token. With a preview: every shoal's own dry run, and any refusal refuses the
     whole plan. Without one, each shoal's verb runs at the apply and the output says which refused, so a shoal already
-    offline does not stop the others."""
+    offline does not stop the others. Offline is one command over every shoal (`--shoal a,b`): their records go first, in
+    one push, and an operator seat is told once (run one shoal after another, the second's record came 18 s after the
+    first's and the seat was told twice: 2026-12-06)."""
     if verb not in SCOPED_VERBS:
         raise ActError(f"--scope applies to {', '.join(SCOPED_VERBS)}, not {verb}")
     argvs, previews, cost = [], [], ""
-    for sid in scope_shoals(a.scope):
+    sids = scope_shoals(a.scope)
+    for sid in sids:
         a.shoal = sid
         args, c, _confirm = build(verb, a)
         argvs.append(args)
         cost = cost or c
-        if getattr(a, "no_preview", False):
-            continue
+    if verb == "offline":
+        joined = list(argvs[0])
+        joined[joined.index("--shoal") + 1] = ",".join(sids)
+        argvs = [joined]
+    for args in [] if getattr(a, "no_preview", False) else argvs:
+        sid = args[args.index("--shoal") + 1]
         pv = _shoal(args + ["--dry-run"])
         if pv.returncode != 0:
             raise ActError(f"{sid}: the dry run refused it (exit {pv.returncode}): {(pv.stdout + pv.stderr).strip()[-400:]}")

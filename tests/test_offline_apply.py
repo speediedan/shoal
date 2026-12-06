@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """`offline` from the actions dialog: a detached apply that a status call follows (Herdr's exec ends a call at 30 s),
-and `offline off` itself, its wakes and GitHub reads a few at a time with the record still first. Synthetic: no live
-ledger, session or GitHub."""
+and `offline off` itself, its wakes and GitHub reads a few at a time with the record still first (here with `--wait`, or
+`on`: the wakes in the command; tests/test_offline_return.py has the detached ones). Synthetic: no live ledger, session
+or GitHub."""
 import contextlib
 import io
 import os
@@ -19,6 +20,7 @@ PACKAGE = Path(__file__).resolve().parents[1] / "shoal"
 sys.path[:0] = [str(PACKAGE), str(PACKAGE / "ui")]
 import backends  # noqa: E402
 import health  # noqa: E402
+import offline_return  # noqa: E402
 import ui_actions  # noqa: E402
 import ui_runs  # noqa: E402
 import worker  # noqa: E402
@@ -66,7 +68,7 @@ class DetachedOfflineTests(unittest.TestCase):
         self.fail(f"the run did not end: {st}")
 
     def test_scoped_offline_runs_detached_and_reopens_by_scope_with_its_whole_result(self):
-        # each shoal's `offline off` writes as it goes; a run longer than a dialog's call is followed, not waited on
+        # each shoal's verb writes as it goes; a run longer than a dialog's call is followed, not waited on
         body = (" sid = args[args.index('--shoal') + 1]\n"
                 " log.write(f'waking r1, r2 ({sid})\\n'); log.flush(); time.sleep(.3)\n"
                 " out = f'user-offline off [ev-{sid}]; woke [r1, r2]\\n' + ''.join(f'  ASK r1 [{i}]: ask {i}\\n' for i in range(1, 400))\n"
@@ -141,7 +143,17 @@ class FakeView:
 
 
 class OfflineOffTests(unittest.TestCase):
-    """`offline off` on a synthetic shoal: the record first, the wakes a few at a time, the listing bounded."""
+    """`offline off --wait` on a synthetic shoal: the record first, the wakes a few at a time, the listing bounded."""
+
+    def setUp(self):
+        self.emitted = []
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for p in (patch.object(offline_return, "emit", side_effect=lambda *a, **k: self.emitted.append((a, k))),
+                  patch.object(offline_return, "slot_dir", return_value=tmp.name),
+                  patch.object(worker, "sync_push", return_value=True)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def run_off(self, asks, wake, states, budget=5.0, dry_run=False, role_states=None, features=None, roles=None,
                 remote=None, sync=True, ledger_events=None, seats=None, seat_wake=None, state="off", proxy=None,
@@ -157,7 +169,7 @@ class OfflineOffTests(unittest.TestCase):
             if typ == "system":
                 self.records.append(k)
             return {"id": "ev1", "ts": "2026-11-20T16:09:00Z"}
-        led = types.SimpleNamespace(append=append, sync=sync)
+        led = types.SimpleNamespace(append=append, sync=sync, root="/clone")
 
         def wakes_on_host(host, sid, state):
             with lock:
@@ -179,7 +191,7 @@ class OfflineOffTests(unittest.TestCase):
                 events.append(("wake", slug))
             return wake(slug)
         a = types.SimpleNamespace(sid=spec.sid, spec="", state=state, until="", note="", force=False, dry_run=dry_run,
-                                  no_sync=True, ledger_dir="", proxy=list(proxy or []))
+                                  no_sync=True, ledger_dir="", proxy=list(proxy or []), wait=True)
         out = io.StringIO()
         import handoff_flow
         import standalone
@@ -384,15 +396,15 @@ class OfflineOffTests(unittest.TestCase):
         ns = types.SimpleNamespace
         told, asked = [], []
 
-        def load(a, pull=True):
+        def load(a, pull=True, pulled=None):
             spec = ns(sid=a.sid, ledger_dir="", effective_repos=["example/app"], roles=[ns(slug="r1")], features={},
                       path=a.spec)
             led = ns(append=lambda by, typ, **k: {"id": f"ev-{a.sid}", "ts": f"2026-12-03T16:0{len(told)}:00Z"},
-                     sync=True)
+                     sync=True, root="/clone")
             return spec, led, FakeView({}, proxy=[{"label": "ops", "host": "host-a"},
                                                   {"label": "night", "host": "host-b"}])
         a = ns(sid="", all_shoals=True, spec="", state="off", until="", note="", force=False, dry_run=False,
-               no_sync=False, ledger_dir="", proxy=[])
+               no_sync=False, ledger_dir="", proxy=[], wait=True)
         out = io.StringIO()
         with patch.object(ui_status, "discover_all", return_value=["/l/shoals/alpha/shoal.json",
                                                                    "/l/shoals/beta/shoal.json"]), \

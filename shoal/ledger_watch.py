@@ -44,6 +44,7 @@ into, watch_scope.py) or scope_note= (why it runs where it started).
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import os
 import subprocess
@@ -58,6 +59,7 @@ from ledger import OFFER_WRITERS  # noqa: E402
 from ledger import Ledger, LedgerError, View, fmt_item, item_key, short  # noqa: E402
 from roles import ShoalSpec, canon_wake, find_spec, is_detached_wake, mail_read_since, state_dir  # noqa: E402
 import config  # noqa: E402
+import offline_return  # noqa: E402
 import wake_economy  # noqa: E402
 
 TOOL_PATH = config.tool_path()
@@ -749,19 +751,34 @@ def fire(wake: str, text: str, repo_dir: str, ecosystem: str = "muse", model: st
 
 
 def emit_wake(sid: str, slug: str, session: str, eco: str, reason: str, n: int, channel: str = "",
-              causes: list[str] = (), kind: str = "ledger-wake") -> None:
+              causes: list[str] = (), kind: str = "ledger-wake", timing: dict | None = None) -> None:
     """One `watch_event` per delivered wake (`ledger-wake`, after the delivery took, with its channel and causes), or
     per deferral episode (`wake-deferred`, when it starts). `note` keeps the item classes (`HEALTH,MSG`) that readers
-    of older events split on. Before 2026-12 the event went out before delivery with `channel=ledger`, so a deferred
-    delivery was logged again every tick (wake_economy reads those collapsed)."""
+    of older events split on. `timing` (wake_timing): where a delivered wake's time went. Before 2026-12 the event
+    went out before delivery with `channel=ledger`, so a deferred delivery was logged again every tick (wake_economy
+    reads those collapsed)."""
     try:
         from shoal_telemetry import append_event, build_event, resolve_dir
         ev = build_event(sid, session or slug, eco or "?", "watch_event",
                          [f"kind={kind}", f"slug={slug}", f"note={reason}", f"n={n}",
-                          f"channel={channel or 'unknown'}", f"causes={'+'.join(causes)}"])
+                          f"channel={channel or 'unknown'}", f"causes={'+'.join(causes)}"]
+                         + [f"{k}={v}" for k, v in (timing or {}).items()])
         append_event(resolve_dir(None, sid), ev)
     except Exception:
         pass
+
+
+def wake_timing(ids: list[str], started: float, slot_s: float) -> dict:
+    """Seconds of a delivery that took: `wait_s` from the oldest wake request in it to the delivery's start (what its
+    watcher's tick, or a hold, cost), `slot_s` of waiting for a resume slot, `deliver_s` for the delivery itself."""
+    out = {"slot_s": f"{slot_s:.1f}", "deliver_s": f"{max(0.0, time.time() - started - slot_s):.1f}"}
+    asked = min((i[len("wake:"):] for i in ids if i.startswith("wake:2")), default="")
+    try:
+        at = datetime.datetime.strptime(asked, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+        out["wait_s"] = f"{max(0.0, started - at):.1f}"
+    except ValueError:
+        pass  # no wake request in it: ledger events, whose own ts says it
+    return out
 
 
 def _mtime(path: str) -> float:
@@ -854,10 +871,15 @@ def cmd_ledger_watch(a) -> int:
     last_board = 0.0
     first = True
     stamp = code_stamp() if persistent else 0.0
+    wakes = os.path.join(state_dir(sid), f"wake-{slug}")
+    early, returns = False, set()
     while True:
         if not first:
-            time.sleep(a.interval)
+            # the maintainer's return does not wait for the tick (2026-12: a median of about 100 s from the record to
+            # the role, nearly all of it this sleep); any other wake does
+            early = offline_return.wait_tick(wakes, a.interval, returns, time.sleep)
         first = False
+        returns = offline_return.return_requests(wakes)  # before the tick reads them: one written during it is news
         if persistent and code_stamp() != stamp:
             # a persistent watcher never re-arms, so an upgrade would never reach it: re-exec in place
             # (same pid, so the sidecar and ALREADY ARMED still match) once a code change has landed
@@ -865,7 +887,13 @@ def cmd_ledger_watch(a) -> int:
             print(f"{now_iso()} shoal code changed: reloading the watcher in place", flush=True)
             os.execv(sys.executable, [sys.executable] + sys.argv)
         try:
-            ok = led.pull()
+            if early:
+                # the clone as it is: whoever wrote the return wake had the record in it first, and every watcher on the
+                # host would queue for its lock
+                led.events(reload=True)
+                ok = True
+            else:
+                ok = led.pull()
         except (LedgerError, subprocess.TimeoutExpired) as exc:  # a failed pull is a failed fetch: counted and retried, never fatal
             print(f"{now_iso()} PULL-FAILED: {str(exc)[-200:]}", flush=True)
             ok = False
@@ -878,7 +906,7 @@ def cmd_ledger_watch(a) -> int:
                 print("LEDGER-WATCH INSTRUMENT-FAILED: 5 consecutive fetch failures — re-arm after checking the remote")
                 _exit_verdict(sc_path, sc, "INSTRUMENT-FAILED")
                 return 2
-        else:
+        elif not early:
             fails = 0
         m = _mtime(spec_path)
         if m and m != spec_mtime:  # the spec changed (a `set-fill`, say): read the role again, keep the session
@@ -888,7 +916,7 @@ def cmd_ledger_watch(a) -> int:
             except (OSError, ValueError) as exc:
                 print(f"{now_iso()} spec reload failed: {short(str(exc), 120)}", file=sys.stderr)
             spec_mtime = m
-        board_now = time.time() - last_board >= a.board_interval
+        board_now = not early and time.time() - last_board >= a.board_interval
         if board_now:
             last_board = time.time()
         view = View(led, spec)
@@ -940,11 +968,15 @@ def cmd_ledger_watch(a) -> int:
         text = (f"{label} at {now_iso()} ({len(new)} new): " + " | ".join(d for _, d in new)
                 + f" || next: `shoal show --shoal {sid} --slug {slug}`; act (claim/msg/release), transition"
                 + ("; your watcher keeps running (no re-arm)." if persistent else ", re-arm."))
+        started, slot_s = time.time(), 0.0
         if a.wake == "direct":
             if through:
                 was, sc["through"] = sc.get("through", ""), through
                 save_sidecar(sc_path, sc)
-            ch = claude_deliver(sid, spec, role, session or "", text, through=bool(through))
+            # a return reaches every watcher on the host at once: their stops and resumes go a few at a time
+            back = offline_return.return_requests(wakes).intersection(ids)
+            with offline_return.resume_slot() if back else contextlib.nullcontext(0.0) as slot_s:
+                ch = claude_deliver(sid, spec, role, session or "", text, through=bool(through))
             if not ch.startswith("deferred"):
                 print(f"{now_iso()} delivered via {ch}", flush=True)
             else:
@@ -975,7 +1007,7 @@ def cmd_ledger_watch(a) -> int:
             ch = a.wake.split(":", 1)[0]
         if fired:
             # after the delivery took: one event per wake that reached the role, with how and why
-            emit_wake(sid, slug, session, eco, reason, len(new), ch, why)
+            emit_wake(sid, slug, session, eco, reason, len(new), ch, why, timing=wake_timing(ids, started, slot_s))
             if end_deferral(sc, "delivered"):
                 save_sidecar(sc_path, sc)
         if a.wake == "print":

@@ -64,8 +64,15 @@ shoal's other hosts first, so a merged change is rolled out in one command.
 ## Offline and back
 
 Before you leave: `shoal offline on --shoal <id> --until "<when>"`. Roles then record their asks
-and keep working, and pages are held. When you return: `shoal offline off --shoal <id>`, then
-answer the question sets each role raises (stale asks are dropped first).
+and keep working, and pages are held. When you return: `shoal offline off --shoal <id>` (`<id>,<id>` or
+`--all` for several), then answer the question sets each role raises (stale asks are dropped first).
+
+The command returns within seconds: the mode is recorded in every shoal and the asks are listed,
+while the roles are woken in the background. `shoal offline status --shoal <id>` says how each wake
+went. A wake that failed is mailed to the maintainer as well, and the role's own quorum wakes it within
+minutes, so do not toggle again for one. A script that needs the wakes done when the command returns
+passes `--wait`. If a return was slow, read its `offline-timing` events and the `wait_s`, `slot_s` and
+`deliver_s` of the `ledger-wake` events after it in the shoal's telemetry before guessing at a cause.
 
 **An operator seat acting as proxy.** A saved standalone seat that keeps the group for the
 maintainer while they are away is told of their return only if `offline off` can find it, so
