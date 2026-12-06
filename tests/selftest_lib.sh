@@ -51,6 +51,9 @@ shoal_test_setup() {
   # nothing may reach the live OpenChamber server (its HTTP API archives and deletes sessions): its instance files
   # are looked up under this data dir, which holds none
   export OPENCHAMBER_DATA_DIR="$s/no-openchamber"
+  # nor the live herdr-core: a status asks it which roles have a card (a suite that wants one names its stub)
+  unset HC_TERMINAL_ID
+  export SHOAL_HC_BIN="$s/no-hc"
   mkdir -p "$s/data"
   printf 'data_root = "%s"\nledger_dir = "%s"\n' "$s/data" "$s/no-ledger-clone" > "$s/host.toml"
   export SHOAL_CONFIG="$s/host.toml"

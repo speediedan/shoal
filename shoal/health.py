@@ -56,6 +56,8 @@ boundary), so a new instance restarts the ladder and one instance never escalate
   job-throttled      a job on this host whose cgroup's full memory pressure averages 50% or more over 60 s
                      (jobs.THROTTLE_FULL_PCT): a WARN line when first seen, a page if it stays so    page@30
   claude-daemon      a Claude daemon or session a closing Herdr terminal would end (its HC_SCOPE)  page@10
+  parked-live        a role recorded as parked has a running session, turn, client or ledger-watch   page@20
+                     (park.live_while_parked): parked means none of them
 
 Wakes go through direct session wake (backends.Backend.wake), one implementation per
 ecosystem: opencode -> a send to the session; Claude with a live ledger-watch -> a wake
@@ -191,6 +193,9 @@ LADDERS = {
     # a Claude daemon or session that carries a Herdr terminal's HC_SCOPE: closing that terminal ends it, and for the
     # daemon every session on the account (2026-11-25, twice). Nothing is wrong yet, so a page only after 10 min
     "claude-daemon": [(10, "page")],
+    # parked means no session, so a parked role with one (resumed by hand, or its stop did not take) or with a watcher is
+    # working out of everyone's sight. An unpark under way has a watcher before the spec says so: a page only after 20 min
+    "parked-live": [(20, "page")],
 }
 # the conditions whose ladders restart their role
 RESTARTING = ("context-restart", "quota-handoff", "wait-resolved", "wait-validity", "restart-retry")
@@ -201,7 +206,7 @@ RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
 HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "wakes-deferred", "watcher-dead", "host-silent",
                "host-name-clash", "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon",
-               "handover-deferred")
+               "handover-deferred", "parked-live")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -1194,6 +1199,25 @@ def keep_wait_protocol(protocol: str) -> str:
     return protocol.replace("record a user-auth wait, then raise", "then raise")
 
 
+def parked_live(spec: ShoalSpec, role, cbusy: dict[str, str]) -> dict | None:
+    """The `parked-live` condition: a role recorded as parked whose old session or watcher runs on this host."""
+    if not role.parked or not is_local(role, spec):
+        return None
+    import park
+    try:
+        what = park.live_while_parked(spec, role, cbusy)
+    except Exception:  # noqa: BLE001 - an unreadable harness never breaks a health run
+        return None
+    if not what:
+        return None
+    path = getattr(spec, "path", "") or "<spec>"
+    return {"slug": role.slug, "condition": "parked-live", "key": f"parked:{role.parked.get('at', '')}", "since": iso(),
+            "first_seen": True,
+            "detail": f"recorded as parked since {role.parked.get('at', '?')}, but {what}. Parked means no session: end "
+                      f"it (detach any client, then `shoal park --spec {path} --only {role.slug}` again), or bring the "
+                      f"role back (end it, then `shoal unpark` in place of `park`)"}
+
+
 def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
     """[{slug, condition, key, since, detail}] for every live condition instance."""
     from state import named_ended, read_wait, wait_discipline
@@ -1201,7 +1225,10 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
     cfg = health_cfg(spec)
     validity = float(cfg.get("validity_wake_min", 90))
     for role in spec.roles:
-        if not role.session:  # parked or retired: no liveness conditions at all
+        if not role.session:  # parked or retired: no liveness conditions at all, only what contradicts a park
+            found = parked_live(spec, role, cbusy)
+            if found:
+                out.append(found)
             continue
         if not is_local(role, spec):
             # another host watches it: its sidecar, wake files and session are there, so this host
@@ -2489,6 +2516,11 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             park.auto_unpark(spec, spec_path, state, acts, dry_run)
         except Exception as exc:  # noqa: BLE001 - never breaks a health run
             acts.append(("health", "unpark", f"skipped ({str(exc)[:80]})"))
+    try:  # roles the quorum brought back by itself: one plain message once they are up
+        import park
+        park.tell_unparked(spec, spec_path, view, state, acts, dry_run)
+    except Exception as exc:  # noqa: BLE001 - never breaks a health run
+        acts.append(("health", "unparked mail", f"skipped ({str(exc)[:80]})"))
     lim = update_limit(spec, state)
     until = limit_until(lim)
     hc = health_cfg(spec)
@@ -2769,7 +2801,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 text = f"{c['slug']}: {c['detail']}"
                 ch = page_seats(spec, view, text, state, dry_run) if offline else page_user(spec, text, state, dry_run)
             elif c["condition"] in ("host-silent", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
-                                    "wakes-held", "harness-missing", "job-throttled", "claude-daemon"):
+                                    "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
+                                    "parked-live"):
                 ch = page_user(spec, f"{c['slug']}: {c['detail']}", state, dry_run)
             else:
                 hold = hold_of(c["slug"])

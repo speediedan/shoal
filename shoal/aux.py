@@ -194,8 +194,14 @@ def cmd_aux_launch(a) -> int:
         # session idles forever with an empty transcript (measured 2026-09-23:
         # the aux lane's r1 session sat promptless until the brief was sent by hand).
         be.send(role.session, spec.dir, brief, model=role.model)
+    was, role.parked = role.parked, {}  # relaunched: no longer parked
     spec.record_generation()
     persist_spec(spec, path, note=f"aux-launch {role.tag}")
+    if was:
+        import park
+        from ledger import Ledger
+        park.note_unparked(Ledger(spec.sid, root=spec.ledger_dir), slug, was, os.environ.get("SHOAL_SLUG") or "user",
+                           "aux-launch", session=role.session)
     print(plan + f" -> launched {role.session}")
     t0 = time.time()
     while time.time() - t0 < a.verify_s:

@@ -50,6 +50,7 @@ reader ignores fields it does not know.
    "tooling": {"sha": "<12>", "head": "<12>", "current": true}, "features": ["..."],
    "conditions": {"source": "health-dry-run", "ts": "<utc>", "age_s": 40,
                   "open": [{"slug": "<role>", "condition": "parked-work", "since": "<utc>", "detail": "..."}]},
+   "no_card": {"roles": ["<role>"], "open": "shoal ui app-open --shoal <id>", "line": "..."},
    "roles": [{
      "slug": "<role>", "tag": "<role>-r3", "harness": "claude", "model": "<model>", "fill": "self",
      "server": "", "aux": false, "session_id": "<id>",
@@ -726,7 +727,7 @@ shoal ui app-install [--check] [--dry-run]         # the graph feed unit here; t
 shoal ui launch --list [--json] [--summary]        # the hosts the chooser offers, as data
 shoal ui act-plan VERB --shoal ID [...] [--json]   # an action's preview and one-time token, or a view
 shoal ui act-plan offline|freeze --scope all|host:NAME --state on|off [...]  # the same across shoals
-shoal ui app-sync                                  # copied mods and clones refreshed here, roles tabs follow the roles everywhere
+shoal ui app-sync [--json]                         # copied mods and clones refreshed here, roles tabs follow the roles everywhere
 shoal ui app-lattice                               # show this space's lattice, or the global one
 shoal ui app-home                                  # show the SHOAL-home space on this machine
 shoal ui app-usage                                 # show the usage dashboard (SHOAL-home's usage tab)
@@ -964,9 +965,14 @@ shoal ui queue --shoal ID --role R [--json]        # one role's queue and its ca
   removed role's card goes, and the grid is laid out again, at the next sync after that, so the grid can change just after a detach.
   A new role's card (a role unparked, or added) does not wait: it appears at once in a roles tab of its own (the next free
   `roles N`), and nothing else changes until the detach. When every role of a shoal is parked, the sync closes its roles
-  tabs and records that it did (`EMPTIED` in `app-open.json`'s build record); the first sync after a role comes back lays
-  them out again. Roles tabs you closed stay closed, as before: without that record, a shoal parked whole and later
-  unparked showed none of its roles (measured 2026-12-04, two roles unparked hours earlier with no cards).
+  tabs, and the first sync after a role comes back lays them out again.
+- **Roles tabs you closed stay closed, and say so.** The sync leaves the cards you closed closed, and shows what you did
+  not: a role unparked or added after you closed the tabs gets its card back, alone, in a roles tab. As long as a live role
+  has no card, the shoal's overview, `shoal ui status` and `shoal status` say it (`5 live roles have no card in the Herdr
+  app (...): shoal ui app-open --machine <host> --shoal <id>`), and the app's status bar shows `5 roles without a card`:
+  hover for which, click to open them. The bar counts a shoal whose whole space you closed too (`shoal ui hide <id>` on its
+  home host leaves a shoal out for good). A card left with `q` counts as well, since its pane is only a shell.
+  A space whose tabs were closed before this was recorded is laid out once, whoever closed them.
 - **Spaces.** `app-open` gives each shoal a space named with its short tag, on its home host (the spec's
   `home`; a shoal with none counts as every host's), with the tabs the 0.9.3 adapter uses: `overview` (the dashboard; its `l` shows the ledger tail in
   place, and `overview_ledger: true` in `ui.json` keeps a tail pane, while with it off the sync closes one), `roles` (four cards a tab

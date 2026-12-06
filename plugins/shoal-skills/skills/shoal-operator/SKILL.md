@@ -181,6 +181,19 @@ Give work with `offer` (`--now` only when it cannot wait), take it back with `wi
 message with `msg` (mail does not wake a role; `--wake` does). Never write to a role's own ledger
 file.
 
+**Parked means no session.** A parked role takes no wake, does no work and raises no question; there is no limited work
+while parked. To have a parked role do something, unpark it (`shoal unpark --spec <spec> --only <role> --by <your label>
+--note "<why>"`), and park it again after if it should rest. Its queue, claims and open asks are kept, mail to it waits, and
+a job it started runs to its end. So a question from a role you think is parked means it is not: `shoal show` lists the last
+parks and unparks with who or what did each (`role-parked` and `role-unparked` in the ledger). A park with `--until` ends by
+itself when its target resolves, and the maintainer gets one plain message about the roles that came back that way.
+
+A `parked-live` page means a role recorded as parked still has a running session, client or watcher: someone resumed it by
+hand, or its stop did not take. Detach any client and `shoal park` it again, or unpark it if it should work.
+
+The overview and `shoal ui status` say when live roles have no card in the Herdr app (their tabs were closed), with the
+`shoal ui app-open` line that opens them; the app's status bar counts them too, and a click there opens them.
+
 With `features.autopark`, an idle role holding nothing is parked after a grace (`parked until
 offer:<role>` in `show`). Offer it work and the quorum relaunches it from its start doc within a
 few minutes; a message alone does not. An attached client keeps a role out, so a role you leave

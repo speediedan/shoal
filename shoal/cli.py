@@ -300,12 +300,16 @@ def merge_spec(base: dict, ours: dict, theirs: dict) -> tuple[dict, list[str]]:
     differently takes ours and is returned as a conflict to report. Another host's restart of its own
     role and this host's restart of another role then both survive (a whole-file save lost one).
 
-    Three things are not last-writer-wins, because a writer can hold its base for minutes (a restart loads the
+    Four things are not last-writer-wins, because a writer can hold its base for minutes (a restart loads the
     spec, launches, verifies each launched role for up to 10 minutes, then saves) while another restart lands:
     - `incarnation` (and `gen`, derived from it) never decreases: a writer that moved it takes the larger of its
       own and the remote's.
     - A role whose `session` both sides moved keeps the newer binding (`_binding_rank`: seq, then incarnation,
       then launch time); when the remote's is newer, none of this writer's `BINDING_FIELDS` land.
+    - A role the remote parked while this process relaunched it stays parked: a park is a person's (or the quorum's)
+      decision made after this restart read the spec, so none of this writer's `BINDING_FIELDS` land, and the restart
+      stops the session it launched (`settle_parks`). Landing the session beside the park record would leave a role
+      that reads as parked and works.
     - A generation record both sides changed keeps the remote's when the remote is at a higher incarnation, or at
       the same one with a record that started later.
     Measured 2026-12-01: a health relaunch saved 10 minutes after it loaded the spec, put a role back on its own
@@ -370,6 +374,10 @@ def merge_spec(base: dict, ours: dict, theirs: dict) -> tuple[dict, list[str]]:
                 conflicts.append(f"role {slug}.session: the remote's newer binding kept ({str(st)[:8] or '-'}, seq "
                                  f"{t.get('seq')}, r{inc_t + 1}) over this host's {str(so)[:8] or '-'} (seq "
                                  f"{o.get('seq')}, r{inc_o + 1})")
+            elif so and changed(so, sb) and not st and t.get("parked") and changed(t.get("parked"), b.get("parked")):
+                stale = True
+                conflicts.append(f"role {slug}: parked on the remote meanwhile: it stays parked, this host's session "
+                                 f"{str(so)[:8]} is not recorded")
             for f in set(b) | set(o):
                 of, bf = o.get(f, _MISSING), b.get(f, _MISSING)
                 if not changed(of, bf) or (stale and f in BINDING_FIELDS):
@@ -608,12 +616,14 @@ def verify_consumer(spec: ShoalSpec, role: Role, cap_s: int = 600, old: list[str
 def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, str],
                   defer_consumers: bool, probe_claude: bool,
                   dry_run: bool, verify_consumers: bool = True,
-                  only: list[str] | None = None, created: list[str] | None = None) -> int:
+                  only: list[str] | None = None, created: list[str] | None = None, on_launched=None) -> int:
     """Create sessions for roles in `only` (default: all roles). Untouched roles
     keep their live session ids AND seqs; restarted roles bump seq by default
     (explicit --seq wins) so {slug}-r{seq} tags never collide with the retired.
     Every slug whose session was actually created is appended to `created`, so the
-    caller can persist launched ids whatever the rc."""
+    caller can persist launched ids whatever the rc. `on_launched()` runs once the
+    sessions exist, before their loops are proved (up to 10 minutes a role): the
+    caller may save the spec there, which replaces its role objects."""
     created = created if created is not None else []
     targets = [r for r in spec.roles if only is None or r.slug in only]
     remote_t = [r for r in targets if not is_local(r, spec)]
@@ -756,6 +766,10 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
     if launch_fail:
         print(f"FAIL: launch stopped after {created}; their ids and the generation record are kept")
         return launch_fail
+    if on_launched is not None and not dry_run:
+        on_launched()
+        targets = [r for r in (spec.role(t.slug) for t in targets) if r is not None]
+        consumers_launched = [r for r in (spec.role(c.slug) for c in consumers_launched) if r is not None and r.session]
     rc = 0
     print("=== 3. ledger loop test (every launched role writes a ledger state or arms its watcher)")
     for role in spec.roles:
@@ -1054,10 +1068,12 @@ def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
                 print(f"[dry-run] {r.slug}: ledger-watch {w} running now, bound to {r.session[:8] or '(no session)'}; a "
                       f"Claude watcher left on the replaced session is only reported after the relaunch (stop that "
                       f"session to retire both)")
+    unparked: dict[str, dict] = {}  # slug -> the park record this restart ends
     if want(stages, "restart") and not dry:
         # every session-creating restart opens a new incarnation (full or
         # partial): close the open record, bump, clear replaced sessions.
         prev = ShoalSpec.load(args.spec)
+        unparked = {r.slug: r.parked for r in prev.roles if r.parked and (only is None or r.slug in only)}
         if only is None:
             prev.close_generation()
             spec.generations = prev.generations
@@ -1080,8 +1096,9 @@ def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
                         r.seq += 1
                 if r.slug in only and r.slug not in launched:
                     r.session = ""
-                if r.slug in only:
-                    r.parked = {}  # relaunched: no longer parked
+    for slug in unparked:
+        if spec.role(slug) is not None:
+            spec.role(slug).parked = {}  # relaunched: no longer parked
     rc = 0
     if want(stages, "handoffs"):
         rc = stage_handoffs(spec, dry, only) or rc
@@ -1090,22 +1107,62 @@ def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
     if want(stages, "retire"):
         rc = stage_retire(spec, old, dry) or rc
     created: list[str] = []
+    save_to = getattr(args, "save_spec", "") or (args.spec if want(stages, "restart") else "")
+
+    def save() -> None:
+        settle_parks(spec, save_to, unparked, created, getattr(args, "by", "") or config.env("SLUG") or "user",
+                     getattr(args, "unpark_cause", "") or "restart", getattr(args, "unpark_note", ""))
+
     if want(stages, "restart"):
         rc = stage_restart(spec, old, launched,
                            args.defer_consumers, args.probe_claude, dry,
                            verify_consumers=not getattr(args, "no_verify", False),
-                           only=only, created=created) or rc
+                           only=only, created=created,
+                           # a relaunched parked role works from its first turn: the record must not call it parked
+                           # until every launched role is proved
+                           on_launched=save if unparked and save_to else None) or rc
     else:
         print(f"DONE (stages: {stages}).")
-    save_to = getattr(args, "save_spec", "") or (args.spec if want(stages, "restart") else "")
     # launched ids must never be lost: once a session exists, the spec is saved whatever the rc
     if save_to and not dry and (rc in (0, 3) or created):
-        persist_spec(spec, save_to)
+        save()
         print(f"spec with live session ids + generation record saved to {save_to}")
         if rc not in (0, 3):
             print(f"FAIL rc={rc}: see above; the spec was saved anyway because sessions were launched "
                   f"({', '.join(f'{s}={spec.role(s).session}' for s in created)})")
     return rc
+
+
+def settle_parks(spec: ShoalSpec, path: str, unparked: dict[str, dict], created: list[str], by: str, cause: str,
+                 note: str = "") -> None:
+    """Save a restart's spec with every role either parked or running, never both or neither. `unparked` {slug: the park
+    record this restart ends} is emptied as each is settled, so a second save settles nothing twice:
+    - one that got a session: a `role-unparked` event says who ended its park and why;
+    - one that got none (its launch failed, or was deferred) keeps its park record;
+    - a launched role someone parked meanwhile stays parked (`merge_spec`): the session launched here is stopped."""
+    for slug, was in unparked.items():
+        r = spec.role(slug)
+        if r is not None and not r.session:
+            r.parked = was
+    mine = {s: dataclasses.replace(spec.role(s)) for s in created if spec.role(s) is not None and spec.role(s).session}
+    persist_spec(spec, path)
+    for slug, r in mine.items():
+        now = spec.role(slug)
+        if now is not None and now.parked and not now.session:
+            print(f"{slug}: parked while this restart ran, so it stays parked: {_park.stop_session(r)}")
+            killed, left = _park.end_watchers(spec.sid, slug)
+            if killed or left:
+                print(f"{slug}: ledger-watch ended: {killed}" + (f"; STILL RUNNING: {left}" if left else ""))
+    for slug, was in list(unparked.items()):
+        now = spec.role(slug)
+        if now is None or not now.session:
+            continue
+        del unparked[slug]
+        try:
+            from ledger import Ledger
+            _park.note_unparked(Ledger(spec.sid, root=spec.ledger_dir), slug, was, by, cause, note, now.session)
+        except Exception as exc:  # noqa: BLE001 - the role is back and recorded; a failed event is said, not fatal
+            print(f"WARN: role-unparked event for {slug} failed: {exc}")
 
 
 def old_sessions_for_roles(path: str, only: list[str] | None) -> list[str]:
@@ -1338,6 +1395,13 @@ def cmd_status(spec: ShoalSpec) -> int:
         parts.append(f"doc={'ok' if r.doc and os.path.exists(r.doc) else 'MISSING'}")
         print("  " + " | ".join(parts))
     try:
+        import ui_app
+        found = ui_app.hidden_roles(spec)
+        if found:
+            print(f"  {found['line']}")
+    except Exception as exc:  # noqa: BLE001 - what the app shows never breaks a status
+        print(f"  Herdr app cards: not read ({exc})")
+    try:
         from ledger import Ledger, View, unpushed
         led = Ledger(spec.sid, root=spec.ledger_dir)
         v = View(led, spec)
@@ -1445,6 +1509,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-verify", action="store_true")
     p.add_argument("--probe-claude", action="store_true")
     p.add_argument("--save-spec", default="", help="(default: the --spec path itself)")
+    p.add_argument("--by", default="", help="who relaunches a parked role, for its `role-unparked` event (default "
+                                            "$SHOAL_SLUG, else user)")
+    p.add_argument("--unpark-cause", default="", help=argparse.SUPPRESS)  # `unpark` and the quorum say what they are
+    p.add_argument("--unpark-note", default="", help=argparse.SUPPRESS)
     p.add_argument("--force", action="store_true", help="restart a retired spec anyway")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=lambda a: cmd_restart(a))

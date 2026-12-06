@@ -68,9 +68,6 @@ ROLE_TAB = re.compile(r"^roles( \d+)?$")
 # Bumped when what a tab is built from changes, so a tab made before it is rebuilt once: mod tabs hold no work, and
 # a roles tab is rebuilt only if every card in it is idle. 2: lattice tabs read their own machine's feed; roles in a grid.
 TABS_V = 2
-# A shoal space's build record when shoal closed its roles tabs because no role was left (every role parked): the quiet
-# sync then reopens them when a role comes back, which it never does for tabs a person closed (Reconciler._relayout).
-EMPTIED = "emptied"
 
 
 class AppError(RuntimeError):
@@ -502,8 +499,11 @@ def lattice_props(sid: str = "", feed: dict | None = None) -> dict:
     return p
 
 
-def _pane(label: str, argv: list[str], env: dict | None = None) -> dict:
-    return {"label": label, "argv": _wrap_env(argv, env or {})}
+def _pane(label: str, argv: list[str], env: dict | None = None, since: str = "") -> dict:
+    """`since`: when the role's last park ended, so the app's computer can tell a role that came back after its card was
+    closed from one that was there when it was (Reconciler._relayout)."""
+    p = {"label": label, "argv": _wrap_env(argv, env or {})}
+    return dict(p, since=since) if since else p
 
 
 def shoal_space(spec, feed: dict) -> dict:
@@ -515,11 +515,13 @@ def shoal_space(spec, feed: dict) -> dict:
     if ui_status.ui_config().get("overview_ledger") is True:  # hidden by default: the dashboard's `l` shows it on demand
         panes.append(_pane(f"{spec.sid}/ledger", _cli_argv("ui", "tail", "--shoal", spec.sid), env))
     tabs = [{"name": "overview", "layout": "stack", "panes": panes}]
+    import park
+    back = park.unparked_at(spec.sid, spec.ledger_dir)
     for name, chunk in ui_herdr.role_tabs(spec):
         if chunk:
             tabs.append({"name": name, "layout": "grid",
-                         "panes": [_pane(ui_herdr.role_label(spec.sid, r.slug),
-                                         _cli_argv("view", spec.sid, r.slug, "--stub"), env) for r in chunk]})
+                         "panes": [_pane(ui_herdr.role_label(spec.sid, r.slug), _cli_argv("view", spec.sid, r.slug, "--stub"),
+                                         env, back.get(r.slug, "")) for r in chunk]})
     # no lattice tab here: the top bar's Lattice opens the global one, drilled into this shoal (2026-11-08)
     return {"name": tag, "kind": "shoal", "shoal": spec.sid, "folder": spec.dir or "", "tabs": tabs}
 
@@ -788,12 +790,30 @@ def hc_label(address: str, labels: dict) -> None:
     _run_json([hc_bin(), "label", address] + [f"{k}={v}" for k, v in labels.items()] + ["--json"], timeout=20)
 
 
+def _machines() -> list[str]:
+    return [str(m.get("name")) for m in _run_json([hc_bin(), "machine", "ls", "--json"]).get("machines", [])
+            if m.get("name") and not m.get("temporary")]
+
+
 def machines() -> list[str]:
     try:
-        return [str(m.get("name")) for m in _run_json([hc_bin(), "machine", "ls", "--json"]).get("machines", [])
-                if m.get("name") and not m.get("temporary")]
+        return _machines()
     except AppError:
         return []
+
+
+def forget_machines() -> None:
+    """Drop what a machine no longer in the app hid (`_hidden`): no sync reads it any more, so nothing else would. Nothing
+    is dropped when the machines cannot be listed."""
+    try:
+        known = _machines()
+    except AppError:
+        return
+    opened = load_opened()
+    was = opened.get("_hidden") or {}
+    left = {k: v for k, v in was.items() if v.get("machine") is None or v["machine"] in known}
+    if left != was:
+        save_opened(dict(opened, _hidden=left))
 
 
 def seat_ids(argv) -> tuple[str, str] | None:
@@ -850,6 +870,12 @@ class Reconciler:
         self.machine = machine or None
         self.dry_run = dry_run
         self.rebuilt = False
+        # {<machine>/<space>: {shown: {card label: its role's `since`}, closed: {...}}}: the role cards the last pass left on
+        # screen, and the ones a person closed (`_relayout`). `save` writes the record; only `apply` has one to write
+        self.cards: dict[str, dict] = {}
+        self.save = lambda: None
+        self.unread = False  # a roles tab could not be read in this pass: which cards it shows is not known
+        self.closed: set[str] = set()  # of the space in hand: the planned role cards a person closed, or left with `q`
         self.out: list[str] = []
         self.boot_ms: int | None = None  # the machine's boot time, from its plan (apply)
         self.mods = {m for m in MODS if os.path.exists(os.path.join(app_home(), "mods", m))}
@@ -952,48 +978,80 @@ class Reconciler:
         one in use (an attached session, or anything else that is not a card), or one that cannot be read (a machine out of
         reach, whose tabs may hold anything), keeps every tab as it is. While a readable card in use holds them, a planned
         role whose card is in no roles tab (unparked, or added with `add-role`) gets its card in one new tab of its own
-        (`_add_held`), and nothing is closed; once nothing is in use the tabs are laid out to the plan as usual. The quiet
-        `sync` leaves a space with no roles tab alone (someone closed them), except one whose roles tabs this code closed
-        itself because no role was left to show (every role parked): it records that (`EMPTIED`), and the first sync
-        after a role comes back lays its tabs out again. Without the record, a group parked whole and later unparked
-        showed no role in the Agents pane at all, its unparked roles working unseen (measured 2026-12-04: two roles of
-        a group parked on 12-02, unparked on 12-04, had no cards hours later). True when it dealt with the roles tabs."""
+        (`_add_held`), and nothing is closed; once nothing is in use the tabs are laid out to the plan as usual.
+
+        The quiet `sync` respects a person who closed the roles tabs, card by card: no roles tab left means they closed
+        the cards the last pass left there (`cards` `shown`), and those roles' cards stay closed (`closed`) at every
+        later sync. They closed the tabs as they were then, so a role that was not among them (added since, or parked
+        then) gets its card, and so does one that has been parked and unparked since (its pane's `since` moved), while
+        the closed ones stay closed. Tabs shoal closed itself, because every role was parked, leave `shown` empty, so a
+        returning role is never taken for a closed one. A space with no record (made before there was one) and no roles
+        tab is laid out once: nothing says who closed them, and an unwanted tab is closed in a click while a hidden role
+        works unseen (measured 2026-12-06: a group parked whole on 12-02, its tabs closed by the sync, had no card for
+        five unparked roles two days later). An explicit `app-open` shows every role again.
+        True when it dealt with the roles tabs."""
         self.rebuilt = False  # True only when the tabs were (or, in a dry run, would be) closed and made again
+        self.unread, self.closed = False, set()
         planned = [t for t in s["tabs"] if ROLE_TAB.match(t["name"]) and not t.get("mod")]
         existing = [t for t in got.get("tabs", []) if ROLE_TAB.match(t.get("name") or "")]
         key = f"{self.machine or 'local'}/{s['name']}"
-        if not planned and not existing:
-            return False
-        if sync and not existing and built.get(key) != EMPTIED:
+        if sync and not got.get("tabs"):
+            self.unread = True  # a space always has a tab: the app has not read this one yet, so nothing was closed
             return True
         have: dict[str, set[str]] = {}
-        busy = unread = False
+        busy = False
         for tab in existing:
             labels = set()
             for x in tab.get("terminals", []):
                 try:
                     t = hc_get(x["terminal"])
                 except AppError:
-                    busy = unread = True
+                    busy = self.unread = True
                     continue
                 lab = (t.get("labels") or {}).get(PANE_LABEL)
                 if lab:
                     labels.add(lab)
                 busy = busy or not lab or foreground_kind(t) == "other" or bool((t.get("labels") or {}).get(ATTACH_LABEL))
             have[tab["name"]] = labels
+        shown = set().union(*have.values())
+        since = {p["label"]: str(p.get("since") or "") for t in planned for p in t["panes"]}
+        rec = self.cards.get(key)
+        closed: dict[str, str] = {}
+        if sync and rec is not None:
+            closed = dict(rec.get("closed") or {}, **({} if existing else rec.get("shown") or {}))
+            # a closed card that is on screen was opened again (an `app-open` while a sync ran): not closed any more
+            closed = {lab: at for lab, at in closed.items() if since.get(lab) == at and lab not in shown}
+            planned = [dict(t, panes=[p for p in t["panes"] if p["label"] not in closed]) for t in planned]
+            planned = [t for t in planned if t["panes"]]
+        self.closed = set(closed)
+
+        def record(labels) -> None:
+            if not self.dry_run:
+                self.cards[key] = {"shown": {lab: since[lab] for lab in sorted(labels) if lab in since}, "closed": closed}
+
+        if not planned and not existing:
+            record(())
+            return bool(closed)
         want = {t["name"]: {p["label"] for p in t["panes"]} for t in planned}
+        wanted = set().union(*want.values())
         if have == want and built.get(key) == TABS_V:
+            if not self.unread:
+                record(wanted)
             return False
         if busy:
             if have != want:
                 self.say(f"{s['name']}: roles changed, but a card is in use: tabs left as they are until it is detached")
-                if not unread:
-                    self._add_held(s, got, planned, set().union(*have.values()))
+                if not self.unread:
+                    self._add_held(s, got, planned, shown)
+            if not self.unread:
+                record(wanted | shown)
             return True
         self.say(f"{s['name']}: lay the roles out again ({len(planned)} tab(s))")
         self.rebuilt = True
         if self.dry_run:
             return True
+        self.cards.pop(key, None)  # a pass that dies between closing and opening must not read as a person's close
+        self.save()
         for tab in existing:
             app_do("tab.close", {"id": tab["id"], "confirmed": True})
         for t in planned:
@@ -1003,7 +1061,8 @@ class Reconciler:
         tabs = {t.get("name"): t for t in (space or {}).get("tabs", [])}
         for i, name in enumerate((n for n in names if n in tabs), 1):  # new tabs land last: back to the planned order
             app_do("tab.move", {"id": tabs[name]["id"], "index": i})
-        built[key] = TABS_V if planned else EMPTIED  # emptied by shoal, not closed by a person: a returning role reopens it
+        built[key] = TABS_V
+        record(wanted)
         return True
 
     def _add_held(self, s: dict, got: dict, planned: list[dict], shown: set[str]) -> None:
@@ -1116,6 +1175,8 @@ class Reconciler:
         stale = [p for p in tab["panes"] if p["label"] in moved or (
             have.get(p["label"], ("", ""))[1] == "shell" and (not sync or p["label"] in lost))]
         fresh = [p for p in tab["panes"] if p["label"] in taken and p["label"] not in have]
+        if ROLE_TAB.match(tab["name"]):  # left with `q`: the pane is there, the role's card is not
+            self.closed |= {p["label"] for p in tab["panes"] if have.get(p["label"], ("", ""))[1] == "shell" and p not in stale}
         for p in stale:
             why = "its seat moved to another session" if p["label"] in moved else "its pane is a bare shell"
             self.say(f"{space['name']}/{tab['name']}: restart {p['label']} ({why})")
@@ -1157,9 +1218,33 @@ class Reconciler:
         key = self.machine or "local"
         seen = set(opened.get(key, []))
         built = dict(opened.get("_built") or {})
+        self.cards = dict(opened.get("_cards") or {})
+        names = {f"{key}/{s['name']}" for s in doc.get("spaces", [])}
+        # the roles this app shows no card for, by space (`hidden_roles`); a sync's plan is whole, so a space it lacks is gone
+        hidden = {k: v for k, v in (opened.get("_hidden") or {}).items()
+                  if not (sync and v.get("machine") == self.machine and k not in names)}
+
+        def save() -> None:
+            now = dict(opened, _built=built, _cards=self.cards, _hidden=hidden)
+            if seen != set(opened.get(key, [])):
+                now[key] = sorted(seen)
+            if not self.dry_run and now != load_opened():
+                save_opened(now)
+
+        def note_hidden(s: dict, labels) -> None:
+            slugs = [p["label"].split("/", 1)[-1] for t in s["tabs"] if ROLE_TAB.match(t["name"]) and not t.get("mod")
+                     for p in t["panes"] if p["label"] in labels]
+            hidden.pop(f"{key}/{s['name']}", None)
+            if slugs:
+                hidden[f"{key}/{s['name']}"] = {"shoal": s.get("shoal"), "machine": self.machine, "space": s["name"],
+                                                "roles": slugs}
+
+        self.save = save
         first = None
         for s in doc.get("spaces", []):
             got = next((x for x in mine if x.get("name") == s["name"]), None)
+            cards = {p["label"]: str(p.get("since") or "") for t in s["tabs"] if ROLE_TAB.match(t["name"])
+                     and not t.get("mod") for p in t["panes"]} if s.get("kind") == "shoal" else {}
             lab = s.get("standalone")
             if got is None and lab and lab in seen and lab not in (show or set()) and \
                     s["name"] not in (show or set()):
@@ -1170,10 +1255,14 @@ class Reconciler:
                 seen.add(lab)
             if got is None:
                 if sync:
+                    note_hidden(s, cards)
                     continue
                 sid = self._new_space(s)
                 first = first or sid
                 if not self.dry_run:
+                    note_hidden(s, ())
+                    if s.get("kind") == "shoal":
+                        self.cards[f"{key}/{s['name']}"] = {"shown": cards, "closed": {}}
                     built[f"{key}/{s['name']}"] = TABS_V
                     built.update({f"{key}/{s['name']}/{t['name']}": TABS_V for t in s["tabs"] if t.get("mod")})
                 continue
@@ -1197,6 +1286,10 @@ class Reconciler:
                     self._gaps(s, tabs[t["name"]], t, sync=sync, add=not (relaid and ROLE_TAB.match(t["name"])))
                 if t["name"] == "overview" and t["name"] in tabs:
                     self._drop_ledger(s, tabs[t["name"]], t)
+            if s.get("kind") == "shoal" and not self.unread:
+                note_hidden(s, self.closed)
+                if self.closed:
+                    self.say(no_card_line(hidden[f"{key}/{s['name']}"]["roles"], s.get("shoal") or s["name"], self.machine))
             # a lattice tab shoal made here before the top bar's Lattice replaced them: closed, once
             lt = tabs.get("lattice")
             if lt is not None and not any(t["name"] == "lattice" for t in s["tabs"]) and built.get(f"{key}/{s['name']}/lattice"):
@@ -1212,11 +1305,77 @@ class Reconciler:
                 self.say(f"space {x['name']}: its shoal is hidden or retired (close it in the app when done)")
         if focus and first and not self.dry_run:
             app_do("space.select", {"id": first})
-        if not self.dry_run and (seen != set(opened.get(key, [])) or built != (opened.get("_built") or {})):
-            opened[key] = sorted(seen)
-            opened["_built"] = built
-            save_opened(opened)
+        save()
         return self.out
+
+
+# ---- live roles with no card: said in the overview, `ui status` and the app's status bar ------------------------
+
+def no_card_line(roles: list[str], sid: str, machine: str | None) -> str:
+    one = len(roles) == 1
+    return (f"{len(roles)} live role{'' if one else 's'} ha{'s' if one else 've'} no card in the Herdr app "
+            f"({', '.join(roles)}): shoal ui app-open" + (f" --machine {machine}" if machine else "") + f" --shoal {sid}")
+
+
+def core_up() -> bool:
+    """Whether this host's herdr-core can be asked without starting one: any `hc` command starts a core that is not up."""
+    if in_core_terminal() or config.env("HC_BIN"):
+        return True
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.exists(os.path.join(run, "herdr-core", "default.sock")) and os.path.exists(hc_bin())
+
+
+def core_terminals(label: str) -> list[dict]:
+    """The live terminals of this host's herdr-core that carry `shoal.pane=<label>`."""
+    return list(_run_json([hc_bin(), "ls", "--label", f"{PANE_LABEL}={label}", "--json"], timeout=5).get("terminals") or [])
+
+
+def hidden_roles(spec) -> dict | None:
+    """{roles, open, line} for the live roles of a shoal that the Herdr app shows no card for; None when it shows them
+    all, or shows nothing of this shoal that could say so. Read where it is known: this host's herdr-core, which runs the
+    cards of a shoal whose home it is (its overview is open and a role has no card terminal, or a bare shell in one), else
+    this computer's app, whose last sync recorded what it does not show (`_hidden`)."""
+    import ui_herdr
+    import ui_launch
+    said = next((v for v in (load_opened().get("_hidden") or {}).values() if v.get("shoal") == spec.sid), None)
+    roles: list[str] = []
+    machine = None
+    seen = False
+    if core_up():
+        try:
+            if core_terminals(f"{spec.sid}/overview"):
+                for r in ui_herdr.viewable_roles(spec):
+                    up = core_terminals(ui_herdr.role_label(spec.sid, r.slug))
+                    if not any(str(t.get("agent") or "").lstrip("-") not in ui_herdr.SHELLS for t in up):
+                        roles.append(r.slug)
+                seen = True
+        except AppError:
+            roles = []
+    if seen:
+        if roles and not (said and said.get("machine") is None) and not app_running():
+            machine = ui_launch.this_server()  # the app is on another computer, where this host is a machine
+    elif said:
+        live = {r.slug for r in spec.roles if r.session}
+        roles, machine = [s for s in said.get("roles") or [] if s in live], said.get("machine")
+    if not roles:
+        return None
+    line = no_card_line(roles, spec.sid, machine)
+    return {"roles": roles, "open": line.rsplit("): ", 1)[1], "line": line}
+
+
+def note_no_card(doc: dict) -> dict:
+    """Add `no_card` (hidden_roles) to each shoal of a status document that has live roles without a card."""
+    from roles import ShoalSpec
+    for s in doc.get("shoals") or []:
+        if s.get("error") or not s.get("spec"):
+            continue
+        try:
+            found = hidden_roles(ShoalSpec.load(s["spec"]))
+        except Exception:  # noqa: BLE001 - what the app shows never breaks a status
+            found = None
+        if found:
+            s["no_card"] = found
+    return doc
 
 
 # ---- app-open, app-start, app-install ------------------------------------------------------
@@ -1228,9 +1387,12 @@ def _state_path() -> str:
 
 def load_opened() -> dict:
     """{machine: [standalone labels opened in the app]}: the app's own record (the 0.9.3 registry flags stay the
-    0.9.3 viewer's), so a standalone space closed in the app is not reopened."""
+    0.9.3 viewer's), so a standalone space closed in the app is not reopened. Beside the machines, by `<machine>/<space>`:
+    `_built` (what a tab was built from, TABS_V), `_cards` (the role cards on screen and the ones a person closed,
+    `_relayout`) and `_hidden` (the live roles shown no card, `hidden_roles`)."""
     try:
-        d = json.load(open(_state_path()))
+        with open(_state_path()) as fh:
+            d = json.load(fh)
         return d.get("opened", {}) if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -1325,7 +1487,18 @@ def cmd_app_open(a) -> int:
     return rc
 
 
-def cmd_app_sync(_a) -> int:
+def cmd_app_sync(a) -> int:
+    """`app_sync`, with `--json` one document for the status bar: what the pass did, and the live roles this app shows no
+    card for (`_hidden`: [{shoal, machine, space, roles}])."""
+    if not getattr(a, "json", False):
+        return app_sync(print)
+    out: list[str] = []
+    rc = app_sync(out.append)
+    print(json.dumps({"v": 1, "out": out, "hidden": list((load_opened().get("_hidden") or {}).values())}))
+    return rc
+
+
+def app_sync(say) -> int:
     """One quiet pass over this computer and every machine (the shoal-status mod runs it on a slow timer): roles tabs
     follow added and removed roles, a card whose pane came back as a bare shell after a reboot (or whose card died) is
     replaced, a taken-over card pane gets a fresh card beside it, nothing takes the focus, and a machine out of reach is
@@ -1339,12 +1512,13 @@ def cmd_app_sync(_a) -> int:
         except OSError:
             return 0
         for line in refresh_app_mods():
-            print(f"local: {line}")
+            say(f"local: {line}")
         for choice in ["local"] + machines():
             _rc, lines = open_app(choice, focus=False, sync=True)
             for line in lines:
                 if not line.startswith("note "):
-                    print(f"{choice}: {line}")
+                    say(f"{choice}: {line}")
+        forget_machines()
     return 0
 
 
