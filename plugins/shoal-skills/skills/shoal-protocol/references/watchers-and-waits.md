@@ -73,7 +73,9 @@ The operator (or you, where your grants allow) takes one with `shoal pool reserv
 or nothing: it waits holding nothing until every device it asked for is free (`RESERVE-WAITING <id>` on stderr),
 and a device another reservation holds, even one of yours, is never granted to a second one. To drop a request
 you no longer need, run `shoal pool release <id> --host <host>` on it (its `pool reserve` exits
-`RESERVE-CANCELLED`); never kill its processes by hand. Release a reservation as soon as the research is done
+`RESERVE-CANCELLED`); never kill its processes by hand. Requests on a host are granted in line (`pool status`
+numbers them); only the operator reorders that line (`shoal pool move`): never move another role's request, and ask
+the operator rather than cancelling and re-filing to get ahead. Release a reservation as soon as the research is done
 (`shoal pool release <id> --host <host>`): it is taken out of everyone's CI. A job that reads `THROTTLED` in
 `shoal job status` (or prints `JOB-THROTTLED` in its wait) is stalled on memory, not working: say so to the
 operator rather than waiting it out. Never run research as a `ci` job or under the host's lease directly: in the lease's

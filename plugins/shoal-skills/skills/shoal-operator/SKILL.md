@@ -153,6 +153,13 @@ slice's; stop a job sharing `shoal-jobs.slice`, or raise `[jobs] slice_memory_hi
 request that should not run any more is cancelled with `shoal pool release <id> --host <host>` even before its
 grant (`pool status` lists it as `waiting ..., holding nothing`); never kill its hold processes by pid.
 
+Waiting research requests on a host are granted in line (`pool status` numbers them, `waiting 1. <id>`). As the GPU
+arbiter, reorder that line with `shoal pool move <id> --after <id2>` (or `--before <id2>`, `--first`, `--last`) on
+the host the requests wait on, with `--note "<why>"`: the request keeps waiting with its launcher intact and takes its
+new place within one poll; do not cancel and ask for a re-file, which kills the role's launcher. It prints the new
+line and tells each affected owner (`reservation-moved`). It refuses a held reservation and a move between requests
+that want nothing in common. Only the operator seat reorders: a role must not move another role's request.
+
 ## Health review
 
 On a schedule, after an upgrade, or when pages repeat, run the review in `shoal-health-review`. It

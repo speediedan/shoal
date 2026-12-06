@@ -364,6 +364,8 @@ shoal upgrade --spec $SPEC --enable placement    # queue transfers of placed job
 shoal pool reserve --host <host> --resources gpu@<uuid> --for $S/<role> --until job:<job>   # one GPU for research
 shoal pool reserve --host <host> --resources gpus:2 --for $S/<role> --until job:<job>  # two, all or nothing
 shoal pool release <id> --host <host>            # also cancels a request still waiting (it holds nothing)
+shoal pool move <id> --after <id2> --note "<why>"  # on the host: put a waiting request behind another (operator only)
+shoal pool move <id> --before <id2>|--first|--last # ahead of another, or first or last in this host's line
 shoal maintenance on --server <host> --until +90m --note "<why>" --wake   # before a deliberate reboot, reset or hang test
 shoal maintenance status --server <host>         # jobs, reservations and placement refuse the host while it is on
 shoal maintenance off --server <host>            # (also ends at --until); a test still holds the host's leases itself
@@ -377,6 +379,14 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   granted again, whichever role asks. `pool reserve` prints `RESERVE-WAITING <id>` when it has to wait; `pool release
   <id>` cancels it, and its `pool reserve` exits `RESERVE-CANCELLED`. A reservation whose `--until` passed, or whose
   holder died, is kept while a job placed in it still runs (`kept while <unit> runs` in `pool status`).
+- Waiting requests on a host are granted in line, first filed first, each waiting only for those ahead of it that
+  want any of the same (`gpus:N` competes with every GPU request); `pool status` numbers them (`waiting 1. <id>`).
+  To reorder, run `shoal pool move <id> --after|--before <id2>` (or `--first`, `--last`) on that host: the request
+  keeps waiting, its `pool reserve` and any launcher chained on it are untouched, and it takes the new place at its
+  next look (5 s). It prints the new line and records a `reservation-moved` event for the moved request's owner and
+  each owner it passed. Refused, with the reason: a held reservation, an id not waiting on this host, and a move
+  relative to a request it wants nothing in common with (their order decides nothing). There is no permission
+  model: the operator seat reorders; a role never moves another role's request.
 - Reservations are swept (ended at `--until`, dropped when their holder or their `pool reserve` died) by each host's
   `shoal-resources` sampler, by `pool status` (this host, before it reads) and `pool expire`; a waiting `pool reserve`
   sweeps only the reservations blocking it. `pool probe` only reads, so a reservation past its `--until` can show for

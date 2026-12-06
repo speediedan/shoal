@@ -1315,11 +1315,16 @@ def cmd_status(a) -> int:
             print(f"  gpu {g['uuid']} {g['vendor']} {_gib(g['vram_gib'])} {g.get('arch') or ''}".rstrip())
         if h["envs"]:
             print(f"  ci envs: {', '.join(sorted(h['envs']))}")
-        for r in h.get("reservations") or []:
+        # held first, then the waiting requests in line (`position`, 1 is next: `pool move` reorders them)
+        for r in sorted(h.get("reservations") or [], key=lambda r: ((r.get("state") or "held") != "held",
+                                                                    r.get("position") or 1e9)):
             if (r.get("state") or "held") != "held":
-                print(f"  waiting {r.get('id')} for {r.get('for')}: {r.get('want')} until {r.get('until')}, since "
-                      f"{r.get('waiting_since') or '?'}, holding nothing ({r.get('waiting') or r.get('state')}); "
-                      f"cancel with `pool release {r.get('id')} --host {h['name']}`")
+                pos = f"{r['position']}. " if r.get("position") else ""
+                mv = r.get("moved") or {}
+                print(f"  waiting {pos}{r.get('id')} for {r.get('for')}: {r.get('want')} until {r.get('until')}, since "
+                      f"{r.get('waiting_since') or '?'}, holding nothing ({r.get('waiting') or r.get('state')})"
+                      + (f"; moved {mv.get('how')} by {mv.get('by')} at {mv.get('utc')}" if mv else "")
+                      + f"; cancel with `pool release {r.get('id')} --host {h['name']}`")
                 continue
             devs = ", ".join(d.get("uuid", "?") for d in r.get("devices") or []) or "no GPU"
             kept = r.get("kept") or {}
