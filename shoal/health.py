@@ -35,7 +35,12 @@ boundary), so a new instance restarts the ladder and one instance never escalate
                      Offline, a card's client is ended at 60 (detach_cards; a held Claude restart too). A context
                      restart held at 1.3x its limit or more: offline ended at 15; online paged once, then ended
                      15 min after that page
-  stale-active       status active, no ledger write, session between turns                wake@90 page@180
+  question-attached  the maintainer is offline and the role's live watcher holds events at  page@0 (once a hold,
+                     an open question while a client is attached (`claude attach`), past       to the operator seats)
+                     features.health.question_attached_min (10): the answer waits for that
+                     client. Paged to the seats `offline on --proxy` recorded, with the remedy
+                     (`shoal detach`); never detached from here
+  stale-active      status active, no ledger write, session between turns                wake@90 page@180
   user-waits         waiting on the maintainer: never wakes the role; one daily digest page
   restart-retry      a restart that failed (restart_record), its Claude session not running    restart after its backoff
                      (any restart that fails stays due: 5, 10, 20, then 30 min apart; paged after 3 in a row)
@@ -91,6 +96,9 @@ CARD_DETACH_MIN = 60
 CARD_DETACH_FAR_MIN = 15
 CARD_DETACH_FAR_X = 1.3
 CARD_DETACH_WAIT_S = 5.0
+# features.health.question_attached_min: while the maintainer is offline, a client attached at a Claude role's open
+# question this long (from when its watcher first saw it there) is paged to the operator seats (`question-attached`)
+QUESTION_ATTACHED_MIN = 10
 LADDERS = {
     "unacked-work": [(10, "wake"), (30, "wake"), (60, "page")],
     # a role that slept through its wake on a resolved wait is handed to a fresh session at that wait: a page asked the
@@ -103,6 +111,11 @@ LADDERS = {
     # an interactive client attached to an exec session (a native view opened from the role's card and left open) holds
     # every wake its watcher would deliver, rightly, but silently: one page per hold (2026-11-22: a user offer sat 6 h)
     "wakes-held": [(ATTACHED_PAGE_MIN, "page")],
+    # a client attached at a Claude role's open question holds the answer the watcher would deliver through it, rightly,
+    # while a person may be there; with the maintainer offline nobody is, so the seats acting for them are paged once a
+    # hold, past question_attached_min (2026-12-05/06: a view left open from another host held a role's answers for 9 h,
+    # and health said only that its wakes were held)
+    "question-attached": [(0, "page")],
     "stale-active": [(90, "wake"), (180, "page")],
     # features.waitdiscipline (architecture doc §3.5, §6): no wait is silent past its rescan,
     # and a peer's wait on you is work you are woken for
@@ -162,8 +175,8 @@ CONTEXT_AUTO_LADDER = [(0, "restart"), (30, "page")]
 # restart fails); held while the session is mid-turn
 RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
-HOLD_EXEMPT = ("wakes-held", "watcher-dead", "host-silent", "host-name-clash", "checkout-stuck", "lease-orphan",
-               "harness-missing", "job-throttled", "claude-daemon", "handover-deferred")
+HOLD_EXEMPT = ("wakes-held", "question-attached", "watcher-dead", "host-silent", "host-name-clash", "checkout-stuck",
+               "lease-orphan", "harness-missing", "job-throttled", "claude-daemon", "handover-deferred")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -252,6 +265,77 @@ def detach_cfg(spec: ShoalSpec) -> dict | None:
         return {"after_min": float(after)}
     except (TypeError, ValueError):
         return {"after_min": float(CARD_DETACH_MIN)}
+
+
+def question_attached_min(spec: ShoalSpec) -> float:
+    """features.health.question_attached_min (default QUESTION_ATTACHED_MIN)."""
+    try:
+        return float(health_cfg(spec).get("question_attached_min", QUESTION_ATTACHED_MIN))
+    except (TypeError, ValueError):
+        return float(QUESTION_ATTACHED_MIN)
+
+
+def question_attached(spec: ShoalSpec, role, hold: dict, offline: bool) -> dict | None:
+    """The `question-attached` condition for a role whose live watcher holds events at an open question while a client is
+    attached (ledger_watch.current_hold's `client_pid`), the maintainer offline, past question_attached_min; else None.
+    Keyed by the client and the hold, so it pages once a hold."""
+    pid = int(hold.get("client_pid") or 0)
+    if not offline or not pid or role is None:
+        return None
+    since = hold.get("client_since") or hold.get("since") or ""
+    held_min = age_min(since)
+    if held_min is None or held_min < question_attached_min(spec):
+        return None
+    host = host_of(role, spec) or config.server()
+    return {"slug": role.slug, "condition": "question-attached", "key": f"question:{pid}:{since}", "since": since,
+            "pid": pid, "host": host,
+            "detail": f"held: client attached (pid {pid} on {host}) with an open question; user offline. Its watcher has "
+                      f"held {hold.get('events', 0)} event(s) for {held_min:.0f} min ({hold.get('client') or f'pid {pid}'}): "
+                      f"an answer goes through the question only once that client exits. If nobody is typing in it, "
+                      f"run `shoal detach --shoal {spec.sid} --slug {role.slug}` (ends that client only; the session, its "
+                      f"watcher and any view stay, and the watcher delivers at its next tick)"}
+
+
+def tell_seat(label: str, text: str) -> str:
+    """Wake a standalone seat saved on this host with `text`, between its turns (handoff_flow.wake_seat; tests replace
+    this)."""
+    import handoff_flow
+    return handoff_flow.wake_seat(label, text)
+
+
+def page_seats(spec: ShoalSpec, view, text: str, state: dict, dry_run: bool = False) -> str:
+    """A page for the operator seats acting for the offline maintainer: the seats `offline on --proxy` recorded with the
+    mode (or the host's `[offline] operator_seats` it recorded then). Each gets plain mail to `ext:<label>`, which its
+    mail watch reads, and a seat saved on this host is woken with it between its turns; the maintainer reads it in the
+    return summary too (deferred_pages). With no seat recorded it is a maintainer page (deferred while offline)."""
+    import worker
+    here = config.server()
+    um = view.user_offline() or {}
+    seats = [s for s in (worker.parse_seat(x, here) for x in (um.get("proxy") or [])) if s]
+    if not seats:
+        return page_user(spec, text, state, dry_run) + " (no operator seat recorded: `offline on --proxy`)"
+    names = [worker.seat_name(s, here) for s in seats]
+    if dry_run:
+        return f"page seat(s) {', '.join(names)} (dry-run)"
+    from ledger import Ledger
+    led = Ledger(spec.sid, root=spec.ledger_dir)
+    out = []
+    for s, name in zip(seats, names):
+        try:
+            led.append(SYSTEM_WRITER, "msg", to=f"ext:{s['label']}", kind="info", text=text[:500])
+            how = "mailed"
+        except Exception as exc:  # noqa: BLE001 - one seat's record never stops the others
+            how = f"mail FAILED ({str(exc)[:60]})"
+        if s["host"] == here:
+            try:
+                how += "; " + tell_seat(s["label"], text)
+            except Exception as exc:  # noqa: BLE001
+                how += f"; not woken: {str(exc)[:80]}"
+        else:
+            how += f" (its mail watch on {s['host']} reads it)"
+        out.append(f"{name}: {how}")
+    state.setdefault("deferred_pages", []).append({"ts": iso(), "text": text[:400]})
+    return "page seat(s) " + "; ".join(out)
 
 
 # ---- a card's native client left attached while the maintainer is offline -----------------------------------------
@@ -1072,6 +1156,9 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                         "since": hold["since"],
                         "detail": f"an interactive client ({hold['client']}) has held {hold['events']} wake(s) for "
                                   f"{held_min:.0f} min; detach it (exit the client) so the watcher can deliver"})
+        qa = question_attached(spec, role, hold, view.user_offline() is not None)
+        if qa:
+            out.append(qa)
         # wait discipline: expired rescans, and peers blocked on unscheduled items
         if (spec.features or {}).get("waitdiscipline"):
             ru = st.get("rescan_utc", "")
@@ -2456,6 +2543,12 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                         and (age_min(last_wake.get(c["slug"], "")) or 1e9) < gap_min:
                     hold = f"woken {age_min(last_wake[c['slug']]):.0f} min ago (gap {gap_min:g})"
                 if hold:
+                    h_ = hold_of(c["slug"])
+                    if h_.get("client_pid"):
+                        # say why the wakes already sent went nowhere (2026-12-05/06: "held (woken 12 min ago (gap 30))"
+                        # was all a 9 h hold at an open question with a client attached ever showed)
+                        hold += (f"; its watcher holds every wake at an open question, a client attached (pid "
+                                 f"{h_['client_pid']}): `shoal detach --shoal {spec.sid} --slug {c['slug']}`")
                     if lad.get("quiet") != hold.split(" ")[0]:
                         lad["quiet"] = hold.split(" ")[0]
                         acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:wake", f"held ({hold})"))
@@ -2508,6 +2601,9 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                         balance_moved(state, c["slug"], moved[2], moved[3], f"{spec.sid}/{c['slug']}")
                 if c["condition"] in RESTART_NOT_PAGE and not ch.startswith("FAILED"):
                     ch = f"woken {lad['step']}x without effect: {ch}"
+            elif c["condition"] == "question-attached":
+                # the maintainer is away: the seats acting for them can end the client (or see that someone is in it)
+                ch = page_seats(spec, view, f"{c['slug']}: {c['detail']}", state, dry_run)
             elif c["condition"] in ("host-silent", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon"):
                 ch = page_user(spec, f"{c['slug']}: {c['detail']}", state, dry_run)
@@ -2515,6 +2611,10 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 hold = hold_of(c["slug"])
                 # a Claude session at an open question takes no wake either: its wakes wait there, undelivered
                 how = (f"woken {lad['step']}x, but its watcher has held its wakes undelivered since {hold['since']}: the "
+                       f"session is at an open question with a client attached (pid {hold['client_pid']}), so an answer "
+                       f"from the Asks dialog waits too; answer it there, or end the client: `shoal detach --shoal "
+                       f"{spec.sid} --slug {c['slug']}`" if hold.get("reason") == "question" and hold.get("client_pid")
+                       else f"woken {lad['step']}x, but its watcher has held its wakes undelivered since {hold['since']}: the "
                        f"session is at an open question; answer it in its chat or from the Asks dialog" if hold.get("reason") == "question"
                        else f"woken {lad['step']}x without effect")
                 ch = page_user(spec, f"{c['slug']}: {c['detail']} ({how})", state, dry_run)

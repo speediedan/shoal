@@ -19,7 +19,9 @@ Subcommands:
                 session (`prune-incarnations` removes old ones, guarded).
   prune-incarnations  remove old role incarnations from each harness's
                 session listing (prune.py; --dry-run first).
-  transition    THE session-side state primitive: heartbeat + wait proof +
+  detach        end the interactive client attached to a role's session on its
+                own host (detach.py; never the session, its watcher or a view).
+  transition   THE session-side state primitive: heartbeat + wait proof +
                 telemetry in one command (state.py).
   status        one line per role: session state, heartbeat/wait status,
                 doc; plus ledger, watcher ticks and timers.
@@ -100,6 +102,7 @@ import role_time as _role_time  # noqa: E402
 import ci_wait as _ci_wait  # noqa: E402
 import efficiency as _efficiency  # noqa: E402
 import prune as _prune  # noqa: E402
+import detach as _detach  # noqa: E402
 from roles import (ECOSYSTEMS, SHOAL_DATA_ROOT, ShoalSpec, Role, default_spec_path, host_of, is_local,  # noqa: E402
                    home_dir, state_dir, utcnow_iso)
 from systemd import cmd_install as cmd_install_systemd  # noqa: E402
@@ -1508,6 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
     _ci_wait.add_parser(sub)
     _efficiency.add_parser(sub)
     _prune.add_parser(sub)
+    _detach.add_parser(sub)
     _ui_parsers(sub)
 
     p = sub.add_parser("watch", help="systemd-timer watchers that fire into the ledger")

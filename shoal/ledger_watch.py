@@ -27,9 +27,12 @@ armed_utc=, delivered=<comma ids, capped 400>, fetch_fail=, last_tick=,
 last_wake=). While a detached watcher holds new events for a person at the
 session (an interactive client attached to an exec session, or a Claude
 session at an open question) it also records held_since=, held_reason=
-(`attached:<pid>` or `question`), held_events= and held_client=; they are
-cleared once it delivers, or once nothing is held. `health` pages a hold for
-an attached client once (`wakes-held`), and `next --peek` and `show` print it.
+(`attached:<pid>` or `question`), held_events= and held_client=, and at an
+open question with a `claude attach` client held_pid= and held_pid_since=;
+they are cleared once it delivers, or once nothing is held. `health` pages a
+hold for an attached client once (`wakes-held`), and one at an open question
+with a client attached while the maintainer is offline to the operator seats
+(`question-attached`); `next --peek` and `show` print it.
 A persistent watcher also records scope= (the `shoal-watch-*.scope` it moved
 into, watch_scope.py) or scope_note= (why it runs where it started).
 """
@@ -375,7 +378,7 @@ def client_desc(pid: int, session: str) -> str:
     return out
 
 
-HOLD_KEYS = ("held_since", "held_reason", "held_events", "held_client")
+HOLD_KEYS = ("held_since", "held_reason", "held_events", "held_client", "held_pid", "held_pid_since")
 
 
 def note_hold(sc: dict[str, str], reason: str, n: int, client: str = "") -> None:
@@ -388,6 +391,9 @@ def note_hold(sc: dict[str, str], reason: str, n: int, client: str = "") -> None
         for k in HOLD_KEYS:
             sc.pop(k, None)
         return
+    if reason != "question":
+        sc.pop("held_pid", None)  # a client at an open question (note_question_client) belongs to that hold only
+        sc.pop("held_pid_since", None)
     if sc.get("held_reason") != reason or not sc.get("held_since"):
         sc["held_since"] = now_iso()
         sc["held_reason"] = reason
@@ -401,10 +407,35 @@ def note_hold(sc: dict[str, str], reason: str, n: int, client: str = "") -> None
     sc["held_events"] = str(n)
 
 
+def note_question_client(sc: dict[str, str], role) -> None:
+    """At an open question, record the client attached to the Claude session (`held_pid`; `held_pid_since`, when this
+    watcher first saw it there; `held_client`), or clear it. The maintainer's answer goes through the question only
+    while no client is attached (question_stays), so a client left open holds every answer for as long as it stays
+    (2026-12-05/06: a `shoal view` left open from another host held a role's answers for 9 hours). Health pages that
+    hold while the maintainer is offline (`question-attached`); `shoal detach` ends the client."""
+    try:
+        import detach
+        found = detach.attached_clients(role)
+    except Exception:  # noqa: BLE001 - an unreadable process table records nothing
+        found = []
+    if not found:
+        if sc.pop("held_pid", None):
+            sc.pop("held_client", None)
+        sc.pop("held_pid_since", None)
+        return
+    pid, cmd = found[0]
+    if sc.get("held_pid") != str(pid) or not sc.get("held_pid_since"):
+        sc["held_pid"], sc["held_pid_since"] = str(pid), now_iso()
+        print(f"{now_iso()} HOLDING at an open question: a client is attached (pid {pid}, `{cmd}`); the answer waits "
+              f"until it exits (`shoal detach`)", flush=True)
+    sc["held_client"] = f"pid {pid}, `{cmd}`"
+
+
 def current_hold(sc: dict[str, str], alive: bool) -> dict:
-    """The hold a watcher's sidecar records, while it still stands: {reason, since, events, client, pid, attached}, or {}
-    when the watcher is not alive, nothing is held, or the attached client has gone (the watcher delivers at its next
-    tick)."""
+    """The hold a watcher's sidecar records, while it still stands: {reason, since, events, client, pid, attached,
+    client_pid, client_since}, or {} when the watcher is not alive, nothing is held, or the attached client has gone (the
+    watcher delivers at its next tick). `client_pid`: a client attached at an open question (`question`), while it is
+    there, and `client_since` when the watcher first saw it."""
     reason, since = sc.get("held_reason", ""), sc.get("held_since", "")
     if not alive or not reason or not since:
         return {}
@@ -416,12 +447,22 @@ def current_hold(sc: dict[str, str], alive: bool) -> dict:
             return {}
         if not os.path.exists(f"/proc/{pid}"):
             return {}
+    qpid = 0
+    if reason == "question":
+        # a client attached at the open question (note_question_client), while it is still there
+        try:
+            qpid = int(sc.get("held_pid") or 0)
+        except ValueError:
+            qpid = 0
+        if qpid and not os.path.exists(f"/proc/{qpid}"):
+            qpid = 0
     try:
         n = int(sc.get("held_events") or 0)
     except ValueError:
         n = 0
-    return {"reason": reason, "since": since, "events": n, "client": sc.get("held_client", "") or (f"pid {pid}" if pid else ""),
-            "pid": pid, "attached": bool(pid)}
+    client = (sc.get("held_client", "") or f"pid {pid or qpid}") if (pid or qpid) else ""
+    return {"reason": reason, "since": since, "events": n, "client": client, "pid": pid, "attached": bool(pid),
+            "client_pid": qpid, "client_since": sc.get("held_pid_since", "") if qpid else ""}
 
 
 def hold_text(h: dict) -> str:
@@ -432,6 +473,8 @@ def hold_text(h: dict) -> str:
     at = since[11:16] + "Z" if since[:10] == now_iso()[:10] else since[5:16] + "Z"
     if h.get("attached"):
         return f"holding {h['events']} event(s) for an attached client pid {h['pid']} since {at}"
+    if h.get("client_pid"):
+        return f"holding {h['events']} event(s) at an open question since {at}, a client attached (pid {h['client_pid']})"
     return f"holding {h['events']} event(s) at an open question since {at}"
 
 
@@ -775,6 +818,8 @@ def cmd_ledger_watch(a) -> int:
             client = "" if not pid else sc.get("held_client", "") if sc.get("held_reason") == held else \
                 client_desc(pid, a.wake[len("exec:"):])
             note_hold(sc, held, len(new), client)
+            if held == "question" and role is not None:
+                note_question_client(sc, role)
             save_sidecar(sc_path, sc)
             continue
         if persistent and a.wake == "direct" and _limit_until(sid, getattr(role, "account", None) if role is not None else None):
@@ -809,6 +854,8 @@ def cmd_ledger_watch(a) -> int:
                     sc["through"] = was  # nothing was stopped
                 if "at a question" in ch:
                     note_hold(sc, "question", len(new))
+                    if role is not None:
+                        note_question_client(sc, role)
                 if not sc.get("deferred_since"):
                     # one event when a deferral starts, never one per tick (2026-11: one role logged 2,176 deferred
                     # attempts as wakes); it ends at the next delivery or when nothing is left to deliver

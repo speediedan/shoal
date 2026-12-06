@@ -1340,7 +1340,23 @@ def _wakes_here(a) -> int:
     skipped = [s for s in here if s not in fresh]
     print(f"woke {fresh or 'nobody'}" + (f"; written since, not woken: {skipped}" if skipped else "")
           + (f"; parked: {parked}" if parked else ""))
+    if on:
+        print_question_holds(spec)
     return 0
+
+
+def print_question_holds(spec) -> None:
+    """`offline on`: each role on this host whose session is at an open question while a client is attached to it. The
+    answer you or a seat send then waits for that client (ledger_watch.question_stays), so it is said now, with the
+    command that ends it; nothing is detached for you, since you may be typing in it (2026-12-05/06: a view left open
+    from another host held a role's answers for 9 hours after the maintainer went offline)."""
+    try:
+        import detach
+        lines = detach.question_hold_lines(spec)
+    except Exception as exc:  # noqa: BLE001 - the toggle never fails on this note
+        lines = [f"  open questions with a client attached: not checked ({short(str(exc), 100)})"]
+    for line in lines:
+        print(line, flush=True)
 
 
 def proxy_seats(view, since: str) -> list[str]:
@@ -1537,8 +1553,10 @@ def _offline_one(a) -> int:
               + (f"; would tell seat(s) {', '.join(seat_name(s, me) for s in seats)}" if seats else ""))
         for slug in parked:
             print(f"  {slug}: {parked_note(spec, view, slug, on)}")
+        if on:
+            print_question_holds(spec)
         return 0
-    default, known = (spec.effective_repos or [""])[0], known_repos(spec)
+    default, known =(spec.effective_repos or [""])[0], known_repos(spec)
     refs_of = [ask_refs(ask, default, known) for _, _, ask in asks]
     refs = sorted({ref for rs in refs_of for ref in rs if item_key(ref) not in view.done})
     # the GitHub reads start now: they wake nobody, so they run while the record is written and the roles are woken
@@ -1572,6 +1590,8 @@ def _offline_one(a) -> int:
         print(f"user-offline {a.state} [{ev['id']}]; woke {woke or 'nobody'}"
               + (f"; parked, not woken: {parked}" if parked else "")
               + (f"; operator seat(s) {', '.join(seat_name(s, me) for s in proxies)}" if proxies else ""), flush=True)
+        if on:
+            print_question_holds(spec)
         if seats:
             # each seat once per toggle: `offline off --all` passes one plan for every shoal and tells it at the end
             shared = getattr(a, "seat_plan", None)

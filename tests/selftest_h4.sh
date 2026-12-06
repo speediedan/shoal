@@ -80,6 +80,7 @@ python3 "$TESTD/test_resume_missing_cwd.py" || fail "resume restores a missing s
 python3 "$TESTD/test_claude_daemon.py" || fail "the durable Claude daemon service (tests/test_claude_daemon.py)"
 python3 "$TESTD/test_ask_answers.py" || fail "answers name their asks by id and reach a role at an open question (tests/test_ask_answers.py)"
 python3 "$TESTD/test_held_asks.py" || fail "an ask the maintainer deferred is held, never raised, and still shown (tests/test_held_asks.py)"
+python3 "$TESTD/test_question_attached.py" || fail "a client left at an open question while offline: shoal detach, the seats paged (tests/test_question_attached.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"
 
 echo "== 1 working context: scope derives, migrate converts and removes scope"
@@ -3268,6 +3269,123 @@ assert rc == 0 and len(CALLS) == 1 and "the client was ended (SIGTERM)" in out.g
 assert ui_view.ended_by_term(-15) and ui_view.ended_by_term(143) and not ui_view.ended_by_term(1)
 print("card client SIGTERM ok")
 PY2
+
+echo "== 44b offline, a client attached at a Claude role's open question: its watcher records it, health pages the seats once"
+# measured 2026-12-05/06: a `shoal view` left open from another host (`claude attach <job>` on the role's host) held a
+# role's answers at its open question for 9 h after the maintainer went offline; health said only "unacked-work
+# step1:wake -> held (woken 12 min ago (gap 30))". The client, the question and the seat wake are faked at function
+# boundaries; nothing is signalled
+python3 - "$SHOALD" "$SPEC" "$SC_UP" <<'PY2' || fail "a client at an open question while offline"
+import argparse, contextlib, datetime, io, json, os, sys, types
+sys.path.insert(0, sys.argv[1])
+import config, detach, health, ledger_watch as lw
+from ledger import Ledger, View
+from roles import ShoalSpec, host_of
+SPEC, SC = sys.argv[2], sys.argv[3]
+os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+spec = ShoalSpec.load(SPEC)
+up = spec.role("up")
+ME = os.getpid()  # stands in for the client's pid: current_hold reads a client whose /proc entry is gone as detached
+HOST = host_of(up, spec) or config.server()
+def ago(m):
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+led = Ledger(spec.sid, root=spec.ledger_dir, sync=False)
+# --- the watcher (--wake direct): the session is at an open question and a `claude attach` client is attached
+lw.claude_session_hold = lambda s: "question"
+lw.through_question = lambda *a, **k: ""  # question_stays: "a client is attached"
+CLIENTS = [[(ME, "claude attach bbbb2222")]]
+detach.attached_clients = lambda role, table=None: list(CLIENTS[0])
+DELIVERED = []
+lw.claude_deliver = lambda *a, **k: DELIVERED.append(a) or "stop+resume"
+lw.emit_wake = lambda *a, **k: None
+class Stop(Exception):
+    pass
+TICKS = [0]
+def sleep(_s):
+    TICKS[0] -= 1
+    if TICKS[0] < 0:
+        raise Stop()
+import time as _time
+lw.time = types.SimpleNamespace(sleep=sleep, time=_time.time)
+lw.code_stamp = lambda: 0.0
+ap = argparse.ArgumentParser(); sp = ap.add_subparsers(dest="cmd"); lw.add_parser(sp)
+args = ["ledger-watch", "--shoal", spec.sid, "--spec", SPEC, "--slug", "up", "--wake", "direct",
+        "--session", up.session, "--interval", "0", "--no-sync", "--no-board", "--sidecar", SC]
+def ticks(n):
+    TICKS[0] = n - 1
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            lw.cmd_ledger_watch(ap.parse_args(args))
+        except Stop:
+            pass
+    return out.getvalue(), lw.load_sidecar(SC)
+if os.path.exists(SC):
+    os.remove(SC)
+out, sc = ticks(2)
+assert not DELIVERED, DELIVERED
+assert sc.get("held_reason") == "question" and sc.get("held_pid") == str(ME) and sc.get("held_pid_since"), sc
+assert sc.get("held_client") == f"pid {ME}, `claude attach bbbb2222`", sc
+assert out.count("HOLDING at an open question: a client is attached") == 1, out
+h = lw.current_hold(sc, True)
+assert h["client_pid"] == ME and not h["attached"] and "a client attached (pid" in lw.hold_text(h), h
+CLIENTS[0] = []  # the client exits: the record goes, the question still holds
+out, sc = ticks(1)
+assert "held_pid" not in sc and sc.get("held_reason") == "question" and not DELIVERED, sc
+lw.time = _time
+# --- health: offline past question_attached_min, one page to the seats `offline on --proxy` recorded
+led.append("user", "system", mode="user-offline", state="on",
+           proxy=[{"label": "ops", "host": config.server()}, {"label": "night", "host": "host-far"}])
+SIDE = {"up": dict(sc, pid=str(ME), held_pid=str(ME), held_pid_since=ago(15), held_events="2",
+                   held_client=f"pid {ME}, `claude attach bbbb2222`")}
+health.watcher_alive = lambda sid, slug: (slug in SIDE, dict(SIDE.get(slug, {})))
+conds = [c for c in health.evaluate(spec, View(led, spec), {}) if c["condition"] == "question-attached"]
+assert len(conds) == 1 and conds[0]["key"] == f"question:{ME}:{SIDE['up']['held_pid_since']}", conds
+want = f"held: client attached (pid {ME} on {HOST}) with an open question; user offline."
+assert conds[0]["detail"].startswith(want) and f"`shoal detach --shoal {spec.sid} --slug up`" in conds[0]["detail"], conds
+SIDE["up"]["held_pid_since"] = ago(5)
+assert not [c for c in health.evaluate(spec, View(led, spec), {}) if c["condition"] == "question-attached"], "threshold"
+SIDE["up"]["held_pid_since"] = ago(15)
+PAGES, SEATS = [], []
+health.page_user = lambda spec, text, state, dry_run=False: PAGES.append(text) or "page"
+health.tell_seat = lambda label, text: SEATS.append((label, text)) or "woken: deliver"
+health.host_beats = lambda *a, **k: []
+health.claude_busy = lambda: {}
+COND = []
+health.evaluate = lambda spec, view, cbusy: [dict(c) for c in COND]
+def run(state=None):
+    p = os.path.join(health.state_dir(spec.sid), "health.json")
+    json.dump(state if state is not None else json.load(open(p)), open(p, "w"))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        health.run(spec, "a", dry_run=False)
+    return out.getvalue(), json.load(open(p))
+def seat_mail():
+    return [e for e in Ledger(spec.sid, root=spec.ledger_dir, sync=False).events(reload=True)
+            if e["type"] == "msg" and str(e.get("to", "")).startswith("ext:") and want in e.get("text", "")]
+offer = {"slug": "up", "condition": "unacked-work", "key": "offer:o-44b", "since": ago(70),
+         "detail": "offer app#9441:fix by user not acknowledged"}
+COND[:] = [conds[0], offer]
+out, st = run({"last_wake": {"up": ago(12)}})
+assert [s[0] for s in SEATS] == ["ops"] and SEATS[0][1].startswith("up: " + want), SEATS
+assert sorted(e["to"] for e in seat_mail()) == ["ext:night", "ext:ops"], seat_mail()
+assert "up question-attached step1:page -> page seat(s) ops: mailed; woken: deliver; night@host-far: mailed (its mail " \
+       "watch on host-far reads it)" in out, out
+assert (f"up unacked-work step1:wake -> held (woken 12 min ago (gap 30); its watcher holds every wake at an open "
+        f"question, a client attached (pid {ME}): `shoal detach --shoal {spec.sid} --slug up`)") in out, out
+assert not PAGES and len(st["deferred_pages"]) == 1, (PAGES, st.get("deferred_pages"))
+out, st = run()
+assert len(SEATS) == 1 and len(seat_mail()) == 2 and "question-attached" not in out, ("once a hold", SEATS, out)
+# a new client (a new hold): paged again
+SIDE["up"].update(held_pid_since=ago(20))
+COND[:] = [dict(conds[0], key=f"question:{ME}:{SIDE['up']['held_pid_since']}")]
+out, st = run()
+assert len(SEATS) == 2, SEATS
+led.append("user", "system", mode="user-offline", state="off")
+print("question held by a client ok")
+PY2
+check "up: no client is attached to its claude session on" $H detach --shoal $SID --spec "$SPEC" --slug up --dry-run
+rm -f "$SC_UP"
 
 echo "== 45 a failed restart stays due: retried after a backoff, paged after 3 in a row; a missing harness CLI is waited for"
 # measured 2026-11-25: a context restart failed on a `claude` an update had removed, the condition vanished with the
