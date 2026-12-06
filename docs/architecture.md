@@ -942,6 +942,7 @@ attempt(s)"). A restart already under way (the role's restart lock) is not a fai
 | `wakes-held` | the role's live watcher holds new events for an interactive client attached to its exec session (`codex resume`, `muse resume`: a native view opened from the role's card and left open), as its sidecar records; keyed by the hold, so one page per hold. While it holds, the role's other ladders hold too (below). While the maintainer is offline, a card's client is ended at 60 (`detach_cards`, below) | page 30 (`ATTACHED_PAGE_MIN`) |
 | `question-attached` | the maintainer is offline and the role's live watcher holds events at a Claude open question while a `claude attach` client is attached to the session (the watcher records it: `held_pid`, `held_pid_since`), for `features.health.question_attached_min` (default 10) since the watcher first saw that client; keyed by the client and the hold, so one page per hold. Detail: "held: client attached (pid N on <host>) with an open question; user offline", with the remedy `shoal detach --shoal <id> --slug <role>`. Paged to the operator seats `offline on --proxy` recorded (below), never detached from here | page 0, to the seats |
 | `question-held` | the maintainer is offline and the role's live watcher has held events at a Claude open question with no client attached (`held_reason` `question`, no `held_pid`) for `features.health.question_held_min` (default 30) since its hold began; keyed by the hold, so one page per hold. Detail: "held: its session has sat at an open question for N min with no client attached; user offline", whether an answer is pending (`ledger_watch.pending_answers`: an `is_answer` msg its watcher has not delivered and its mail cursor does not cover, with `question_stays` when something keeps it), and the remedy: answer through the Asks path (`shoal msg --wake --text "re ask <n> [<id>] ..."`, the role's asks named), which the watcher delivers through the question, or attach and answer. Paged to the operator seats like `question-attached` | page 0, to the seats |
+| `wakes-deferred` | the role's live watcher has held events for its Claude session's own background work (`deferred (background work in flight)`; the sidecar's `deferred_work_since`) for `features.health.deferred_work_min` (default 60). Detail: how long, how many events, and what Claude lists in flight, each task with shoal's own evidence (running, ended by its record, not verified: `backends.in_flight_text`). Online or offline; one page per episode, also when the role takes a turn in between (`defer_paged` in the health state). Never stops the session (below) | page 0, to the maintainer, or offline to the seats |
 | `turn-ended-active` (`continuation`) | status `active`, session proven between turns | wake at `after_min`, wake 30 later, page 90 later |
 | `checkout-stuck` (when `watch_checkouts` lists it) | a shared checkout has an operation left in progress, a local file differing from one its upstream changed, or commits on both sides; behind alone is not stuck | page 60 |
 | `stale-active` (when `continuation` is off) | status `active`, no ledger write, session between turns | wake 90, page 180 |
@@ -1004,6 +1005,36 @@ step1:wake -> held (woken 12 min ago (gap 30))", every tick (measured 2026-12-06
 every wake for ten hours). So once the hold passes `features.health.question_held_min` (30 min) health pages the seats
 `offline on --proxy` recorded, once a hold, saying whether an answer is already pending and the remedy (above), and a
 wake step of another ladder held meanwhile says the wakes wait at the question and how to answer it.
+
+**A long hold for the session's own background work (`wakes-deferred`).** A watcher defers a wake while the session has
+background work in flight, trusting that work to end and wake the session itself. Work that never ends holds every wake
+for good, and nothing said so (measured 2026-12-06: a role took no wake for 9 h, an operator's `msg --wake` and the end of
+the job it waited on among them, while its watcher logged `delivered via deferred` every 2 min; another role, three days).
+Three parts:
+
+- **What is not work.** Claude Code arms a watch on each Artifact page a session publishes, which lasts as long as the
+  session, and counts it in the job state: `artifact_watch` in `inFlight.kinds`, one in `tasks` and in
+  `drainableMonitors`, no `fan` entry. `backends.in_flight` takes exactly that count off, as Claude Code does in its own
+  test for retiring a worker; a worker started again for the session arms the watch again. Every reader of the count uses
+  it (`work_in_flight`, `only_waiters`, `live_tasks`, stale-worker upkeep, a seat's handover). Any other kind still counts,
+  a monitor and a session cron included. How it was found: both roles had published a page, had no background task
+  running, and had the watch recorded as armed in their transcripts, and Claude Code's code (2.1.332) writes the state
+  above; their own job states were gone before anyone read them.
+- **Work proven over.** When nothing Claude lists is alive, no end is left to wake the session, so the wake is delivered
+  (stop and resume, with `WORK_OVER_NOTE`: the tasks had ended, read their output). `backends.work_is_over` asks for all of
+  it: the job state unchanged for 30 min (`QUEUED_STALE_S`; a task that just ended is Claude's to report), nothing queued,
+  only shells and subagents, each itemised in `fan` and each ended by its own evidence (`task_evidence`: its output file
+  is there and no process holds it open; its record says finished), and no shell running under the worker. Anything
+  unknown is work, so a session with live work is never stopped for a wake.
+- **The bound.** Past `features.health.deferred_work_min` health pages the episode once (`wakes-deferred`, above):
+  `page_user` online, `page_seats` offline. The default is 60 min: work in flight is the normal case and most of it ends
+  within the hour, unacked work pages at 60 too, and a legitimate longer run costs one page. An episode runs from the first
+  such deferral to a delivery, or until nothing is left to deliver; a new session starts its own. A page of another ladder
+  that falls due meanwhile says the wakes are held undelivered, not "without effect".
+
+The watcher's log says `HELD, not delivered: N event(s) wait (<why>)` when a deferral starts or its reason changes, `STILL
+HELD, not delivered: ... since <time>, N tries` once an hour (`DEFER_SAY_MIN`), and `hold ended (...)`. The sidecar's
+`last_wake` moves only with a delivery.
 
 **The maintainer's answer goes through an open question.** A Claude role raises its recorded asks as an in-chat
 question, and the maintainer may answer the same asks from the Asks dialog. That answer is a woken `user` msg, which a
@@ -1161,7 +1192,7 @@ started in, and every wake failed "Workspace not trusted ... could not be resolv
 
 | `direct_wake` | a session with no worker | a live session idle at its prompt, nothing in flight | anything else (mid-turn, at a question, background work in flight) |
 | --- | --- | --- | --- |
-| `idle` (default) | resumed directly | stopped, then resumed directly (also when everything in flight is only its own waiters, or the only sign of work is a `queued` count left in a job state unchanged for 30 min with no task running: `backends.work_in_flight`) | deferred: delivered at a later tick (work in flight wakes the session itself when it ends) |
+| `idle` (default) | resumed directly | stopped, then resumed directly (also when everything in flight is only its own waiters, or the only sign of work is a `queued` count left in a job state unchanged for 30 min with no task running: `backends.work_in_flight`; or only an artifact watch, or tasks proven over: `backends.work_holds`, "A long hold for the session's own background work") | deferred: delivered at a later tick (work in flight wakes the session itself when it ends; a long one is paged, `wakes-deferred`) |
 | `dead` | resumed directly | deferred (a live worker is never stopped) | deferred |
 
 Under `idle` a Claude watcher is detached (`--wake direct`) and delivers each wake through the same
@@ -2808,7 +2839,8 @@ that file open (`/proc/<pid>/fd/1` or `2`); a subagent's record (`subagents/agen
 it, and the total never exceeds Claude's own count unless proven alive, so a stopped job's leftover list reads none.
 `standalone_report` counts these (`between turns: 2 background tasks running (1 shell, 1 subagent); 4 more listed by
 Claude Code have ended`), and `health.claude_liveness` holds a turn open only for a subagent that runs by this test
-(`agents_in_flight`). A stale `queued` count is left out as everywhere (`work_in_flight`).
+(`agents_in_flight`). A stale `queued` count is left out as everywhere (`work_in_flight`), and so is an artifact watch
+(`in_flight`).
 The app's reconciler (`ui_app.Reconciler._gaps`) also replaces a standalone card that sits at its own screen
 with the harness and session it was opened with after its seat moved (`ui_app.seat_ids` read from the pane's
 foreground argv against the plan), on `ui app-open` and on the quiet sync. A card with a harness client open in it is
@@ -2917,4 +2949,5 @@ urgent message included). Now, when every task the job's state lists (`fan`) is 
 `gh pr checks --watch`, beside loop keywords, `echo`, `sleep`, and output filters such as `tail`, `sed`, `grep`, `awk`), the wake stops and resumes the
 session as for an idle one, and its prompt says the waiters were stopped and that the recorded waits cover the
 jobs. The job units run on and the detached watcher wakes the role on each recorded `job:` or CI wait. Anything
-else in flight (a test suite run in the session, a subagent, a task the state does not name) still defers.
+else in flight (a test suite run in the session, a subagent, a task the state does not name) still defers, unless it is
+an artifact watch or proven over, and a long deferral is paged (`wakes-deferred`).

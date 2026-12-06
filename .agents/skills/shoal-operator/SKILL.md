@@ -133,6 +133,15 @@ for it then. The card is back on its read-only view; reopen
 the client from it if you still need it. A client you started by hand in a terminal is never ended.
 `features.health.detach_cards: false` turns this off for a spec.
 
+A `wakes-deferred` page ("<role>: its watcher has held N event(s) for M min, undelivered: its session
+has background work in flight. Claude lists ...") means every wake to that role, yours included, waits
+for its own background tasks to end. It comes once an episode, past `features.health.deferred_work_min`
+(60 min), to the maintainer, or while they are offline to each registered seat. Read the tasks it names:
+`running` is verified live, `not verified` is only Claude's word. Leave real work (a suite, a build) to
+finish. For a hung shell or a monitor nobody needs, attach to the session and stop that task (`/tasks`);
+the watcher delivers at its next tick. Do not restart the role while it has live work you have not
+checked. Another `msg --wake` does not help: it waits with the others.
+
 A failed restart stays due: the quorum retries it after 5, 10, 20, then every 30 minutes, and pages once
 after three failures in a row ("<role>: its restart has failed 3 times in a row since ...; last error: ...").
 Read the error and its restart log. A missing harness CLI (`no claude executable on PATH, the tool path or

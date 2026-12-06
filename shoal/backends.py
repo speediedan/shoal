@@ -503,10 +503,15 @@ RESTORED_DIR_NOTE = ("Your session's directory {path} was gone, and Claude resum
 WAITERS_STOPPED_NOTE = ("Your in-session job or CI waiters were stopped to deliver this wake (they held every wake "
                         "back for as long as they ran). The jobs run on, and your watcher wakes you on each `job:` or "
                         "CI wait you recorded, so re-arm a waiter only if no recorded wait covers it. Act on this wake: ")
+WORK_OVER_NOTE = ("Your session was stopped and resumed to deliver this wake: Claude Code still listed background tasks in "
+                  "flight, but none was alive (no process held a shell's output, every subagent's record said finished). "
+                  "You may never have been told that they ended, so read their output before you rely on them. Act on this "
+                  "wake: ")
 QUESTION_CLOSED_NOTE = ("YOUR OPEN QUESTION WAS CLOSED: the turn held at it was stopped, and nobody answered the prompt "
                         "itself. A role runs `next`: if the maintainer answered its asks from outside its chat (the Asks "
                         "dialog), MAIL says which of its asks each `re ask` line answers, or that it names an ask it no "
                         "longer has. Act on those, and raise again only what is still open. ")
+WORK_HOLD = "background work in flight"  # `deferred (<this>)`: a wake waits for the session's own background tasks
 # a background command that only waits on the role's own job or on CI: stopping it loses nothing, since the job unit runs on
 # and the role's recorded wait (and its detached watcher) covers it. Anything else in flight is real work and holds the wake.
 # what a waiter's pipeline runs beside it: output filters, never work of their own (2026-11-18: a role's
@@ -517,6 +522,30 @@ WAITER_SHELL = ("for ", "done", "fi", "if ", "while ", "until ", "echo ", "print
 WAITER_RE = re.compile(r"(?:\bshoal|cli\.py) (?:job wait|ci-wait) |\bgh (?:run watch|pr checks [^|;&]*--watch)\b")
 
 
+
+
+# Claude Code arms a watch on an Artifact page the session publishes (it hears comments sent to Claude there) and counts
+# it in flight: `artifact_watch` in `kinds`, one in `tasks`, and how many in `drainableMonitors`, never an entry in
+# `fan`. It lasts as long as the session, so it is no work that ends and wakes it; Claude Code leaves `drainableMonitors`
+# out of its own test for retiring a worker, and a resumed worker arms the watch again. Found 2026-12-06: a role that
+# had published a page, with no background task started, took no wake for 9 h; another, for three days.
+ARTIFACT_WATCH = "artifact_watch"
+
+
+def in_flight(state: dict) -> dict:
+    """A Claude job's `inFlight` without its artifact watches (above): {} when the state has none. Only the count Claude
+    Code gives as `drainableMonitors` comes off `tasks`, so a watch it does not count that way still reads as a task."""
+    fl = (state or {}).get("inFlight") or {}
+    if not isinstance(fl, dict):
+        return {}
+    kinds = list(fl.get("kinds") or [])
+    try:
+        watches, tasks = int(fl.get("drainableMonitors") or 0), int(fl.get("tasks") or 0)
+    except (TypeError, ValueError):
+        return fl
+    if watches <= 0 or ARTIFACT_WATCH not in kinds:
+        return fl
+    return dict(fl, tasks=max(0, tasks - watches), kinds=[k for k in kinds if k != ARTIFACT_WATCH], drainableMonitors=0)
 
 
 def live_task_commands(pid) -> list[str] | None:
@@ -575,7 +604,7 @@ def only_waiters(state: dict, slug: str = "", pid=None) -> bool:
     if _labels_only_waiters(state, slug):
         return True
     fan = state.get("fan") if isinstance(state, dict) else None
-    fl = (state or {}).get("inFlight") or {}
+    fl = in_flight(state)
     if not fan or int(fl.get("queued") or 0) or any((t or {}).get("kind") != "shell" for t in fan):
         return False  # a subagent or a queued task has no shell to look at: it is work
     live = live_task_commands(pid) if pid else None
@@ -593,7 +622,7 @@ def only_waiters(state: dict, slug: str = "", pid=None) -> bool:
 def _labels_only_waiters(state: dict, slug: str = "") -> bool:
     """The task labels' half of `only_waiters`: every in-flight task is a shell whose every command is a waiter."""
     fan = state.get("fan") if isinstance(state, dict) else None
-    fl = (state or {}).get("inFlight") or {}
+    fl = in_flight(state)
     if not fan or int(fl.get("queued") or 0) or len(fan) < int(fl.get("tasks") or 0):
         return False
     for t in fan:
@@ -619,10 +648,8 @@ QUEUED_STALE_S = 1800.0
 
 def work_in_flight(state: dict) -> bool:
     """True when a Claude job has work in flight that would end on its own: a running task or kind, or a queued count
-    that is not left over (`QUEUED_STALE_S`)."""
-    fl = (state or {}).get("inFlight") or {}
-    if not isinstance(fl, dict):
-        return False
+    that is not left over (`QUEUED_STALE_S`). An artifact watch is neither (`in_flight`)."""
+    fl = in_flight(state)
     if int(fl.get("tasks") or 0) or fl.get("kinds"):
         return True
     if not int(fl.get("queued") or 0):
@@ -693,17 +720,96 @@ def agent_finished(dirs: list[str], task_id: str) -> bool | None:
     return None
 
 
+def row_task_dirs(row: dict, state: dict) -> list[str]:
+    """The task directories of a `claude agents` row's job (`claude_task_dirs`), from the row and its state."""
+    return claude_task_dirs([str(row.get("sessionId") or ""), str(row.get("originalSessionId") or ""),
+                             str((state or {}).get("sessionId") or "")])
+
+
+def open_tasks(state: dict) -> list[dict]:
+    """The `fan` entries Claude Code lists as not ended (its todo items are no tasks)."""
+    return [t for t in (state or {}).get("fan") or [] if isinstance(t, dict) and t.get("kind") != "todo"
+            and not t.get("doneAt")]
+
+
+def task_evidence(t: dict, dirs: list[str], writers: set[str]) -> bool | None:
+    """Whether one `fan` entry is alive by its own evidence (above): True, False, or None when nothing says."""
+    tid = str(t.get("id") or "")
+    if t.get("kind") == "agent":
+        done = agent_finished(dirs, tid)
+        return None if done is None else not done
+    if tid in writers:
+        return True
+    return False if any(os.path.exists(os.path.join(d, f"{tid}.output")) for d in dirs) else None
+
+
+def work_is_over(row: dict, state: dict) -> bool:
+    """True when every background task Claude Code counts for a job is proven over, so none is left to end and wake the
+    session: the state unchanged for QUEUED_STALE_S (a task that just ended is Claude's to report), nothing queued, only
+    shells and subagents, an entry in `fan` for each, and each entry ended by its evidence (`task_evidence`). Also no
+    shell running under the worker, since a command may write elsewhere than its output file. Anything unknown is work:
+    a session is never stopped on a guess."""
+    fl = in_flight(state)
+    tasks = int(fl.get("tasks") or 0)
+    if not tasks or int(fl.get("queued") or 0) or float((state or {}).get("_age_s") or 0) < QUEUED_STALE_S:
+        return False
+    listed = open_tasks(state)
+    if set(fl.get("kinds") or []) - {"local_bash", "local_agent"} or len(listed) < tasks \
+            or any(t.get("kind") not in ("shell", "agent") for t in listed):
+        return False
+    dirs, pid = row_task_dirs(row, state), row.get("pid")
+    if not dirs or not pid or not os.path.isdir(f"/proc/{pid}") or live_task_commands(pid) is not None:
+        return False  # no task files, or a worker this host cannot see: nothing proves it
+    writers = task_writers(dirs)
+    return all(task_evidence(t, dirs, writers) is False for t in listed)
+
+
+def work_holds(row: dict, state: dict, slug: str = "") -> bool:
+    """True when background work keeps a wake from a live Claude session: something in flight (`work_in_flight`) that is
+    not only the role's own waiters (`only_waiters`) and is not proven over (`work_is_over`)."""
+    return work_in_flight(state) and not only_waiters(state, slug, row.get("pid")) and not work_is_over(row, state)
+
+
+def in_flight_text(row: dict, state: dict, most: int = 2) -> str:
+    """What Claude Code lists in flight for a job, with shoal's own evidence per task, for a page: `1 task(s)
+    (local_bash): shell "<command>" 312 min, running`."""
+    import time as _time
+    fl = in_flight(state)
+    n, queued = int(fl.get("tasks") or 0), int(fl.get("queued") or 0)
+    kinds = ", ".join(str(k) for k in fl.get("kinds") or [])
+    if not n and not queued and not kinds:
+        return "nothing now"
+    out = f"{n} task(s)" + (f", {queued} queued" if queued else "") + (f" ({kinds})" if kinds else "")
+    listed = open_tasks(state)
+    if not listed:
+        return out + ", none itemised"
+    dirs = row_task_dirs(row, state)
+    writers = task_writers(dirs)
+    said = []
+    for t in listed[:most]:
+        alive = task_evidence(t, dirs, writers)
+        try:
+            began = float(t.get("startedAt") or 0) / 1000
+        except (TypeError, ValueError):
+            began = 0.0
+        label = " ".join(str(t.get("label") or "").split())
+        said.append(f"{t.get('kind') or 'task'} \"{label[:50]}{'..' if len(label) > 50 else ''}\""
+                    + (f" {max(0.0, _time.time() - began) / 60:.0f} min" if began else "")
+                    + (", running" if alive else ", ended by its record" if alive is False else ", not verified"))
+    return out + ": " + "; ".join(said) + (f"; {len(listed) - most} more" if len(listed) > most else "")
+
+
 def live_tasks(row: dict, state: dict) -> dict:
     """A Claude job's background tasks that are running, verified (see above): {shells, agents, total, listed (what
     Claude Code itself counts), ended (listed by it, but over by the evidence), verified (the count rests on `fan`)}.
-    Without `fan` it is Claude's own count, a stale queued count left out (`work_in_flight`)."""
-    fl = (state or {}).get("inFlight") or {}
+    Without `fan` it is Claude's own count, a stale queued count left out (`work_in_flight`); an artifact watch is never
+    counted (`in_flight`)."""
+    fl = in_flight(state)
     try:
         listed = int(fl.get("tasks") or 0) + int(fl.get("queued") or 0) if isinstance(fl, dict) else 0
     except (TypeError, ValueError):
         listed = 0
-    fan = [t for t in (state or {}).get("fan") or [] if isinstance(t, dict) and t.get("kind") != "todo"
-           and not t.get("doneAt")]
+    fan = open_tasks(state)
     if fan and not listed:
         # Claude Code counts nothing in flight (a stopped job keeps the last `fan` it wrote): none runs
         return {"shells": 0, "agents": 0, "total": 0, "listed": 0, "ended": len(fan), "verified": True}
@@ -711,26 +817,19 @@ def live_tasks(row: dict, state: dict) -> dict:
         n = listed if work_in_flight(state) else 0
         agents = n if isinstance(fl, dict) and any("agent" in str(k) for k in fl.get("kinds") or []) else 0
         return {"shells": n - agents, "agents": agents, "total": n, "listed": listed, "ended": 0, "verified": False}
-    dirs = claude_task_dirs([str(row.get("sessionId") or ""), str(row.get("originalSessionId") or ""),
-                             str(state.get("sessionId") or "")])
+    dirs = row_task_dirs(row, state)
     writers = task_writers(dirs) if any(t.get("kind") != "agent" for t in fan) else set()
     shells = agents = ended = trusted_s = trusted_a = 0
     for t in fan:
-        tid = str(t.get("id") or "")
-        if t.get("kind") == "agent":
-            done = agent_finished(dirs, tid)
-            if done:
-                ended += 1
-            else:
-                agents += 1
-                trusted_a += done is None  # no record either way: as Claude lists it
-        elif dirs and tid in writers:
-            shells += 1
-        elif not dirs or not any(os.path.exists(os.path.join(d, f"{tid}.output")) for d in dirs):
-            shells += 1  # no evidence either way: as Claude lists it
-            trusted_s += 1
-        else:
+        alive = task_evidence(t, dirs, writers)
+        if alive is False:
             ended += 1
+        elif t.get("kind") == "agent":
+            agents += 1
+            trusted_a += alive is None  # no record either way: as Claude lists it
+        else:
+            shells += 1
+            trusted_s += alive is None
     # never more than Claude Code counts, unless proven alive: the entries with no evidence go first
     over = max(0, shells + agents - listed)
     cut_s = min(trusted_s, over)
@@ -1174,7 +1273,8 @@ class ClaudeBackend(Backend):
           `claude --bg --resume <session> <text>` continues it under the same id with the text as its
           prompt (verified 2026-10-20: same id, saved options, prompt cache mostly kept);
         - `stop+resume` (mode `idle`): a live worker idle at its prompt with nothing in flight is
-          stopped and resumed the same way;
+          stopped and resumed the same way (an artifact watch is not work in flight, and neither its own waiters nor tasks
+          proven over hold the wake: `work_holds`);
         - `deferred (...)`: busy, at a question, work in flight, or a live worker under mode `dead`; the
           caller retries later (a session with work in flight wakes itself when that work ends);
           `through_question` (an operator's explicit handoff choice) stops and resumes a session at a question
@@ -1199,14 +1299,15 @@ class ClaudeBackend(Backend):
             return self._resume(row, full, text, dry_run, anchor=getattr(spec, "dir", ""))
         else:
             live = claude_liveness(row)
-            busy_fl = work_in_flight(claude_job_state(row))
+            state, slug = claude_job_state(row), getattr(role, "slug", "")
+            busy_fl = work_in_flight(state)
             open_q = live != "busy" and claude_prompt_open(row, full)
             if live == "busy":
                 why = "mid-turn"
             elif open_q and not through_question:
                 why = "at a question"
-            elif busy_fl and not only_waiters(claude_job_state(row), getattr(role, "slug", ""), row.get("pid")):
-                why = "background work in flight"
+            elif work_holds(row, state, slug):
+                why = WORK_HOLD
             elif mode != "idle" and not through_question:
                 why = "live worker (direct_wake dead)"
             else:
@@ -1214,8 +1315,9 @@ class ClaudeBackend(Backend):
                     return f"deferred (at a question: {why})"
                 if dry_run or fake_sessions() is not None:
                     return "stop+resume" + (" (dry-run)" if dry_run else " (fake)")
-                if busy_fl:  # only its own job or CI waiters: they stop with the worker, the jobs and the watcher go on
-                    text = WAITERS_STOPPED_NOTE + text
+                if busy_fl:  # its own job or CI waiters (they stop with the worker, the jobs and the watcher go on), or tasks
+                    # proven over
+                    text = (WAITERS_STOPPED_NOTE if only_waiters(state, slug, row.get("pid")) else WORK_OVER_NOTE) + text
                 if open_q:
                     text = QUESTION_CLOSED_NOTE + text
                 self.stop(str(row.get("id") or full[:8]))
