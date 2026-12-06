@@ -752,6 +752,21 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   queue: one does not try while an earlier request still waiting on the host wants any of the same (`gpus:N`
   overlaps every GPU request). A helper exit other than 75 (busy) is final. `pool reserve` prints
   `RESERVE-WAITING <id> ...` to stderr when it has to wait, with the cancel command.
+  **Order.** A request's place in line is its record's `queued_ts` (the time it was filed), ties by id
+  (`ahead_of`, `queue`); `pool status` shows each live waiting request's `position` (from `report`, so a peer's too).
+  `shoal pool move <id> (--after <id2> | --before <id2> | --first | --last) [--note] [--by]`, run on the host the
+  request waits on, gives it a new `queued_ts` between its new neighbours' (behind the last: between that one's and
+  now, so a request filed later still comes after it; a later key that ties is nudged up), under `acquire.lock` and
+  then the reservations lock, so no pick, take or commit is under way while it moves. It records `moved` (when, by,
+  how, note) in the record and a `reservation-moved` event in the moved request's owner's telemetry and in each
+  owner whose request it passed, and prints the new line. It refuses a held reservation, a request being cancelled
+  or whose `pool reserve` is gone, an id not recorded on this host, and a move relative to a request it does not
+  overlap (or `--first`/`--last` with no overlapping request): between those the order decides nothing. A waiting
+  `pool reserve` takes its own `queued_ts` from the file at every poll and checks `ahead_of` again under
+  `acquire.lock` before it picks, so a move holds from its next look without a restart, and a move just before a
+  grant is honoured (measured 2026-12-06: reordering a host's queue meant `pool release` of a waiting request and a
+  re-file, which ends its `pool reserve` with `RESERVE-CANCELLED` and so the launcher chained on it). The CLI has no
+  permission model: the operator seat reorders, and roles are told never to move another role's request.
   **One device, one reservation.** The pick skips every device another live reservation lists, even when the helper
   reports it free, and the grant is committed under the reservations lock only when no other live record names one
   of its devices or `cpu-heavy`, so a second request for a held device waits (or times out), whichever role asks.

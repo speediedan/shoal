@@ -5,6 +5,7 @@
     shoal pool reserve [--host H] --resources gpu@<uuid>,...|gpus:N|cpu-heavy --for <shoal>/<role> \
         --until <ISO|job:NAME> [--note TEXT] [--timeout-min M]
     shoal pool release <id> [--host H]
+    shoal pool move <id> (--after <id2> | --before <id2> | --first | --last) [--note TEXT] [--by BY]
 
 A reservation is one or more held leases, taken with the host's lease helper in background-holder mode
 (`--hold --pidfile`): one device per hold (`gpu@<uuid>` names it, `gpus:N` takes N best-fit devices),
@@ -29,6 +30,12 @@ reservation lists (even when the helper reports it free), and the grant is commi
 only when no other live record names one of its devices. `pool release <id>` on a waiting request cancels it (its
 `pool reserve` exits RESERVE-CANCELLED, so a launcher chained on it stops) and leaves nothing behind.
 
+The order is each waiting record's `queued_ts` (its filing time, ties by id): `pool move` changes only that key, under
+acquire.lock and the reservations lock, so an operator puts one waiting request behind or ahead of another without
+cancelling it (measured 2026-12-06: reordering a host's queue by `pool release` and a re-file killed the role's
+launcher each time). A waiting `pool reserve` reads its own key from the file at every poll and again under
+acquire.lock before it picks, so the new order holds from its next look, without a restart.
+
 A hold outlives its caller: it runs in its own `systemd-run --user --scope` where one is available (measured
 2026-11-25: a hold taken from inside a launcher job unit died with that unit seconds later, the reservation was
 dropped as "holder gone", and the next reservation was granted the same device while the first job still ran on
@@ -43,6 +50,7 @@ import contextlib
 import fcntl
 import glob
 import json
+import math
 import os
 import re
 import secrets
@@ -86,6 +94,16 @@ def _poll_s() -> float:
         return max(0.05, float(config.env("POOL_POLL_S", str(POLL_S))))
     except ValueError:
         return POLL_S
+
+
+@contextlib.contextmanager
+def _acquire_locked():
+    """acquire.lock: one request's pick, takes and commit at a time, and a `pool move`. Taken before the reservations
+    lock (`_locked`) wherever both are held."""
+    os.makedirs(_dir(), exist_ok=True)
+    with open(os.path.join(_dir(), "acquire.lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
 
 
 @contextlib.contextmanager
@@ -504,17 +522,42 @@ def _overlap(a: set[str], b: set[str]) -> bool:
 
 
 def ahead_of(rec: dict, records: dict) -> str:
-    """Fair order, as the helper keeps its own queue: a request does not try while an earlier request still waiting
-    here wants any of the same (a gpus:N request overlaps every GPU request), so a later small request cannot keep
-    taking devices from under an earlier larger one. Returns why it waits, or ""."""
-    me = (float(rec.get("queued_ts") or 0), str(rec.get("id")))
+    """Fair order, as the helper keeps its own queue: a request does not try while a request ahead of it in line
+    (`_order_key`: filed earlier, or put there by `pool move`) still waiting here wants any of the same (a gpus:N
+    request overlaps every GPU request), so a later small request cannot keep taking devices from under an earlier
+    larger one. Returns why it waits, or ""."""
+    me = _order_key(rec)
     mine = _wants(rec)
     for r in records.values():
         if not isinstance(r, dict) or r.get("id") == rec.get("id") or state_of(r) != "waiting" or not alive(r):
             continue
-        if (float(r.get("queued_ts") or 0), str(r.get("id"))) < me and _overlap(mine, _wants(r)):
-            return f"behind the earlier request {r.get('id')} ({r.get('for')}: {r.get('want')})"
+        if _order_key(r) < me and _overlap(mine, _wants(r)):
+            return f"behind the request {r.get('id')} ahead of it in line ({r.get('for')}: {r.get('want')})"
     return ""
+
+
+def _order_key(rec: dict) -> tuple[float, str]:
+    """A waiting request's place in line: its `queued_ts` (the time it was filed, or where `pool move` put it), then
+    its id."""
+    return float(rec.get("queued_ts") or 0), str(rec.get("id"))
+
+
+def queue(records: dict | None = None) -> list[dict]:
+    """The live waiting requests here, in the order they are granted (first in line first)."""
+    d = load() if records is None else records
+    return sorted((r for r in d.values() if isinstance(r, dict) and state_of(r) == "waiting" and alive(r)),
+                  key=_order_key)
+
+
+def _refresh(rec: dict, records: dict) -> dict:
+    """Take a waiting request's place in line from the file into its process's own copy: a `pool move` changes it
+    there, and the copy is what `ahead_of` compares (and what `_commit` and a write-back store)."""
+    cur = records.get(rec.get("id"))
+    if isinstance(cur, dict) and state_of(cur) == "waiting":
+        for k in ("queued_ts", "moved"):
+            if k in cur:
+                rec[k] = cur[k]
+    return rec
 
 
 def _drop(rid: str) -> dict | None:
@@ -623,7 +666,8 @@ def _sweep_blockers(items: list[dict], rid: str) -> list[dict]:
 
 
 def _acquire(rec: dict, items: list[dict], lease_cmd: str, gpus: dict, timeout_min: float, progress) -> dict:
-    """Wait, holding nothing, until no earlier overlapping request waits here and every resource is free; then take
+    """Wait, holding nothing, until no overlapping request ahead of it in line waits here (its place read from the file
+    at each look, so a `pool move` holds without a restart) and every resource is free; then take
     them all at once, under acquire.lock (held only for the pick, the takes and the commit). While a reservation
     blocks it, it sweeps just that reservation (`_sweep_blockers`) at once and then every BLOCKER_SWEEP_S."""
     import resource_usage
@@ -645,12 +689,17 @@ def _acquire(rec: dict, items: list[dict], lease_cmd: str, gpus: dict, timeout_m
             if flag["why"] or _cancel_requested(rec):
                 return {"error": f"{rid} cancelled before it was granted ({flag['why'] or 'pool release'}); "
                                  "it held nothing", "cancelled": True}
-            why = ahead_of(rec, load())
+            d = load()
+            why = ahead_of(_refresh(rec, d), d)
+            picks = None
             if not why:
                 # the pick, the takes and the commit, one request at a time (a few seconds at most: nothing waits here)
-                with open(os.path.join(_dir(), "acquire.lock"), "a") as lockfh:
-                    fcntl.flock(lockfh, fcntl.LOCK_EX)
-                    picks, why = pick(items, gpus, resource_usage.lease_observation(lease_cmd), load(), rid)
+                with _acquire_locked():
+                    # the order again, under the lock a `pool move` takes: the line as it stands at the grant counts
+                    d = load()
+                    why = ahead_of(_refresh(rec, d), d)
+                    if not why:
+                        picks, why = pick(items, gpus, resource_usage.lease_observation(lease_cmd), d, rid)
                     if picks is not None:
                         try:
                             holds, why = _take(rid, picks, lease_cmd, rec["for"], gpus)
@@ -770,6 +819,134 @@ def attach(rid: str, unit: str) -> dict | None:
             rec["jobs"] = list(rec.get("jobs") or []) + [unit]
             _save(d)
     return rec
+
+
+class MoveRefused(ValueError):
+    """`pool move` will not reorder that request (the reason says why)."""
+
+
+def _waiting_or_why(rid: str, d: dict, what: str) -> dict:
+    """The live waiting request `rid` here, or MoveRefused naming why it cannot be placed in the line."""
+    here = config.server()
+    rec = d.get(rid)
+    if not isinstance(rec, dict):
+        raise MoveRefused(f"{what} {rid}: no request or reservation by that id on {here}. Requests are kept per host: "
+                          f"run `pool move` on the host it waits on (`{config.cli()} pool status` lists each host's)")
+    if rec.get("host") and rec["host"] != here:
+        raise MoveRefused(f"{what} {rid} waits on {rec['host']}, not {here}: run `pool move` there")
+    st = state_of(rec)
+    if st == "held":
+        raise MoveRefused(f"{what} {rid} is a held reservation ({rec.get('for')}, granted "
+                          f"{rec.get('granted_utc') or '?'}): only a waiting request has a place in line (end it with `pool release {rid}`)")
+    if st != "waiting":
+        raise MoveRefused(f"{what} {rid} is being cancelled ({st}): it has no place in line")
+    if not alive(rec):
+        raise MoveRefused(f"{what} {rid}: its `pool reserve` process is gone, so it waits for nothing (the sweep drops "
+                          "it)")
+    return rec
+
+
+def _rekey(order: list[dict], i: int, now: float) -> dict[str, float]:
+    """{id: new queued_ts} that puts `order` in line as listed, `order[i]` being the request moved: its key goes
+    between its new neighbours' (behind the last, between that one's and now, so a request filed later still comes
+    after it), and any later key that is not above the one before it (a tie, or no float in between) is nudged up."""
+    keys = [_order_key(r)[0] for r in order]
+    lo = keys[i - 1] if i > 0 else None
+    hi = keys[i + 1] if i + 1 < len(order) else None
+    if lo is not None and hi is not None:
+        keys[i] = (lo + hi) / 2
+    elif hi is not None:
+        keys[i] = hi - 1.0
+    elif lo is not None:
+        keys[i] = (lo + now) / 2 if now > lo else lo
+    out = {order[i]["id"]: keys[i]}
+    for j in range(1, len(keys)):
+        if keys[j] <= keys[j - 1]:
+            keys[j] = math.nextafter(keys[j - 1], math.inf)
+            out[order[j]["id"]] = keys[j]
+    return out
+
+
+def move(rid: str, after: str = "", before: str = "", first: bool = False, last: bool = False, note: str = "",
+         by: str = "", now: float | None = None, emit: bool = True) -> dict:
+    """Put waiting request `rid` behind `after`, ahead of `before`, first or last in this host's line, by changing its
+    `queued_ts` (the key `ahead_of` compares) under acquire.lock and the reservations lock: no grant is mid-way while
+    it moves, and each waiting `pool reserve` reads the new order at its next look. Only a live waiting request moves,
+    and only relative to one it competes with (`_overlap`): between two that want nothing in common the order decides
+    nothing. Returns {"id", "host", "how", "by", "note", "position", "queue": [rows in order], "passed": [requests
+    whose order with it changed], "unchanged"}; raises MoveRefused. Each affected owner gets a `reservation-moved`
+    event (the moved request's, and those of the requests it passed)."""
+    if sum(bool(x) for x in (after, before, first, last)) != 1:
+        raise MoveRefused("say where: exactly one of --after <id>, --before <id>, --first, --last")
+    now = time.time() if now is None else now
+    by = by or config.env("SLUG", "") or "user"
+    target = after or before
+    how = f"after {after}" if after else f"before {before}" if before else "first" if first else "last"
+    with _acquire_locked(), _locked():
+        d = load()
+        rec = _waiting_or_why(rid, d, "request")
+        mine = _wants(rec)
+        old = queue(d)
+        others = [r for r in old if r["id"] != rid]
+        if target:
+            if target == rid:
+                raise MoveRefused(f"{rid} cannot move relative to itself")
+            t = _waiting_or_why(target, d, "--after" if after else "--before")
+            if not _overlap(mine, _wants(t)):
+                raise MoveRefused(f"{rid} ({rec.get('want')}) and {target} ({t.get('want')}) want nothing in common: "
+                                  "neither waits for the other, so their order decides nothing")
+            k = [r["id"] for r in others].index(target)
+            at = k + 1 if after else k
+        else:
+            if not any(_overlap(mine, _wants(r)) for r in others):
+                raise MoveRefused(f"no other request waiting on {config.server()} wants any of what {rid} wants "
+                                  f"({rec.get('want')}): nothing waits for it, nor it for anything, so its place "
+                                  "decides nothing")
+            at = 0 if first else len(others)
+        new = others[:at] + [rec] + others[at:]
+        was = {r["id"]: n for n, r in enumerate(old)}
+        passed = [r for r in others if _overlap(mine, _wants(r))
+                  and (was[r["id"]] < was[rid]) != (new.index(r) < at)]
+        mark = None
+        if passed:
+            keys = _rekey(new, at, now)
+            import pool_cli
+            mark = {"utc": pool_cli.utc(now), "by": by, "how": how, "note": note}
+            for r in new:
+                if r["id"] in keys:
+                    d[r["id"]]["queued_ts"] = keys[r["id"]]
+            d[rid]["moved"] = mark
+            _save(d)
+            new = queue(d)
+    ids = [r["id"] for r in new]
+    out = {"id": rid, "host": config.server(), "how": how, "by": by, "note": note, "unchanged": not passed,
+           "position": ids.index(rid) + 1,
+           "queue": [{"position": n + 1, "id": r["id"], "for": r.get("for"), "want": r.get("want"),
+                      "waiting": r.get("waiting"), "waiting_since": r.get("waiting_since")} for n, r in enumerate(new)],
+           "passed": [{"id": r["id"], "for": r.get("for"), "want": r.get("want"),
+                       "now": "behind" if ids.index(r["id"]) > ids.index(rid) else "ahead"} for r in passed]}
+    if passed and emit:
+        _emit_move(dict(rec, moved=mark), out)
+    return out
+
+
+def _emit_move(rec: dict, out: dict) -> None:
+    """A `reservation-moved` event in the telemetry of each owner the move touched: the moved request's, and each owner
+    of a request it passed (once per owner)."""
+    rid, host, pos, n = out["id"], out["host"], out["position"], len(out["queue"])
+    tail = f" by {out['by']}" + (f": {out['note']}" if out["note"] else "")
+    extra = {"move": {k: out[k] for k in ("how", "by", "note", "position", "passed")}}
+    _emit(rec, "reservation-moved", f"{rid} moved {out['how']} on {host}: now {pos} of {n} in line{tail}", extra)
+    per: dict[str, list[dict]] = {}
+    for r in out["passed"]:
+        if r.get("for") != rec.get("for"):
+            per.setdefault(str(r.get("for")), []).append(r)
+    for owner, rows in per.items():
+        ids = ", ".join(r["id"] for r in rows)
+        side = rows[0]["now"]
+        _emit({"id": rows[0]["id"], "for": owner, "host": host}, "reservation-moved",
+              f"{rid} ({rec.get('for')}) moved {'ahead of' if side == 'behind' else 'behind'} your {ids} on {host}: "
+              f"now {pos} of {n} in line{tail}", extra)
 
 
 RUNNING = ("active", "activating", "deactivating", "reloading")
@@ -1009,10 +1186,14 @@ def expire(now: float | None = None, emit=True, peers: bool = False, only: set |
 
 
 def report() -> list[dict]:
-    """The reservations, and the requests still waiting for theirs, as `pool probe` reports them."""
+    """The reservations, and the requests still waiting for theirs, as `pool probe` reports them; a live waiting
+    request carries its `position` in line."""
     keys = ("id", "for", "until", "note", "devices", "cpu", "created_utc", "state", "want", "waiting", "waiting_since",
-            "granted_utc", "jobs", "kept")
-    return [{k: r.get(k) for k in keys} | {"state": state_of(r), "alive": alive(r)} for r in load().values()]
+            "granted_utc", "jobs", "kept", "moved")
+    d = load()
+    line = {r["id"]: n + 1 for n, r in enumerate(queue(d))}  # a waiting request's place in line (1 is next)
+    return [{k: r.get(k) for k in keys} | {"state": state_of(r), "alive": alive(r)}
+            | ({"position": line[r.get("id")]} if r.get("id") in line else {}) for r in d.values()]
 
 
 # a reservation or request id as `reserve` makes it (r<MMDDHHMM>-<4 hex>), the ref of a `resv:` wait target
@@ -1048,13 +1229,13 @@ def live_records(enough=None) -> tuple[list[dict], list[str]]:
     return rows, bad
 
 
-def _emit(rec: dict, kind: str, note: str) -> None:
+def _emit(rec: dict, kind: str, note: str, extra: dict | None = None) -> None:
     import jobs
     sid, _, role = str(rec.get("for") or "/").partition("/")
     if sid and sid != "?":
         jobs._emit(sid, role or "?", kind, note[:200],
                    {"reservation": {k: rec.get(k) for k in ("id", "for", "until", "note", "host", "devices", "cpu",
-                                                            "released")}})
+                                                            "released")}} | (extra or {}))
 
 
 # ---- CLI --------------------------------------------------------------------------------------------
@@ -1155,6 +1336,31 @@ def cmd_release(a) -> int:
     return 0
 
 
+def cmd_move(a) -> int:
+    try:
+        out = move(a.id, after=a.after or "", before=a.before or "", first=a.first, last=a.last, note=a.note,
+                   by=a.by)
+    except MoveRefused as exc:
+        print(json.dumps({"error": str(exc)}) if a.json else f"MOVE-REFUSED: {exc}")
+        return 1
+    if a.json:
+        print(json.dumps(out))
+        return 0
+    n = len(out["queue"])
+    if out["unchanged"]:
+        print(f"UNCHANGED {out['id']} on {out['host']}: already {out['how']} among the requests it competes with "
+              f"({out['position']} of {n} in line)")
+    else:
+        passed = ", ".join(f"{r['id']} ({r['for']})" for r in out["passed"])
+        print(f"MOVED {out['id']} {out['how']} on {out['host']} by {out['by']}: now {out['position']} of {n} in line "
+              f"(passed {passed})")
+    print(f"line on {out['host']} (a request waits only for those ahead of it that want any of the same):")
+    for r in out["queue"]:
+        print(f"  {r['position']}. {r['id']} for {r['for']}: {r['want']}"
+              + (f" ({r['waiting']})" if r.get("waiting") and r["waiting"] != "starting" else ""))
+    return 0
+
+
 def cmd_attach(a) -> int:
     rec = attach(a.id, a.unit)
     print(json.dumps(rec if rec is not None else {"error": f"no reservation {a.id}"}))
@@ -1179,6 +1385,18 @@ def add_parsers(ps) -> None:
     q.add_argument("--json", action="store_true")
     q.add_argument("--no-event", action="store_true", help=argparse.SUPPRESS)
     q.set_defaults(func=cmd_release)
+    q = ps.add_parser("move", help="reorder this host's waiting research requests (the operator only): put one "
+                                   "behind or ahead of another, or first or last in line")
+    q.add_argument("id", help="the waiting request to move")
+    where = q.add_mutually_exclusive_group(required=True)
+    where.add_argument("--after", metavar="ID", help="put it behind this waiting request")
+    where.add_argument("--before", metavar="ID", help="put it ahead of this waiting request")
+    where.add_argument("--first", action="store_true", help="first in line")
+    where.add_argument("--last", action="store_true", help="last in line (still ahead of a request filed later)")
+    q.add_argument("--note", default="", help="why, recorded in the record and the events")
+    q.add_argument("--by", default="", help="who moved it (default $SHOAL_SLUG, else user)")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_move)
     q = ps.add_parser("attach", help="record a research job placed in a reservation (job run --class research does)")
     q.add_argument("id")
     q.add_argument("unit")

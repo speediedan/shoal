@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -167,9 +168,9 @@ class Host:
     def drop(self, pf):
         subprocess.run([str(self.helper), "--release", "--pidfile", pf], env=os.environ)
 
-    def reserve_cli(self, resources, until="job:study", timeout_min="1"):
+    def reserve_cli(self, resources, until="job:study", timeout_min="1", owner="resvtest/r"):
         p = subprocess.Popen([sys.executable, str(SHOAL / "cli.py"), "pool", "reserve", "--resources", resources,
-                              "--for", "resvtest/r", "--until", until, "--timeout-min", timeout_min, "--json", "--no-event"],
+                              "--for", owner, "--until", until, "--timeout-min", timeout_min, "--json", "--no-event"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ)
         self.procs.append(p)
         return p
@@ -357,7 +358,7 @@ class AllOrNothing(unittest.TestCase):
         me = os.getpid()
         early = {"id": "r0", "for": "resvtest/a", "state": "waiting", "pid": me, "queued_ts": 1.0, "want": "gpus:2"}
         late = {"id": "r9", "state": "waiting", "pid": me, "queued_ts": 2.0, "want": "gpu@GPU-small"}
-        self.assertIn("behind the earlier request r0", pr.ahead_of(late, {"r0": early, "r9": late}))
+        self.assertIn("behind the request r0 ahead of it", pr.ahead_of(late, {"r0": early, "r9": late}))
         self.assertEqual(pr.ahead_of(early, {"r0": early, "r9": late}), "")
         cpu = dict(late, want="cpu-heavy")
         self.assertEqual(pr.ahead_of(cpu, {"r0": early, "r9": cpu}), "")
@@ -592,6 +593,267 @@ class AllOrNothing(unittest.TestCase):
         self.assertEqual(argv[:5], ["systemd-run", "--user", "--scope", "--quiet", "--collect"])
         self.assertTrue(argv[5].startswith("--unit=shoal-hold-r1-0-"))
         self.assertEqual(argv[-7:], ["--lease", "cpu-heavy", "--timeout", "0", "--hold", "--pidfile", "/p.pid"])
+
+
+class QueueMove(unittest.TestCase):
+    """`pool move`: the operator reorders this host's waiting requests (measured 2026-12-06: reordering a queue by
+    `pool release` and a re-file killed the role's launcher each time). The order is each record's `queued_ts`."""
+
+    def setUp(self):
+        self.h = Host()
+        self.addCleanup(self.h.close)
+        self.pr = self.h.pr
+
+    def waiting(self, *rows):
+        """Synthetic waiting requests (this process stands in for each `pool reserve`), filed in the order given."""
+        with self.pr._locked():
+            d = self.pr.load()
+            for n, (rid, want, owner) in enumerate(rows):
+                d[rid] = {"id": rid, "for": owner, "until": "job:x", "state": "waiting", "want": want,
+                          "pid": os.getpid(), "pid_start": "", "host": "testhost", "queued_ts": 1000.0 + n,
+                          "holds": [], "devices": [], "cpu": False, "waiting": "behind"}
+            self.pr._save(d)
+
+    def line(self):
+        return [r["id"] for r in self.pr.queue()]
+
+    def test_two_requests_after_and_before(self):
+        pr = self.pr
+        self.waiting(("rA", "gpus:1", "s/a"), ("rB", "gpu@GPU-small", "s/b"))
+        self.assertIn("behind the request rA", pr.ahead_of(pr.load()["rB"], pr.load()))
+        out = pr.move("rB", before="rA", emit=False)
+        self.assertEqual(self.line(), ["rB", "rA"])
+        self.assertEqual((out["position"], [r["id"] for r in out["passed"]]), (1, ["rA"]))
+        self.assertEqual(pr.ahead_of(pr.load()["rB"], pr.load()), "")
+        self.assertIn("behind the request rB", pr.ahead_of(pr.load()["rA"], pr.load()))
+        self.assertEqual(pr.load()["rB"]["moved"]["how"], "before rA")
+        self.assertTrue(pr.move("rB", before="rA", emit=False)["unchanged"])  # already there: nothing written
+        pr.move("rB", after="rA", emit=False)
+        self.assertEqual(self.line(), ["rA", "rB"])
+        rows = {r["id"]: r for r in pr.report()}
+        self.assertEqual((rows["rA"]["position"], rows["rB"]["position"]), (1, 2))
+
+    def test_three_requests_first_last_after_before(self):
+        pr = self.pr
+        self.waiting(("r1", "gpus:1", "s/a"), ("r2", "gpus:2", "s/b"), ("r3", "gpu@GPU-big", "s/c"))
+        pr.move("r3", first=True, emit=False)
+        self.assertEqual(self.line(), ["r3", "r1", "r2"])
+        pr.move("r3", last=True, emit=False)
+        self.assertEqual(self.line(), ["r1", "r2", "r3"])
+        self.assertLess(pr.load()["r3"]["queued_ts"], time.time(), "last, but still ahead of a request filed later")
+        pr.move("r3", after="r1", emit=False)
+        self.assertEqual(self.line(), ["r1", "r3", "r2"])
+        pr.move("r1", before="r2", emit=False)
+        self.assertEqual(self.line(), ["r3", "r1", "r2"])
+        pr.move("r2", first=True, emit=False)
+        self.assertEqual(self.line(), ["r2", "r3", "r1"])
+        self.assertEqual([r["position"] for r in sorted(pr.report(), key=lambda r: r["position"])], [1, 2, 3])
+        # keys that tie (or have no float between them) are nudged so the line is exactly as asked
+        with pr._locked():
+            d = pr.load()
+            for rid in d:
+                d[rid]["queued_ts"] = 5.0
+            pr._save(d)
+        self.assertEqual(self.line(), ["r1", "r2", "r3"])  # a tie goes by id
+        pr.move("r3", after="r1", emit=False)
+        self.assertEqual(self.line(), ["r1", "r3", "r2"])
+
+    def test_refusals_say_why(self):
+        pr = self.pr
+        held = pr.reserve("gpu@GPU-big", "s/held", "job:x")
+        self.waiting(("rA", "gpus:1", "s/a"), ("rB", "gpus:1", "s/b"), ("rC", "gpu@GPU-small", "s/c"),
+                     ("rD", "cpu-heavy", "s/d"))
+        with pr._locked():
+            d = pr.load()
+            d["rE"] = dict(d["rA"], id="rE", host="otherhost")
+            d["rF"] = dict(d["rA"], id="rF", pid=999999999)
+            pr._save(d)
+        cases = [
+            (dict(rid=held["id"], first=True), "is a held reservation"),
+            (dict(rid="rA", after=held["id"]), "is a held reservation"),
+            (dict(rid="r0101-none", first=True), "no request or reservation by that id on testhost"),
+            (dict(rid="rA", before="r0101-none"), "no request or reservation by that id"),
+            (dict(rid="rE", first=True), "waits on otherhost, not testhost"),
+            (dict(rid="rF", first=True), "process is gone"),
+            (dict(rid="rD", before="rA"), "want nothing in common"),
+            (dict(rid="rD", first=True), "nothing waits for it"),
+            (dict(rid="rA", after="rA"), "relative to itself"),
+            (dict(rid="rA"), "exactly one of"),
+        ]
+        before = pr.load()
+        for kw, why in cases:
+            with self.subTest(**kw), self.assertRaises(pr.MoveRefused) as cm:
+                pr.move(emit=False, **kw)
+            self.assertIn(why, str(cm.exception))
+        self.assertEqual(pr.load(), before, "a refused move changes nothing")
+        # rC (gpu@GPU-small) and rB (gpus:1) compete: that move stands
+        self.assertEqual(pr.move("rC", before="rA", emit=False)["position"], 1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = pr.cmd_move(argparse.Namespace(id="rD", after="rA", before=None, first=False, last=False, note="",
+                                                by="", json=False))
+        self.assertEqual(rc, 1)
+        self.assertIn("MOVE-REFUSED: rD (cpu-heavy) and rA (gpus:1) want nothing in common", out.getvalue())
+        pr.release(held["id"])
+
+    def test_events_reach_each_affected_owner_and_the_line_is_printed(self):
+        pr = self.pr
+        self.waiting(("rA", "gpus:1", "s/a"), ("rB", "gpus:1", "s/b"), ("rB2", "gpus:1", "s/b"),
+                     ("rC", "gpu@GPU-big", "s/c"), ("rD", "cpu-heavy", "s/d"))
+        got = []
+        out = io.StringIO()
+        with patch.object(pr, "_emit", side_effect=lambda rec, kind, note, extra=None: got.append(
+                (rec["for"], kind, note, extra))), contextlib.redirect_stdout(out):
+            rc = pr.cmd_move(argparse.Namespace(id="rC", after=None, before=None, first=True, last=False,
+                                                note="arbiter call", by="operator", json=False))
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("MOVED rC first on testhost by operator: now 1 of 5 in line", text)
+        self.assertIn("  1. rC for s/c: gpu@GPU-big", text)
+        self.assertIn("  2. rA for s/a: gpus:1", text)
+        self.assertEqual([g[0] for g in got], ["s/c", "s/a", "s/b"],
+                         "the mover's owner, then each owner it passed, once")
+        self.assertTrue(all(g[1] == "reservation-moved" for g in got))
+        self.assertIn("rC moved first on testhost: now 1 of 5 in line by operator: arbiter call", got[0][2])
+        self.assertIn("rC (s/c) moved ahead of your rB, rB2 on testhost", got[2][2])
+        self.assertEqual([r["id"] for r in got[0][3]["move"]["passed"]], ["rA", "rB", "rB2"])  # not rD: cpu-heavy
+
+    def test_a_waiting_reserve_grants_in_the_new_order_without_a_restart(self):
+        h, pr = self.h, self.pr
+        busy = h.outside_hold("GPU-small", "ci")
+        p1 = h.reserve_cli("gpu@GPU-small", owner="resvtest/one")
+        r1 = wait_for(lambda: list(h.records()))[0]
+        p2 = h.reserve_cli("gpu@GPU-small", owner="resvtest/two")
+        r2 = wait_for(lambda: [r for r in h.records() if r != r1])[0]
+        wait_for(lambda: "behind the request " + r1 in (h.records()[r2].get("waiting") or ""))
+        out = pr.move(r2, first=True, by="operator", emit=False)
+        self.assertEqual([r["id"] for r in out["queue"]], [r2, r1])
+        wait_for(lambda: "behind the request " + r2 in (h.records()[r1].get("waiting") or ""))
+        h.drop(busy)
+        won = wait_for(lambda: (h.records().get(r2) or {}).get("state") == "held")
+        self.assertTrue(won)
+        time.sleep(0.5)
+        self.assertEqual(h.records()[r1]["state"], "waiting")
+        self.assertEqual(h.held_by(), {"GPU-small": "research:resvtest/two"})
+        so, se = p2.communicate(timeout=30)
+        self.assertEqual((p2.returncode, json.loads(so)["id"]), (0, r2), se)
+        with self.assertRaises(pr.MoveRefused):
+            pr.move(r2, last=True, emit=False)  # held now: it has no place in line
+        pr.release(r2)
+        wait_for(lambda: (h.records().get(r1) or {}).get("state") == "held")
+        so, se = p1.communicate(timeout=30)
+        self.assertEqual((p1.returncode, json.loads(so)["id"]), (0, r1), se)
+        self.assertEqual(h.held_by(), {"GPU-small": "research:resvtest/one"})
+        pr.release(r1)
+
+    # ---- a move racing a grant (the #291 pattern: the other party acts at the worst moment) ----
+
+    def test_a_move_during_a_grant_waits_for_it_and_finds_it_held(self):
+        pr = self.pr
+        self.waiting(("rB", "gpus:1", "s/b"))
+        with pr._locked():
+            d = pr.load()
+            d["rB"]["queued_ts"] = time.time() + 3600  # filed after the request below
+            pr._save(d)
+        real_take = pr._take
+        seen = {}
+
+        def take_while_moving(*args, **kw):  # the move starts while this request holds acquire.lock mid-grant
+            def mover():
+                try:
+                    seen["out"] = pr.move("rB", first=True, emit=False)
+                except pr.MoveRefused as exc:
+                    seen["refused"] = str(exc)
+                seen["at"] = time.monotonic()
+            t = threading.Thread(target=mover)
+            t.start()
+            time.sleep(0.5)
+            seen["blocked"] = t.is_alive()
+            seen["took"] = time.monotonic()
+            seen["thread"] = t
+            return real_take(*args, **kw)
+
+        with patch.object(pr, "_take", side_effect=take_while_moving):
+            a = pr.reserve("gpu@GPU-small", "s/a", "job:x", timeout_min=0.2)
+        seen["thread"].join(30)
+        self.assertTrue(seen["blocked"], "the move waits for the grant under way")
+        self.assertGreater(seen["at"], seen["took"])
+        self.assertIn("rB", seen.get("refused", "") or "", seen)
+        self.assertNotIn("out", seen)
+        held = [r for r in pr.load().values() if r.get("state") == "held"]
+        self.assertEqual([r["id"] for r in held], [a["id"]])
+        pr.release(a["id"])
+
+    def test_a_move_just_before_the_grant_is_honoured_under_the_lock(self):
+        pr = self.pr
+        self.waiting(("rB", "gpus:1", "s/b"))
+        with pr._locked():
+            d = pr.load()
+            d["rB"]["queued_ts"] = time.time() + 3600
+            pr._save(d)
+        real = pr.ahead_of
+        calls = {"n": 0}
+
+        def ahead_then_moved(rec, records):  # first in line at its look; moved behind rB before it takes the lock
+            why = real(rec, records)
+            calls["n"] += 1
+            if calls["n"] == 1 and rec["id"] != "rB":
+                self.assertEqual(why, "")
+                pr.move("rB", first=True, emit=False)
+            return why
+
+        with patch.object(pr, "ahead_of", side_effect=ahead_then_moved), self.assertRaises(ValueError) as cm:
+            pr.reserve("gpu@GPU-small", "s/a", "job:x", timeout_min=0.03)
+        self.assertIn("behind the request rB", str(cm.exception))
+        self.assertEqual(self.h.held_by(), {}, "nothing was taken")
+        self.assertEqual([r["state"] for r in pr.load().values()], ["waiting"])
+
+    def test_moves_racing_grants_never_grant_a_device_twice(self):
+        h, pr = self.h, self.pr
+        busy = h.outside_hold("GPU-small", "ci")
+        procs, rids = [], []
+        for n in range(3):
+            procs.append(h.reserve_cli("gpu@GPU-small", owner=f"resvtest/r{n}"))
+            rids.append(wait_for(lambda: [r for r in h.records() if r not in rids])[0])
+        stop = threading.Event()
+        bad = []
+
+        def shuffle():
+            i = 0
+            while not stop.is_set():
+                try:
+                    pr.move(rids[i % 3], first=bool(i % 2), last=not i % 2, emit=False)
+                except pr.MoveRefused:
+                    pass
+                i += 1
+
+        def watch():
+            while not stop.is_set():
+                held = [r for r in pr.load().values() if r.get("state") == "held"
+                        and "GPU-small" in [d["uuid"] for d in r.get("devices") or []]]
+                if len(held) > 1:
+                    bad.append([r["id"] for r in held])
+                time.sleep(0.01)
+
+        ts = [threading.Thread(target=shuffle), threading.Thread(target=watch)]
+        for t in ts:
+            t.start()
+        try:
+            h.drop(busy)
+            for _ in range(3):
+                winner = wait_for(lambda: [r for r in h.records().values() if r.get("state") == "held"])
+                self.assertEqual(len(winner), 1)
+                time.sleep(0.3)
+                self.assertEqual(len([r for r in h.records().values() if r.get("state") == "held"]), 1)
+                pr.release(winner[0]["id"])
+        finally:
+            stop.set()
+            for t in ts:
+                t.join(30)
+        self.assertEqual(bad, [], "two reservations never list the same device")
+        for p in procs:
+            so, se = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 0, so + se)
 
 
 PSI_BAD = "some avg10=82.00 avg60=74.50 avg300=40.00 total=1\nfull avg10=71.00 avg60=66.20 avg300=30.00 total=1\n"
