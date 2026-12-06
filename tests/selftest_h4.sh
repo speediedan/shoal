@@ -81,6 +81,7 @@ python3 "$TESTD/test_claude_daemon.py" || fail "the durable Claude daemon servic
 python3 "$TESTD/test_ask_answers.py" || fail "answers name their asks by id and reach a role at an open question (tests/test_ask_answers.py)"
 python3 "$TESTD/test_held_asks.py" || fail "an ask the maintainer deferred is held, never raised, and still shown (tests/test_held_asks.py)"
 python3 "$TESTD/test_question_attached.py" || fail "a client left at an open question while offline: shoal detach, the seats paged (tests/test_question_attached.py)"
+python3 "$TESTD/test_question_held.py" || fail "a question only the agents row shows: the answer goes through it, a long hold offline is paged (tests/test_question_held.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"
 
 echo "== 1 working context: scope derives, migrate converts and removes scope"
@@ -3346,6 +3347,19 @@ assert conds[0]["detail"].startswith(want) and f"`shoal detach --shoal {spec.sid
 SIDE["up"]["held_pid_since"] = ago(5)
 assert not [c for c in health.evaluate(spec, View(led, spec), {}) if c["condition"] == "question-attached"], "threshold"
 SIDE["up"]["held_pid_since"] = ago(15)
+# --- no client at the question (2026-12-06: a background session's question, open ten hours): question-held, past
+# question_held_min (30), says whether an answer is pending and the remedy
+WITH_CLIENT = SIDE["up"]
+SIDE["up"] = {k: v for k, v in WITH_CLIENT.items() if k not in ("held_pid", "held_pid_since", "held_client")}
+SIDE["up"]["held_since"] = ago(45)
+found = {c["condition"]: c for c in health.evaluate(spec, View(led, spec), {})}
+qh = found.get("question-held")
+assert qh and "question-attached" not in found and qh["key"] == f"question-held:{SIDE['up']['held_since']}", found
+QH = "held: its session has sat at an open question for 45 min with no client attached; user offline."
+assert qh["detail"].startswith(QH) and "no answer is pending" in qh["detail"] and "re ask <n> [<id>]" in qh["detail"], qh
+SIDE["up"]["held_since"] = ago(20)
+assert "question-held" not in {c["condition"] for c in health.evaluate(spec, View(led, spec), {})}, "threshold"
+SIDE["up"] = WITH_CLIENT
 PAGES, SEATS = [], []
 health.page_user = lambda spec, text, state, dry_run=False: PAGES.append(text) or "page"
 health.tell_seat = lambda label, text: SEATS.append((label, text)) or "woken: deliver"
@@ -3381,6 +3395,17 @@ SIDE["up"].update(held_pid_since=ago(20))
 COND[:] = [dict(conds[0], key=f"question:{ME}:{SIDE['up']['held_pid_since']}")]
 out, st = run()
 assert len(SEATS) == 2, SEATS
+# question-held: the seats are paged once a hold, and the held unacked-work line says why
+SIDE["up"] = {k: v for k, v in WITH_CLIENT.items() if k not in ("held_pid", "held_pid_since", "held_client")}
+SIDE["up"]["held_since"] = qh["since"]
+COND[:] = [qh, dict(offer, key="offer:o-44c")]
+out, st = run({"last_wake": {"up": ago(12)}})
+assert len(SEATS) == 3 and SEATS[2][1].startswith("up: " + QH), SEATS
+assert "up question-held step1:page -> page seat(s) ops: mailed" in out, out
+assert (f"up unacked-work step1:wake -> held (woken 12 min ago (gap 30); its watcher holds every wake at an open "
+        f"question since {qh['since']}: answer it with `re ask <n> [<id>]` from the Asks path, or attach and answer)") in out, out
+out, st = run()
+assert len(SEATS) == 3 and "question-held" not in out, ("once a hold", SEATS, out)
 led.append("user", "system", mode="user-offline", state="off")
 print("question held by a client ok")
 PY2

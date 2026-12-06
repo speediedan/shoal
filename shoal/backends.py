@@ -1182,9 +1182,12 @@ class ClaudeBackend(Backend):
           `confirm`: called just before the stop, it returns why not to ('' to go on), and the wake is deferred;
         - `FAILED ...`: the resume did not take (after a stop too); the caller retries.
         A turn stopped at a question is resumed with QUESTION_CLOSED_NOTE first, by a retry as well: the note goes on
-        whenever the session's transcript ends at a question nobody answered."""
+        whenever the session's transcript ends at a question nobody answered, or its row still says it waits at one
+        (health.claude_question_id). Nothing here needs the question's id: a background session's open question is not
+        in its transcript (measured 2026-12-06), and the stop (by job id) and the resume (by conversation id, with the
+        answer as the prompt) work the same without it."""
         import time as _time
-        from health import claude_job_state, claude_liveness, claude_open_prompt, claude_prompt_open
+        from health import claude_job_state, claude_liveness, claude_prompt_open, claude_question_id
         mode = direct_wake_mode(spec)
         row = self._row(session, include_stopped=True) if session else None
         full = str((row or {}).get("sessionId") or session)
@@ -1192,7 +1195,7 @@ class ClaudeBackend(Backend):
         if row is None:
             why = "session not listed"
         elif not row.get("pid"):
-            text = (QUESTION_CLOSED_NOTE if claude_open_prompt(full) else "") + RESUMED_NOTE + text
+            text = (QUESTION_CLOSED_NOTE if claude_question_id(row, full) else "") + RESUMED_NOTE + text
             return self._resume(row, full, text, dry_run, anchor=getattr(spec, "dir", ""))
         else:
             live = claude_liveness(row)

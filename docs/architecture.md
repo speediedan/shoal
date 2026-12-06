@@ -926,6 +926,7 @@ off. The record goes once the spec names a new session ("recovered: session <new
 attempt(s)"). A restart already under way (the role's restart lock) is not a failure.
 | `wakes-held` | the role's live watcher holds new events for an interactive client attached to its exec session (`codex resume`, `muse resume`: a native view opened from the role's card and left open), as its sidecar records; keyed by the hold, so one page per hold. While it holds, the role's other ladders hold too (below). While the maintainer is offline, a card's client is ended at 60 (`detach_cards`, below) | page 30 (`ATTACHED_PAGE_MIN`) |
 | `question-attached` | the maintainer is offline and the role's live watcher holds events at a Claude open question while a `claude attach` client is attached to the session (the watcher records it: `held_pid`, `held_pid_since`), for `features.health.question_attached_min` (default 10) since the watcher first saw that client; keyed by the client and the hold, so one page per hold. Detail: "held: client attached (pid N on <host>) with an open question; user offline", with the remedy `shoal detach --shoal <id> --slug <role>`. Paged to the operator seats `offline on --proxy` recorded (below), never detached from here | page 0, to the seats |
+| `question-held` | the maintainer is offline and the role's live watcher has held events at a Claude open question with no client attached (`held_reason` `question`, no `held_pid`) for `features.health.question_held_min` (default 30) since its hold began; keyed by the hold, so one page per hold. Detail: "held: its session has sat at an open question for N min with no client attached; user offline", whether an answer is pending (`ledger_watch.pending_answers`: an `is_answer` msg its watcher has not delivered and its mail cursor does not cover, with `question_stays` when something keeps it), and the remedy: answer through the Asks path (`shoal msg --wake --text "re ask <n> [<id>] ..."`, the role's asks named), which the watcher delivers through the question, or attach and answer. Paged to the operator seats like `question-attached` | page 0, to the seats |
 | `turn-ended-active` (`continuation`) | status `active`, session proven between turns | wake at `after_min`, wake 30 later, page 90 later |
 | `checkout-stuck` (when `watch_checkouts` lists it) | a shared checkout has an operation left in progress, a local file differing from one its upstream changed, or commits on both sides; behind alone is not stuck | page 60 |
 | `stale-active` (when `continuation` is off) | status `active`, no ledger write, session between turns | wake 90, page 180 |
@@ -952,7 +953,8 @@ deliver"), and holds every other ladder of that role (not `watcher-dead` or the 
 from it would be held too, and its page would say "woken Nx without effect" of wakes that were never delivered
 (measured 2026-11-22: a user offer sat 6 h behind a client opened from a card and left open, paged as just that). When
 the client exits, each held ladder starts over from that moment, so it counts only wakes the role actually received.
-An open question is the role's own ask, which the daily digest already carries, so it pages nothing of its own; a page
+An open question is the role's own ask, which the daily digest already carries, so it pages nothing of its own while
+the maintainer is online (offline, a long one is paged to the seats: `question-held`, below); a page
 that falls due while one holds the wakes says they wait undelivered at the question instead of "without effect".
 
 **A client attached at an open question while the maintainer is offline (`question-attached`).** The maintainer's answer
@@ -981,6 +983,13 @@ step1:wake -> held (woken 12 min ago (gap 30))", nobody was paged, and the role'
   ... --session <id>`), as this user, and nothing else: never the session's worker, its watcher, an observer or a `shoal
   view`, here or on another host (that view returns to its card, or says it is detached). It prints each pid it ended.
 
+**A long hold at a question with nobody attached while the maintainer is offline (`question-held`).** With no client
+there, only an answer moves the hold, and with the maintainer offline nobody is told: health said only "unacked-work
+step1:wake -> held (woken 12 min ago (gap 30))", every tick (measured 2026-12-06: a background session's question held
+every wake for ten hours). So once the hold passes `features.health.question_held_min` (30 min) health pages the seats
+`offline on --proxy` recorded, once a hold, saying whether an answer is already pending and the remedy (above), and a
+wake step of another ladder held meanwhile says the wakes wait at the question and how to answer it.
+
 **The maintainer's answer goes through an open question.** A Claude role raises its recorded asks as an in-chat
 question, and the maintainer may answer the same asks from the Asks dialog. That answer is a woken `user` msg, which a
 watcher held until the question was answered in the chat too (measured 2026-11-25: an answer sat undelivered behind the
@@ -994,21 +1003,32 @@ these hold:
 - the answer is for an ask the role has now (`is_answer`: a `user` msg to the role itself, sent with a wake, not a
   request, naming an ask by its id or opening words). A number alone, or an ask since answered, replaced or reworded,
   stops nothing: it waits, and `next` reports it;
-- the turn sits at a question of its own (`question_stays`): the transcript ends at an AskUserQuestion with no result
-  (not a permission prompt), nothing is in flight in the background but the role's own waiters, no `claude attach`
-  client holds the session on this host (the person there answers in the chat; a session that cannot be read counts as
-  held), and `features.health.direct_wake` is not `dead`. `deliver` reads whether the session is mid-turn again and asks
+- the turn sits at a question of its own (`question_stays`): the transcript ends at an AskUserQuestion with no result,
+  or the `claude agents` row says the session waits for input (`waitingFor` "input needed", or status `waiting` with no
+  `waitingFor`; `health.claude_row_question`), never another kind of prompt (a `waitingFor` naming a permission, say,
+  holds wakes but is not closed for an answer); nothing is in flight in the background but the role's own waiters, no
+  `claude attach` client holds the session on this host (the person there answers in the chat; a session that cannot be
+  read counts as held), and `features.health.direct_wake` is not `dead`. `deliver` reads whether the session is mid-turn again and asks
   `question_stays` again (`confirm`) right before the stop, so a question answered in the chat meanwhile is left alone and
   the answer is read at the role's boundary;
 - it has not closed another question already: the sidecar's `through` keeps `<msg>@<question>` of the last answer
-  delivered this way, beside the `delivered` ids.
+  delivered this way, beside the `delivered` ids. The question is the transcript's tool use id, or, when only the row
+  shows it, a stand-in `row:<startedAt or pid>` (`health.claude_question_id`): the resume that delivers the answer starts
+  a new worker, so a question after it has a new stand-in.
+
+A background session's open AskUserQuestion is not in its transcript while it is open (measured 2026-12-06: ten hours
+after the call the row said `waitingFor` "input needed", the transcript ended at the Bash call before it, and `claude
+attach` showed the question live). The watcher's hold trusted the row and `question_stays` the transcript, so every
+wake was held at the question and the maintainer's answer never went through it, until a person attached. Both now read
+the question the same way. Nothing in the delivery needs the question's id: the stop names the job and the resume the
+conversation, with the answer as its prompt.
 
 A resume that fails after the stop returns `FAILED after stop ...` (it read `stop+FAILED ...` and counted as delivered),
 so the watcher retries it at its next tick as a resume of a session with no worker, with the same note: the note goes on
-whenever the transcript ends at a question nobody answered. A CLI call that times out counts as a failure too. The closed
-question's tool use stays in the transcript without a result, so `health.claude_open_prompt` also reads a prompt after
-it (a `user` entry that is no tool result, meta or sidechain entry) as closing it; a message queued while a question is
-open is a queue operation there, never such an entry. What this cannot see: a person at the session from another client
+whenever the transcript ends at a question nobody answered, or the row still says the session waits at one. A CLI call
+that times out counts as a failure too. The closed question's tool use stays in the transcript without a result, so
+`health.claude_open_prompt` also reads a prompt after it (a `user` entry that is no tool result, meta or sidechain
+entry) as closing it; a message queued while a question is open is a queue operation there, never such an entry. What this cannot see: a person at the session from another client
 than `claude attach` (Remote Control).
 
 `shoal msg --by user --wake` naming asks prints what becomes of the answer, in its dry run too
