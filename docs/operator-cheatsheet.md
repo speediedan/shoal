@@ -256,6 +256,11 @@ export S=<id> SPEC=<path to the group's spec>
                                                     # job: monitors (with --shoal), over the 40 KB live-doc budget
     shoal doc-trim <doc> --dry-run                  # the incarnation blocks older than the previous one it would move
     shoal doc-trim <doc> [--log <log>]              # move them to the companion log, a pointer line in each place
+    shoal doc-trim <doc> --bullets --dry-run        # also old items inside fixed sections (running, monitors,
+                                                    # pointers; decisions only when marked superseded), and each kept one
+    shoal doc-check <doc> --shoal <id> --slug <role> --refresh-running [--create-running]
+                                                    # rewrite the doc's RUNNING block from the role's jobs, watcher
+                                                    # and reservations (5 s a remote read; never edit inside it)
     shoal lifecycle checkpoint <doc>                # bounded (15 s); a large directory reads "partial: N of M files"
     shoal lifecycle deep-pass <doc>                 # includes point_in_time/already_read/ files as archive candidates
     ```

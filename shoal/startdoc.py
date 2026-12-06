@@ -3,6 +3,7 @@
 it alone, and `shoal doc-check`, which says whether a doc meets it.
 
     shoal doc-check <path> [--since UTC] [--json]
+    shoal doc-check <path> --shoal ID --slug SLUG --refresh-running [--create-running]   (the RUNNING block: runblock.py)
     shoal doc-init <path> --role SLUG --mission TEXT [--shoal ID] [--title T] [--next "a; b"] [--grants "a; b"] [--dry-run]
 
 A start doc is a present-tense live plan. Required:
@@ -85,6 +86,9 @@ def last_updated(text: str) -> datetime.datetime | None:
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 SECTION = re.compile(r"^##\s")
+# the generated RUNNING block's markers (`doc-check --refresh-running`): shoal rewrites only what is between them
+RUN_BEGIN = "<!-- shoal:running begin -->"
+RUN_END = "<!-- shoal:running end -->"
 
 
 def prose(lines: list[str]) -> list[bool]:
@@ -241,6 +245,10 @@ def v2_warnings(path: str, text: str, sid: str = "", cap: int | None = None) -> 
             moves = (f"`shoal doc-trim {path}` moves the {len(p['blocks'])} block{'' if len(p['blocks']) == 1 else 's'} "
                      "they lead (--dry-run shows them); rewrite the rest without a tag" if p["blocks"] else
                      "none leads a block doc-trim moves: rewrite them without a tag, or move them to the log")
+            extra = len(doctrim.plan(text, bullets=True)["blocks"]) - len(p["blocks"])
+            if extra > 0:
+                moves += (f"; `--bullets` also moves {extra} old item{'' if extra == 1 else 's'} from the fixed sections "
+                          "(running, monitors, pointers; decisions only when marked superseded)")
             out.append(f"{len(old)} incarnation tag{'' if len(old) == 1 else 's'} older than the previous incarnation "
                        f"{fam}{cur - 1} ({fam}{old[0]}{'' if len(old) == 1 else f' to {fam}{old[-1]}'}; advisory): "
                        f"history belongs in the log; {moves}")
@@ -273,7 +281,20 @@ def cmd_doc_check(a) -> int:
     if a.since and since is None:
         print(f"doc-check: --since {a.since!r} is not a timestamp (use UTC, for example 2026-10-22T19:05Z)")
         return 2
+    running = None
+    if getattr(a, "refresh_running", False) or getattr(a, "create_running", False):
+        if not (getattr(a, "sid", "") and getattr(a, "slug", "")):
+            print("doc-check: --refresh-running reads a role's records: name it with --shoal <id> --slug <role>")
+            return 2
+        import runblock
+        running = runblock.refresh(a.path, a.sid, a.slug, create=bool(getattr(a, "create_running", False)))
     r = check(a.path, since, sid=getattr(a, "sid", "") or "")
+    if running is not None:
+        r["running"] = running
+        if not running["ok"]:
+            r["warnings"].insert(0, f"RUNNING block not refreshed: {running['note']}")
+        elif running["action"] == "absent":
+            r["warnings"].insert(0, running["note"])
     if getattr(a, "sid", "") and getattr(a, "slug", ""):
         try:
             import grants as _g
@@ -295,6 +316,8 @@ def cmd_doc_check(a) -> int:
     if a.json:
         print(json.dumps(r))
     else:
+        if running is not None and running["ok"] and running["action"] != "absent":
+            print(f"doc-check: {running['note']}")
         print(f"{'ok' if r['ok'] else 'FAIL'}  {r['path']}  (last updated {r['last_updated'] or 'none'})")
         for p in r["problems"]:
             print(f"  problem: {p}")
@@ -427,6 +450,12 @@ def add_parser(sub) -> None:
     p.add_argument("--shoal", dest="sid", default="", help="with --slug: warn on [grant: ...] markers no live grant covers")
     p.add_argument("--spec", default="")
     p.add_argument("--slug", default="")
+    p.add_argument("--refresh-running", action="store_true",
+                   help="with --shoal/--slug: rewrite the doc's RUNNING block (between its shoal:running markers) from "
+                        "the role's job, watcher and reservation records, then check")
+    p.add_argument("--create-running", action="store_true",
+                   help="with --refresh-running: add the block when the doc has none (under its ## Running heading, "
+                        "else as a new ## Running section)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_doc_check)
     p = sub.add_parser("doc-head", help="print a start doc's header (above its first section): a role's state, cheaply")

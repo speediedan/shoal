@@ -465,10 +465,10 @@ def alert_text(rec: dict) -> str:
             f"{str(rec.get('line', ''))[:200]})")
 
 
-def remote_state(host: str, unit: str) -> dict[str, str]:
+def remote_state(host: str, unit: str, timeout: float = 30) -> dict[str, str]:
     """{ActiveState, LoadState, rc, granted, rc_mtime, boot_id, result} for a remote unit in one ssh call; {}
-    when unreachable. `granted` is a placed job's grant-time marker (empty until its lease is granted); `result`
-    the unit's recorded `$SERVICE_RESULT` line (result_hook)."""
+    when unreachable (or no answer within `timeout` seconds). `granted` is a placed job's grant-time marker (empty
+    until its lease is granted); `result` the unit's recorded `$SERVICE_RESULT` line (result_hook)."""
     rp = remote_paths(unit)
     script = (f"systemctl --user show {shlex.quote(unit)}.service "
               f"-p LoadState,ActiveState 2>/dev/null; echo ---; cat {rp['rc']} 2>/dev/null || true; "
@@ -483,7 +483,7 @@ def remote_state(host: str, unit: str) -> dict[str, str]:
               # the alert scanner's file: its last records (job_alert.py); each carries its own sequence number
               f"echo ---; tail -n {ALERT_TAIL} {rp['alert']} 2>/dev/null; true")
     try:
-        r = _ssh(host, script, timeout=30)
+        r = _ssh(host, script, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     if r.returncode != 0:
@@ -506,15 +506,16 @@ REMOTE_STATE_TTL_S = 60.0  # one ssh read of a remote unit serves a long-lived r
 _REMOTE_STATE: dict[tuple[str, str], tuple[float, dict]] = {}
 
 
-def remote_state_cached(host: str, unit: str, ttl_s: float = REMOTE_STATE_TTL_S) -> dict[str, str]:
+def remote_state_cached(host: str, unit: str, ttl_s: float = REMOTE_STATE_TTL_S, timeout: float = 30) -> dict[str, str]:
     """remote_state, kept for `ttl_s` in this process (an unreachable answer too, so a dead route costs one ssh
-    timeout a minute, not one a read)."""
+    timeout a minute, not one a read). `timeout` bounds the ssh call (a start doc's RUNNING block waits a few seconds
+    a job, not 30)."""
     import time as _time
     k = (host, unit)
     hit = _REMOTE_STATE.get(k)
     if hit is not None and _time.monotonic() - hit[0] < ttl_s:
         return dict(hit[1])
-    st = remote_state(host, unit)
+    st = remote_state(host, unit, timeout=timeout)
     _REMOTE_STATE[k] = (_time.monotonic(), dict(st))
     return st
 
