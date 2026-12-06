@@ -300,6 +300,11 @@ export S=<id> SPEC=<path to the group's spec>
     shoal upgrade --spec $SPEC --set health.direct_wake='"dead"'   # Claude: never stop a live worker to wake it (default idle)
     ```
 
+  On any module change it also restarts the UI feeds and the `shoal-resources` sampler where they run (with
+  `--pull`, on each host whose checkout moved). The sampler also re-executes itself within about a minute of its code
+  changing on disk (one `resources_watch_reexec` journal line; `resources_watch_reexec_refused` when the new code does
+  not import, and it runs on): `journalctl --user -u shoal-resources | grep reexec`.
+
 ## Reports
 
 ```bash
@@ -335,8 +340,9 @@ The pool is this host plus every `[hosts.<server>]` route; each pool host needs 
 `worktree_root` with room for staged worktrees, and its own lease helper in `lease_cmd`.
 
 ```bash
-shoal pool probe --json                   # this host as the pool sees it (run it on each host once)
+shoal pool probe --json                   # this host as the pool sees it (run it on each host once); reads only
 shoal pool status                         # per host: capacity, holders (external ones marked), queue, predicted drain
+shoal pool expire                         # sweep this host's reservations now (the resources sampler does, every 15 s)
 shoal pool plan --shoal $S --dry-run      # the plan over this host's queued placed jobs, and transfers it would advise
 shoal job run --shoal $S --slug <role> --name <job> --place auto --needs gpu:1:nvidia:16 \
   --repo <checkout> --est 30 --dry-run -- <cmd>   # the decision, staging and wrapped command; nothing starts
@@ -357,6 +363,11 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   granted again, whichever role asks. `pool reserve` prints `RESERVE-WAITING <id>` when it has to wait; `pool release
   <id>` cancels it, and its `pool reserve` exits `RESERVE-CANCELLED`. A reservation whose `--until` passed, or whose
   holder died, is kept while a job placed in it still runs (`kept while <unit> runs` in `pool status`).
+- Reservations are swept (ended at `--until`, dropped when their holder or their `pool reserve` died) by each host's
+  `shoal-resources` sampler, by `pool status` (this host, before it reads) and `pool expire`; a waiting `pool reserve`
+  sweeps only the reservations blocking it. `pool probe` only reads, so a reservation past its `--until` can show for
+  up to one sample (15 s) on a peer. A pool host without the sampler: install it (`shoal resources install
+  --enable`), or run `ssh <route> shoal pool expire`.
 - A role in a GPU wait (a research wait on a `resv:` target, on reservations its holder names, or with a pool
   request of its own still waiting) is woken once per freeing event when GPUs free on a pool host: a device
   another role's reservation, a lease holder or a queued ticket held at the quorum's last run is free now, with

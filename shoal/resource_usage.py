@@ -8,11 +8,13 @@ It never acquires a lease, changes a host mode, or migrates a session.
 `--fast-interval` seconds (2) and reads files only, so it keeps recording while the host is too short of memory to
 start a process: memory PSI, MemAvailable/SwapFree/Dirty, per-cgroup memory and the top processes by RSS, appended
 to `fast-YYYYMMDD.jsonl` (format: FastSampler.record). The journal gets a start line, errors and a summary every
-`--summary-min` minutes, never each sample.
+`--summary-min` minutes, never each sample. When the code it runs changes on disk, `watch` re-executes itself in
+place between samples (CodeWatch), so a pull reaches the reservation sweep it runs without a service restart.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import datetime as dt
 import fcntl
@@ -24,6 +26,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -803,10 +806,129 @@ def full_sample(a):
     return s
 
 
+# ---- re-exec onto new code ---------------------------------------------------------------------------
+# Measured 2026-12-04: on one pool host `resources watch` had run 10 days on code from before several fixes. It imports
+# pool_reserve once and never reloads it, so a fix to the reservation sweep it runs took effect only after a manual
+# `systemctl --user restart shoal-resources`, and `shoal upgrade` did not restart that service.
+
+CODE_CHECK_S = 60.0    # how often `watch` stamps the code it runs (a few dozen stat calls)
+CODE_SETTLE_S = 5.0    # a changed stamp must read the same this much later (a pull still writing is not new code)
+REEXEC_ENV = "SHOAL_RESOURCES_REEXEC_TRIED"  # the stamps this process, and those it was exec'd from, already tried
+REEXEC_TRIED_MAX = 32
+PREFLIGHT_TIMEOUT_S = 60
+# what the sampler imports, at once or lazily per sample: each must import cleanly before it re-executes onto them
+PREFLIGHT_MODULES = ("resource_usage", "config", "pool", "pool_cli", "pool_metrics", "pool_reserve", "agent_rotation",
+                     "jobs", "maintenance", "roles", "role_time_adapters")
+
+
+def code_files(directory=None):
+    """The files whose change re-executes `watch`: every .py module beside this one (the package is flat), or this
+    file alone for a copied standalone sampler, which may sit among unrelated scripts."""
+    here = os.path.abspath(__file__)
+    d = directory or os.path.dirname(here)
+    if config is None and directory is None:
+        return [here]
+    try:
+        return sorted(os.path.join(d, n) for n in os.listdir(d) if n.endswith(".py"))
+    except OSError:
+        return []
+
+
+def code_stamp(directory=None):
+    """A cheap stamp of the code on disk: name, size and mtime of each code file. "" when none can be read."""
+    h, n = hashlib.sha256(), 0
+    for path in code_files(directory):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        n += 1
+        h.update(f"{os.path.basename(path)}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()[:16] if n else ""
+
+
+def preflight(directory=None):
+    """(True, "") when the code on disk imports cleanly in a fresh interpreter, (False, why) when it does not, (None,
+    why) when that could not be checked now (no process could be started: a host short of memory). `watch` re-executes
+    only onto code that starts, so a broken pull leaves the running sampler as it is."""
+    files = code_files(directory)
+    if not files:
+        return None, "no code files readable"
+    d = os.path.dirname(files[0])
+    have = {os.path.basename(f)[:-3] for f in files}
+    mods = [m for m in PREFLIGHT_MODULES if m in have]
+    script = "import sys; sys.path.insert(0, sys.argv[1]); import " + ", ".join(mods)
+    try:
+        r = subprocess.run([sys.executable, "-c", script, d], capture_output=True, text=True,
+                           timeout=PREFLIGHT_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)[:200]
+    if r.returncode != 0:
+        return False, ((r.stderr or r.stdout).strip().splitlines() or [f"rc={r.returncode}"])[-1][:200]
+    return True, ""
+
+
+class CodeWatch:
+    """When `watch` re-executes itself onto new code. Every CODE_CHECK_S it stamps the code files (code_stamp). A stamp
+    unlike the one it started on is due once it reads the same again CODE_SETTLE_S later, imports cleanly in a fresh
+    interpreter (preflight) and was not tried before by this process or any it was exec'd from (REEXEC_ENV carries
+    them across the exec). Each stamp is tried once: code that fails its preflight is logged once and the sampler runs
+    on, and a flapping tree cannot re-exec it in a loop. A later change is a new stamp and is tried in turn."""
+
+    def __init__(self, now, directory=None):
+        self.dir = directory
+        self.start = code_stamp(directory)
+        self.tried = [t for t in os.environ.get(REEXEC_ENV, "").split(",") if t]
+        self.next = now + CODE_CHECK_S
+        self.seen = ""
+
+    def poll(self, now):
+        """The stamp to re-execute onto now, or ""."""
+        if now < self.next:
+            return ""
+        self.next = now + CODE_CHECK_S
+        cur = code_stamp(self.dir)
+        if not cur or not self.start or cur == self.start or cur in self.tried:
+            self.seen = ""
+            return ""
+        if cur != self.seen:  # first sight: read it again shortly, a pull may still be writing
+            self.seen = cur
+            self.next = now + CODE_SETTLE_S
+            return ""
+        ok, why = preflight(self.dir)
+        if ok is None:  # not checkable now: the next check tries again
+            return ""
+        self.tried = (self.tried + [cur])[-REEXEC_TRIED_MAX:]
+        if not ok:
+            log({"resources_watch_reexec_refused": {"from": self.start, "to": cur, "why": why}})
+            return ""
+        return cur
+
+
+def reexec(frm, to, tried):
+    """Replace this process with the same command on the new code (same pid, so systemd keeps tracking it). Returns
+    only when the exec failed (1: `watch` exits with it, and systemd's Restart=on-failure starts the new code), or under
+    a test's stand-in for os.execv (0)."""
+    os.environ[REEXEC_ENV] = ",".join(tried[-REEXEC_TRIED_MAX:])
+    argv = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
+    log({"resources_watch_reexec": {"from": frm, "to": to, "pid": os.getpid()}})
+    sys.stderr.flush()
+    try:
+        os.execv(sys.executable, [sys.executable, *argv[1:]])
+    except OSError as exc:
+        log({"resources_watch_reexec_error": str(exc)[:200]})
+        return 1
+    return 0
+
+
 def watch(a, stop=None):
     """The `watch` loop: full samples every `interval` in a thread, fast records every `fast_interval` here, and a
     journal summary every `summary_min`. `stop()` true ends it (tests); a failed full sample ends it with the
-    exception, as before, so systemd restarts the service."""
+    exception, as before, so systemd restarts the service. When the code changes on disk (CodeWatch; off with
+    `--no-reexec`), the full-sample thread finishes the sample it is taking and stops, and once it has, between two
+    fast records, the process re-executes itself (reexec): no sample is cut off mid-write. SIGTERM (a `systemctl
+    restart`, `shoal upgrade`) ends it the same way: no new sample starts, and the one under way gets its join
+    timeout to finish."""
     stop = stop or (lambda: False)
     fast_s = float(getattr(a, "fast_interval", FAST_INTERVAL) or 0)
     fast = (FastSampler(a.host, a.directory, getattr(a, "proc_root", "/proc"),
@@ -815,11 +937,17 @@ def watch(a, stop=None):
     summary_s = float(getattr(a, "summary_min", SUMMARY_MIN) or 0) * 60
     log({"resources_watch_start": {"host": a.host, "directory": str(a.directory), "interval_s": a.interval,
                                    "fast_interval_s": fast_s, "summary_min": summary_s / 60}})
-    failed, done = [], threading.Event()
+    failed, done, halt = [], threading.Event(), threading.Event()
     counts = {"full": 0}
+    code = None if getattr(a, "no_reexec", False) else CodeWatch(time.monotonic())
+    pending, go = "", False
+    term, prev_term = [], None
+    if threading.current_thread() is threading.main_thread():
+        with contextlib.suppress(ValueError, OSError):  # the handler only records it: the loop acts within a tick
+            prev_term = signal.signal(signal.SIGTERM, lambda signum, _frame: term.append(signum))
 
     def full_loop():
-        while not done.is_set():
+        while not halt.is_set():
             t0 = time.monotonic()
             try:
                 full_sample(a)
@@ -828,13 +956,13 @@ def watch(a, stop=None):
                 failed.append(exc)
                 done.set()
                 return
-            done.wait(max(0.0, a.interval - (time.monotonic() - t0)))
+            halt.wait(max(0.0, a.interval - (time.monotonic() - t0)))
     worker = threading.Thread(target=full_loop, name="full-sample", daemon=True)
     worker.start()
     start = last_summary = time.monotonic()
     nxt = start
     try:
-        while not stop() and not failed:
+        while not stop() and not failed and not term:
             now = time.monotonic()
             if fast is not None and now >= nxt:
                 try:
@@ -854,15 +982,32 @@ def watch(a, stop=None):
                 counts["full"] = 0
                 log(s)
                 last_summary = now
+            if code is not None and not pending:
+                pending = code.poll(time.monotonic())
+                if pending:
+                    halt.set()  # the full-sample thread ends after the sample it is taking
+            if pending and not worker.is_alive():
+                go = True  # a safe point: no full sample under way, and the last fast record is written
+                break
             wake = nxt if fast is not None else now + 1.0
             if summary_s:
                 wake = min(wake, last_summary + summary_s)
-            done.wait(max(0.05, wake - time.monotonic()))
+            if code is not None and not pending:
+                wake = min(wake, code.next)
+            if pending:
+                wake = min(wake, now + 0.1)
+            done.wait(max(0.05 if not pending else 0.01, wake - time.monotonic()))
     finally:
+        halt.set()
         done.set()
         worker.join(timeout=max(10.0, a.interval))
+        if prev_term is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_term)
     if failed:
         raise failed[0]
+    if go:
+        return reexec(code.start, pending, code.tried)
     return 0
 
 
@@ -950,6 +1095,9 @@ def add_parser(sub):
         if name == "watch":
             q.add_argument("--fast-min-mib", type=float, default=FAST_MIN_MIB,
                            help="an app.slice unit below this many MiB is folded into the record's rest")
+            q.add_argument("--no-reexec", action="store_true",
+                           help="keep running the code loaded at start (by default the sampler re-executes itself, "
+                                "between samples, when its code changes on disk)")
             q.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
             q.add_argument("--cgroup-root", default="/sys/fs/cgroup", help=argparse.SUPPRESS)
         if name == "install":

@@ -61,11 +61,19 @@ calls = []
 def fake_run(argv, **_kw):
     calls.append(argv)
     active = argv[2] == "is-active" and argv[3] == "shoal-graph-feed.service"
-    return types.SimpleNamespace(returncode=0, stdout="active\n" if active else "inactive\n", stderr="")
+    enabled = argv[2] == "is-enabled" and argv[3] == upgrade.RESOURCES_UNIT  # installed, stopped by a crash
+    return types.SimpleNamespace(returncode=0, stdout="active\n" if active else "enabled\n" if enabled else
+                                 "inactive\n", stderr="")
 
 
-with patch.object(upgrade.subprocess, "run", fake_run):
+# a selftest's upgrade (its unit dir redirected to scratch) never reaches the user manager: the live feeds and the
+# resource sampler are not restarted by a test run
+with patch.object(upgrade.subprocess, "run", fake_run), patch.dict(os.environ, {"SHOAL_SYSTEMD_USER_DIR": "/scratch"}):
+    assert upgrade.ui_feeds_active() == [] and upgrade.resources_installed() is False and calls == [], calls
+
+with patch.object(upgrade.subprocess, "run", fake_run), patch.dict(os.environ, {"SHOAL_SYSTEMD_USER_DIR": ""}):
     assert upgrade.ui_feeds_active() == ["shoal-graph-feed.service"]
+    assert upgrade.resources_installed() is True
     calls.clear()
     import contextlib  # noqa: E402
     import io  # noqa: E402
@@ -78,10 +86,14 @@ with patch.object(upgrade.subprocess, "run", fake_run):
     assert synced.called and out.getvalue().splitlines()[0] == "pulled; skills: synced 2 copies", out.getvalue()
     assert ["systemctl", "--user", "restart", "shoal-graph-feed.service"] in calls, calls
     assert not any(c[2] == "restart" and c[3] == "shoal-ui-feed.service" for c in calls), "an inactive feed stays"
+    # the resource sampler runs the reservation sweep: it restarts on the pulled code too
+    assert ["systemctl", "--user", "restart", upgrade.RESOURCES_UNIT] in calls, calls
+    assert f"resources: {upgrade.RESOURCES_UNIT} restarted" in out.getvalue(), out.getvalue()
     calls.clear()
     with patch.object(upgrade, "pull_here", return_value=(0, "already at", False)), \
             patch.object(skills, "sync", return_value=[]):
         upgrade.cmd_upgrade(types.SimpleNamespace(pull_only=True, dry_run=False))
     assert not any(c[2] == "restart" for c in calls), "nothing moved: nothing restarts"
 
-print("upgrade --pull: current, behind, dirty, detached and not a clone ok; UI feeds restart and skills sync where pulled")
+print("upgrade --pull: current, behind, dirty, detached and not a clone ok; UI feeds and the resource sampler restart "
+      "and skills sync where pulled")

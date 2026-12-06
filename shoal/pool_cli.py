@@ -157,11 +157,14 @@ def holder_history(host: str, now: float | None = None) -> dict[str, list[float]
     return out
 
 
-def probe(now: float | None = None, expire: bool = True) -> dict:
+def probe(now: float | None = None, expire: bool = False) -> dict:
     """This host as a pool member: lease status from the configured helper's `--status --json`, the
     latest resource sample's devices and memory (a live read when there is none fresh), cores, CI
-    environments, worktree root and the probe's time. `expire=False` reads the reservations as they stand and ends
-    none (a reader, such as the health quorum, rather than the pool's own sweep)."""
+    environments, worktree root and the probe's time. It reads the reservations as they stand and ends none:
+    the reservation sweep (pool_reserve.expire) runs in the `resources watch` sample, in `pool status` and `pool
+    expire`, never in a probe, so a peer's probe of this host, the planner's and every `pool reserve` do not each
+    start one (measured 2026-12-04: a double grant came from a sweep racing a grant; see pool_reserve.expire).
+    `expire=True` sweeps first (`pool probe --expire`)."""
     import resource_usage
     now = time.time() if now is None else now
     host = config.server()
@@ -716,10 +719,20 @@ def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
     """A research job runs only inside a reservation its role owns, on that reservation's host, with no
     lease of its own (the reservation holds it) and only the reservation's devices visible."""
     import jobs
+    import pool_reserve
     owner = f"{a.sid}/{a.slug}"
     owned = [(h, r) for h in hosts for r in h.get("reservations") or []
              if r.get("for") == owner and (r.get("state") or "held") == "held"
              and (not a.reservation or r.get("id") == a.reservation)]
+    # a probe reads reservations as they stand, so one whose --until time has passed may not be swept yet (its host's
+    # next `resources watch` sample ends it): never place new work in it, where it would be kept for that job
+    ended = [r["id"] for _h, r in owned if pool_reserve.past_until(r, now)]
+    owned = [(h, r) for h, r in owned if r["id"] not in ended]
+    if not owned and ended:
+        print(f"JOB-REFUSED: {owner}'s reservation {', '.join(ended)} reached its --until and is being released; "
+              f"take a new one first: {config.cli()} pool reserve --host <host> "
+              f"--resources gpu@<uuid>|gpus:N|cpu-heavy --for {owner} --until <ISO|job:{a.name}>")
+        return 3
     if not owned:
         mine = f" {a.reservation}" if a.reservation else ""
         waiting = [r["id"] for h in hosts for r in h.get("reservations") or []
@@ -1235,11 +1248,45 @@ def _gib(v) -> str:
 
 
 def cmd_probe(a) -> int:
-    print(json.dumps(probe(), indent=None if a.json else 1))
+    print(json.dumps(probe(expire=bool(getattr(a, "expire", False))), indent=None if a.json else 1))
+    return 0
+
+
+def sweep_here(now: float | None = None) -> tuple[list[dict], str]:
+    """(the reservations this host's sweep ended, the error that stopped it or ""): the explicit sweep `pool status`
+    and `pool expire` run before they read. A host that opted out of the pool keeps no reservations to sweep."""
+    if not config.pool_member():
+        return [], ""
+    try:
+        import pool_reserve
+        return pool_reserve.expire(now), ""
+    except Exception as exc:  # noqa: BLE001 - the status is still shown, with the reservations as they stand
+        return [], str(exc)[:200]
+
+
+def cmd_expire(a) -> int:
+    gone, err = sweep_here()
+    if a.json:
+        print(json.dumps({"host": config.server(), "ended": [{"id": r.get("id"), "for": r.get("for"),
+                                                              "why": r.get("released")} for r in gone],
+                          **({"error": err} if err else {})}))
+        return 1 if err else 0
+    for r in gone:
+        print(f"ended {r.get('id')} for {r.get('for')}: {r.get('released')}")
+    if err:
+        print(f"ERROR: the sweep stopped: {err}")
+        return 1
+    if not gone:
+        print(f"{config.server()}: no reservation was due to end")
     return 0
 
 
 def cmd_status(a) -> int:
+    # this host's sweep first, so its reservations show as they are after expiry; a peer's are read as its own
+    # `resources watch` sample last swept them (within its --interval, 15 s)
+    _gone, err = sweep_here()
+    if err:
+        print(f"(the reservation sweep here stopped: {err}; reservations shown as recorded)", file=sys.stderr)
     s = snapshot(getattr(a, "sid", "") or "")
     home = config.server()
     if a.json:
@@ -1324,7 +1371,13 @@ def add_parsers(sub) -> None:
     ps = p.add_subparsers(dest="pool_cmd", required=True)
     q = ps.add_parser("probe", help="describe this host as a pool member (JSON)")
     q.add_argument("--json", action="store_true", help="compact JSON (the output is JSON either way)")
+    q.add_argument("--expire", action="store_true", help="sweep this host's reservations first (a probe only reads "
+                                                         "them; the `resources watch` sample sweeps)")
     q.set_defaults(func=cmd_probe)
+    q = ps.add_parser("expire", help="sweep this host's research reservations now: end those past --until or whose "
+                                     "holder died (the `resources watch` sample does this every sample)")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_expire)
     q = ps.add_parser("status", help="per host: capacity, holders, queue, predicted drain")
     config.add_id_arg(q, default="", help="only this shoal's placed jobs in the plan")
     q.add_argument("--json", action="store_true")

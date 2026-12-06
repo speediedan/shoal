@@ -14,9 +14,10 @@ admits a GPU job to an agent by demands on the agent's user capabilities, so whi
   (a crash between the two leaves a record whose restore is a no-op), and is put back exactly, capability by capability,
   when the last reservation here ends (release, `--until`, a holder that died), only where it is still absent: a value
   the maintainer set meanwhile wins. Only an agent this file recorded changing is ever restored. The state is
-  level-triggered: each tick (`pool probe`, every `resources watch` sample) compares "a reservation stands" with the
-  record and retries a refused or failed change every `RETRY_S`; a reservation or a release acts at once. An agent that
-  is the last enabled one with those capabilities stays in rotation, since its jobs would fail at once rather than wait.
+  level-triggered: each tick (every `resources watch` sample, `pool status`, `pool expire`) compares "a reservation
+  stands" with the record and retries a refused or failed change every `RETRY_S`; a reservation or a release acts at
+  once. An agent that is the last enabled one with those capabilities stays in rotation, since its jobs would fail at
+  once rather than wait.
 - **Swap.** When every pool host whose agent shoal manages holds a reservation, one agent has to stay in rotation, and it
   should be the one whose host has the most usable free CI capacity: (unreserved GPUs of at least `large_gpu_gib`,
   cpu-heavy free, unreserved GPUs), compared in that order. Each host still changes only its own agent. The `resources
@@ -845,10 +846,10 @@ def _tell(ev: dict, resv: list[dict], cfg: dict) -> None:
 
 
 def tick(now: float | None = None, force: bool = False, peers: bool = False) -> dict:
-    """Reconcile, then sweep: what `pool probe`, each `resources watch` sample, a reservation and a release run. Never
-    raises: an agent's rotation never stops a reservation, a release or a probe. `peers` (the `resources watch` tick
-    only): read the other pool hosts' probes for the swap rule when due. A probe's own tick never does, since another
-    host's probe of this one would then probe that host again."""
+    """Reconcile, then sweep: what each `resources watch` sample, `pool status`, `pool expire`, a reservation and a
+    release run (a `pool probe` reads and ticks nothing). Never raises: an agent's rotation never stops a reservation or
+    a release. `peers` (the `resources watch` tick only): read the other pool hosts' probes for the swap rule when due.
+    Any other tick never does, so a host's sweep never probes a peer that sweeps in turn."""
     try:
         now = time.time() if now is None else now
         view = _fetch_peers(now) if peers else None

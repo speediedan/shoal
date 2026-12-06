@@ -71,7 +71,10 @@ The service's journal gets a start line, each distinct error once, an `oom_kill`
 `oom_kill` count rises, and one `resources_summary` line every `--summary-min` minutes (default 15; 0 for none):
 samples taken, the lowest `MemAvailable` and `SwapFree`, the highest `some` and `full` avg10, the largest unit or
 container, and the OOM kills in the window. No sample is echoed (the earlier sampler printed each one, about
-4,600 lines a day). `--proc-root` and `--cgroup-root` point the fast path at a planted tree (tests).
+4,600 lines a day). `--proc-root` and `--cgroup-root` point the fast path at a planted tree (tests). When the code
+changes on disk it logs `resources_watch_reexec` as it re-executes itself in place, or `resources_watch_reexec_refused`
+once when the new code does not import (it runs on); `--no-reexec` turns that off ([architecture](architecture.md),
+"Host resource observations").
 
 ## Service
 
