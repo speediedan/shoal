@@ -33,6 +33,12 @@ they are cleared once it delivers, or once nothing is held. `health` pages a
 hold for an attached client once (`wakes-held`), and one at an open question
 with a client attached while the maintainer is offline to the operator seats
 (`question-attached`); `next --peek` and `show` print it.
+While a live Claude session cannot take a direct wake (`deferred`: its own
+background work is in flight, say) it records deferred_since=, deferred_why=,
+deferred_events= and deferred_tries=, and from the first deferral for
+background work deferred_work_since= (deferred_work=1 while that is the reason
+now); `health` pages a long one (`wakes-deferred`). The log says the events are
+held when it starts, then once each DEFER_SAY_MIN.
 A persistent watcher also records scope= (the `shoal-watch-*.scope` it moved
 into, watch_scope.py) or scope_note= (why it runs where it started).
 """
@@ -431,6 +437,71 @@ def note_question_client(sc: dict[str, str], role) -> None:
     sc["held_client"] = f"pid {pid}, `{cmd}`"
 
 
+DEFER_SAY_MIN = 60.0  # a deferral is logged when it starts or its reason changes, then once per this
+DEFER_KEYS = ("deferred_since", "deferred_why", "deferred_events", "deferred_tries", "deferred_said", "deferred_work",
+              "deferred_work_since")
+
+
+def _num(v) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mins_since(ts: str) -> float:
+    try:
+        t = datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return 0.0
+    return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() / 60
+
+
+def note_deferral(sc: dict[str, str], ch: str, n: int) -> bool:
+    """Record one deferred delivery (`ch`: `deferred (<why>)`) of n events; True when it starts an episode. An episode ends
+    with a delivery or when nothing is left to deliver (end_deferral): a turn the session takes meanwhile does not end it,
+    since the events are still held. Logged when it starts, when its reason changes, and once each DEFER_SAY_MIN (a
+    line every tick saying `delivered via deferred` read as 267 deliveries in the 9 h a role got none, 2026-12-06)."""
+    from backends import WORK_HOLD
+    why = ch[len("deferred"):].strip()
+    why = why[1:-1] if why.startswith("(") and why.endswith(")") else why
+    started = not sc.get("deferred_since")
+    if started:
+        sc["deferred_since"] = now_iso()
+    tries = _num(sc.get("deferred_tries")) + 1
+    if sc.get("deferred_why") != why:
+        print(f"{now_iso()} HELD, not delivered: {n} event(s) wait ({why}); tried again every tick", flush=True)
+        sc["deferred_said"] = now_iso()
+    elif _mins_since(sc.get("deferred_said", "")) >= DEFER_SAY_MIN:
+        print(f"{now_iso()} STILL HELD, not delivered: {n} event(s) wait ({why}) since {sc['deferred_since']}, "
+              f"{tries} tries", flush=True)
+        sc["deferred_said"] = now_iso()
+    sc.update(deferred_why=why, deferred_events=str(n), deferred_tries=str(tries))
+    if why == WORK_HOLD:
+        sc["deferred_work"] = "1"
+        sc.setdefault("deferred_work_since", now_iso())
+    else:
+        sc.pop("deferred_work", None)
+    return started
+
+
+def end_deferral(sc: dict[str, str], how: str = "") -> bool:
+    """Clear a deferral episode and log what ended it (`how`); True when there was one."""
+    was = {k: sc.pop(k) for k in DEFER_KEYS if k in sc}
+    if was.get("deferred_since") and how:
+        print(f"{now_iso()} hold ended ({how}): {was.get('deferred_why', 'deferred')}, since {was['deferred_since']}, "
+              f"{was.get('deferred_tries', '?')} tries", flush=True)
+    return bool(was)
+
+
+def current_deferral(sc: dict[str, str], alive: bool) -> dict:
+    """The deferral for background work a live watcher's sidecar records now: {since, events, tries}, else {}."""
+    if not alive or not sc.get("deferred_work") or not sc.get("deferred_work_since"):
+        return {}
+    return {"since": sc["deferred_work_since"], "events": _num(sc.get("deferred_events")),
+            "tries": _num(sc.get("deferred_tries"))}
+
+
 def current_hold(sc: dict[str, str], alive: bool) -> dict:
     """The hold a watcher's sidecar records, while it still stands: {reason, since, events, client, pid, attached,
     client_pid, client_since}, or {} when the watcher is not alive, nothing is held, or the attached client has gone (the
@@ -612,7 +683,7 @@ def question_stays(spec, role, session: str) -> str:
     """Why a watcher may not stop a Claude session's turn at its open question ('' when it may). The question is the
     transcript's open AskUserQuestion, or the row's word for one (`waitingFor` "input needed"): a background session's
     open question is not written to its transcript while it is open (health.claude_question_id)."""
-    from backends import direct_wake_mode, only_waiters, work_in_flight
+    from backends import direct_wake_mode, work_holds
     from health import claude_job_state
     import park
     if direct_wake_mode(spec) != "idle":
@@ -622,8 +693,7 @@ def question_stays(spec, role, session: str) -> str:
         if not qid:
             return ("neither its transcript nor its agents row shows an open question: the prompt is another kind"
                     + (f" (waiting for {row.get('waitingFor')!r})" if row.get("waitingFor") else "") + ", or just closed")
-        st = claude_job_state(row)
-        if work_in_flight(st) and not only_waiters(st, role.slug, row.get("pid")):
+        if work_holds(row, claude_job_state(row), role.slug):
             return "it has background work in flight"
         pids = park.claude_attach_pids(role, row)
     except Exception as exc:  # noqa: BLE001 - unknown is not "nobody there"
@@ -747,6 +817,8 @@ def cmd_ledger_watch(a) -> int:
                 return 0
         except (OSError, ValueError):
             pass
+    if sc.get("session_id", "") != session:
+        end_deferral(sc)  # another session's: what held its wakes does not hold this one's
     # fetch_fail starts over: a re-arm inheriting a dead watcher's count ended on its first miss, so every
     # quorum re-arm during an outage was spent within a tick (2026-11-04: one role's reached 7, then stayed dead)
     sc.update(session_id=session, pid=str(os.getpid()), armed_utc=now_iso(),
@@ -827,7 +899,7 @@ def cmd_ledger_watch(a) -> int:
         sc["fetch_fail"] = str(fails)
         if not new:
             note_hold(sc, "", 0)
-            sc.pop("deferred_since", None)
+            end_deferral(sc, "nothing left to deliver")
             save_sidecar(sc_path, sc)
             continue
         held = hold_reason(a.wake, session, role.ecosystem if role else "muse", repo_dir) if persistent else ""
@@ -836,6 +908,7 @@ def cmd_ledger_watch(a) -> int:
         if through:
             held = ""
         if held:
+            sc.pop("deferred_work", None)  # held for this now; a deferral for background work keeps its start
             # never wake a lane mid-turn, never collide with a person at it (an attached client, an open
             # question): the events stay undelivered and go out at the next idle tick. A person's hold is
             # recorded, so health can page it and `next`/`show` can say it (measured 2026-11-22: a client opened
@@ -852,12 +925,13 @@ def cmd_ledger_watch(a) -> int:
             # inside the account usage limit a delivered wake errors in the role's turn and is lost
             # (2026-10-14): hold the events; the first tick after the reset delivers them
             note_hold(sc, "", 0)
+            sc.pop("deferred_work", None)
             save_sidecar(sc_path, sc)
             continue
         ids = [i for i, _ in new]
         delivered |= set(ids)
         sc["delivered"] = ",".join(list(delivered)[-DELIVERED_CAP:])
-        sc["last_wake"] = now_iso()
+        last_wake, sc["last_wake"] = sc.get("last_wake", ""), now_iso()
         note_hold(sc, "", 0)
         save_sidecar(sc_path, sc)
         reason = ",".join(sorted({d.split()[0] for _, d in new}))
@@ -871,10 +945,14 @@ def cmd_ledger_watch(a) -> int:
                 was, sc["through"] = sc.get("through", ""), through
                 save_sidecar(sc_path, sc)
             ch = claude_deliver(sid, spec, role, session or "", text, through=bool(through))
-            print(f"{now_iso()} delivered via {ch}", flush=True)
-            if ch.startswith("deferred"):
+            if not ch.startswith("deferred"):
+                print(f"{now_iso()} delivered via {ch}", flush=True)
+            else:
                 # nothing failed: the session cannot take a direct wake yet (work in flight wakes it
                 # anyway), so the events stay undelivered for a later tick
+                sc.pop("last_wake")  # no wake was delivered: the last one stands
+                if last_wake:
+                    sc["last_wake"] = last_wake
                 sc["delivered"] = ",".join(x for x in sc["delivered"].split(",") if x not in set(ids))
                 if through:
                     sc["through"] = was  # nothing was stopped
@@ -882,10 +960,9 @@ def cmd_ledger_watch(a) -> int:
                     note_hold(sc, "question", len(new))
                     if role is not None:
                         note_question_client(sc, role)
-                if not sc.get("deferred_since"):
+                if note_deferral(sc, ch, len(new)):
                     # one event when a deferral starts, never one per tick (2026-11: one role logged 2,176 deferred
                     # attempts as wakes); it ends at the next delivery or when nothing is left to deliver
-                    sc["deferred_since"] = now_iso()
                     emit_wake(sid, slug, session, eco, reason, len(new), wake_economy.channel(ch), why,
                               kind="wake-deferred")
                 save_sidecar(sc_path, sc)
@@ -899,7 +976,7 @@ def cmd_ledger_watch(a) -> int:
         if fired:
             # after the delivery took: one event per wake that reached the role, with how and why
             emit_wake(sid, slug, session, eco, reason, len(new), ch, why)
-            if sc.pop("deferred_since", None):
+            if end_deferral(sc, "delivered"):
                 save_sidecar(sc_path, sc)
         if a.wake == "print":
             continue

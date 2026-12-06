@@ -180,6 +180,17 @@ export S=<id> SPEC=<path to the group's spec>
     shoal detach --shoal $S --slug <role>
     ```
 
+- A `wakes-deferred` page ("<role>: its watcher has held N event(s) for M min, undelivered: its session has background
+  work in flight. Claude lists ...") means the role hears nothing until that work ends: your `msg --wake` waits too. It
+  comes once an episode, past `features.health.deferred_work_min` (60 min), to you, or while you are offline to each seat
+  `offline on --proxy` recorded. Judge the tasks it names: leave real work (a suite, a build) to finish; attach and stop
+  (`/tasks`) a hung shell or a monitor nobody needs, and the watcher delivers at its next tick. Shoal never stops live work
+  for a wake. The watcher's log has the same hold as `HELD, not delivered` and, hourly, `STILL HELD`:
+
+    ```bash
+    grep -E "HELD|hold ended|delivered via" /tmp/$S/ledger-watch-<role>.log | tail   # on the role's host
+    ```
+
 - Hand a claimed item from one role to another. The holding role runs this itself:
 
     ```bash

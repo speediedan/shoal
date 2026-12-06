@@ -82,6 +82,7 @@ python3 "$TESTD/test_ask_answers.py" || fail "answers name their asks by id and 
 python3 "$TESTD/test_held_asks.py" || fail "an ask the maintainer deferred is held, never raised, and still shown (tests/test_held_asks.py)"
 python3 "$TESTD/test_question_attached.py" || fail "a client left at an open question while offline: shoal detach, the seats paged (tests/test_question_attached.py)"
 python3 "$TESTD/test_question_held.py" || fail "a question only the agents row shows: the answer goes through it, a long hold offline is paged (tests/test_question_held.py)"
+python3 "$TESTD/test_wakes_deferred.py" || fail "wakes held for a session's own background work: an artifact watch is none, proven-over work delivers, a long hold is paged once (tests/test_wakes_deferred.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"
 
 echo "== 1 working context: scope derives, migrate converts and removes scope"

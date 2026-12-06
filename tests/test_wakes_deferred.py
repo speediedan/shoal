@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Wakes held for a Claude session's own background work (found 2026-12-06: a role got no wake for 9 h, an operator's
+request among them, while its watcher logged `delivered via deferred (background work in flight)` every 2 minutes; it had
+started no background task, only published an Artifact page, whose watch Claude Code counts in flight).
+
+Covers the artifact watch left out of the work in flight (backends.in_flight) and nothing else with it, the delivery once
+every listed task is proven over (work_is_over) and never before, the watcher's record and log of an episode
+(ledger_watch.note_deferral), and health's `wakes-deferred` finding and its one page. Synthetic throughout: a scratch
+ledger, a fake agents row, scratch task files; no harness CLI is run and nothing is stopped.
+
+The artifact-watch state is built from how Claude Code 2.1.332 writes it (`artifact_watch` in `kinds`, the watch in both
+`tasks` and `drainableMonitors`, no `fan` entry), not copied from a job's state file: the session's own was pruned before
+it could be read."""
+import argparse
+import contextlib
+import datetime
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+PACKAGE = Path(__file__).resolve().parents[1] / "shoal"
+sys.path[:0] = [str(PACKAGE), str(PACKAGE / "ui")]
+SCRATCH = tempfile.TemporaryDirectory()  # run on its own, nothing of the host's: not its config, its telemetry or its roster
+for k, v in (("SHOAL_CONFIG", "host.toml"), ("SHOAL_DATA_ROOT", "data")):
+    os.environ.setdefault(k, os.path.join(SCRATCH.name, v))
+os.environ.setdefault("SHOAL_FAKE_SESSIONS", json.dumps({"claude": [], "opencode": {}}))
+import accounts  # noqa: E402
+import backends  # noqa: E402
+import config  # noqa: E402
+import health  # noqa: E402
+import ledger_watch as lw  # noqa: E402
+from ledger import Ledger, View  # noqa: E402
+from roles import Role, ShoalSpec, state_dir  # noqa: E402
+
+SESSION = "c0ffee11-2222-4333-8444-555566667777"
+HELD = "deferred (background work in flight)"
+WATCH = {"tasks": 1, "queued": 0, "kinds": ["artifact_watch"], "drainableMonitors": 1}
+OLD = backends.QUEUED_STALE_S + 60
+
+
+def ago(m):
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def shell(tid, label="bash suite.sh", **kw):
+    return dict({"id": tid, "kind": "shell", "label": label, "startedAt": (time.time() - 5 * 3600) * 1000}, **kw)
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.sid = f"wakes-deferred-{os.getpid()}-{id(self) % 10000}"
+        self.addCleanup(shutil.rmtree, state_dir(self.sid), True)
+        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        self.role = Role(slug="r", ecosystem="claude", title="r", doc="/x/r.md", fill="assigned", session=SESSION)
+        self.spec = self.spec_with()
+        self.spec_path = os.path.join(self.root, "spec.json")
+        self.spec.save(self.spec_path)
+        self.led = Ledger(self.sid, root=self.root, sync=False)
+        # Claude's task files: <tmp root>/<cwd>/<session>/tasks/<id>.output
+        self.tasks = os.path.join(self.root, "claude-tmp", "-work", SESSION, "tasks")
+        os.makedirs(self.tasks)
+        self.writers, self.shells = set(), None
+        for p in (patch.dict(os.environ, {}),
+                  patch.object(backends, "claude_tmp_root", lambda: os.path.join(self.root, "claude-tmp")),
+                  patch.object(backends, "task_writers", lambda dirs: set(self.writers)),
+                  patch.object(backends, "live_task_commands", lambda pid: self.shells)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def spec_with(self, **h):
+        return ShoalSpec(sid=self.sid, dir=self.root, incarnation=1, roles=[self.role], features={"health": h},
+                         ledger={"repo": "example.invalid/x.git", "dir": self.root})
+
+    def row(self, fl, fan=(), age_s=0.0, pid=os.getpid()):
+        r = {"id": SESSION[:8], "sessionId": SESSION, "pid": pid, "tempo": "idle", "inFlight": fl, "fan": list(fan),
+             "age_s": age_s}
+        os.environ["SHOAL_FAKE_SESSIONS"] = json.dumps({"claude": [r], "opencode": {}})
+        return r
+
+    def deliver(self, *a):
+        self.row(*a)
+        return backends.get("claude").deliver(self.spec, self.role, SESSION, "w")
+
+    def output(self, tid):
+        Path(self.tasks, f"{tid}.output").touch()
+
+    def agent(self, tid, finished):
+        j = os.path.join(self.root, f"agent-{tid}.jsonl")
+        Path(j).touch()
+        Path(j[:-len(".jsonl")] + ".meta.json").write_text(
+            json.dumps({"finished": True} if finished else {"description": "x"}))
+        os.symlink(j, os.path.join(self.tasks, f"{tid}.output"))
+
+
+class ArtifactWatch(Fixture):
+    def test_it_is_not_work_in_flight(self):
+        self.assertEqual(self.deliver(WATCH), "stop+resume (fake)")
+        r = self.row(WATCH)
+        st = health.claude_job_state(r)
+        self.assertFalse(backends.work_in_flight(st))
+        self.assertEqual(backends.live_tasks(r, st)["total"], 0, "a seat does not read working on it")
+        with patch.object(health, "_CLAUDE_ROWS", [r]):
+            self.assertEqual(health.claude_background(self.role), 0)
+
+    def test_everything_else_still_counts(self):
+        both = {"tasks": 2, "queued": 0, "kinds": ["local_bash", "artifact_watch"], "drainableMonitors": 1}
+        self.assertEqual(backends.in_flight({"inFlight": both})["tasks"], 1)
+        self.assertEqual(self.deliver(both, [shell("b1")]), HELD, "a suite beside the watch")
+        wait = shell("b1", f"shoal job wait --shoal {self.sid} --slug r --name t1")
+        self.assertEqual(self.deliver(both, [wait]), "stop+resume (fake)", "its own waiter beside the watch")
+        self.assertEqual(self.deliver(dict(WATCH, queued=1)), HELD, "a fresh queued count")
+        for kinds in (["monitor"], ["session_cron"], ["monitor_ws"], ["some_new_kind"]):
+            self.assertEqual(self.deliver({"tasks": 1, "queued": 0, "kinds": kinds}), HELD, kinds)
+        self.assertEqual(self.deliver(dict(WATCH, kinds=["artifact_watch", "session_cron"], tasks=2)), HELD)
+        self.assertEqual(self.deliver(dict(WATCH, drainableMonitors=0)), HELD, "a watch Claude would not carry over")
+        self.assertEqual(self.deliver(dict(WATCH, kinds=["monitor"])), HELD, "the count alone names no artifact watch")
+
+    def test_odd_states(self):
+        for st in (None, {}, {"inFlight": None}, {"inFlight": "x"}, {"inFlight": []}):
+            self.assertEqual(backends.in_flight(st), {}, st)
+        odd = dict(WATCH, drainableMonitors="many")
+        self.assertEqual(backends.in_flight({"inFlight": odd}), odd)
+
+
+class ProvenOver(Fixture):
+    ONE = {"tasks": 1, "queued": 0, "kinds": ["local_bash"], "drainableMonitors": 0}
+
+    def test_delivered_once_nothing_listed_is_alive(self):
+        self.output("b1")
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")], OLD), "stop+resume (fake)")
+        self.agent("a1", True)
+        two = {"tasks": 2, "queued": 0, "kinds": ["local_bash", "local_agent"]}
+        self.assertEqual(self.deliver(two, [shell("b1"), {"id": "a1", "kind": "agent", "label": "x"}], OLD),
+                         "stop+resume (fake)")
+
+    def test_live_or_unknown_work_is_never_stopped(self):
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")], OLD), HELD, "no output file: nothing says it ended")
+        self.output("b1")
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")], 60), HELD, "just written: the end is Claude's to report")
+        self.assertEqual(self.deliver(self.ONE, [], OLD), HELD, "not itemised")
+        self.assertEqual(self.deliver(dict(self.ONE, tasks=2), [shell("b1")], OLD), HELD, "a task the list does not name")
+        self.assertEqual(self.deliver(dict(self.ONE, queued=1), [shell("b1")], OLD), HELD, "one queued")
+        self.assertEqual(self.deliver(dict(self.ONE, kinds=["monitor"]), [shell("b1", kind="monitor")], OLD), HELD)
+        self.writers = {"b1"}
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")], OLD), HELD, "a process holds its output")
+        self.writers, self.shells = set(), []
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")], OLD), HELD, "a shell still runs under the worker")
+        self.shells = None
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")], OLD, 999999999), HELD, "a worker this host cannot see")
+        self.agent("a1", False)
+        self.assertEqual(self.deliver(dict(self.ONE, kinds=["local_agent"], tasks=2),
+                                      [shell("b1"), {"id": "a1", "kind": "agent", "label": "x"}], OLD),
+                         "deferred (mid-turn)", "a subagent that runs")
+
+    def test_the_session_is_told_its_tasks_had_ended(self):
+        self.output("b1")
+        r = self.row(self.ONE, [shell("b1")], OLD)
+        b, stopped, sent = backends.ClaudeBackend(), [], []
+        with patch.object(backends, "fake_sessions", lambda: None), patch.object(backends, "RESUME_SETTLE_S", 0), \
+                patch.object(b, "_row", lambda *a, **k: dict(r, pid=None) if stopped else dict(r)), \
+                patch.object(b, "stop", lambda job: stopped.append(job)), \
+                patch.object(b, "_resume", lambda row, s, text, *a, **k: sent.append(text) or "resume"), \
+                patch.object(health, "claude_prompt_open", lambda *a: False):
+            self.assertEqual(b.deliver(self.spec, self.role, SESSION, "WAKE"), "stop+resume")
+        self.assertEqual((stopped, sent), ([SESSION[:8]], [backends.WORK_OVER_NOTE + "WAKE"]))
+
+
+class WatcherEpisode(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.sc = os.path.join(self.root, "watch.state")
+        self.emitted = []
+
+    def ticks(self, outcomes, session=SESSION):
+        """One tick per outcome (None: the session is mid-turn, so nothing is tried); (log, sidecar)."""
+        left = list(outcomes)
+
+        def sleep(_s):
+            if not left:
+                raise StopIteration
+
+        def hold(*a, **k):
+            if left[0] is None:
+                left.pop(0)
+                return "busy"
+            return ""
+        ap = argparse.ArgumentParser()
+        lw.add_parser(ap.add_subparsers(dest="cmd"))
+        args = ap.parse_args(["ledger-watch", "--shoal", self.sid, "--spec", self.spec_path, "--slug", "r", "--wake",
+                              "direct", "--session", session, "--interval", "0", "--no-sync", "--no-board",
+                              "--sidecar", self.sc, "--ledger-dir", self.root])
+        out = io.StringIO()
+        with patch.object(lw, "hold_reason", hold), patch.object(lw, "claude_deliver", lambda *a, **k: left.pop(0)), \
+                patch.object(lw, "emit_wake", lambda *a, kind="ledger-wake", **k: self.emitted.append(kind)), \
+                patch.object(lw, "code_stamp", lambda: 0.0), patch.object(lw, "_limit_until", lambda *a, **k: ""), \
+                patch.object(lw, "time", types.SimpleNamespace(sleep=sleep, time=time.time)), \
+                contextlib.redirect_stdout(out), contextlib.suppress(StopIteration):
+            lw.cmd_ledger_watch(args)
+        return out.getvalue(), lw.load_sidecar(self.sc)
+
+    def say(self, text="run the second sweep"):
+        return self.led.append("user", "msg", _commit=False, to="r", text=text, kind="info", wake=True)
+
+    def record(self, **kw):
+        lw.save_sidecar(self.sc, dict(lw.load_sidecar(self.sc), **kw))
+
+    def test_logged_once_as_held_then_summarised(self):
+        self.say()
+        out, sc = self.ticks([HELD] * 5)
+        self.assertEqual(out.count("HELD, not delivered: 1 event(s) wait (background work in flight)"), 1, out)
+        self.assertNotIn("delivered via", out)
+        self.assertEqual((sc["deferred_tries"], sc["deferred_events"], sc["delivered"]), ("5", "1", ""))
+        self.assertNotIn("last_wake", sc, "nothing was delivered")
+        self.assertEqual(self.emitted, ["wake-deferred"])
+        self.record(deferred_said=ago(61), deferred_since=ago(61), deferred_work_since=ago(61))
+        out, sc = self.ticks([HELD] * 3)
+        self.assertEqual(out.count("HELD, not delivered"), 1, out)
+        self.assertIn(f"STILL HELD, not delivered: 1 event(s) wait (background work in flight) since "
+                      f"{sc['deferred_since']}, 6 tries", out)
+        out, sc = self.ticks(["stop+resume"])
+        self.assertIn("delivered via stop+resume", out)
+        self.assertIn("hold ended (delivered): background work in flight, since ", out)
+        self.assertFalse([k for k in sc if k.startswith("deferred")], sc)
+        self.assertTrue(sc["last_wake"])
+        was = ago(300)
+        self.record(last_wake=was)
+        self.say("another")
+        self.assertEqual(self.ticks([HELD])[1]["last_wake"], was, "a deferral is no wake")
+        self.assertEqual(self.emitted, ["wake-deferred", "ledger-wake", "wake-deferred"])
+
+    def test_a_turn_keeps_the_episode_and_another_session_ends_it(self):
+        self.say()
+        self.ticks([HELD])
+        since = ago(90)
+        self.record(deferred_work_since=since, deferred_since=since)
+        sc = self.ticks([None])[1]
+        self.assertEqual(lw.current_deferral(sc, True), {}, "mid-turn: not held for background work now")
+        out, sc = self.ticks([HELD])
+        self.assertNotIn("HELD", out, "the same episode, said already")
+        self.assertEqual(lw.current_deferral(sc, True), {"since": since, "events": 1, "tries": 2})
+        self.assertEqual(lw.current_deferral(sc, False), {}, "a dead watcher holds nothing")
+        sc = self.ticks(["deferred (mid-turn)"])[1]
+        self.assertEqual(lw.current_deferral(sc, True), {}, "another reason")
+        sc = self.ticks([HELD], session="dead0000-2222-4333-8444-555566667777")[1]
+        self.assertGreater(sc["deferred_work_since"], since, "a new session starts its own")
+        self.assertEqual(sc["deferred_tries"], "1")
+
+
+class Finding(Fixture):
+    def side(self, m=75):
+        return {"pid": str(os.getpid()), "session_id": SESSION, "deferred_since": ago(m), "deferred_work_since": ago(m),
+                "deferred_work": "1", "deferred_why": "background work in flight", "deferred_events": "3",
+                "deferred_tries": "37"}
+
+    def found(self, sc, spec=None, alive=True):
+        return health.wakes_deferred(spec or self.spec, self.role, lw.current_deferral(sc, alive))
+
+    def test_past_the_threshold_it_names_what_is_listed(self):
+        self.output("b1")
+        self.writers = {"b1"}
+        self.row({"tasks": 2, "queued": 0, "kinds": ["local_bash", "monitor"]},
+                 [shell("b1", "bash  run_suite.sh\n --all " + "x" * 80), shell("m1", "a log" + "y" * 80, kind="monitor"),
+                  shell("b0", "done", doneAt=1), {"id": "todo:1", "kind": "todo", "label": "later"}])
+        c = self.found(self.side())
+        self.assertEqual((c["slug"], c["condition"]), ("r", "wakes-deferred"))
+        self.assertIn("held 3 event(s) for 75 min, undelivered", c["detail"])
+        self.assertIn("Claude lists 2 task(s) (local_bash, monitor): shell \"bash run_suite.sh --all xxx", c["detail"])
+        self.assertIn("300 min, running; monitor \"a logyyy", c["detail"])
+        self.assertIn("300 min, not verified.", c["detail"])
+        self.assertLess(len(f"a-role-with-a-long-name: {c['detail']}"), 500, "a page keeps 500 characters")
+        self.assertIsNone(self.found(self.side(m=55)), "inside the threshold")
+        self.assertIsNone(self.found(self.side(), alive=False))
+        self.assertIsNone(self.found(self.side(), self.spec_with(deferred_work_min=120)), "the config key sets it")
+        self.assertIsNotNone(self.found(self.side(m=20), self.spec_with(deferred_work_min=15)))
+        self.assertEqual(health.deferred_work_min(self.spec_with(deferred_work_min="x")), 60)
+        self.row({"tasks": 1, "queued": 0, "kinds": ["monitor_ws"]})
+        self.assertIn("Claude lists 1 task(s) (monitor_ws), none itemised.", self.found(self.side())["detail"])
+        os.environ["SHOAL_FAKE_SESSIONS"] = json.dumps({"claude": [], "opencode": {}})
+        self.assertIn("unknown (its session is not listed)", self.found(self.side())["detail"])
+
+    def test_evaluate_raises_it_and_it_pages_once_an_episode(self):
+        self.row({"tasks": 1, "queued": 0, "kinds": ["local_bash"]}, [shell("b1")])
+        for c in (["init", "-q"], ["config", "user.name", "t"], ["config", "user.email", "t@example.invalid"]):
+            subprocess.run(["git", "-C", self.root, *c], check=True, capture_output=True)
+        self.spec = self.spec_with(context_snapshot=False)
+        self.led.append("r", "queue", _commit=False, version=1, active="", next=[], status="wait", session=SESSION)
+        side = {"r": self.side()}
+        pages, seats = [], []
+        real = health.evaluate
+
+        def run():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                health.run(self.spec, "a", dry_run=False, spec_path=self.spec_path)
+            return out.getvalue()
+        with patch.object(health, "watcher_alive", lambda sid, slug: (slug in side, dict(side.get(slug, {})))), \
+                patch.object(health, "page_user", lambda s, text, st, d=False: pages.append(text) or "page"), \
+                patch.object(health, "tell_seat", lambda label, text: seats.append(label) or "woken: deliver"), \
+                patch.object(health, "claude_busy", lambda: {}), patch.object(accounts, "refresh_readings", lambda: None), \
+                patch.object(health, "stale_worker_upkeep", lambda *a, **k: None), \
+                patch.object(health, "balance_observe", lambda *a, **k: None), \
+                patch.object(health, "harness_checks", lambda *a: []), patch.object(health, "host_beats", lambda *a: []), \
+                patch.object(health, "claude_daemon_checks", lambda *a: []), \
+                patch.object(health, "evaluate",
+                             lambda s, v, b: [c for c in real(s, v, b) if c["condition"] == "wakes-deferred"]):
+            self.assertIn("r wakes-deferred step1:page -> page", run())
+            self.assertEqual(len(pages), 1)
+            self.assertTrue(pages[0].startswith("r: its watcher has held 3 event(s) for 75 min"), pages)
+            self.assertNotIn("wakes-deferred step", run(), "once an episode")
+            side["r"].pop("deferred_work")  # a turn: the condition lapses, and its ladder with it
+            run()
+            side["r"]["deferred_work"] = "1"
+            self.assertNotIn("wakes-deferred step", run(), "the same episode after a turn")
+            self.assertEqual((len(pages), seats), (1, []))
+            # offline, a new episode: the seats `offline on --proxy` recorded, not the maintainer
+            self.led.append("user", "system", _commit=False, mode="user-offline", state="on",
+                            proxy=[{"label": "ops", "host": config.server()}])
+            side["r"] = self.side(m=80)
+            self.assertIn("r wakes-deferred step1:page -> page seat(s) ops: mailed; woken: deliver", run())
+            run()
+            self.assertEqual((len(pages), seats), (1, ["ops"]))
+        self.assertIn("wakes-deferred", health.HOLD_EXEMPT)
+
+
+if __name__ == "__main__":
+    unittest.main()

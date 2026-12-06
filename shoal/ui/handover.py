@@ -84,12 +84,12 @@ def idle_row(e: dict) -> dict | None:
         return None
     import health as _h
     import ui_status
+    from backends import in_flight
     r = ui_status.claude_session(ui_status.claude_rows(), e["session"], e.get("job", ""))
     if r is None:
         return None
-    st = _h.claude_job_state(r)
-    fl = st.get("inFlight") or {}
-    busy = isinstance(fl, dict) and (fl.get("tasks") or fl.get("kinds"))
+    fl = in_flight(_h.claude_job_state(r))
+    busy = fl.get("tasks") or fl.get("kinds")
     if _h.claude_liveness(r) != "idle" or busy or _h.claude_prompt_open(r, str(r.get("sessionId") or e["session"])):
         return None
     return r

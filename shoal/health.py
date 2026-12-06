@@ -45,6 +45,9 @@ boundary), so a new instance restarts the ladder and one instance never escalate
                      features.health.question_held_min (30). The page says whether an answer
                      is pending and the remedy (`re ask <n> [<id>]` from the Asks path, which
                      the watcher delivers through the question; or attach and answer)
+  wakes-deferred     the role's live watcher has held events for the Claude session's own     page@0 (once an episode,
+                     background work past features.health.deferred_work_min (60): names how   to the maintainer, or
+                     long, how many and what Claude lists in flight. Never stops the session  offline to the seats)
   stale-active      status active, no ledger write, session between turns                wake@90 page@180
   user-waits         waiting on the maintainer: never wakes the role; one daily digest page
   restart-retry      a restart that failed (restart_record), its Claude session not running    restart after its backoff
@@ -107,6 +110,10 @@ QUESTION_ATTACHED_MIN = 10
 # features.health.question_held_min: while the maintainer is offline, a role's watcher holding its wakes this long at an
 # open question with no client attached is paged to the operator seats (`question-held`)
 QUESTION_HELD_MIN = 30
+# features.health.deferred_work_min: a role's watcher holding its wakes this long for the Claude session's own background
+# work is paged (`wakes-deferred`). Work in flight wakes the session when it ends, so a short hold is right and needs
+# nobody; an hour is when unacked work pages too, and a run longer than that (a suite, a build) costs one page an episode
+DEFERRED_WORK_MIN = 60
 LADDERS = {
     "unacked-work": [(10, "wake"), (30, "wake"), (60, "page")],
     # a role that slept through its wake on a resolved wait is handed to a fresh session at that wait: a page asked the
@@ -129,6 +136,10 @@ LADDERS = {
     # with whether an answer is already there to deliver (2026-12-06: a background session's question held every wake
     # for ten hours, and health said only `unacked-work step1:wake -> held`, every tick)
     "question-held": [(0, "page")],
+    # a role's watcher deferring every wake for background work in its session trusts that work to end and wake it. Work
+    # that never ends (a hung shell, a watch, a monitor) holds them for good, and nothing said so (2026-12-06: 9 h, an
+    # operator's request among them; another role three days): one page an episode, past deferred_work_min
+    "wakes-deferred": [(0, "page")],
     "stale-active": [(90, "wake"), (180, "page")],
     # features.waitdiscipline (architecture doc §3.5, §6): no wait is silent past its rescan,
     # and a peer's wait on you is work you are woken for
@@ -188,8 +199,9 @@ CONTEXT_AUTO_LADDER = [(0, "restart"), (30, "page")]
 # restart fails); held while the session is mid-turn
 RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
-HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "watcher-dead", "host-silent", "host-name-clash",
-               "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon", "handover-deferred")
+HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "wakes-deferred", "watcher-dead", "host-silent",
+               "host-name-clash", "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon",
+               "handover-deferred")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -359,6 +371,36 @@ def question_held(spec: ShoalSpec, view, role, hold: dict, sc: dict, offline: bo
                       "answer); or attach to the session and answer it there"}
 
 
+def deferred_work_min(spec: ShoalSpec) -> float:
+    """features.health.deferred_work_min (default DEFERRED_WORK_MIN)."""
+    try:
+        return float(health_cfg(spec).get("deferred_work_min", DEFERRED_WORK_MIN))
+    except (TypeError, ValueError):
+        return float(DEFERRED_WORK_MIN)
+
+
+def wakes_deferred(spec: ShoalSpec, role, held: dict) -> dict | None:
+    """The `wakes-deferred` condition for a role whose live watcher has held its wakes for its Claude session's own
+    background work (ledger_watch.current_deferral) past deferred_work_min; else None. Keyed by the episode's start. The
+    detail names what Claude lists in flight, each task with shoal's own evidence (backends.in_flight_text). It only
+    reports: the watcher itself delivers once the work is proven over (backends.work_is_over)."""
+    since = held.get("since") or ""
+    held_min = age_min(since)
+    if role is None or held_min is None or held_min < deferred_work_min(spec):
+        return None
+    try:
+        from backends import get as get_backend, in_flight_text
+        row = get_backend("claude")._row(role.session, include_stopped=True) or {}
+        listed = in_flight_text(row, claude_job_state(row)) if row else "unknown (its session is not listed)"
+    except Exception as exc:  # noqa: BLE001 - the hold is the news; what holds it is said when it can be read
+        listed = f"unknown ({str(exc)[:60]})"
+    return {"slug": role.slug, "condition": "wakes-deferred", "key": f"deferred:{since}", "since": since,
+            "detail": f"its watcher has held {held.get('events', 0)} event(s) for {held_min:.0f} min, undelivered: its "
+                      f"session has background work in flight. Claude lists {listed}. If that should have ended, stop it "
+                      f"in the session (attach, `/tasks`) and the watcher delivers at its next tick; if it is real work, "
+                      f"leave it"}
+
+
 def tell_seat(label: str, text: str) -> str:
     """Wake a standalone seat saved on this host with `text`, between its turns (handoff_flow.wake_seat; tests replace
     this)."""
@@ -511,6 +553,13 @@ def watcher_hold(sid: str, slug: str) -> dict:
     from ledger_watch import current_hold
     alive, sc = watcher_alive(sid, slug)
     return current_hold(sc, alive)
+
+
+def watcher_deferral(sid: str, slug: str) -> dict:
+    """The deferral for background work the role's live watcher records (ledger_watch.current_deferral), or {}."""
+    from ledger_watch import current_deferral
+    alive, sc = watcher_alive(sid, slug)
+    return current_deferral(sc, alive)
 
 
 def wake_path(sid: str, slug: str) -> str:
@@ -698,8 +747,9 @@ def agents_in_flight(st: dict, row: dict | None = None) -> int:
     hid ended turns (2026-10-08), so only delegated agent work holds a turn open. Where the job lists its tasks
     (`fan`), only the subagents not finished by their own record count (backends.live_tasks): a finished one Claude
     Code still counted kept a seat reading working (2026-11-25)."""
-    fl = st.get("inFlight") or {}
-    if not isinstance(fl, dict) or not any("agent" in str(k) for k in fl.get("kinds") or []):
+    from backends import in_flight
+    fl = in_flight(st)
+    if not any("agent" in str(k) for k in fl.get("kinds") or []):
         return 0
     if any(isinstance(t, dict) and t.get("kind") not in ("todo", None) for t in st.get("fan") or []):
         from backends import live_tasks
@@ -971,13 +1021,14 @@ def limit_until_sid(sid: str, account: str | None = None) -> str:
 
 def claude_background(role) -> int:
     """How many background tasks (shells, monitors, subagents) a Claude role's job has in flight, from the listing
-    `claude_busy` last read: each one re-invokes the session when it ends, so a stop while any runs does not hold."""
-    from backends import claude_find, work_in_flight
+    `claude_busy` last read: each one re-invokes the session when it ends, so a stop while any runs does not hold. An
+    artifact watch is none (backends.in_flight)."""
+    from backends import claude_find, in_flight, work_in_flight
     e = claude_find(_CLAUDE_ROWS, role.session) if role.session else None
     st = claude_job_state(e) if e else {}
-    fl = st.get("inFlight") or {}
+    fl = in_flight(st)
     try:  # a left-over queued count is not work (backends.QUEUED_STALE_S)
-        return int(fl.get("tasks") or 0) + int(fl.get("queued") or 0) if isinstance(fl, dict) and work_in_flight(st) else 0
+        return int(fl.get("tasks") or 0) + int(fl.get("queued") or 0) if work_in_flight(st) else 0
     except (TypeError, ValueError):
         return 0
 
@@ -1240,7 +1291,7 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
             out.append({"slug": slug, "condition": "watcher-dead", "key": f"pid:{sc.get('pid', 'none')}", "since": since,
                         "first_seen": True, "rearm_only": quiet,
                         "detail": f"ledger-watch not running ({'designed exit, no re-arm: ' + ex if ex else 'no exit verdict: killed or never armed'})"})
-        from ledger_watch import current_hold
+        from ledger_watch import current_deferral, current_hold
         hold = current_hold(sc, alive)
         if hold.get("attached"):
             # the watcher holds every new event for a person's client, by design: say so, once per hold, with what to exit
@@ -1253,6 +1304,9 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
             or question_held(spec, view, role, hold, sc, view.user_offline() is not None)
         if qa:
             out.append(qa)
+        wd = wakes_deferred(spec, role, current_deferral(sc, alive))
+        if wd:
+            out.append(wd)
         # wait discipline: expired rescans, and peers blocked on unscheduled items
         if (spec.features or {}).get("waitdiscipline"):
             ru = st.get("rescan_utc", "")
@@ -1625,7 +1679,7 @@ def stale_worker_upkeep(spec: ShoalSpec, acts: list, dry_run: bool = False, stat
     roster = claude_roster()
     if not want or not roster:
         return
-    from backends import claude_find, fake_sessions, get as get_backend
+    from backends import claude_find, fake_sessions, get as get_backend, in_flight
     be = get_backend("claude")
     rows = list((fake_sessions() or {}).get("claude") or []) if fake_sessions() is not None else be._agents(True)
     for role in spec.roles:
@@ -1637,8 +1691,8 @@ def stale_worker_upkeep(spec: ShoalSpec, acts: list, dry_run: bool = False, stat
         if not job or not have or have == want or not (e or {}).get("pid"):
             continue
         st = claude_job_state(e)
-        fl = st.get("inFlight") or {}
-        idle = claude_liveness(e) == "idle" and not (isinstance(fl, dict) and (fl.get("tasks") or fl.get("kinds")))
+        fl = in_flight(st)
+        idle = claude_liveness(e) == "idle" and not (fl.get("tasks") or fl.get("kinds"))
         if not idle:
             seen = (state if state is not None else {}).setdefault("stale_reported", {})
             if seen.get(job) != have:  # once per worker and version, not every run
@@ -2461,6 +2515,9 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     for k_ in [k_ for k_, v_ in far_holds.items() if spec.role(k_) is None
                or (spec.role(k_).session or "") != (v_ or {}).get("session")]:
         del far_holds[k_]
+    # slug -> the start of the deferral episode already paged: its condition lapses while the role is mid-turn or at a
+    # question, and its ladder with it, so the ladder alone would page the same episode again
+    defer_paged = state.setdefault("defer_paged", {})
     last_wake = state.setdefault("last_wake", {})
     merged: dict[str, list] = {}  # slug -> [(condition, detail, act index)]: one wake per role per run
     quota_done = False  # one quota handoff per run
@@ -2703,11 +2760,23 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 # the maintainer is away: the seats acting for them can end the client (or see that someone is in it),
                 # or answer the question through the Asks path
                 ch = page_seats(spec, view, f"{c['slug']}: {c['detail']}", state, dry_run)
+            elif c["condition"] == "wakes-deferred":
+                if defer_paged.get(c["slug"]) == c["since"]:
+                    lad["step"] += 1
+                    break
+                if not dry_run:
+                    defer_paged[c["slug"]] = c["since"]
+                text = f"{c['slug']}: {c['detail']}"
+                ch = page_seats(spec, view, text, state, dry_run) if offline else page_user(spec, text, state, dry_run)
             elif c["condition"] in ("host-silent", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon"):
                 ch = page_user(spec, f"{c['slug']}: {c['detail']}", state, dry_run)
             else:
                 hold = hold_of(c["slug"])
+                try:
+                    work = watcher_deferral(spec.sid, c["slug"]) if spec.role(c["slug"]) is not None else {}
+                except Exception:  # noqa: BLE001 - an unreadable sidecar never stops a page
+                    work = {}
                 # a Claude session at an open question takes no wake either: its wakes wait there, undelivered
                 how = (f"woken {lad['step']}x, but its watcher has held its wakes undelivered since {hold['since']}: the "
                        f"session is at an open question with a client attached (pid {hold['client_pid']}), so an answer "
@@ -2715,6 +2784,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                        f"{spec.sid} --slug {c['slug']}`" if hold.get("reason") == "question" and hold.get("client_pid")
                        else f"woken {lad['step']}x, but its watcher has held its wakes undelivered since {hold['since']}: the "
                        f"session is at an open question; answer it in its chat or from the Asks dialog" if hold.get("reason") == "question"
+                       else f"woken {lad['step']}x, but its watcher has held its wakes undelivered since {work['since']}: "
+                       f"its session has background work in flight" if work
                        else f"woken {lad['step']}x without effect")
                 ch = page_user(spec, f"{c['slug']}: {c['detail']} ({how})", state, dry_run)
             if action == "restart" and ch.startswith("FAILED") and role_ is not None and not dry_run:
