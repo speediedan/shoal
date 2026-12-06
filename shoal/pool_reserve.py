@@ -62,6 +62,7 @@ import pool  # noqa: E402
 DEFAULT_TIMEOUT_MIN = 30
 POLL_S = 5.0          # a waiting request re-reads the helper's status this often (SHOAL_POOL_POLL_S)
 CANCEL_WAIT_S = 30.0  # `pool release` of a waiting request waits this long for its `pool reserve` to exit
+BLOCKER_SWEEP_S = 30.0  # a waiting request sweeps the reservations that block it at most this often (_sweep_blockers)
 
 
 class Cancelled(ValueError):
@@ -264,6 +265,29 @@ def alive(rec: dict) -> bool:
     if state_of(rec) != "held":
         return _proc_alive(rec.get("pid"), str(rec.get("pid_start") or ""))
     return holders_alive(rec) or bool(rec.get("holder_lost"))
+
+
+def past_until(rec: dict, now: float) -> bool:
+    """Has a held reservation's `--until` TIME passed (a `job:` end needs the sweep's reading of the job)? A pure read:
+    a caller that reads reservations without sweeping them uses it not to put new work in one about to end."""
+    until = str(rec.get("until") or "")
+    return state_of(rec) == "held" and not until.startswith("job:") and (pool._epoch(until) or float("inf")) <= now
+
+
+def blocking(items: list[dict], records: dict, rid: str = "") -> list[str]:
+    """The ids of the live held reservations here that stand between a request and what it wants: one listing a device
+    it names, any GPU for `gpus:N`, cpu-heavy for cpu-heavy. Only these does a waiting request sweep (expire `only`)."""
+    named = {i["uuid"] for i in items if i["kind"] == "device"}
+    any_gpu = any(i["kind"] == "gpu" for i in items)
+    cpu = any(i["kind"] == "cpu" for i in items)
+    out = []
+    for r in records.values():
+        if not isinstance(r, dict) or r.get("id") == rid or state_of(r) != "held" or not alive(r):
+            continue
+        devs = {str(d.get("uuid")) for d in r.get("devices") or []}
+        if (devs & named) or (any_gpu and devs) or (cpu and r.get("cpu")):
+            out.append(str(r.get("id")))
+    return out
 
 
 BUSY_RC = 75  # the lease helper's "not acquired" (EX_TEMPFAIL): wait and try again; any other failure is final
@@ -549,6 +573,8 @@ def reserve(resources: str, owner: str, until: str, note: str = "", timeout_min:
     if not lease_cmd:
         raise ValueError("no lease provider configured on this host (lease_cmd)")
     import pool_cli
+    # the devices only: the probe reads the reservations and sweeps none (a waiting request sweeps only the
+    # reservations that block it, _acquire)
     gpus = {g["uuid"]: g for g in pool_cli.probe(now).get("gpus") or [] if g.get("uuid")}
     for i in items:
         if i["kind"] == "device" and i["uuid"] not in gpus:
@@ -584,12 +610,26 @@ def reserve(resources: str, owner: str, until: str, note: str = "", timeout_min:
     return out
 
 
+def _sweep_blockers(items: list[dict], rid: str) -> list[dict]:
+    """The narrow sweep a waiting request runs: expire only the held reservations that block it (`blocking`), so a
+    reservation past its `--until` frees its device for this request even on a host whose `resources watch` is not
+    running, while every other record (a waiting request above all: the 2026-12-04 double grant came from a sweep
+    dropping one) is left to the sampler's own sweep. Never fatal: the request keeps waiting."""
+    try:
+        ids = blocking(items, load(), rid)
+        return expire(only=set(ids)) if ids else []
+    except Exception:  # noqa: BLE001 - the sampler's sweep ends it later
+        return []
+
+
 def _acquire(rec: dict, items: list[dict], lease_cmd: str, gpus: dict, timeout_min: float, progress) -> dict:
     """Wait, holding nothing, until no earlier overlapping request waits here and every resource is free; then take
-    them all at once, under acquire.lock (held only for the pick, the takes and the commit)."""
+    them all at once, under acquire.lock (held only for the pick, the takes and the commit). While a reservation
+    blocks it, it sweeps just that reservation (`_sweep_blockers`) at once and then every BLOCKER_SWEEP_S."""
     import resource_usage
     rid = rec["id"]
     deadline = time.time() + float(timeout_min) * 60
+    swept = None
     flag = {"why": ""}
     restore = {}
     if threading.current_thread() is threading.main_thread():
@@ -624,6 +664,11 @@ def _acquire(rec: dict, items: list[dict], lease_cmd: str, gpus: dict, timeout_m
                                 _release_hold(lease_cmd, h)
                             if why == "cancelled":
                                 continue
+                if picks is None and " by reservation " in why and \
+                        (swept is None or time.monotonic() - swept >= BLOCKER_SWEEP_S):
+                    swept = time.monotonic()
+                    if _sweep_blockers(items, rid):
+                        continue  # one ended: pick again now
             if why != said:
                 said = why
                 _set_waiting(rid, why)
@@ -882,13 +927,19 @@ def _update(rid: str, **fields) -> None:
             _save(d)
 
 
-def expire(now: float | None = None, emit=True, peers: bool = False) -> list[dict]:
+def expire(now: float | None = None, emit=True, peers: bool = False, only: set | None = None) -> list[dict]:
     """Release reservations past `--until` (a time passed, or the owner's job finished) and drop those
     whose holder died; drop a waiting request whose `pool reserve` is gone. A reservation due to end while a job
     placed in it still runs here is kept (and its hold taken again if its holder died) until that job ends: its
     device must not go to anyone else under a running job. Each release is a `released` event in the owner's
     shoal telemetry. `peers`: the agent rotation tick may read the other pool hosts' probes (the `resources
-    watch` sample only).
+    watch` sample only). `only`: sweep just these held reservations (the narrow sweep of a waiting request,
+    _sweep_blockers): no waiting request is dropped and the agent rotation is not ticked (`reserve` ticks it).
+
+    Who sweeps: the `resources watch` sample (every --interval), `pool status` and `pool expire` (by hand), and a
+    waiting `pool reserve` for the reservations that block it. A `pool probe` does not (measured 2026-12-04: every
+    probe and every reserve swept the whole file, so many processes swept at once, and the double grant below involved
+    one of them).
 
     Each record is read again just before it is acted on, and the drop of an abandoned request is decided under the
     lock: a sweep acts on one record at a time, and one step (a re-hold) can block for minutes, so the copy read at the
@@ -901,11 +952,13 @@ def expire(now: float | None = None, emit=True, peers: bool = False) -> list[dic
     lease_cmd = config.lease_cmd()
     import pool_cli
     for rid in list(load()):
+        if only is not None and rid not in only:
+            continue
         rec = load().get(rid)
         if rec is None:
             continue
         if state_of(rec) != "held":
-            if not alive(rec):
+            if only is None and not alive(rec):
                 gone = _drop_abandoned(rid, rec)
                 if gone is not None:
                     _release_rid_files(rid, lease_cmd)
@@ -948,6 +1001,8 @@ def expire(now: float | None = None, emit=True, peers: bool = False) -> list[dic
                     _emit(r, "released", f"{rid} {reason}")
         elif rec.get("kept") or rec.get("holder_lost"):
             _update(rid, kept=None, holder_lost=None)
+    if only is not None:
+        return out
     import agent_rotation
     agent_rotation.tick(now, peers=peers)  # level-triggered: a refused change is retried, a waiting build is swept
     return out

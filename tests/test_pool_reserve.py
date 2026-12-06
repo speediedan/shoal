@@ -598,6 +598,90 @@ PSI_BAD = "some avg10=82.00 avg60=74.50 avg300=40.00 total=1\nfull avg10=71.00 a
 PSI_OK = "some avg10=1.00 avg60=0.50 avg300=0.10 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n"
 
 
+class FewerSweeps(unittest.TestCase):
+    """Who sweeps the reservations (measured 2026-12-04: every probe and every reserve swept the whole file, so many
+    processes swept at once): the `resources watch` sample, `pool status`, `pool expire`, and a waiting request only
+    for the reservations that block it. A probe reads."""
+
+    def setUp(self):
+        self.h = Host()
+        self.addCleanup(self.h.close)
+        import pool_cli
+        self.pc = importlib.reload(pool_cli)
+
+    def _dead_pid(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        return p.pid
+
+    def _abandoned(self):
+        with self.h.pr._locked():
+            d = self.h.pr.load()
+            d["rW"] = {"id": "rW", "for": "resvtest/r", "until": "job:x", "state": "waiting", "want": "cpu-heavy",
+                       "pid": self._dead_pid(), "pid_start": "", "host": "testhost"}
+            self.h.pr._save(d)
+
+    def test_a_probe_reads_and_sweeps_nothing_by_default(self):
+        with patch.object(self.h.pr, "expire") as ex:
+            p = self.pc.probe()
+            self.assertFalse(ex.called, "a probe never sweeps by default")
+            self.assertIsInstance(p["reservations"], list)
+            self.pc.probe(expire=True)
+            self.assertEqual(ex.call_count, 1, "`pool probe --expire` sweeps once")
+
+    def test_pool_status_and_pool_expire_sweep_here(self):
+        self._abandoned()
+        with patch.object(self.pc, "snapshot", return_value={"now": time.time(), "hosts": [],
+                                                             "plan": {"hosts": {}}}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.pc.cmd_status(argparse.Namespace(sid="", json=True)), 0)
+        self.assertNotIn("rW", self.h.records(), "`pool status` sweeps this host before it reads")
+        self._abandoned()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.pc.cmd_expire(argparse.Namespace(json=False)), 0)
+        self.assertIn("ended rW", out.getvalue())
+        self.assertNotIn("rW", self.h.records())
+
+    def test_a_waiting_request_sweeps_only_the_reservation_that_blocks_it(self):
+        pr = self.h.pr
+        a = pr.reserve("gpu@GPU-small", "resvtest/r", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2)))
+        other = pr.reserve("gpu@GPU-big", "resvtest/r", "job:keep")
+        self._abandoned()  # a record the sampler's sweep drops; the request's narrow sweep never touches it
+        time.sleep(2.2)  # A is past its --until; no sampler runs here
+        self.assertTrue(pr.past_until(pr.load()[a["id"]], time.time()))
+        self.assertEqual(pr.blocking(pr.parse_resources("gpu@GPU-small"), pr.load()), [a["id"]])
+        with patch.object(self.pc, "probe", wraps=self.pc.probe) as probe:
+            b = pr.reserve("gpu@GPU-small", "resvtest/r", "job:next", timeout_min=0.5)
+        self.assertTrue(all(not c.kwargs.get("expire") for c in probe.call_args_list), "reserve's probe reads")
+        self.assertEqual([d["uuid"] for d in b["devices"]], ["GPU-small"])
+        recs = self.h.records()
+        self.assertNotIn(a["id"], recs, "the blocking reservation past its --until was released")
+        self.assertIn(other["id"], recs, "one that does not block the request is not swept")
+        self.assertIn("rW", recs, "nor is a waiting record: only the sampler's sweep drops one")
+        self.assertEqual(pr.expire(only=set(), emit=False), [])
+        self.assertIn("rW", self.h.records())
+        for rid in (b["id"], other["id"]):
+            pr.release(rid)
+
+    def test_research_work_is_never_placed_in_a_reservation_past_its_until(self):
+        pr = self.h.pr
+        now = time.time()
+        held = {"id": "r1", "state": "held", "until": "2026-12-04T00:00:00Z"}
+        self.assertTrue(pr.past_until(held, pr.pool._epoch("2026-12-04T00:00:01Z")))
+        self.assertFalse(pr.past_until(dict(held, until="job:x"), now), "a job end is the sweep's to read")
+        self.assertFalse(pr.past_until(dict(held, state="waiting"), now + 1e9))
+        hosts = [{"name": "testhost", "fresh": True, "reasons": [],
+                  "reservations": [dict(held, **{"for": "s/r", "devices": [{"uuid": "GPU-small"}]})]}]
+        a = argparse.Namespace(sid="s", slug="r", name="study", reservation="", place="auto")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.pc._run_research(a, ["true"], "u", {}, {"block": "", "sha": ""}, hosts, {"gpus": 1}, now,
+                                       "testhost")
+        self.assertEqual(rc, 3)
+        self.assertIn("reached its --until", out.getvalue())
+
+
 class MemoryPressure(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="shoal-psi-"))

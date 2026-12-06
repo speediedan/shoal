@@ -23,6 +23,10 @@ Every change has one rollout class, and this command says which apply:
            docs/ui.md) keep the code they loaded (ledger, health, blockers, roles, backends, ui): on any
            module change each one running here is restarted, which wakes no session (they only read);
            `--pull` restarts them on each host whose checkout moved, too.
+  resources the resource sampler (`shoal-resources`, `resources install`) runs the reservation sweep and keeps the
+           code it loaded: on any module change it is restarted here when installed, and by `--pull` on each host
+           whose checkout moved (it also re-executes itself when its code changes on disk, so a host pulled another
+           way follows within about a minute).
 
 Order: refuse a dirty shoal/ tree, run the selftests, diff shoal/ since the spec's recorded
 `tooling.sha`, classify, apply feature edits, record the new sha with a ledger `system`
@@ -98,6 +102,9 @@ def usable_sha(tooling: dict) -> tuple[str, str]:
 # was restarted, so the graph feed ran a day-old ui_graph through three upgrades that changed it)
 UI_FEED_UNITS = ("shoal-ui-feed.service", "shoal-graph-feed.service")
 UI_KEY = "ui (restart the UI feeds)"
+# the resource sampler: it runs the reservation sweep, so a sweep fix reaches it only by a restart (measured 2026-12-04:
+# it ran 10 days on code from before several reservation fixes, through upgrades that never restarted it)
+RESOURCES_UNIT = "shoal-resources.service"
 
 
 def classify(files: list[str]) -> dict[str, list[str]]:
@@ -170,8 +177,16 @@ def stale_watchers(spec: ShoalSpec, since_iso: str) -> list[tuple[str, str]]:
     return out
 
 
+def units_ours() -> bool:
+    """May this upgrade restart the user manager's shoal units? Not under a redirected unit dir (SHOAL_SYSTEMD_USER_DIR,
+    the selftests' scratch): an upgrade run by a selftest must never restart the live feeds or sampler."""
+    return not config.env("SYSTEMD_USER_DIR")
+
+
 def ui_feeds_active() -> list[str]:
     """The UI feed units running on this host."""
+    if not units_ours():
+        return []
     out = []
     for unit in UI_FEED_UNITS:
         try:
@@ -183,8 +198,25 @@ def ui_feeds_active() -> list[str]:
     return out
 
 
+def resources_installed() -> bool:
+    """Is the resource sampler installed on this host: its unit running, or enabled (a failed one is restarted too, the
+    new code may be what it needed)? A unit the operator disabled and stopped stays stopped."""
+    if not units_ours():
+        return False
+    for verb in ("is-active", "is-enabled"):
+        try:
+            r = subprocess.run(["systemctl", "--user", verb, RESOURCES_UNIT], capture_output=True, text=True,
+                               timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.stdout.strip() in ("active", "activating", "reloading", "enabled"):
+            return True
+    return False
+
+
 def restart_ui_feed(unit: str) -> str:
-    """A feed is read-only to shoal and wakes nobody: a restart costs no tokens."""
+    """A feed is read-only to shoal and wakes nobody: a restart costs no tokens. The resource sampler wakes nobody
+    either, and stops at a safe point on SIGTERM (resource_usage.watch)."""
     try:
         r = subprocess.run(["systemctl", "--user", "restart", unit], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -267,6 +299,8 @@ def cmd_upgrade(a) -> int:
         if moved and not a.dry_run:  # a host the upgrade does not run on: its feeds load the pulled code here
             for unit in ui_feeds_active():
                 print(f"ui: {unit} {restart_ui_feed(unit)}")
+            if resources_installed():
+                print(f"resources: {RESOURCES_UNIT} {restart_ui_feed(RESOURCES_UNIT)}")
         return rc
     path = a.spec or find_spec(a.sid)
     spec = ShoalSpec.load(path)
@@ -326,9 +360,16 @@ def cmd_upgrade(a) -> int:
     elif cls["re-arm (ledger-watch)"]:
         print("re-arm: no running ledger-watch predates the change")
     ui_restart = ui_feeds_active() if cls[UI_KEY] else []
-    if cls[UI_KEY]:
+    res_restart = bool(cls[UI_KEY]) and resources_installed()  # any module change: the sampler imports most of them
+    if cls[UI_KEY] and not units_ours():
+        print("ui, resources: no unit restarted (SHOAL_SYSTEMD_USER_DIR redirects the unit dir: not the user "
+              "manager's units)")
+    elif cls[UI_KEY]:
         print("ui: " + (f"{', '.join(ui_restart)} restarted after the upgrade (they read only; wake no session)"
                         if ui_restart else "no UI feed runs here; nothing to restart"))
+        print("resources: " + (f"{RESOURCES_UNIT} restarted after the upgrade (the resource sampler runs the "
+                               f"reservation sweep; wakes no session)" if res_restart else
+                               "the resource sampler is not installed here; nothing to restart"))
     if cls["brief"]:
         print("brief: brief text changed; lanes read it at their next restart (`next`/`queue` carry rules now)")
     if a.restart_note:
@@ -387,6 +428,8 @@ def cmd_upgrade(a) -> int:
             print(f"woke {slug} to re-arm -> {ch}")
     for unit in ui_restart:
         print(f"ui: {unit} {restart_ui_feed(unit)}")
+    if res_restart:
+        print(f"resources: {RESOURCES_UNIT} {restart_ui_feed(RESOURCES_UNIT)}")
     print(f"{'local upgrade on ' + config.server() + ' of' if recorded_local else 'upgraded'} {spec.sid} "
           f"{'(home records the tooling)' if recorded_local else 'to tooling ' + sha}")
     if any(c.startswith("matcher") for c in changes):

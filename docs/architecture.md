@@ -84,7 +84,7 @@ to match against), so a group can work from other trackers or a plain file.
 | health quorum | `shoal/health.py` (`health`, timers `health-a` and `health-b`) | `health` | detect and recover stalled roles, dead watchers, stale waits |
 | session wake | `Backend.wake` in `shoal/backends.py`, one implementation per harness | always | put a wake in front of one role's session (section 7) |
 | job units | `shoal/jobs.py` (`job run`, `wait`, `status`, `stop`) | always (brief guidance with `jobs`) | long local work outside the harness |
-| pool placement | `shoal/pool.py` (pure planner), `shoal/pool_cli.py` (`pool probe`, `pool status`, `pool plan`, `job run --place`) | always (queue transfers with `placement`) | place CI jobs across this host and its `[hosts]` routes by predicted queue wait (section 6) |
+| pool placement | `shoal/pool.py` (pure planner), `shoal/pool_cli.py` (`pool probe`, `pool status`, `pool expire`, `pool plan`, `job run --place`) | always (queue transfers with `placement`) | place CI jobs across this host and its `[hosts]` routes by predicted queue wait (section 6) |
 | board digest | `shoal/digest.py`, `shoal/sources.py` (`digest`, `triage`, `context`) | `digest` | one board read per group, ranked per role |
 | semantic matcher | `shoal/matcher.py`, run by the digest | `matcher` (`live: false` is shadow) | a model scores items against each lane's brief |
 | residual lane | a role with `aux: true`, `aux-init`, `aux-launch` (`shoal/aux.py`) | optional role | work no active lane covers |
@@ -631,7 +631,9 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   probe (older than 120 s by home's receive time, so a skewed remote clock does not age it) makes the
   host ineligible, never an error; its reason is one line (a shoal too old to know `pool probe` reads
   `shoal on <host> has no pool probe (update its checkout)`). A held row's `orphan` verdict (the
-  provider contract) rides with its holder, and `pool status` marks that holder `ORPHAN: <reason>`.
+  provider contract) rides with its holder, and `pool status` marks that holder `ORPHAN: <reason>`. A probe reads
+  the host's research reservations as they stand and ends none (`pool probe --expire` sweeps first): see
+  "Who sweeps" under research reservations.
 - **Demand.** `--needs cpu|gpu[:N][:vendor][:vramGiB]` (a GPU job with no vendor keeps its home host's
   vendor; above one GPU is the whole host), `--cpu-heavy`, `--memory-gib`, `--ci-env NAME`,
   `--repo PATH [--ref SHA]` (default the checkout's HEAD), `--est MIN` (the duration prior),
@@ -717,7 +719,7 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   reservation released, while a peer's plain mail saying so could not wake it). The health quorum, while a local
   role is in a GPU wait (a research wait on a `resv:` target, on reservations its holder names, or with a pool
   request of its own still waiting), reads every pool host (`health.pool_probes`: this host's probe in process,
-  with `expire=False` so the quorum ends no reservation; the others' cached `pool probe`) and keeps each host's
+  which ends no reservation, as no probe does; the others' cached `pool probe`) and keeps each host's
   busy devices in its state (`gpu_free`): `pool_reserve.free_view` is what `pick` would not take (held or queued
   at the helper, listed by a live held reservation, all while the whole-server lease is held), and
   `pool_reserve.freed` is a device busy at the last reading and free now, with what held it. Each such change is a
@@ -761,7 +763,7 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   reserve` exits `RESERVE-CANCELLED`, rc 3, so a launcher chained on it stops) and leaves nothing behind; it also
   stops a request an older copy of this code was taking (its `holds/<id>.pending` marker and `holds/<id>-*.pid`
   holds). A reservation also ends at `--until` (a time passed, or the owner's job of that name ended on H after the
-  grant), checked by every probe and every `resources watch` sample, and is dropped when its holder died. A job
+  grant), checked by the sweep (`pool_reserve.expire`, below), and is dropped when its holder died. A job
   ends when it writes an exit code, or when its unit's `ExecStopPost` writes the unit result with no exit code (a
   `job stop` or an OOM kill ends the wrapper before it writes one: measured 2026-12-02, research jobs stopped with
   `job stop` left their `--until job:` reservations held for up to an hour with a `success killed TERM` result and
@@ -778,6 +780,18 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   whose `pool reserve` is gone is dropped; one whose record vanished while it waits (an older `expire`, in a
   `resources watch` started before an upgrade, drops a record with no holds) writes it back. A record written
   before states existed reads as `held`, so reservations standing at an upgrade carry on unchanged.
+  **Who sweeps.** The sweep runs in H's `resources watch` sample (every `--interval`, 15 s), in `pool status` (this
+  host's, before it reads) and `pool expire` (by hand; `pool probe --expire` too), and in a waiting `pool reserve`
+  for the reservations that block it only. A `pool probe` reads (measured 2026-12-04: every probe, a peer's included,
+  and every `pool reserve` swept the whole file, so many processes swept at once, and the double grant described in
+  `pool_reserve.expire` involved one of them). So a reservation whose `--until` passed can read as standing for up to
+  one sampler interval: the planner then counts its device as reserved a little longer, which is the safe side, and
+  `job run --class research` refuses a reservation whose `--until` time has passed rather than place new work in it.
+  A waiting request's own sweep (`only` the held reservations listing a device it wants, any GPU for `gpus:N`, or
+  `cpu-heavy`; at once and then every 30 s) frees a due reservation's device even on a host whose sampler is not
+  running; it never drops a waiting request (only the sampler, `pool status` and `pool expire` do) and does not tick
+  the agent rotation (`pool reserve` does). `pool status` sweeps this host only: a peer's reservations are shown as
+  its own sampler last swept them.
   The planner takes reserved devices and a reserved `cpu-heavy` out of what a
   CI job may use: a host whose fitting GPUs are all reserved is ineligible, a whole-host request is
   ineligible on a host with any reservation, a CI job wrapped for such a host only sees the unreserved
@@ -802,8 +816,8 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   `<data_root>/_pool/agent-rotation.json` before Azure is asked, and when the last reservation ends
   (release, `--until`, a holder that died, a reservation that failed to take its holds) exactly those
   capabilities are put back with those values, each only where it is still absent (a value set meanwhile
-  wins). Only an agent the record names is ever restored. The state is level-triggered: every `pool probe`
-  and `resources watch` sample compares "a reservation stands" with the record, so a crash between the
+  wins). Only an agent the record names is ever restored. The state is level-triggered: every `resources watch`
+  sample (and `pool status`, `pool expire`) compares "a reservation stands" with the record, so a crash between the
   record and Azure, or a refused change, is put right on a later tick (retried every 5 min; a reservation
   or release acts at once). The last enabled agent with those capabilities stays in rotation, since jobs
   demanding them would then fail at once instead of waiting.
@@ -815,7 +829,7 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   (unreserved GPUs of at least `large_gpu_gib`, default 16; cpu-heavy unreserved; unreserved GPUs), in
   that order; a whole-server job cannot run on a reserved host either way. Each host changes only its own
   agent and runs its own reconcile, so they agree by computing the same choice from the same views: the
-  `resources watch` tick (never a probe's own tick, which a peer's probe of this host triggers) reads the
+  `resources watch` tick (never another sweep's tick, so a host's sweep never probes a peer that sweeps) reads the
   other pool hosts' `pool probe` over their routes every 2 min while a reservation stands here and records
   them; any tick within 10 min uses that record. The chosen host, if out of rotation, puts back what it
   removed although its reservation stands (`kept IN rotation while reserved (swap)` in `pool status`);
@@ -1832,6 +1846,10 @@ predates `--pull-only` is pulled by hand once.
 | brief | `briefs.py` text | the next restart; `next` and `queue` output carry rule changes now |
 | restart | a spec change a live session depends on (model, harness) | never done by `upgrade`; `restart --only` does it |
 | ui | the operator UI's feeds (`shoal-ui-feed`, and the lattice's `shoal-graph-feed`) | each one running is restarted on any module change (they keep the protocol modules loaded); with `--pull`, on every host whose checkout moved too; they only read, so no session is woken |
+| resources | the resource sampler (`shoal-resources`, `resources install`), which runs the reservation sweep | restarted on any module change when installed here (running, or enabled); with `--pull`, on every host whose checkout moved too; it wakes no session. It also re-executes itself when its code changes on disk ("Host resource observations", section 12), so a host pulled another way follows within about a minute |
+
+A selftest's `upgrade` (its unit dir redirected by `SHOAL_SYSTEMD_USER_DIR`) restarts no unit: the user manager's
+feeds and sampler are the live install's.
 
 The command refuses a dirty package tree, runs the four selftests, diffs the package against the
 spec's recorded `tooling.sha`, applies `--enable`, `--disable` and `--set` feature edits, records
@@ -2784,6 +2802,20 @@ cgroup), so it keeps recording through a memory wedge that stops process creatio
 `fast-YYYYMMDD.jsonl` beside the events, gzipped when the day closes and kept `--fast-retain-days` (7); the format
 is in [resource telemetry](resources.md). The service's journal gets only its start, errors, an `oom_kill` line
 when a cgroup's count rises and a summary every `--summary-min` (15), never each sample.
+
+`watch` follows its own code. It imports the reservation sweep once, so a sweep fix reached a running sampler only
+by a restart (measured 2026-12-04: one host's sampler had run 10 days on code from before several fixes, and a
+double-booking fix took effect only after a manual `systemctl --user restart shoal-resources`). Every 60 s it stamps
+the code files beside it (name, size, mtime of each `.py` module; a copied standalone sampler stamps itself only). A
+stamp unlike the one it started on, read the same again 5 s later (a pull still writing is not new code yet), is
+imported in a fresh interpreter first (the modules the sampler loads); if that fails, one
+`resources_watch_reexec_refused` line is logged and the sampler runs on. Otherwise the full-sample thread finishes
+the sample under way and stops, and between two fast records the process re-executes itself in place (`os.execv`,
+same argv, same pid, so systemd keeps tracking it), logging one `resources_watch_reexec` line. Each stamp is tried
+once: the stamps tried ride the exec in `SHOAL_RESOURCES_REEXEC_TRIED`, so a flapping tree or broken code never
+re-executes it in a loop, and a later change is a new stamp. An exec that fails exits non-zero, and systemd's
+`Restart=on-failure` starts the new code. `--no-reexec` keeps the code loaded at start. SIGTERM (a `systemctl
+restart`) ends it the same way: no new sample starts, and the one under way has the join timeout to finish.
 
 Daily JSONL contains resource samples and explicitly observed acquisition/release edges. Start
 metadata is retained; release is bounded between successful observations. Failed probes cannot

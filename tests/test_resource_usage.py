@@ -331,5 +331,161 @@ class FastPath(unittest.TestCase):
                 r.watch(a)
 
 
+class Reexec(unittest.TestCase):
+    """`watch` re-executes itself in place when its code changes on disk (measured 2026-12-04: a sampler had run 10
+    days on code from before several reservation fixes): once per distinct code stamp, at a safe point, never in a
+    loop, and never onto code that does not import."""
+
+    setUp = FastPath.setUp
+
+    def args(self):
+        import argparse
+        return argparse.Namespace(resource_cmd="watch", directory=str(self.out), host="host-a", lease_command="",
+                                  interval=0.05, session_ready="", prom_out="", role_time_spec=[],
+                                  no_role_time_live=True, retain_days=90, fast_interval=0.01, fast_retain_days=7,
+                                  summary_min=0, fast_min_mib=64, proc_root=str(self.proc), cgroup_root=str(self.cg))
+
+    def run_watch(self, stamps, preflight=(True, ""), env=None, max_stamps=0):
+        """watch() with code_stamp answering `stamps(n)` for its n-th call and os.execv stood in for; returns (rc,
+        execv mock, stamp calls, journal lines, REEXEC_ENV after)."""
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import Mock
+        fake = {"v": 1, "type": "resource_sample", "ts": 1_800_000_000.0, "ts_utc": r.utc(1_800_000_000.0),
+                "host": "host-a", "boot_id": "b", "gpus": [], "gpu_errors": [], "memory": {},
+                "lease_provider": {"ok": False, "error": "none", "known_keys": []}, "leases": [], "queue": []}
+        calls, ticks = [], []
+        orig = r.FastSampler.tick
+
+        def stamp(directory=None):
+            calls.append(1)
+            return stamps(len(calls) - 1)
+
+        def counted(self_, now=None):
+            ticks.append(1)
+            return orig(self_, now)
+        execv = Mock()
+        env = dict(env or {})
+        with patch.dict(r.os.environ, env, clear=False), patch.object(r, "code_stamp", stamp), \
+                patch.object(r, "preflight", return_value=preflight) as pre, \
+                patch.object(r, "CODE_CHECK_S", 0.02), patch.object(r, "CODE_SETTLE_S", 0.02), \
+                patch.object(r.os, "execv", execv), patch.object(r, "snapshot", return_value=fake), \
+                patch.object(r.FastSampler, "tick", counted), redirect_stdout(io.StringIO()) as out:
+            if r.REEXEC_ENV not in env:
+                r.os.environ.pop(r.REEXEC_ENV, None)
+            rc = r.watch(self.args(), stop=lambda: len(ticks) >= 400 or bool(max_stamps and len(calls) >= max_stamps))
+            after = r.os.environ.get(r.REEXEC_ENV, "")
+        lines = [json.loads(x) for x in out.getvalue().splitlines()]
+        return rc, execv, len(calls), lines, after, pre
+
+    def test_a_changed_stamp_reexecs_once_at_a_safe_point(self):
+        rc, execv, n, lines, after, _pre = self.run_watch(lambda i: "A" if i == 0 else "B")
+        self.assertEqual(rc, 0)
+        self.assertEqual(execv.call_count, 1, "exactly one re-exec request")
+        exe, argv = execv.call_args.args
+        self.assertEqual(exe, sys.executable)
+        self.assertEqual(argv[0], sys.executable)
+        self.assertEqual(after, "B", "the stamp tried rides the exec, so the new process never tries it again")
+        said = [x for x in lines if "resources_watch_reexec" in x]
+        self.assertEqual(len(said), 1, lines)
+        self.assertEqual((said[0]["resources_watch_reexec"]["from"], said[0]["resources_watch_reexec"]["to"]),
+                         ("A", "B"))
+        for f in (self.out / "host-a").glob("*.jsonl"):  # nothing cut off mid-write
+            for line in f.read_text().splitlines():
+                json.loads(line)
+        self.assertTrue(f.read_text().endswith("\n"))
+
+    def test_an_unchanged_stamp_never_reexecs(self):
+        rc, execv, n, lines, _after, pre = self.run_watch(lambda i: "A", max_stamps=6)
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(n, 3, "the stamp was checked more than once")
+        execv.assert_not_called()
+        pre.assert_not_called()
+        self.assertFalse([x for x in lines if any(k.startswith("resources_watch_reexec") for k in x)])
+
+    def test_a_stamp_already_tried_is_not_tried_again(self):
+        # the process exec'd onto B but the tree reads B again (or flaps back to it): no loop
+        rc, execv, n, _lines, _after, pre = self.run_watch(lambda i: "A" if i == 0 else "B",
+                                                           env={r.REEXEC_ENV: "B"}, max_stamps=6)
+        self.assertGreaterEqual(n, 3)
+        execv.assert_not_called()
+        pre.assert_not_called()
+
+    def test_code_that_does_not_import_is_refused_once_and_the_sampler_runs_on(self):
+        rc, execv, n, lines, _after, pre = self.run_watch(lambda i: "A" if i == 0 else "B",
+                                                          preflight=(False, "SyntaxError: invalid syntax"),
+                                                          max_stamps=8)
+        self.assertEqual(rc, 0)
+        execv.assert_not_called()
+        self.assertEqual(pre.call_count, 1, "each stamp is tried once")
+        self.assertGreater(n, 3)
+        refused = [x for x in lines if "resources_watch_reexec_refused" in x]
+        self.assertEqual(len(refused), 1, lines)
+        self.assertIn("SyntaxError", refused[0]["resources_watch_reexec_refused"]["why"])
+
+    def test_a_settling_tree_waits_for_a_stable_stamp(self):
+        # a pull still writing: B then C; only the stamp read twice in a row is taken
+        seq = ["A", "B", "C", "C"]
+        rc, execv, n, lines, after, pre = self.run_watch(lambda i: seq[min(i, len(seq) - 1)])
+        self.assertEqual(execv.call_count, 1)
+        self.assertEqual(after, "C")
+        self.assertEqual(pre.call_count, 1)
+
+    def test_sigterm_ends_it_between_samples(self):
+        # `systemctl restart` (and so `shoal upgrade`) stops it the same way: no new sample starts, nothing torn
+        import io
+        import signal
+        from contextlib import redirect_stdout
+        a = self.args()
+        a.no_reexec = True
+        ticks, before = [], signal.getsignal(signal.SIGTERM)
+        orig = r.FastSampler.tick
+
+        def counted(self_, now=None):
+            ticks.append(1)
+            if len(ticks) == 5:
+                r.os.kill(r.os.getpid(), signal.SIGTERM)
+            return orig(self_, now)
+        fake = {"v": 1, "type": "resource_sample", "ts": 1_800_000_000.0, "ts_utc": r.utc(1_800_000_000.0),
+                "host": "host-a", "boot_id": "b", "gpus": [], "gpu_errors": [], "memory": {},
+                "lease_provider": {"ok": False, "error": "none", "known_keys": []}, "leases": [], "queue": []}
+        with patch.object(r, "snapshot", return_value=fake), patch.object(r.FastSampler, "tick", counted), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(r.watch(a, stop=lambda: len(ticks) >= 400), 0)
+        self.assertLess(len(ticks), 50, "it ended on the signal, not on the test's stop")
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before, "the handler is put back")
+        for f in (self.out / "host-a").glob("*.jsonl"):
+            for line in f.read_text().splitlines():
+                json.loads(line)
+
+    def test_no_reexec_flag_and_the_stamp_and_preflight_themselves(self):
+        a = self.args()
+        a.no_reexec = True
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import Mock
+        execv = Mock()
+        with patch.object(r, "code_stamp", side_effect=AssertionError("not stamped")), \
+                patch.object(r.os, "execv", execv), patch.object(r, "snapshot", side_effect=RuntimeError("stop")), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                r.watch(a)
+        execv.assert_not_called()
+        d = Path(self.tmp.name) / "code"
+        d.mkdir()
+        (d / "resource_usage.py").write_text("X = 1\n")
+        one = r.code_stamp(str(d))
+        self.assertTrue(one)
+        self.assertEqual(r.code_stamp(str(d)), one, "stable while nothing changes")
+        (d / "pool_reserve.py").write_text("Y = 2\n")
+        self.assertNotEqual(r.code_stamp(str(d)), one, "a module added or changed is a new stamp")
+        self.assertEqual(r.preflight(str(d)), (True, ""))
+        (d / "pool_reserve.py").write_text("def broken(:\n")
+        ok, why = r.preflight(str(d))
+        self.assertFalse(ok)
+        self.assertIn("SyntaxError", why)
+        self.assertEqual(r.code_stamp(str(d / "absent")), "")
+
+
 if __name__ == "__main__":
     unittest.main()
