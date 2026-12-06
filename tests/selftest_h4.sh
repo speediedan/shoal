@@ -343,6 +343,8 @@ SH
 chmod +x "$PL/bin/ssh"
 echo busy > "$PL/home.mode"; echo free > "$PL/far.mode"
 # fresh synthetic resource samples (devices with arch tags, memory), so no probe reads this host's GPUs
+# A sample counts for 120 s (pool_cli.SAMPLE_MAX_AGE_S), and past that a probe reads the real GPUs: on a loaded host this
+# section outlived one written at its start (2026-12-06: 141 s), so each place that drops the probe cache writes new ones.
 pool_samples() {
   python3 - "$PL" <<'PY'
 import json, os, sys, time
@@ -416,14 +418,14 @@ git -C "$PL/poolrepo" checkout -q f
 check "farhost .*ineligible: the SHA is on no remote-tracking branch" $PJ --name d3 --place auto --needs gpu:1:nvidia --repo "$PL/poolrepo" --dry-run -- true
 git -C "$PL/poolrepo" reset -q --hard "$PSHA"
 # a host whose probe fails is ineligible, never an error
-touch "$PL/far.down"; rm -f "$PL"/rc/pool-probe-*
+touch "$PL/far.down"; rm -f "$PL"/rc/pool-probe-*; pool_samples
 check "farhost .*ineligible: probe failed" $PJ --name f1 --place auto --needs gpu:1:nvidia --repo "$PL/poolrepo" --dry-run -- true
 grep -q "PLACEMENT shoal-pooltest-pl-f1: homehost (only compatible host)" "$S/last_check.out" || fail "failed probe :: $(cat "$S/last_check.out")"
-rm -f "$PL/far.down" "$PL"/rc/pool-probe-*
+rm -f "$PL/far.down" "$PL"/rc/pool-probe-*; pool_samples
 touch "$PL/far.old"
 check "farhost: INELIGIBLE (probe failed: shoal on farhost has no pool probe (update its checkout))" $PENV $H pool status
 grep -q "usage:" "$S/last_check.out" && fail "argparse usage leaked into the reason :: $(cat "$S/last_check.out")"
-rm -f "$PL/far.old" "$PL"/rc/pool-probe-*
+rm -f "$PL/far.old" "$PL"/rc/pool-probe-*; pool_samples
 # research: only inside a reservation the role owns; a reserved device leaves the CI pool
 check "JOB-REFUSED: a research job runs only inside a reservation its role owns" \
   $PJ --name x1 --class research --place auto --needs gpu:1 --repo "$PL/poolrepo" --dry-run -- true
@@ -431,7 +433,7 @@ check "RESERVED r.* on farhost for pooltest/pl: GPU-far-0" $PENV $H pool reserve
   --for pooltest/pl --until job:x1 --note "probe study"
 RID=$(sed -n 's/^RESERVED \(r[^ ]*\) .*/\1/p' "$S/last_check.out")
 grep -q '"kind": "reserved"' "$PL/home-data/pooltest/telemetry/"events-*.jsonl || fail "no reserved telemetry event"
-rm -f "$PL"/rc/pool-probe-*
+rm -f "$PL"/rc/pool-probe-*; pool_samples
 check "reserved $RID for pooltest/pl: GPU-far-0 until job:x1 (out of the CI pool)" $PENV $H pool status
 check "farhost .*ineligible: every fitting GPU is reserved for research" \
   $PJ --name g4 --place auto --needs gpu:1:nvidia:16 --repo "$PL/poolrepo" --dry-run -- true
@@ -450,7 +452,7 @@ check "JOB-REFUSED: a research job runs only inside a reservation its role owns"
   env SHOAL_ROUTE_CACHE="$PL/rc2" $PENV $H job run --shoal pooltest --slug other --name x2 --class research --place auto --repo "$PL/poolrepo" --dry-run -- true
 check "RELEASED $RID on farhost" $PENV $H pool release "$RID" --host farhost
 [ "$(cat "$PL/far-data/_pool/reservations.json")" = "{}" ] || fail "reservation record left behind"
-rm -f "$PL"/rc/pool-probe-*
+rm -f "$PL"/rc/pool-probe-*; pool_samples
 if ! have_systemd; then
   echo "SKIP 6c pool placement (live): $(skip_reason)"
 else
