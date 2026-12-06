@@ -55,6 +55,7 @@ shoal_test_setup() {
   printf 'data_root = "%s"\nledger_dir = "%s"\n' "$s/data" "$s/no-ledger-clone" > "$s/host.toml"
   export SHOAL_CONFIG="$s/host.toml"
   export SHOAL_DATA_ROOT="$s/data"
+  export SHOAL_RESUME_SLOTS="$s/resume-slots"   # never the live watchers' slots
   # anything shoal spawns itself (the quorum re-arming a watcher) runs THIS checkout, never the live install
   export SHOAL_ROUTE_CACHE="$s/route-cache"   # never the live viewer's route cache
   # a job unit's shared memory slice file goes to scratch, never the user's systemd dir (no daemon-reload then)

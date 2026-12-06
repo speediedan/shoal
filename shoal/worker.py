@@ -5,7 +5,7 @@
     shoal queue --shoal H --slug S --active X:verb --next a,b,c [--done Y --url U] [--claim ..]
                  [--pass ..:class[:suggest=R]] [--wait SUB --holder .. --target .. --rescan N]
                  [--idle] [--ask TEXT] [--reason TEXT]   # WRITE: one ledger commit
-    shoal offline on|off --shoal H [--until TS] [--note ..]
+    shoal offline on|off|status --shoal H [--until TS] [--note ..] [--wait]
 
 `queue` folds claim, triage passes, done and transition into ONE commit that ends in a new
 version of the role's own `queue` event: `{version, active, next (<= 3), asks, reason}`. The
@@ -16,7 +16,8 @@ work wake the role.
 User-offline mode (`offline on`) tells every role the maintainer is away: record blocking asks
 with `queue --ask` instead of waiting on them, stack PRs, and proceed with unblocked work.
 Roles waiting on the user are woken once so they pivot. `offline off` is the RETURN protocol:
-it prints every open ask with a staleness hint (the GitHub state of the items the ask names, and
+it records the mode and leaves the wakes to a detached process (offline_return.py; `--wait` keeps them in the command),
+prints every open ask with a staleness hint (the GitHub state of the items the ask names, and
 the ledger's done items), and wakes the roles holding asks to (1) re-verify each ask and drop the
 ones that no longer apply (`queue --drop-ask <n>`), then (2) raise the rest first-person as
 prompted question sets: one question per ask, at most four per set, as many sets as needed. `next`
@@ -35,6 +36,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "telemetry"))
 import ask_answers  # noqa: E402
 import config  # noqa: E402
+import offline_return  # noqa: E402
 
 from ledger import (DEFAULT_PRIO, QUEUE_NEXT_MAX, queue_next_max, Ledger, LedgerError, View, fmt_item,  # noqa: E402
                     item_key, short, split_item, sync_push, SYSTEM_WRITER)
@@ -57,14 +59,18 @@ def now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _load(a, pull: bool = True):
+def _load(a, pull: bool = True, pulled: set | None = None):
+    """(spec, ledger, view) of `a`'s shoal. `pulled`: the clones a command over several shoals has pulled already (one
+    clone usually holds them all), each pulled once."""
     spec = ShoalSpec.load(find_spec(a.sid, getattr(a, "spec", "")))
     led = Ledger(spec.sid, root=getattr(a, "ledger_dir", "") or spec.ledger_dir or None,
                  sync=not getattr(a, "no_sync", False))
     if not led.exists():
         raise LedgerError(f"no ledger for {spec.sid} at {led.ldir}")
-    if pull and led.sync:
+    if pull and led.sync and led.root not in (pulled or ()):
         led.pull()
+        if pulled is not None:
+            pulled.add(led.root)
     return spec, led, View(led, spec)
 
 
@@ -1186,7 +1192,6 @@ def cmd_offline_all(a) -> int:
     """`offline on|off --all`: every live shoal in this host's Herdr view (discovered specs,
     retired and viewer-hidden shoals excluded, the set `ui open` lays out). One shoal failing
     never stops the batch; the exit code says whether any failed."""
-    import copy
     sys.path.insert(0, os.path.join(HERE, "ui"))
     import ui_status
     paths = ui_status.discover_all("", None, False)
@@ -1194,38 +1199,58 @@ def cmd_offline_all(a) -> int:
         print("offline --all: no live shoals in view on this host")
         return 0
     print(f"offline {a.state} --all: {len(paths)} shoal(s) in view")
-    rc, plan = 0, {}
-    for p in paths:
-        one = copy.copy(a)
-        one.sid = os.path.basename(os.path.dirname(p))
-        one.spec = p
-        one.seat_plan = plan  # every shoal's operator seats, told once below
-        print(f"-- {one.sid}")
-        rc |= _offline_one(one)
-    told = tell_seats(plan, config.server(), not getattr(a, "no_sync", False))
-    if told:
-        print("-- operator seats (one message each, naming every shoal it acted for)")
-    for name, said in told:
-        print(f"  seat {name}: {said}", flush=True)
-    return rc
+    shoals = [(os.path.basename(os.path.dirname(p)), p) for p in paths]
+    return _offline_status(a, shoals) if a.state == "status" else _offline_toggle(a, shoals)
 
 
 def cmd_offline(a) -> int:
     if bool(getattr(a, "all_shoals", False)) == bool(getattr(a, "sid", "")):
         print("ERROR: offline takes exactly one of --shoal ID or --all")
         return 1
-    offline_defaults(a)
+    if getattr(a, "deliver", ""):
+        return offline_return.run_file(a.deliver)  # the detached half of a return already recorded
+    if a.state != "status":
+        offline_defaults(a)
     if a.all_shoals:
         return cmd_offline_all(a)
-    return _offline_one(a)
+    sids = list(dict.fromkeys(x.strip() for x in a.sid.split(",") if x.strip()))
+    if len(sids) > 1 and (a.spec or getattr(a, "wakes_here", False)):
+        print("ERROR: --spec and --wakes-here take one --shoal ID")
+        return 1
+    if a.state == "status":
+        return _offline_status(a, [(x, a.spec) for x in sids])
+    return _offline_toggle(a, [(x, "") for x in sids]) if len(sids) > 1 else _offline_one(a)
+
+
+def _offline_status(a, shoals: list[tuple[str, str]]) -> int:
+    """`offline status`: each shoal's mode, and how the wakes of its last detached return went on this host."""
+    import copy
+    rc, pulled = 0, set()
+    for sid, path in shoals:
+        one = copy.copy(a)
+        one.sid, one.spec = sid, path
+        try:
+            _spec, _led, view = _load(one, pulled=pulled)
+        except Exception as exc:  # noqa: BLE001 - one bad shoal never stops the rest
+            print(f"{sid}: ERROR: {exc}")
+            rc = 1
+            continue
+        m = view.modes.get("user-offline") or {}
+        print(f"{sid}: " + (offline_banner(view).split(": do not wait", 1)[0] if m.get("state") == "on" else
+                            "you are online" + (f" since {m['ts']}" if m.get("ts") else "")))
+        for line in offline_return.status_lines(sid):
+            print(line)
+    return rc
 
 
 # `offline off` across two shoals, ~8 roles holding ~30 asks, ran past the Herdr app's 30 s exec limit (2026-11-20):
 # one GitHub read per ask reference in a row (0.3 to 0.4 s each, 22 s of the 33 s measured) and a ledger re-read per
 # wake. The reads and the wakes now run a few at a time, and the listing waits a bounded time for GitHub.
-OFFLINE_WAKES_AT_ONCE = 4  # a direct Claude wake can stop and resume a session (seconds each); each is its own session
+OFFLINE_WAKES_AT_ONCE = 4  # a shoal's wakes; the sessions they stop and resume share the host's offline_return slots
 REF_READS_AT_ONCE = 8  # GitHub reads for the return listing's staleness hints
-HINT_BUDGET_S = 20.0  # how long the listing waits for them; an ask not checked by then is listed without a hint
+# how long the command waits for them, over every shoal: the person is waiting too, and the woken roles check every ask
+# again themselves. An ask not checked by then is listed without a hint
+HINT_BUDGET_S = 5.0
 
 
 def offline_targets(spec, view, on: bool) -> list[str]:
@@ -1297,22 +1322,31 @@ def _on_host(host: str, args: list[str], later: str) -> str:
     return (out or "done") if p.returncode == 0 else f"FAILED rc={p.returncode} ({out[-200:]}); {later}"
 
 
-def _wake_here(spec, led, slugs: list[str], on: bool) -> None:
-    """Wake each of this host's `slugs` for the toggle, a few at a time; one role's failure never stops the rest."""
+def _wake_here(spec, led, slugs: list[str], on: bool, tag: str = "") -> dict:
+    """Wake each of this host's `slugs` for the toggle, a few at a time; one role's failure never stops the rest.
+    {slug: {"how", "s"}}. `tag` names the shoal in each line when a toggle covers several."""
+    import time
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from health import request_wake
     reason = "USER-OFFLINE: the maintainer is away" if on else "USER-ONLINE: " + RETURN_PROTOCOL
-    condition = f"user-offline-{'on' if on else 'off'}"
+    condition = "user-offline-on" if on else offline_return.RETURN_CONDITION
     banner = offline_banner(View(led, spec))  # read once (after the record), not once per wake
-    print(f"waking {', '.join(slugs)}", flush=True)
+    print(f"waking {', '.join(slugs)}{tag}", flush=True)
+    out = {}
+
+    def wake(slug: str) -> dict:
+        t = time.monotonic()
+        try:
+            how = request_wake(spec, slug, reason, condition, False, banner)
+        except Exception as exc:  # noqa: BLE001 - one role's wake never stops the others or the listing
+            how = f"FAILED ({str(exc)[:120]})"
+        return {"how": how, "s": round(time.monotonic() - t, 1)}
     with ThreadPoolExecutor(max_workers=OFFLINE_WAKES_AT_ONCE) as pool:
-        woken = {pool.submit(request_wake, spec, s, reason, condition, False, banner): s for s in slugs}
+        woken = {pool.submit(wake, s): s for s in slugs}
         for f in as_completed(woken):
-            try:
-                how = f.result()
-            except Exception as exc:  # noqa: BLE001 - one role's wake never stops the others or the listing
-                how = f"FAILED ({str(exc)[:120]})"
-            print(f"  woke {woken[f]}: {how}", flush=True)
+            out[woken[f]] = f.result()
+            print(f"  woke {woken[f]}{tag}: {out[woken[f]]['how']}", flush=True)
+    return out
 
 
 def _wakes_here(a) -> int:
@@ -1433,7 +1467,8 @@ def tell_seat_here(label: str, sids: list[str], at: str) -> str:
     """One return message to a seat saved on this host, only between its turns (handoff_flow.wake_seat)."""
     import handoff_flow
     try:
-        return handoff_flow.wake_seat(label, seat_return_text(sids, at, label))
+        with offline_return.resume_slot():  # a seat is stopped and resumed like a role
+            return handoff_flow.wake_seat(label, seat_return_text(sids, at, label))
     except Exception as exc:  # noqa: BLE001 - a seat that cannot be told never fails the toggle
         return f"not woken: {short(str(exc), 120)}"
 
@@ -1446,8 +1481,8 @@ def tell_on_host(host: str, label: str, sids: list[str], at: str) -> str:
 
 
 def note_seats(plan: dict, seats: list[dict], sid: str, at: str) -> None:
-    """Add this shoal's return to `plan` ({(label, host): {"sids", "at"}}), so `offline off --all` tells each seat
-    once, naming every shoal it acted for."""
+    """Add this shoal's return to `plan` ({(label, host): {"sids", "at"}}), so a return to several shoals tells each
+    seat once, naming every shoal it acted for."""
     for s in seats:
         row = plan.setdefault((s["label"], s["host"]), {"sids": [], "at": at})
         if sid not in row["sids"]:
@@ -1516,34 +1551,25 @@ def deferred_reminders(spec: ShoalSpec, view: View, now: datetime.datetime | Non
 
 
 def _offline_one(a) -> int:
-    from concurrent.futures import ThreadPoolExecutor, as_completed, wait
     if getattr(a, "wakes_here", False):
         return _tell_seats_here(a) if getattr(a, "tell_seat", None) else _wakes_here(a)
-    on, me = a.state == "on", config.server()
-    if getattr(a, "proxy", None) and not on:
-        print("ERROR: --proxy registers operator seats with `offline on`; `offline off` tells every registered seat")
-        return 1
-    proxies, err = proxy_record(a, me) if on else ([], "")
-    if err:
-        print(f"ERROR: {err}")
-        return 1
-    try:
-        spec, led, view = _load(a)
-    except (LedgerError, OSError) as exc:
-        print(f"ERROR: {exc}")
-        return 1
+    return _offline_toggle(a, [(a.sid, a.spec)])
+
+
+def _offline_plan(a, on: bool, me: str, proxies: list[dict], pulled: set) -> dict | None:
+    """What a toggle does in one shoal, read before its record; None when there is nothing to do (said). Raises when
+    the shoal cannot be read."""
+    spec, led, view = _load(a, pulled=pulled)
     cur = view.user_offline()
     if on and cur is not None and not a.force:
         print(f"already offline since {cur['ts']} (pass --force to restate)")
-        return 0
+        return None
     if not on and cur is None:
         print("maintainer already online; nothing to do")
-        return 0
-    targets = offline_targets(spec, view, on)
-    here, remote, parked = split_targets(spec, targets)
+        return None
+    here, remote, parked = split_targets(spec, offline_targets(spec, view, on))
     asks = [] if on else [(r.slug, i, ask) for r in spec.roles
                           for i, ask in enumerate((view.current_queue(r.slug) or {}).get("asks") or [], 1)]
-    deferred = [] if on else deferred_reminders(spec, view)
     seats = [] if on or cur is None else seats_to_tell(view, cur, me)
     if a.dry_run:
         print(f"[dry-run] user-offline {a.state}; would wake {here or 'nobody'}"
@@ -1555,71 +1581,172 @@ def _offline_one(a) -> int:
             print(f"  {slug}: {parked_note(spec, view, slug, on)}")
         if on:
             print_question_holds(spec)
-        return 0
-    default, known =(spec.effective_repos or [""])[0], known_repos(spec)
-    refs_of = [ask_refs(ask, default, known) for _, _, ask in asks]
-    refs = sorted({ref for rs in refs_of for ref in rs if item_key(ref) not in view.done})
-    # the GitHub reads start now: they wake nobody, so they run while the record is written and the roles are woken
-    reads = ThreadPoolExecutor(max_workers=REF_READS_AT_ONCE) if refs else None
-    pending = {ref: reads.submit(ref_state, ref) for ref in refs} if reads else {}
-    try:
-        # the record first: every wake below reads, and a role woken by it finds, the new mode in the ledger
-        ev = led.append("user", "system", mode="user-offline", state=a.state, until=a.until or None, note=a.note or None,
-                        proxy=proxies or None)
-        if not on and (getattr(spec, "features", None) or {}).get("workwake"):
-            # mail, never a wake (features.workwake): the roles not woken re-verify what they deferred at their next
-            # boundary. Without workwake every msg wakes its role, so none is sent
-            led.append(SYSTEM_WRITER, "msg", to="*", kind="info", text=RETURN_MAIL)
-        for slug in parked:
-            print(f"  {slug}: {parked_note(spec, view, slug, on)}", flush=True)
-        if remote and not led.sync:
-            print(f"  --no-sync: the record is not pushed, so {', '.join(sorted(remote))} cannot read it yet; each "
+        return None
+    default, known = (spec.effective_repos or [""])[0], known_repos(spec)
+    return {"spec": spec, "led": led, "view": view, "here": here, "remote": remote, "parked": parked, "asks": asks,
+            "deferred": [] if on else deferred_reminders(spec, view), "seats": seats, "known": known,
+            "refs_of": [ask_refs(ask, default, known) for _, _, ask in asks]}
+
+
+def _offline_record(a, p: dict, proxies: list[dict]) -> dict:
+    """The mode's record, committed here and not yet pushed (_offline_push pushes every shoal's at once)."""
+    spec, led = p["spec"], p["led"]
+    ev = led.append("user", "system", _push=False, mode="user-offline", state=a.state, until=a.until or None,
+                    note=a.note or None, proxy=proxies or None)
+    if a.state == "off" and (getattr(spec, "features", None) or {}).get("workwake"):
+        # mail, never a wake (features.workwake): the roles not woken re-verify what they deferred at their next
+        # boundary. Without workwake every msg wakes its role, so none is sent
+        try:
+            led.append(SYSTEM_WRITER, "msg", _push=False, to="*", kind="info", text=RETURN_MAIL)
+        except Exception as exc:  # noqa: BLE001 - the mode is recorded: its wakes go on
+            print(f"  the return mail was not written ({short(str(exc), 120)})", flush=True)
+    return ev
+
+
+def _offline_push(plans: list[dict]) -> None:
+    """Push each clone once, whatever the number of shoals in it. Another host cannot read a record that is not pushed,
+    so it is not asked to wake: its quorum does, once the record arrives."""
+    done = {}
+    for p in plans:
+        led = p["led"]
+        why = "--no-sync"
+        if led.sync:
+            if led.root not in done:
+                try:
+                    done[led.root] = sync_push(led.root)
+                except Exception as exc:  # noqa: BLE001 - recorded here: the local wakes go on
+                    print(f"  push failed: {short(str(exc), 120)}", flush=True)
+                    done[led.root] = False
+            if done[led.root]:
+                continue
+            why = "push pending (`shoal sync`)"
+            print(f"  {p['spec'].sid}: {why}", flush=True)
+        if p["remote"]:
+            print(f"  {why}: the record is not pushed, so {', '.join(sorted(p['remote']))} cannot read it yet; each "
                   f"host's quorum wakes its roles after `shoal sync`", flush=True)
-            remote = {}
-        with ThreadPoolExecutor(max_workers=max(1, len(remote))) as hosts:
-            # every other host wakes its own roles at once (a remote role is woken by its own host, never this one):
-            # left to that host's quorum, after its grace and its next tick, a return reached them 7 min late
-            # (measured 2026-11-27)
-            asked = {hosts.submit(wakes_on_host, h, spec.sid, a.state): h for h in sorted(remote)}
-            if here:
-                _wake_here(spec, led, here, on)
-            for f in as_completed(asked):
-                h = asked[f]
-                print(f"  on {h} ({', '.join(remote[h])}): {f.result()}", flush=True)
-        woke = here + [s for h in sorted(remote) for s in remote[h]]
-        print(f"user-offline {a.state} [{ev['id']}]; woke {woke or 'nobody'}"
-              + (f"; parked, not woken: {parked}" if parked else "")
-              + (f"; operator seat(s) {', '.join(seat_name(s, me) for s in proxies)}" if proxies else ""), flush=True)
-        if on:
-            print_question_holds(spec)
-        if seats:
-            # each seat once per toggle: `offline off --all` passes one plan for every shoal and tells it at the end
-            shared = getattr(a, "seat_plan", None)
-            plan = {} if shared is None else shared
-            note_seats(plan, seats, spec.sid, ev.get("ts") or "now")
-            if shared is None:
-                for name, said in tell_seats(plan, me, led.sync):
-                    print(f"  seat {name}: {said}", flush=True)
-        if asks:
-            wait(list(pending.values()), timeout=HINT_BUDGET_S)
-            late = {ref for ref, f in pending.items() if not f.done()}
-            stale = unchecked = 0
-            for (slug, i, ask), rs in zip(asks, refs_of):
-                slow = bool(late.intersection(rs))
-                hint = ask_hint(spec, view, ask, known, live=False)  # every state read above, or left out as late
-                stale += bool(hint)
-                unchecked += slow
-                print(f"  ASK {slug} [{i}]: {ask}{hint}" + (" (not checked: GitHub was slow)" if slow else ""))
-            print(f"{len(asks)} recorded ask(s), {stale} likely stale"
-                  + (f", {unchecked} not checked against GitHub within {HINT_BUDGET_S:g} s" if unchecked else "")
-                  + ". Each woken role re-verifies its asks, drops the stale ones, and raises the rest to you as "
-                  f"prompted question sets (at most {ASKS_PER_SET} per set).")
-        for line in deferred:
-            print(line)
+            p["remote"] = {}
+
+
+def _offline_list(p: dict, pending: dict, until: float) -> None:
+    """The return listing of one shoal: every recorded ask with its staleness hint, waiting for GitHub until `until`
+    (time.monotonic) at most, then the asks the maintainer deferred."""
+    import time
+    from concurrent.futures import wait
+    spec, view, asks = p["spec"], p["view"], p["asks"]
+    if asks:
+        mine = {ref: pending[ref] for rs in p["refs_of"] for ref in rs if ref in pending}
+        wait(list(mine.values()), timeout=max(0.0, until - time.monotonic()))
+        late = {ref for ref, f in mine.items() if not f.done()}
+        stale = unchecked = 0
+        for (slug, i, ask), rs in zip(asks, p["refs_of"]):
+            slow = bool(late.intersection(rs))
+            hint = ask_hint(spec, view, ask, p["known"], live=False)  # every state read above, or left out as late
+            stale += bool(hint)
+            unchecked += slow
+            print(f"  ASK {slug} [{i}]: {ask}{hint}" + (" (not checked: GitHub was slow)" if slow else ""))
+        print(f"{len(asks)} recorded ask(s), {stale} likely stale"
+              + (f", {unchecked} not checked against GitHub within {HINT_BUDGET_S:g} s" if unchecked else "")
+              + ". Each woken role re-verifies its asks, drops the stale ones, and raises the rest to you as "
+              f"prompted question sets (at most {ASKS_PER_SET} per set).")
+    for line in p["deferred"]:
+        print(line)
+    sys.stdout.flush()
+
+
+def _offline_toggle(a, shoals: list[tuple[str, str]]) -> int:
+    """`offline on|off` over `shoals` ([(id, spec path or '')]): every shoal's record first, pushed once, then every
+    wake, then the listing. At a return the wakes go on in a detached process (offline_return.start), so the person waits
+    for none of them; `--wait`, and `offline on` always (what another host says of an open question a client holds is
+    for the person leaving), run them in the command. One shoal that fails is said and never stops the rest; the exit
+    code says whether any did, never whether a wake did (measured 2026-12-06: 26.5 s for two shoals, one after the
+    other)."""
+    import copy
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    on, me, many = a.state == "on", config.server(), len(shoals) > 1
+    if getattr(a, "proxy", None) and not on:
+        print("ERROR: --proxy registers operator seats with `offline on`; `offline off` tells every registered seat")
+        return 1
+    proxies, err = proxy_record(a, me) if on else ([], "")
+    if err:
+        print(f"ERROR: {err}")
+        return 1
+    clock, pulled, plans, seat_plan, rc = offline_return.Stages(), set(), [], {}, 0
+    reads, pending, refs_until = None, {}, 0.0
+    try:
+        for sid, path in shoals:
+            if many:
+                print(f"-- {sid}", flush=True)
+            one, t = copy.copy(a), time.monotonic()
+            one.sid, one.spec = sid, path
+            try:
+                with clock.stage("load"):
+                    p = _offline_plan(one, on, me, proxies, pulled)
+                if p is None:
+                    continue
+                refs = sorted({r for rs in p["refs_of"] for r in rs if item_key(r) not in p["view"].done} - set(pending))
+                if refs:
+                    # the GitHub reads start now: they wake nobody, so they run while the records are written
+                    reads = reads or ThreadPoolExecutor(max_workers=REF_READS_AT_ONCE)
+                    pending.update({ref: reads.submit(ref_state, ref) for ref in refs})
+                # the record first: every wake below reads, and a role woken by it finds, the new mode in the ledger
+                with clock.stage("record"):
+                    p["ev"] = _offline_record(one, p, proxies)
+            except Exception as exc:  # noqa: BLE001 - one bad shoal never stops the rest
+                print(f"ERROR: {exc}", flush=True)
+                rc = 1
+                continue
+            p["took"] = time.monotonic() - t
+            plans.append(p)
+            print(f"user-offline {a.state} [{p['ev']['id']}] recorded: you are {'away' if on else 'online'}", flush=True)
+            for slug in p["parked"]:
+                print(f"  {slug}: {parked_note(p['spec'], p['view'], slug, on)}", flush=True)
+            note_seats(seat_plan, p["seats"], p["spec"].sid, p["ev"].get("ts") or "now")
+        if not plans:
+            return rc
+        refs_until = time.monotonic() + HINT_BUDGET_S
+        with clock.stage("push"):
+            _offline_push(plans)
+        job = {"state": a.state, "sync": all(p["led"].sync for p in plans),
+               "seats": [{"label": k[0], "host": k[1], **row} for k, row in seat_plan.items()],
+               "shoals": [{"sid": p["spec"].sid, "spec": getattr(p["spec"], "path", "") or "",
+                           "ledger_dir": getattr(a, "ledger_dir", "") or "", "id": p["ev"]["id"],
+                           "at": p["ev"].get("ts") or "", "here": p["here"], "remote": p["remote"],
+                           "parked": p["parked"], "proxies": [seat_name(s, me) for s in proxies]} for p in plans]}
+        with clock.stage("wakes"):
+            _offline_wakes(a, job, plans, wait=on or bool(getattr(a, "wait", False)))
+        with clock.stage("list"):
+            for p in plans:
+                if many and (p["asks"] or p["deferred"]):
+                    print(f"-- {p['spec'].sid}: asks")
+                _offline_list(p, pending, refs_until)
+        for p in plans:
+            offline_return.emit(p["spec"].sid, a.state, "command", clock.total(), clock.s, shoals=len(plans),
+                                shoal_s=f"{p['took']:.2f}", asks=len(p["asks"]), refs=len(pending))
     finally:
         if reads:
             reads.shutdown(wait=False, cancel_futures=True)
-    return 0
+    return rc
+
+
+def _offline_wakes(a, job: dict, plans: list[dict], wait: bool) -> None:
+    """The toggle's wakes: in this command when `wait`, or when a detached process cannot start; else in one."""
+    owed = bool(job["seats"]) or any(s["here"] or s["remote"] for s in job["shoals"])
+    if owed and not wait:
+        try:
+            log = offline_return.start(job)
+            names = [r + (f" on {h}" if h else "") for s in job["shoals"]
+                     for h, rs in [("", s["here"]), *sorted(s["remote"].items())] for r in rs]
+            names += [f"seat {seat_name(s, config.server())}" for s in job["seats"]]
+            print(f"waking in the background: {', '.join(names)}\n  how it went: `shoal offline status --shoal "
+                  f"{','.join(s['sid'] for s in job['shoals'])}` ({log})", flush=True)
+            return
+        except Exception as exc:  # noqa: BLE001 - the wakes are owed: run them here
+            print(f"  the wakes could not go to the background ({short(str(exc), 120)}): waking from here", flush=True)
+    offline_return.run(job, {p["spec"].sid: (p["spec"], p["led"]) for p in plans})
+    if job["state"] == "on":
+        for p in plans:
+            print_question_holds(p["spec"])
 
 
 def add_parsers(sub) -> None:
@@ -1709,8 +1836,9 @@ def add_parsers(sub) -> None:
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_freeze)
 
-    p = sub.add_parser("offline", help="user-offline mode for every role: on|off (one --shoal, or --all in view)")
-    p.add_argument("state", choices=["on", "off"])
+    p = sub.add_parser("offline", help="user-offline mode for every role: on|off|status (--shoal ID[,ID], or --all in view)")
+    p.add_argument("state", choices=["on", "off", "status"],
+                   help="status: the mode, and how the wakes of the last return went")
     config.add_id_arg(p, required=False, default="")
     p.add_argument("--all", dest="all_shoals", action="store_true",
                    help="every live shoal in this host's Herdr view (hidden and retired excluded)")
@@ -1725,6 +1853,10 @@ def add_parsers(sub) -> None:
                    help="with `on`: a saved standalone seat acting for you while you are away (repeatable; HOST "
                         "defaults to this host). Recorded in the ledger, so `offline off` from any host tells it of "
                         "your return. Default: the host config's [offline] operator_seats")
+    p.add_argument("--wait", action="store_true",
+                   help="with `off`: wake the roles and tell the seats in this command, and return once each has been "
+                        "(default: in the background, `offline status` says how it went; `on` always waits)")
+    p.add_argument("--deliver", default="", help=argparse.SUPPRESS)  # the detached half of a return: its job file
     p.add_argument("--wakes-here", action="store_true", help=argparse.SUPPRESS)  # this host's half of a remote toggle
     # with --wakes-here: tell this host's saved seat of the return (no role is woken by that call)
     p.add_argument("--tell-seat", action="append", default=[], help=argparse.SUPPRESS)

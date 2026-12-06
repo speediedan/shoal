@@ -138,18 +138,24 @@ export S=<id> SPEC=<path to the group's spec>
     shoal offline on --shoal $S --until "<when>" --note "<why>"
     shoal offline off --shoal $S
     shoal offline on --all          # every live shoal in this host's Herdr view at once
-    shoal offline off --all
+    shoal offline off --all         # or --shoal <id>,<id>
+    shoal offline status --all      # the mode, and how the wakes of your last return went
     ```
 
   `--all` takes the otherwise-default arguments; standing defaults live in the viewer config
   (`~/.config/shoal/ui.json`, key `offline_defaults`: `{"until": ..., "note": ...}`) and
   `--until`/`--note` on the command line override them. Hidden and retired shoals are left out.
-  `offline off` says how it woke each role (`woke <role>: <channel>`; a role on another host is woken by that host,
-  over its route, and its line reads `on <host> (<roles>): ...`), names each parked role still holding asks with
-  the `unpark` line that brings it back to raise them, then lists every ask; an ask whose
-  GitHub state did not come back within 20 s is listed without a stale hint, marked `(not checked: GitHub was slow)`.
-  From the app (Actions, Offline), the change runs in the background: close the dialog if you like, and open
-  Offline again on the same shoal or scope to follow it or read who was woken and the asks.
+  `offline off` takes a few seconds. It records every shoal first (`recorded: you are online`), names each parked role
+  still holding asks with the `unpark` line that brings it back to raise them, and lists every ask; an ask whose GitHub
+  state did not come back within 5 s is listed without a stale hint, marked `(not checked: GitHub was slow)`. The wakes
+  go on in the background: each role gets yours within seconds (a few sessions are resumed at a time on each host), and
+  its questions follow when its turn has checked its asks, usually half a minute to two minutes later. `shoal offline
+  status` says how each role was woken (`woke <role>: <channel>`; a role on another host is woken by that host, over its
+  route, and its line reads `on <host> (<roles>): ...`). A wake that failed is also mailed to you, and the role's own
+  quorum wakes it within minutes. `--wait` keeps the wakes in the command, for a script that needs them done when it
+  returns; the exit code says whether every shoal was recorded, with or without it.
+  From the app (Actions, Offline), the change is followed in the dialog: close it if you like, and open Offline again
+  on the same shoal or scope to read the result and the asks.
 
   An operator seat (a saved standalone seat acting for you while you are away) is told of your return only if
   `offline off` can find it. Register it when you leave, or once in the host config:
@@ -162,7 +168,7 @@ export S=<id> SPEC=<path to the group's spec>
 
   The seats are recorded in the ledger, so `offline off` from any host (the laptop app included) tells each one once,
   a seat on another host through that host's route, with one message naming every shoal (`--all`). Each seat's outcome
-  is printed (`seat <label>: ...`); one that cannot be told never fails the toggle. A seat that wrote as
+  is in `shoal offline status` (`seat <label>: ...`); one that cannot be told never fails the toggle. A seat that wrote as
   `ext:<label>` while you were away is found and told even when unregistered. `next` names the seats in its offline
   banner, and roles send mail meant for a seat `--to ext:<label>`.
 

@@ -660,6 +660,7 @@ assert got == "resume (dry-run)", got  # no worker: resumed directly
 PY
 [ ! -e /tmp/$SID/relay-queue ] || fail "a wake was queued for a relay"
 
+python3 "$TESTD/test_offline_return.py" || fail "a return's wakes run detached and reach a role between its watcher's ticks (tests/test_offline_return.py)"
 echo "== 11 user-offline mode: banner, asks, deferred pages, back-online summary"
 $H queue --shoal $SID --spec "$SPEC" --slug tl --ask "merge app#9201 (PR green)" --ask "ruling on #9202 scope" --no-sync >/dev/null
 export SHOAL_FAKE_REF_STATE='{"acme/app#9201": "MERGED", "acme/app#9202": "OPEN"}'
@@ -671,6 +672,13 @@ check "user-offline on" env SHOAL_UI_LEDGER_ROOTS="$ROOT" XDG_CONFIG_HOME="$S/xd
 OUT=$($H next --shoal $SID --spec "$SPEC" --slug tl --peek --no-sync 2>&1)
 grep -q "until cfg-until (cfg-note)" <<<"$OUT" || fail "offline config defaults did not reach the mode event :: $OUT"
 check "user-offline off" $H offline off --shoal $SID --spec "$SPEC" --no-sync
+# the wakes go on in a detached process, and `offline status` says how they went
+for _ in $(seq 1 100); do
+  OUT=$($H offline status --shoal $SID --spec "$SPEC" --no-sync 2>&1); grep -q "still going" <<<"$OUT" || break; sleep 0.2
+done
+grep -q "^$SID: you are online since" <<<"$OUT" && grep -q "wakes of the return at .*: done in .* s, " <<<"$OUT" \
+  && grep -q "|   woke tl: " <<<"$OUT" || fail "offline status does not say how the return's wakes went :: $OUT"
+grep -q '"kind": "offline-timing"' "$SHOAL_DATA_ROOT/$SID"/telemetry/events-*.jsonl || fail "the toggle logged no timings"
 [ "$(rc_of $H offline on --shoal $SID --spec "$SPEC" --proxy "Not A Label" --force --no-sync)" = 1 ] \
   || fail "offline on accepted a --proxy that is no seat label"
 [ "$(rc_of $H offline off --shoal $SID --spec "$SPEC" --proxy ops --no-sync)" = 1 ] || fail "offline off accepted --proxy"
@@ -694,7 +702,7 @@ assert t.startswith('USER OFFLINE since') and 'raise NO prompted question' in t,
 [ "$(rc_of $H asks --shoal $SID --spec "$SPEC" --slug tl --no-sync)" = 3 ] || fail "asks printed question sets while offline"
 DEF=""; for i in 1 2 3 4; do DEF+=$(env SHOAL_HEALTH_SHIFT_MIN=200 $H health --spec "$SPEC" --instance a 2>&1); done
 grep -q "deferred (user offline)" <<<"$DEF" || fail "no page was deferred while offline :: $(tail -c 400 <<<"$DEF")"
-OUT=$($H offline off --shoal $SID --spec "$SPEC" --no-sync 2>&1)
+OUT=$($H offline off --shoal $SID --spec "$SPEC" --no-sync --wait 2>&1)
 grep -q "ASK tl \[1\]: merge app#9201 (PR green) (LIKELY STALE: app#9201 merged)" <<<"$OUT" \
   || fail "return summary lacks the stale hint :: $OUT"
 grep -q "ASK tl \[2\]: ruling on #9202 scope$" <<<"$OUT" || fail "open ask mislabelled :: $OUT"
