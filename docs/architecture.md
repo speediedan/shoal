@@ -925,6 +925,7 @@ relaunches the role from its start doc; a session listed as running is left to i
 off. The record goes once the spec names a new session ("recovered: session <new> replaced <old> after N failed
 attempt(s)"). A restart already under way (the role's restart lock) is not a failure.
 | `wakes-held` | the role's live watcher holds new events for an interactive client attached to its exec session (`codex resume`, `muse resume`: a native view opened from the role's card and left open), as its sidecar records; keyed by the hold, so one page per hold. While it holds, the role's other ladders hold too (below). While the maintainer is offline, a card's client is ended at 60 (`detach_cards`, below) | page 30 (`ATTACHED_PAGE_MIN`) |
+| `question-attached` | the maintainer is offline and the role's live watcher holds events at a Claude open question while a `claude attach` client is attached to the session (the watcher records it: `held_pid`, `held_pid_since`), for `features.health.question_attached_min` (default 10) since the watcher first saw that client; keyed by the client and the hold, so one page per hold. Detail: "held: client attached (pid N on <host>) with an open question; user offline", with the remedy `shoal detach --shoal <id> --slug <role>`. Paged to the operator seats `offline on --proxy` recorded (below), never detached from here | page 0, to the seats |
 | `turn-ended-active` (`continuation`) | status `active`, session proven between turns | wake at `after_min`, wake 30 later, page 90 later |
 | `checkout-stuck` (when `watch_checkouts` lists it) | a shared checkout has an operation left in progress, a local file differing from one its upstream changed, or commits on both sides; behind alone is not stuck | page 60 |
 | `stale-active` (when `continuation` is off) | status `active`, no ledger write, session between turns | wake 90, page 180 |
@@ -953,6 +954,32 @@ from it would be held too, and its page would say "woken Nx without effect" of w
 the client exits, each held ladder starts over from that moment, so it counts only wakes the role actually received.
 An open question is the role's own ask, which the daily digest already carries, so it pages nothing of its own; a page
 that falls due while one holds the wakes says they wait undelivered at the question instead of "without effect".
+
+**A client attached at an open question while the maintainer is offline (`question-attached`).** The maintainer's answer
+goes through a Claude role's open question only while no `claude attach` client holds the session (below: the person
+there answers in the chat). A card's view left open holds every answer for as long as it stays, and the maintainer keeps
+a view per role open for days (measured 2026-12-05/06: a `shoal view` opened from another host held a role's answers for
+9 h after `offline on`, and the operator seat's `msg --wake` answers with them; health showed only "unacked-work
+step1:wake -> held (woken 12 min ago (gap 30))", nobody was paged, and the role's GPUs sat idle; ending the remote
+`claude attach` let the watcher deliver within a minute). So:
+
+- the watcher, holding at a question, records the attached client (`ledger_watch.note_question_client`: `held_pid`,
+  `held_pid_since`, `held_client`, found by `detach.attached_clients`), and `next --peek`, `show` and `status` say it
+  ("holding N event(s) at an open question since 21:58Z, a client attached (pid N)");
+- health raises `question-attached` once the maintainer is offline and the client has been there
+  `features.health.question_attached_min` (10 min): "held: client attached (pid N on <host>) with an open question; user
+  offline", with the remedy. It is paged once a hold to the operator seats `offline on --proxy` recorded with the mode
+  (`health.page_seats`: plain mail to each `ext:<label>`, which its mail watch reads, a wake for a seat saved on the
+  role's host through `handoff_flow.wake_seat`, and the maintainer's return summary); with no seat recorded it is a
+  maintainer page, deferred while offline. A wake step of another ladder held meanwhile names the client and the remedy;
+- `shoal offline on` lists each role at an open question with a client attached, on each host (`detach.question_holds`),
+  and detaches nothing: the person may be typing in it;
+- `shoal detach --shoal <id> --slug <role> [--dry-run]` (detach.py) ends the client on the role's own host (here, or
+  over its route with `--here`): SIGTERM to each process whose argv is the harness's attach form naming the role's
+  session (`claude attach <job>`, the job id read from the harness only when a client names neither the session id nor
+  its head; `codex resume <thread>`; `muse resume <session>`; `opencode --server URL --session <id>` or `opencode attach
+  ... --session <id>`), as this user, and nothing else: never the session's worker, its watcher, an observer or a `shoal
+  view`, here or on another host (that view returns to its card, or says it is detached). It prints each pid it ended.
 
 **The maintainer's answer goes through an open question.** A Claude role raises its recorded asks as an in-chat
 question, and the maintainer may answer the same asks from the Asks dialog. That answer is a woken `user` msg, which a

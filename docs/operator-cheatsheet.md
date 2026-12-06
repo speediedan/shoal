@@ -166,6 +166,20 @@ export S=<id> SPEC=<path to the group's spec>
   `ext:<label>` while you were away is found and told even when unregistered. `next` names the seats in its offline
   banner, and roles send mail meant for a seat `--to ext:<label>`.
 
+  A view left open at a role's open question holds every answer to it: its watcher closes the question with your
+  answer only while no client is attached (the person there may be typing). `offline on` lists each such role on
+  each host ("QUESTION HELD: <role> is at an open question with a client attached (pid N, claude attach <job>, on
+  <host>) ...") and detaches nothing. While you are offline, a hold past `features.health.question_attached_min` (10
+  min) is a health finding (`question-attached`: "held: client attached (pid N on <host>) with an open question; user
+  offline"), mailed once a hold to each seat `offline on --proxy` recorded (`ext:<label>`; a seat on the role's host
+  is woken with it too). The remedy ends that one client on the role's host (here, or over its route), never the
+  session, its watcher or a `shoal view` on another host; the watcher then delivers at its next tick:
+
+    ```bash
+    shoal detach --shoal $S --slug <role> --dry-run   # which client it would end
+    shoal detach --shoal $S --slug <role>
+    ```
+
 - Hand a claimed item from one role to another. The holding role runs this itself:
 
     ```bash

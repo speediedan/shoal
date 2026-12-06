@@ -306,6 +306,20 @@ class OfflineOffTests(unittest.TestCase):
         self.assertEqual(events, [])
         self.assertIn("would record operator seat(s) ops", out)
 
+    def test_offline_on_names_open_questions_held_by_a_client_and_off_does_not(self):
+        # 2026-12-05/06: a view left open at a role's open question held its answers for 9 h after `offline on`; the
+        # toggle says so at once (tests/test_question_attached.py covers what it finds)
+        seen = []
+        note = lambda spec: seen.append(spec.sid) or print("  QUESTION HELD: r1 ...")  # noqa: E731
+        with patch.object(worker, "print_question_holds", side_effect=note):
+            rc, out, _events, _ = self.run_off({}, lambda s: "wake-file", {}, state="on")
+            self.assertEqual((rc, len(seen)), (0, 1), out)
+            self.assertIn("  QUESTION HELD: r1 ...", out)
+            self.run_off({}, lambda s: "wake-file", {}, state="on", dry_run=True)
+            self.assertEqual(len(seen), 2, "the dry run says it too")
+            self.run_off({}, lambda s: "wake-file", {})
+            self.assertEqual(len(seen), 2, "never at the return")
+
     def test_offline_on_without_proxy_records_the_hosts_configured_operator_seats(self):
         rc, out, _events, _ = self.run_off({}, lambda s: "wake-file", {}, state="on",
                                            config_seats=["ops", "night@host-b", "Bad Entry"])

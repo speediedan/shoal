@@ -1047,7 +1047,12 @@ shoal ui queue --shoal ID --role R [--json]        # one role's queue and its ca
   alone when only one is given; unanswered asks are left out), planned as a dry run first so the message is
   read before Confirm, and the answers stay until it lands (Clear drops them). A role whose session holds an open
   question is still answered here: its watcher closes that question and resumes the turn with the answer, unless a
-  client is attached (the line under the role's name says so, and the sent message's result says what becomes of it). **The dialog's size**: the platform
+  client is attached (the line under the role's name says so, and the sent message's result says what becomes of it).
+  An attached client holds the answer for as long as it stays, a card's view left open on another host included
+  (2026-12-05/06: 9 hours). `shoal offline on` lists each role at an open question with a client attached; while you
+  are offline, health pages such a hold to the operator seats after `features.health.question_attached_min` (10 min,
+  `question-attached`), and `shoal detach --shoal <id> --slug <role>` ends that client only (on the role's host), after
+  which the watcher delivers at its next tick. Nothing is detached for you. **The dialog's size**: the platform
   sizes an overlay only when it opens and has no resize by drag, so the header's `⤢` cycles normal (640 by 600),
   large and full (shares of the window), reopening the dialog at the new size on the same target and verb with the
   answers kept; the size is remembered for the person (`shared("shoal-actions.size")`), and a dialog opened at another

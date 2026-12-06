@@ -80,6 +80,17 @@ offline banner says so: read it with `shoal show --shoal <id> --slug ext:<label>
 watch). On the return message, report to the maintainer what you did and what is left, and treat
 any overnight latitude as ended unless they renew it.
 
+**A client left at an open question.** A view left open on a Claude role's session (`claude
+attach`, often from its card, on any host) holds every answer to the role's open question: the
+watcher closes a question only while nobody is attached. `offline on` lists each such role
+("QUESTION HELD: <role> ... (pid N, ..., on <host>)") and detaches nothing, since the maintainer may
+be typing in it. While they are offline, a hold past `features.health.question_attached_min` (10 min)
+is mailed to each registered seat once ("<role>: held: client attached (pid N on <host>) with an
+open question; user offline ..."). Then run the remedy it names, `shoal detach --shoal <id> --slug
+<role>` (`--dry-run` first if unsure): it ends that client only, on the role's own host, never the
+session, its watcher or a view elsewhere, and prints what it killed. The watcher delivers at its next
+tick; confirm with `shoal next --shoal <id> --slug <role> --peek` (no `holding` on its WATCH line).
+
 ## Freeze for a window
 
 Before a restart or maintenance window: `shoal freeze on --shoal <id> --note "<why>"`. Every role
