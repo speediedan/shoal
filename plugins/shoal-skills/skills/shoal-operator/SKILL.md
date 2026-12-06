@@ -91,6 +91,15 @@ open question; user offline ..."). Then run the remedy it names, `shoal detach -
 session, its watcher or a view elsewhere, and prints what it killed. The watcher delivers at its next
 tick; confirm with `shoal next --shoal <id> --slug <role> --peek` (no `holding` on its WATCH line).
 
+**A question with nobody attached.** With no client there, only an answer moves the hold. While the
+maintainer is offline, a hold past `features.health.question_held_min` (30 min) is mailed to each
+registered seat once ("<role>: held: its session has sat at an open question for N min with no
+client attached; user offline ..."), saying whether an answer is already pending. A pending answer
+goes through the question at the watcher's next tick (the page says what keeps it otherwise). With
+none, answer within the latitude the maintainer gave you, from the Asks path (`shoal msg --shoal
+<id> --to <role> --wake --text "re ask <n> [<id>] <answer>"`, the asks the page names), which the
+watcher delivers through the question; or leave it for their return.
+
 ## Freeze for a window
 
 Before a restart or maintenance window: `shoal freeze on --shoal <id> --note "<why>"`. Every role

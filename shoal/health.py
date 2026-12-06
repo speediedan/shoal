@@ -40,6 +40,11 @@ boundary), so a new instance restarts the ladder and one instance never escalate
                      features.health.question_attached_min (10): the answer waits for that
                      client. Paged to the seats `offline on --proxy` recorded, with the remedy
                      (`shoal detach`); never detached from here
+  question-held      the maintainer is offline and the role's live watcher has held events   page@0 (once a hold,
+                     at an open question with no client attached, past                       to the operator seats)
+                     features.health.question_held_min (30). The page says whether an answer
+                     is pending and the remedy (`re ask <n> [<id>]` from the Asks path, which
+                     the watcher delivers through the question; or attach and answer)
   stale-active      status active, no ledger write, session between turns                wake@90 page@180
   user-waits         waiting on the maintainer: never wakes the role; one daily digest page
   restart-retry      a restart that failed (restart_record), its Claude session not running    restart after its backoff
@@ -99,6 +104,9 @@ CARD_DETACH_WAIT_S = 5.0
 # features.health.question_attached_min: while the maintainer is offline, a client attached at a Claude role's open
 # question this long (from when its watcher first saw it there) is paged to the operator seats (`question-attached`)
 QUESTION_ATTACHED_MIN = 10
+# features.health.question_held_min: while the maintainer is offline, a role's watcher holding its wakes this long at an
+# open question with no client attached is paged to the operator seats (`question-held`)
+QUESTION_HELD_MIN = 30
 LADDERS = {
     "unacked-work": [(10, "wake"), (30, "wake"), (60, "page")],
     # a role that slept through its wake on a resolved wait is handed to a fresh session at that wait: a page asked the
@@ -116,6 +124,11 @@ LADDERS = {
     # hold, past question_attached_min (2026-12-05/06: a view left open from another host held a role's answers for 9 h,
     # and health said only that its wakes were held)
     "question-attached": [(0, "page")],
+    # a role's watcher holding its wakes at an open question with no client attached waits for an answer only the
+    # maintainer can give: with them offline, past question_held_min, the seats acting for them are paged once a hold,
+    # with whether an answer is already there to deliver (2026-12-06: a background session's question held every wake
+    # for ten hours, and health said only `unacked-work step1:wake -> held`, every tick)
+    "question-held": [(0, "page")],
     "stale-active": [(90, "wake"), (180, "page")],
     # features.waitdiscipline (architecture doc §3.5, §6): no wait is silent past its rescan,
     # and a peer's wait on you is work you are woken for
@@ -175,8 +188,8 @@ CONTEXT_AUTO_LADDER = [(0, "restart"), (30, "page")]
 # restart fails); held while the session is mid-turn
 RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
-HOLD_EXEMPT = ("wakes-held", "question-attached", "watcher-dead", "host-silent", "host-name-clash", "checkout-stuck",
-               "lease-orphan", "harness-missing", "job-throttled", "claude-daemon", "handover-deferred")
+HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "watcher-dead", "host-silent", "host-name-clash",
+               "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon", "handover-deferred")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -294,6 +307,56 @@ def question_attached(spec: ShoalSpec, role, hold: dict, offline: bool) -> dict 
                       f"an answer goes through the question only once that client exits. If nobody is typing in it, "
                       f"run `shoal detach --shoal {spec.sid} --slug {role.slug}` (ends that client only; the session, its "
                       f"watcher and any view stay, and the watcher delivers at its next tick)"}
+
+
+def question_held_min(spec: ShoalSpec) -> float:
+    """features.health.question_held_min (default QUESTION_HELD_MIN)."""
+    try:
+        return float(health_cfg(spec).get("question_held_min", QUESTION_HELD_MIN))
+    except (TypeError, ValueError):
+        return float(QUESTION_HELD_MIN)
+
+
+def question_held(spec: ShoalSpec, view, role, hold: dict, sc: dict, offline: bool) -> dict | None:
+    """The `question-held` condition for a role whose live watcher has held its wakes at an open question (`question`,
+    ledger_watch.current_hold) with no client attached (that is `question-attached`), the maintainer offline, past
+    question_held_min; else None. Keyed by the hold, so it pages once a hold. Says whether the maintainer's answer is
+    already among the undelivered events (ledger_watch.pending_answers): the watcher delivers one through the question at
+    its next tick unless something keeps it (ledger_watch.question_stays, said with it)."""
+    if not offline or role is None or hold.get("reason") != "question" or hold.get("client_pid"):
+        return None
+    since = hold.get("since") or ""
+    held_min = age_min(since)
+    if held_min is None or held_min < question_held_min(spec):
+        return None
+    import ask_answers
+    import ledger_watch
+    try:
+        got = ledger_watch.pending_answers(view, role.slug, sc)
+    except Exception:  # noqa: BLE001 - an unreadable ledger is said as unknown
+        got = None
+    asks = list((view.current_queue(role.slug) or {}).get("asks") or [])
+    named = "; ".join(f"`re ask {i} [{ask_answers.ask_id(t)}]` ({ask_answers.first_line(t, 60)})"
+                      for i, t in enumerate(asks[:3], 1))
+    if got:
+        try:
+            why = ledger_watch.question_stays(spec, role, role.session)
+        except Exception as exc:  # noqa: BLE001
+            why = f"its session could not be read: {str(exc)[:80]}"
+        pending = (f"an answer is pending ({', '.join(got[-3:])}): its watcher delivers it through the question at its "
+                   f"next tick" + (f", but not now: {why}" if why else ""))
+    elif got is None:
+        pending = "whether an answer is pending could not be read"
+    else:
+        pending = "no answer is pending"
+    return {"slug": role.slug, "condition": "question-held", "key": f"question-held:{since}", "since": since,
+            "answer_pending": bool(got),
+            "detail": f"held: its session has sat at an open question for {held_min:.0f} min with no client attached; "
+                      f"user offline. Its watcher holds {hold.get('events', 0)} event(s) until it is answered; "
+                      f"{pending}. Remedy: answer through the Asks path, `shoal msg --shoal {spec.sid} --to {role.slug} "
+                      f"--wake --text \"re ask <n> [<id>] <answer>\"`" + (f" ({named})" if named else "")
+                      + ", which its watcher delivers through the question (it stops the turn and resumes it with the "
+                      "answer); or attach to the session and answer it there"}
 
 
 def tell_seat(label: str, text: str) -> str:
@@ -737,6 +800,36 @@ def claude_prompt_open(row: dict, session: str, tail_bytes: int = 524288) -> boo
     return bool(claude_open_prompt(session, tail_bytes))
 
 
+# what a `claude agents` row's `waitingFor` says at a question (measured 2026-10-08 and 2026-12-06: "input needed" on an
+# AskUserQuestion). Any other value names some other prompt (a permission prompt, say): it holds wakes, but is never
+# closed to deliver an answer through it
+ROW_QUESTION_WAITS = ("input needed",)
+
+
+def claude_row_question(row: dict) -> bool:
+    """The row says the session waits at a question: `waitingFor` "input needed" (or one naming a question), or status
+    `waiting` with nothing said of what for. A row naming another kind of wait is not a question."""
+    w = " ".join(str((row or {}).get("waitingFor") or "").lower().split())
+    if not w:
+        return (row or {}).get("status") == "waiting"
+    return w in ROW_QUESTION_WAITS or "question" in w
+
+
+def claude_question_id(row: dict, session: str) -> str:
+    """The id of a Claude session's open question, or '': the transcript's (claude_open_prompt), else, when the row says
+    the session waits at a question (claude_row_question), a stand-in `row:<startedAt or pid>`. A background session's
+    pending AskUserQuestion is not in its transcript while it is open (measured 2026-12-06: the row said "input needed"
+    for ten hours, the transcript ended at the tool call before the question, and attaching showed the question live),
+    so the transcript alone saw no question there, and the watcher held the maintainer's answer forever. The stand-in
+    changes when the worker does (a question closed to deliver an answer is resumed as a new worker), so one answer still
+    never closes two questions."""
+    q = claude_open_prompt(session)
+    if q or not claude_row_question(row):
+        return q
+    stamp = (row or {}).get("startedAt") or (row or {}).get("pid") or ""
+    return f"row:{stamp}" if stamp else ""
+
+
 def claude_open_prompt(session: str, tail_bytes: int = 524288) -> str:
     """The id of the newest AskUserQuestion with no result yet in the session's transcript tail, else "". A prompt
     after it closes it too: a turn stopped at the question and resumed (the maintainer's answer, `ledger_watch.through_question`)
@@ -1156,7 +1249,8 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                         "since": hold["since"],
                         "detail": f"an interactive client ({hold['client']}) has held {hold['events']} wake(s) for "
                                   f"{held_min:.0f} min; detach it (exit the client) so the watcher can deliver"})
-        qa = question_attached(spec, role, hold, view.user_offline() is not None)
+        qa = question_attached(spec, role, hold, view.user_offline() is not None) \
+            or question_held(spec, view, role, hold, sc, view.user_offline() is not None)
         if qa:
             out.append(qa)
         # wait discipline: expired rescans, and peers blocked on unscheduled items
@@ -2549,6 +2643,10 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                         # was all a 9 h hold at an open question with a client attached ever showed)
                         hold += (f"; its watcher holds every wake at an open question, a client attached (pid "
                                  f"{h_['client_pid']}): `shoal detach --shoal {spec.sid} --slug {c['slug']}`")
+                    elif h_.get("reason") == "question":
+                        # and with nobody at it: only an answer moves it (2026-12-06: ten hours of this line, unexplained)
+                        hold += (f"; its watcher holds every wake at an open question since {h_['since']}: answer it "
+                                 f"with `re ask <n> [<id>]` from the Asks path, or attach and answer")
                     if lad.get("quiet") != hold.split(" ")[0]:
                         lad["quiet"] = hold.split(" ")[0]
                         acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:wake", f"held ({hold})"))
@@ -2601,8 +2699,9 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                         balance_moved(state, c["slug"], moved[2], moved[3], f"{spec.sid}/{c['slug']}")
                 if c["condition"] in RESTART_NOT_PAGE and not ch.startswith("FAILED"):
                     ch = f"woken {lad['step']}x without effect: {ch}"
-            elif c["condition"] == "question-attached":
-                # the maintainer is away: the seats acting for them can end the client (or see that someone is in it)
+            elif c["condition"] in ("question-attached", "question-held"):
+                # the maintainer is away: the seats acting for them can end the client (or see that someone is in it),
+                # or answer the question through the Asks path
                 ch = page_seats(spec, view, f"{c['slug']}: {c['detail']}", state, dry_run)
             elif c["condition"] in ("host-silent", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon"):

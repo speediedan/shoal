@@ -590,17 +590,38 @@ def is_answer(m: dict, slug: str, asks: list) -> bool:
             and any(r["how"] in ("id", "quote") for r in ask_answers.resolve(m.get("text", ""), asks)))
 
 
+def pending_answers(view: View, slug: str, sc: dict) -> list[str]:
+    """Ids of the maintainer's answers to slug's asks now (is_answer) that its watcher has not delivered and its mail
+    cursor does not cover: what the watcher would deliver through an open question (through_question)."""
+    delivered = set(filter(None, (sc or {}).get("delivered", "").split(",")))
+    asks = list((view.current_queue(slug) or {}).get("asks") or [])
+    return [m["id"] for m in view.msgs_to(slug, since_ts=mail_read_since(view.ledger.sid, slug))
+            if m["id"] not in delivered and is_answer(m, slug, asks)]
+
+
+def open_question_id(session: str) -> tuple[dict, str]:
+    """(the Claude session's `claude agents` row, the id of its open question): health.claude_question_id, the
+    transcript's id or the row's stand-in (`row:<startedAt or pid>`), '' when none."""
+    from backends import get as get_backend
+    from health import claude_question_id
+    row = get_backend("claude")._row(session, include_stopped=True) or {}
+    return row, claude_question_id(row, str(row.get("sessionId") or session))
+
+
 def question_stays(spec, role, session: str) -> str:
-    """Why a watcher may not stop a Claude session's turn at its open question ('' when it may)."""
-    from backends import direct_wake_mode, get as get_backend, only_waiters, work_in_flight
-    from health import claude_job_state, claude_open_prompt
+    """Why a watcher may not stop a Claude session's turn at its open question ('' when it may). The question is the
+    transcript's open AskUserQuestion, or the row's word for one (`waitingFor` "input needed"): a background session's
+    open question is not written to its transcript while it is open (health.claude_question_id)."""
+    from backends import direct_wake_mode, only_waiters, work_in_flight
+    from health import claude_job_state
     import park
     if direct_wake_mode(spec) != "idle":
         return "features.health.direct_wake is dead: a live worker is never stopped"
     try:
-        if not claude_open_prompt(session):
-            return "its transcript shows no open question: the prompt is another kind, or just closed"
-        row = get_backend("claude")._row(session, include_stopped=True) or {}
+        row, qid = open_question_id(session)
+        if not qid:
+            return ("neither its transcript nor its agents row shows an open question: the prompt is another kind"
+                    + (f" (waiting for {row.get('waitingFor')!r})" if row.get("waitingFor") else "") + ", or just closed")
         st = claude_job_state(row)
         if work_in_flight(st) and not only_waiters(st, role.slug, row.get("pid")):
             return "it has background work in flight"
@@ -620,8 +641,13 @@ def through_question(view: View, slug: str, new: list[tuple[str, str]], spec, ro
     got = [m["id"] for m in view.msgs_to(slug) if m["id"] in ids and is_answer(m, slug, asks)]
     if not got or question_stays(spec, role, session):
         return ""
-    from health import claude_open_prompt
-    last, token = sc.get("through", ""), f"{got[-1]}@{claude_open_prompt(session)}"
+    try:
+        qid = open_question_id(session)[1]
+    except Exception:  # noqa: BLE001 - an unreadable listing: question_stays said yes a moment ago, so try next tick
+        return ""
+    if not qid:
+        return ""
+    last, token = sc.get("through", ""), f"{got[-1]}@{qid}"
     return "" if last.split("@")[0] == got[-1] and last != token else token
 
 
