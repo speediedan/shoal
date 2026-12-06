@@ -1172,9 +1172,11 @@ shoal ui queue --shoal ID --role R [--json]        # one role's queue and its ca
   shows the same lines. A stale preview cannot hand off a different session that took the seat meanwhile.
   The dialog streams progress; **Continue in background** closes it without cancelling the operation. Reopen
   Handoff on the same target to reconnect, including after completion. **Offline** and **Freeze** run the same way
-  (an `offline off` across shoals wakes every role holding asks and lists every ask, which ran past the app's 30 s
-  call limit on 2026-11-20): the dialog follows the log, then shows the whole result, who was woken and every ask with
-  its hint. Reopened on the same shoal or scope, it follows a run still going, or shows once how one that ended in the
+  (the app's calls end at 30 s): the dialog follows the log, then shows the whole result. Coming back, that is each
+  shoal `recorded: you are online` within a few seconds, then every ask with its hint; across shoals it is one command,
+  so every record lands before any wake. The roles are woken after it, in the background, and their questions arrive as
+  each one's turn raises them (`shoal offline status` says who was woken and how). The lattice drops its offline
+  mark at the next graph write and poll, within about 10 s of the record. Reopened on the same shoal or scope, it follows a run still going, or shows once how one that ended in the
   last ten minutes went. A failed checkpoint or disappeared worker
   is reported in the retained log. Role handoffs follow the restart log until the new session is recorded.
   The form and the result say how long to expect, so the dialog can be closed rather than watched (measured

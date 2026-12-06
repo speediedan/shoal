@@ -80,6 +80,7 @@ to match against), so a group can work from other trackers or a plain file.
 | standalone registry | `shoal/standalone.py` | always | the per-host list of saved standalone sessions (`ui-standalone.json`); the viewer re-exports it |
 | briefs | `shoal/briefs.py` | always | the first prompt of every session, identical in shape for every role |
 | work loop | `shoal/worker.py` (`next`, `queue`, `asks`, `offline`, `freeze`) | `workwake` | one read and one write per boundary |
+| return wakes | `shoal/offline_return.py` (`offline off`, `offline status`) | always | a return's wakes in a detached process, seen by a watcher between its ticks, a few resumes at a time per host, timed (section 4) |
 | session watcher | `shoal/ledger_watch.py` (`ledger-watch`) | always (work-only waking with `workwake`) | wakes its own session |
 | health quorum | `shoal/health.py` (`health`, timers `health-a` and `health-b`) | `health` | detect and recover stalled roles, dead watchers, stale waits |
 | session wake | `Backend.wake` in `shoal/backends.py`, one implementation per harness | always | put a wake in front of one role's session (section 7) |
@@ -255,10 +256,39 @@ asks (or waiting on the maintainer) to re-verify, drop or raise them as prompted
 per set), and delivers the deferred pages as one summary. Nobody else is woken: a return wake is a cold turn of about
 3M cost-eq (25 of them, 74M, 2026-11-20..26, every one to a role holding asks). With `workwake` the others get one msg
 to `*` from `shoal` (`worker.RETURN_MAIL`, mail, no wake) to re-verify what they deferred at their next boundary;
-without it every msg wakes, so none is sent. The mode's record is written (and pushed) before any wake; the wakes
-then run four at a time (`worker.OFFLINE_WAKES_AT_ONCE`: a direct Claude wake can stop and resume a session, seconds
-each) and each prints how it was delivered (`woke <role>: <channel>`), the offline banner they carry read once, not per
-wake. A role on another host is woken by that host, never this one: the toggle asks each such host over its route
+without it every msg wakes, so none is sent.
+
+**A return is quick** (`worker._offline_toggle`, `offline_return.py`). One command takes several shoals (`--all`, or
+`--shoal <id>,<id>`, which is what the app's scoped Offline runs): each is loaded (a clone holding several is pulled
+once) and its mode recorded, one shoal that fails being said and never stopping the rest; the clone is pushed once; and
+only then is anybody woken. `offline off` hands the wakes and the seats' messages to a detached process and lists the
+asks, so the person waits for no session: the listing waits at most `worker.HINT_BUDGET_S` (5 s, over every shoal) for
+GitHub. `--wait` runs the wakes in the command, before the listing, and `offline on` always does (what another host
+says of an open question a client holds is for the person leaving). The process runs every shoal's wakes, every other
+host's and the seats' at once, writes its plan and then its outcome to `/tmp/<id>/offline-job-<event>.json` (log beside
+it), and mails the maintainer one ledger msg per shoal with a wake that failed; `shoal offline status` prints the mode
+and that log. A process that cannot start leaves the wakes to the command. The exit code is the record's, never a wake's.
+A record that could not be pushed asks no other host (it could not read it).
+
+The larger wait was behind the command. A role with a live watcher is woken through its wake-request file, which the
+watcher read only at its next tick, every 120 s: over the 14 wakes of two returns (2026-12-05 and 12-06, both hosts) the role was
+reached a median of about 100 s after the record, 12 of them past 60 s, while the delivery itself takes 7 to 10 s for a
+stop and resume (118 of them), 1 to 2 s for a resume and none for an exec turn. A sleeping watcher now looks at that
+file every `WAKE_POLL_S` (2 s, one stat) and takes a tick at once for a return wake (`wait_tick`; condition
+`user-offline-off`, every other wake keeps its tick), reading the clone as it is, because whoever wrote the wake had the
+record in it first. The ticks had also spread the resumes by chance, so a toggle's stops and resumes on one host (its
+watchers', a dead watcher's direct wake, an operator seat's) share `RESUMES_AT_ONCE` (3) flock slots
+(`offline_return.resume_slot`, `/tmp/shoal-resume-slots-<uid>/`, or `SHOAL_RESUME_SLOTS`): the most wakes measured
+landing within 10 s on one host before this. A wake that waited 60 s for one goes anyway.
+
+**Where a toggle's time went** is in telemetry: `watch_event kind=offline-timing`, per shoal, with `phase=command` (what
+the person waited for: `total_s`, and `stages` as `load:..+record:..+push:..+wakes:..+list:..`) and `phase=wakes` (what
+went on after it: seconds per role and per `host-<name>`, and `failed`). A watcher's `ledger-wake` carries `wait_s` (from
+the wake request to the delivery's start), `slot_s` and `deliver_s`. From there to a question on screen is the role's own
+turn, which shoal cannot shorten (23 s to 2 min 20 s on 2026-12-06).
+
+Each shoal's wakes run four at a time (`worker.OFFLINE_WAKES_AT_ONCE`) and each prints how it was delivered (`woke
+<role>: <channel>`), the offline banner they carry read once, not per wake. A role on another host is woken by that host, never this one: the toggle asks each such host over its route
 (`offline <state> --shoal <id> --wakes-here`, run there after the push) to pull the ledger and wake its own targets,
 skipping a role that has written since the toggle, and prints each host's answer (`on <host> (<roles>): ...`). Left
 to that host's quorum (`asks-on-return`, after its 3 min grace and its next tick) the return reached two roles 7
@@ -276,8 +306,8 @@ configured ones, and the saved seats on this host that wrote to the shoal as `ex
 (`proxy_seats`, kept for an unregistered seat). A seat on this host gets one message through `handoff_flow.wake_seat`,
 only between its turns; a seat on another host is told by that host over its route (`tell_on_host`: `offline off
 --shoal <id> --wakes-here --tell-seat <label> --seat-shoals <ids> --at <ts>`, which wakes no role and records nothing,
-so it works on a host with no role of the shoal). `offline off --all` collects every shoal's seats into one plan and
-tells each seat once at the end, naming every shoal it acted for. Each seat's outcome is printed (`seat <label>[@<host>]:
+so it works on a host with no role of the shoal). A return to several shoals collects their seats into one plan and
+tells each seat once, beside the wakes, naming every shoal it acted for. Each seat's outcome is printed (`seat <label>[@<host>]:
 ...`); a seat that cannot be told (not saved there, mid-turn, no route, `--no-sync`) never fails the toggle. Detection
 alone missed the return twice: 2026-11-30 (the operator seat learned of a 15:53Z return only from the maintainer), and
 2026-12-03, when the seat signed its proxy actions `--by user` (grants, mail), so it never wrote as `ext:<label>`,
@@ -1894,7 +1924,8 @@ logged 2,176 deferred attempts in a week that delivered 4).
 - **Delivered wakes:** the watcher emits `watch_event kind=ledger-wake` after a delivery took (Claude `resume` or
   `stop+resume`, `exec`, `send`, `print`, `exit`), with `channel` and `causes`: the health condition names of a wake
   request, `msg`, `msg-request` (a peer's or the maintainer's request), `offer`, `board`, `job` or `lease` (a resolved
-  wait target), `wait-resolved`, `claim-lost`, `withdrawn`. `note` keeps the item classes (`HEALTH,MSG`) older readers
+  wait target), `wait-resolved`, `claim-lost`, `withdrawn`, and the seconds it took (`wait_s`, `slot_s`, `deliver_s`;
+  §4, "Where a toggle's time went"). `note` keeps the item classes (`HEALTH,MSG`) older readers
   split on. A failed delivery emits nothing; a deferred one emits `kind=wake-deferred` once per deferral episode (the
   sidecar's `deferred_since`, cleared by a delivery or when nothing is left to deliver). The health quorum's direct wakes
   (`<conditions> stepN:wake -> resume`, `stop+resume`, `opencode-send`, `codex-send`) count too; its `wake-file` wakes
@@ -2896,12 +2927,13 @@ foreground argv against the plan), on `ui app-open` and on the quiet sync. A car
 left alone until the client exits.
 
 `ui_runs.py` owns confirmed background actions: Handoff, Offline and Freeze (`ui_actions.DETACHED_TIMEOUT_S`, each
-verb's own limit once detached), the verbs that can outrun the app's 30 s `exec` (an `offline off` across shoals wakes
-every role holding asks and lists the asks). `act-apply --background` consumes the one-use token and
+verb's own limit once detached), the verbs that can outrun the app's 30 s `exec` (an `offline off` reads every ask's
+GitHub state, and `offline on` waits for its wakes). A scoped Offline is one command over its shoals (`--shoal
+<id>,<id>`), so their records land together and a seat is told once; a scoped Freeze is one command per shoal. `act-apply --background` consumes the one-use token and
 starts a detached worker; `act-status` returns the retained log and running or completed state (`--run`, or the newest
 run for a target: a handoff's `--shoal --role` or `--session`, an offline or freeze's `--verb` with `--shoal` or
 `--scope`). A running run returns its log's last 16 kB, a finished one its whole log; a scoped run's result names
-each shoal (`== <id>`). A worker that disappears is reported as failed. The worker must not carry the app exec's `HC_SCOPE`: herdr-core ends every
+each shoal (`== <id>` per command, `-- <id>` within a scoped Offline). A worker that disappears is reported as failed. The worker must not carry the app exec's `HC_SCOPE`: herdr-core ends every
 process tagged with it once that exec returns, whatever its session or cgroup, so `backends.detached()` drops it
 (`env -u`) for every detached launch, the worker and a Muse or Codex turn runner a dialog wake starts alike.
 Reopening Handoff on the same target reconnects to its latest run;

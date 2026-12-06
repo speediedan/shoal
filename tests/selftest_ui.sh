@@ -4713,7 +4713,7 @@ PY10
 # one verb across every shoal here: one token, each shoal's own preview, a confirm even for a verb that needs none alone
 # (a real offline on wakes roles, so the plan is offline's and the apply is a freeze that wakes nobody)
 OUT=$(env $AE $H ui act-plan offline --scope all --state on --json) || fail "act-plan offline --scope :: $OUT"
-python3 -c 'import json,sys;d=json.loads(sys.argv[1]);assert d["kind"]=="shoal-act-plan" and d["confirm"] is True and d["scope"]=="all" and d["shoal"]=="" and d["preview"],d' "$OUT" || fail "scoped plan :: $OUT"
+python3 -c 'import json,sys;d=json.loads(sys.argv[1]);assert d["kind"]=="shoal-act-plan" and d["confirm"] is True and d["scope"]=="all" and d["shoal"]=="" and d["preview"] and len(d["command"].splitlines())==1,d' "$OUT" || fail "scoped plan :: $OUT"
 OUT=$(env $AE $H ui act-plan freeze --scope all --state on --no-wake --json) || fail "act-plan freeze --scope :: $OUT"
 TOK=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["token"])' "$OUT") || fail "scoped token :: $OUT"
 OUT=$(env $AE $H ui act-apply --token "$TOK" --json) || fail "act-apply scoped :: $OUT"

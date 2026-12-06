@@ -417,8 +417,8 @@ export function applyArgv(token, background = false) {
 
 /**
  * The verbs applied detached (`act-apply --background`) and followed with `act-status`: Herdr's exec ends a call at 30 s,
- * and these run longer (a handoff waits for a checkpoint; `offline off` across shoals wakes every role holding asks
- * and lists the asks, measured past 30 s on 2026-11-20). The CLI's ui_actions.DETACHED_TIMEOUT_S names the same.
+ * and these can run longer (a handoff waits for a checkpoint; `offline off` across shoals pushes its records and reads
+ * every ask's GitHub state; `offline on` waits for its wakes). The CLI's ui_actions.DETACHED_TIMEOUT_S names the same.
  */
 export const DETACHED = new Set(["handoff", "offline", "freeze"]);
 export const isDetached = (verb) => DETACHED.has(verb);
@@ -426,7 +426,7 @@ export const isDetached = (verb) => DETACHED.has(verb);
 /** The busy line while a detached apply runs. */
 export function busyLabel(verb) {
   if (verb === "handoff") return "waiting for checkpoint and handoff";
-  if (verb === "offline") return "recording the mode, waking roles and listing asks";
+  if (verb === "offline") return "recording the mode and listing asks";
   if (verb === "freeze") return "recording the freeze and waking roles";
   return "applying";
 }

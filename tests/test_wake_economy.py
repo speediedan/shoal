@@ -207,7 +207,7 @@ class Watcher(unittest.TestCase):
             order.append(("deliver", ch))
             return ch
 
-        def emit(sid, slug, session, eco, reason, n, channel="", causes=(), kind="ledger-wake"):
+        def emit(sid, slug, session, eco, reason, n, channel="", causes=(), kind="ledger-wake", timing=None):
             order.append((kind, channel, list(causes)))
         ap = argparse.ArgumentParser()
         lw.add_parser(ap.add_subparsers(dest="cmd"))

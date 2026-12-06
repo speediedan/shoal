@@ -526,7 +526,7 @@ test("Offline and Freeze apply detached like Handoff: followed by run, found aga
   assert.deepEqual(M.statusArgv({ shoal: "alpha", role: null }, null, "freeze"), ["ui", "act-status", "--verb", "freeze", "--shoal", "alpha", "--json"]);
   assert.deepEqual(M.statusArgv({ scope: "all" }, "run1", "offline"), ["ui", "act-status", "--run", "run1", "--json"]);
   assert.deepEqual(M.statusArgv({ shoal: "alpha", role: "r1" }, null, "handoff"), ["ui", "act-status", "--shoal", "alpha", "--role=r1", "--json"]);
-  assert.match(M.busyLabel("offline"), /waking roles and listing asks/);
+  assert.match(M.busyLabel("offline"), /recording the mode and listing asks/);
   assert.match(M.busyLabel("handoff"), /checkpoint/);
   const now = Date.UTC(2026, 10, 20, 18, 0, 0);
   const res = (doc) => M.parseReply(ok({ v: 1, kind: "shoal-act-result", rc: 0, run: "run1", verb: "offline", output: "woke r1", ...doc }), "result");
