@@ -415,6 +415,9 @@ def group_checks(d: Doc, spec: ShoalSpec, spec_path: str, threshold_min: float) 
             verdict, detail = timer_verdict(timers)
             {"ok": d.ok, "warn": d.warn, "fail": d.fail}[verdict]("systemd timers", detail)
     ledger_checks(d, spec)
+    import sources
+    for why in sources.unfiltered_sharing(spec, sources.live_specs(spec.ledger_dir)):
+        d.warn("shared board", why)
     matcher_checks(d, spec)
     tdir = telemetry_dir(spec.sid)
     if os.path.isdir(tdir):

@@ -82,6 +82,18 @@ per decision. That is stigmergy: coordination through the traces each agent leav
 
    Rules and examples: `references/status-and-states.md`.
 
+## When your shoal retires
+
+The operator ends a shoal by a reviewed plan. Your part, when you hear of it:
+
+1. Finish or hand over your active item, take no new one, let your jobs end, and push every worktree. The retirement waits
+   for exactly these, and for an answer to each of your asks if your role ends.
+2. If you are asked for a final checkpoint, make it: `shoal doc-trim`, a start doc someone new could pick up, your archive
+   proposals, all committed. Then answer the request with `shoal msg --kind ack --re <id>`. Your session ends after that.
+3. If your role moves, your queue, claims and start doc go with you. Use the new shoal's id from then on, and ask again for
+   any grant you still need: the old ones ended.
+4. A command that answers `<id> is retired` means the shoal is over. End your turn; do not re-arm a watcher or retry.
+
 ## References
 
 | file | read it when |
@@ -98,6 +110,8 @@ per decision. That is stigmergy: coordination through the traces each agent leav
 
 - **role / lane:** a named job (`slug`) held by one session at a time. The session tag is
   `<slug>-r<N>`; your row label is `<slug> (<slug>-r<N>)`, copied from `next`.
+- **board:** the shared, priority-ordered list of work that one or more shoals draw from (today a GitHub project or a
+  label). No shoal owns it, and claims on it are kept per shoal.
 - **fill:** `self` (you draw from offers, then from the ranked board), `assigned` (offers only),
   `none` (you never claim).
 - **parked:** a role with no session (`shoal show`: `parked (no session)`). It takes no wake, does no work and raises no

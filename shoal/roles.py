@@ -82,8 +82,9 @@ def roles_dir(sid: str) -> str:
 
 
 def state_dir(sid: str) -> str:
-    """Scratch state (/tmp): sidecars, heartbeats, wait files, watcher ticks."""
-    return os.path.join("/tmp", sid)
+    """Scratch state (/tmp): sidecars, heartbeats, wait files, watcher ticks. SHOAL_STATE_ROOT (tests: one per fake
+    host) replaces /tmp."""
+    return os.path.join(config.env("STATE_ROOT") or "/tmp", sid)
 
 
 def mail_read_since(sid: str, slug: str) -> str:
@@ -249,7 +250,7 @@ class ShoalSpec:
             errs.append("spec missing shoal id")
         if not self.dir:
             errs.append("spec missing dir")
-        if not self.roles:
+        if not self.roles and not self.retired_utc:  # a retired shoal may have moved every role out
             errs.append("spec has no roles")
         if not self.ledger:
             errs.append("spec has no `ledger` (the pre-ledger queue-file transport is removed)")
@@ -383,6 +384,15 @@ class ShoalSpec:
         spec.base = json.loads(json.dumps(raw))
         spec.path = path  # where it was loaded from (prune.auto runs against this file)
         return spec
+
+
+def retired_text(spec) -> str:
+    """The one line every verb, timer and watcher prints for a retired shoal; '' for a live one."""
+    when = getattr(spec, "retired_utc", "") if spec is not None else ""
+    if not when:
+        return ""
+    return (f"{spec.sid} is retired (since {when}): it is over and its ledger is read only. `shoal show` and history still "
+            f"work; `shoal unretire --shoal {spec.sid}` brings the spec back")
 
 
 def host_of(role, spec=None) -> str:

@@ -91,7 +91,7 @@ def repos_for(a):
 
 
 def tick(sid):
-    d = os.path.join("/tmp", sid)
+    d = os.path.join(config.env("STATE_ROOT") or "/tmp", sid)
     try:
         os.makedirs(d, exist_ok=True)
         p = os.path.join(d, "tick-reconcile")
@@ -110,6 +110,11 @@ def main():
     ap.add_argument("--dir", default=None)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    from retirement import retired_line
+    over = retired_line(a.sid, a.spec)
+    if over:
+        print(f"reconcile: skipped: {over}")
+        return 0
     a.dir = resolve_dir(a.dir, a.sid)
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=a.since_hours)
     # Date-filter at the source: `gh ... list --limit N` returns the newest N

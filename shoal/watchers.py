@@ -76,7 +76,7 @@ def shoal_emit(sid: str, session: str, eco: str, typ: str,
 
 
 def state_dir(sid: str) -> str:
-    d = os.path.join("/tmp", sid)
+    d = os.path.join(config.env("STATE_ROOT") or "/tmp", sid)
     os.makedirs(d, exist_ok=True)
     return d
 

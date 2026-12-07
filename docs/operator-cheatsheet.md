@@ -265,12 +265,33 @@ export S=<id> SPEC=<path to the group's spec>
     shoal handoff --spec <spec> --only <role>     # an operator's handoff is not held by a deferral
     ```
 
-- Restart into the next incarnation (all roles, or `--only` some); add a role; retire:
+- Restart into the next incarnation (all roles, or `--only` some); add a role:
 
     ```bash
     shoal restart --spec $SPEC [--only <role>,<role>] --dry-run
     shoal add-role --spec $SPEC --role "<role>,<ecosystem>,<title>,<plan_state.md>,fill=self,model=<model>" --dry-run
-    shoal retire --spec $SPEC --uninstall-units --note "<why>" --dry-run
+    ```
+
+- Retire a shoal. Edit the plan before you apply it: each role's `outcome` (`move:<shoal>`, `archive`, `drop`), each board's
+  (`keep`, `close`) and each bulk data entry's (`keep`, `delete`). Run the same `--apply` again after an interruption or
+  once you have settled what it lists ([`architecture.md`](architecture.md#retiring-a-shoal)):
+
+    ```bash
+    shoal retire --plan --shoal <id> --note "<why>" --out plan.json   # reads only; plan.md is the same, to read
+    shoal retire --apply plan.json --dry-run
+    shoal retire --apply plan.json --step settle                      # only list what is in the way
+    shoal retire --apply plan.json [--yes-delete] [--yes-close-board] # settle, move, archive, close
+    shoal retire --verify --shoal <id>                                # exit 0: nothing left on any host
+    shoal retire --verify --shoal <id> --fix                          # clean leftovers (never data or transcripts)
+    shoal unretire --shoal <id>                                       # the spec comes back; its grants do not
+    shoal retire --spec <spec> --note "<why>" --dry-run               # one step, for a test shoal of up to three roles
+    ```
+
+- See a shoal's boards, or give one a filter when `status` warns that two live shoals share it unfiltered:
+
+    ```bash
+    shoal spec sources --spec $SPEC
+    shoal spec sources --spec $SPEC --add github-project:<owner>/<n>:<owner>/<repo> --remove github-project:<owner>/<n>
     ```
 
 - Prune old incarnations from each harness's session listing (guarded: never a current, parked, registered, live,

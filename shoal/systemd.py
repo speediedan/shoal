@@ -22,7 +22,6 @@ timer it wrote, so a launch is one command. Jobs:
 """
 from __future__ import annotations
 
-import glob
 import os
 import subprocess
 import sys
@@ -156,9 +155,10 @@ def cmd_install(spec, spec_path: str,
 
 
 def cmd_uninstall(sid: str, dry_run: bool = False) -> int:
+    from retire_host import unit_files  # by exact id: a bare prefix also matched a shoal whose id starts with this one's
     removed = []
-    for path in sorted(glob.glob(os.path.join(UNIT_DIR, f"shoal-{sid}-*"))):
-        base = os.path.basename(path)
+    for base in unit_files(sid):
+        path = os.path.join(UNIT_DIR, base)
         if dry_run:
             print(f"[dry-run] disable + remove {base}")
             continue

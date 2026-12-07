@@ -57,7 +57,7 @@ sys.path.insert(0, os.path.join(HERE, "telemetry"))
 from ledger import OFFER_WRITERS  # noqa: E402
 
 from ledger import Ledger, LedgerError, View, fmt_item, item_key, short  # noqa: E402
-from roles import ShoalSpec, canon_wake, find_spec, is_detached_wake, mail_read_since, state_dir  # noqa: E402
+from roles import ShoalSpec, canon_wake, find_spec, is_detached_wake, mail_read_since, retired_text, state_dir  # noqa: E402
 import config  # noqa: E402
 import offline_return  # noqa: E402
 import wake_economy  # noqa: E402
@@ -916,6 +916,11 @@ def cmd_ledger_watch(a) -> int:
             except (OSError, ValueError) as exc:
                 print(f"{now_iso()} spec reload failed: {short(str(exc), 120)}", file=sys.stderr)
             spec_mtime = m
+        if spec is not None and spec.retired_utc:
+            end_deferral(sc)
+            _exit_verdict(sc_path, sc, "RETIRED")
+            print(f"{now_iso()} SHOAL-RETIRED {retired_text(spec)}. Do not re-arm this watcher", flush=True)
+            return 0
         board_now = not early and time.time() - last_board >= a.board_interval
         if board_now:
             last_board = time.time()

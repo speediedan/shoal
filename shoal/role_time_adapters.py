@@ -831,14 +831,17 @@ def _positive(v):
 
 
 def cmd_native_status(a):
-    from roles import ShoalSpec
+    from roles import ShoalSpec, retired_text
     while True:
         t0 = time.time()
         try:
             spec = ShoalSpec.load(a.spec)
-            doc = write_native_cache(spec, a.out or None, t0)
-            states = {s: r["native"]["state"] for s, r in doc["roles"].items()}
-            print(f"role-time native-status {spec.sid}: {states or 'no local roles'}", flush=True)
+            if retired_text(spec):
+                print(f"role-time native-status: skipped: {retired_text(spec)}", flush=True)
+            else:
+                doc = write_native_cache(spec, a.out or None, t0)
+                states = {s: r["native"]["state"] for s, r in doc["roles"].items()}
+                print(f"role-time native-status {spec.sid}: {states or 'no local roles'}", flush=True)
         except Exception as exc:  # noqa: BLE001 - a watcher reports and retries, it does not die
             print(f"role-time native-status: {exc}", file=sys.stderr, flush=True)
             if not a.watch:
@@ -849,9 +852,9 @@ def cmd_native_status(a):
 
 
 def cmd_observe(a):
+    from roles import ShoalSpec, retired_text
     observers = []
     for spec_path in a.spec:
-        from roles import ShoalSpec
         sid = ShoalSpec.load(spec_path).sid
         prom = a.prom_out or (os.path.join(a.prom_dir, f"shoal_role_time_{sid}.prom") if a.prom_dir else None)
         if a.prom_out and len(a.spec) > 1:
@@ -868,7 +871,14 @@ def cmd_observe(a):
         rc = 0
         for ob in observers:
             try:
+                spec = ShoalSpec.load(ob.spec_path)
+                if spec.retired_utc and (ob.state.get("ended") == spec.retired_utc or not os.path.exists(ob.obs_path)):
+                    print(f"role-time observe {ob.sid}: skipped: {retired_text(spec)}", flush=True)
+                    continue
                 snaps, fetched = ob.tick(t0)
+                if spec.retired_utc:  # that tick closed each role's membership at the retirement: the journal's last
+                    ob.state["ended"] = spec.retired_utc
+                    ob._save_state()
                 cls = {s: "/".join(rt.classify(sn, t0)[:2]) for s, sn in sorted(snaps.items())}
                 age = "unknown" if fetched is None else f"{t0 - fetched:.0f}s"
                 print(f"role-time observe {ob.sid}: ledger fetched {age} ago; {cls}", flush=True)
