@@ -169,7 +169,7 @@ test("an open ask reads as an ask over a CI wait, and a seat's card names its ho
   assert.ok(M.cardLines(vm, "ext:seat").rows.some(([k, v]) => k === "host" && v === "host-z"));
 });
 
-test("writers that are no roles and wrote to each other lay out, and a moved one sits beside its role", () => {
+test("writers that are no roles and wrote to each other lay out, and a moved one is its role in the global view", () => {
   // 2026-12-07: three roles moved to a new shoal; their old shoal's messages between them broke the global view
   const d = structuredClone(doc);
   const gone = [`${A}:gone-a`, `${A}:gone-b`];
@@ -183,8 +183,49 @@ test("writers that are no roles and wrote to each other lay out, and a moved one
     assert.ok(finiteDeep([...lay.pos.values()]), view);
     assert.ok(finiteDeep(S.buildScene(vm, lay, { width: 1000, height: 700, tf: G.identity() }).items), view);
   }
-  const lay = L.layoutGraph(M.buildModel(d, "global")), at = (id) => lay.pos.get(id), c = (s) => lay.clusters.find((x) => x.id === s);
-  assert.ok(G.dist(at(`${A}:moved`), c(B)) < G.dist(at(`${A}:moved`), c(A)), "a moved role's old name is drawn at its new shoal");
+  const vm = M.buildModel(d, "global");
+  assert.ok(!vm.byId.has(`${A}:moved`) && vm.foldOf.get(`${A}:moved`) === home, "the moved role's old name has no node of its own");
+  assert.ok(vm.edges.some((e) => [e.src, e.dst].sort().join() === [home, gone[0]].sort().join()), "its traffic is the role's");
+  assert.ok(M.buildModel(d, A).byId.has(`${A}:moved`), "its old shoal's own view still shows the name it wrote under");
+});
+
+test("2026-12-07: a role's other names fold into it in the global view: its traffic merged, nothing counted twice", () => {
+  const d = structuredClone(doc), [r1, r2] = d.nodes.filter((n) => n.kind === "role" && n.shoal === B), core = `${A}:core`;
+  const old1 = `${A}:old-1`, old2 = `${A}:old-2`, ext = "ext:old-1";
+  for (const [id, kind, of] of [[old1, "writer", r1.id], [old2, "writer", r2.id], [ext, "external", r1.id]]) d.nodes.push({ id, kind, shoal: kind === "writer" ? A : null, label: id.split(":")[1], alias_of: of, saved: false, state: { class: "unknown" }, metrics: {} });
+  d.edges = []; // only these
+  const edge = (src, dst, cls, n, age, extra = {}) => d.edges.push({ id: `${src}|${dst}|${cls}`, src, dst, class: cls, n_rate: 0, n_1h: n, n_24h: 2 * n, rate_per_h: n, last_ts: null, last_age_s: age, shoal: A, cross_host: false, recent: [{ ts: "", age_s: age, kind: "info", summary: `${src} ${age}` }], ...extra });
+  edge(r1.id, core, "msg", 1, 900);
+  edge(old1, core, "msg", 2, 300);
+  edge(ext, core, "msg", 4, 600);
+  edge(core, old1, "msg", 8, 1200);
+  edge(old1, old2, "msg", 16, 60);
+  edge(r1.id, r2.id, "msg", 32, 30);
+  edge(old1, r1.id, "msg", 64, 10); // to its own new name (a move's hand-over): no line
+  edge(ext, r1.id, "alias", 0, null, { structural: true });
+  edge(old1, `${A}:*`, "broadcast", 1, 4000);
+  edge(r1.id, `${B}:*`, "broadcast", 2, 100);
+  const vm = M.buildModel(d, "global"), pair = (a, b) => vm.edges.filter((e) => [e.src, e.dst].sort().join() === [a, b].sort().join());
+  for (const id of [old1, old2, ext]) assert.ok(!vm.byId.has(id) && !vm.edges.some((e) => e.src === id || e.dst === id), `${id} is not drawn`);
+  const [e] = pair(r1.id, core), dir = (x, src) => (x.src === src ? x.dirs.fwd : x.dirs.back);
+  assert.equal(pair(r1.id, core).length, 1, "one line to a role, whichever names the traffic went by");
+  assert.deepEqual([e.n_1h, e.n_24h, dir(e, r1.id).n_1h, dir(e, core).n_1h], [15, 30, 7, 8], "each message once, in its direction");
+  assert.deepEqual([e.last_age_s, e.recent.map((x) => x.age_s)], [300, [300, 600, 900]], "its newest events, of all three names");
+  assert.equal(pair(r1.id, r2.id)[0].n_1h, 48, "two moved roles' old traffic is theirs");
+  assert.equal(vm.edges.length, 2, "nothing to itself, no tether to itself");
+  assert.equal(e.cross, Boolean(r1.host && vm.byId.get(core).host && r1.host !== vm.byId.get(core).host), "the hosts are the role's");
+  assert.deepEqual(vm.broadcasts.map((b) => [b.src, b.rate]), [[r1.id, 3]], "one ripple");
+  assert.deepEqual([...vm.neighbors.get(r1.id)].sort(), [core, r2.id].sort());
+  // a saved standalone session of a role's name keeps its node (its own card and actions) and its tether
+  d.nodes.find((n) => n.id === ext).saved = true;
+  const kept = M.buildModel(d, "global");
+  assert.ok(kept.byId.has(ext) && kept.edges.some((x) => [x.src, x.dst].includes(ext) && x.dirs));
+  // a role not in view (hidden) folds nothing away: its other name is all there is of it
+  assert.ok(M.buildModel(d, "global", { hidden: [r2.id] }).byId.has(old2));
+  // a packet to or from an old name flies from the role
+  const src = readFileSync(join(MOD, "main.js"), "utf8");
+  assert.match(src, /const src = this\.vm\.foldOf\.get\(e\.src\) \?\? e\.src/);
+  for (const view of ["global", A]) { const v = M.buildModel(d, view), lay = L.layoutGraph(v); assert.ok(finiteDeep(S.buildScene(v, lay, { width: 1000, height: 700, tf: G.identity() }).items), view); }
 });
 
 test("blocked-on edges present; alias edge in global view only", () => {
@@ -192,7 +233,10 @@ test("blocked-on edges present; alias edge in global view only", () => {
   // the multi-shoal view merges each pair into one edge, drawn as its most important class (a blocker)
   assert.deepEqual(bo(global), [`${A}:core|${A}:dist-ci|pair`, `${B}:analysis|${B}:research|pair`]);
   assert.deepEqual(bo(alpha), [`${A}:core|${A}:dist-ci|blocked-on`]);
-  assert.ok(global.edges.some((e) => e.cls === "alias"));
+  const saved = structuredClone(doc);
+  saved.nodes.find((n) => n.id === "ext:research").saved = true;
+  assert.ok(M.buildModel(saved, "global").edges.some((e) => e.cls === "alias"), "a saved seat of a role's name is tethered to it");
+  assert.ok(!global.edges.some((e) => e.cls === "alias") && global.foldOf.has("ext:research"), "any other is the role itself");
   assert.ok(!alpha.edges.some((e) => e.cls === "alias"));
   assert.ok(!M.buildModel(doc, B).edges.some((e) => e.cls === "alias"));
   assert.ok(alpha.byId.has("ext:research") && alpha.byId.has("user"), "per-shoal keeps its externals and the hub");
@@ -478,6 +522,7 @@ test("labels: no overlaps, right ellipsis, alias labels hidden beside their role
   assert.ok(long.endsWith("…") && "a-very-long-role-name-indeed".startsWith(long.slice(0, -1)), "ellipsis from the right");
   const d = structuredClone(doc);
   d.nodes.find((x) => x.id === `${A}:addressing`).label = "addressing-with-a-much-longer-name";
+  d.nodes.find((x) => x.id === "ext:research").saved = true; // not folded: drawn beside its role
   for (const view of ["global", A]) {
     const vm = M.buildModel(d, view);
     const lay = L.layoutGraph(vm);

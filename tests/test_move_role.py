@@ -641,6 +641,16 @@ class Answered(Fixture):
         self.assertEqual(ui_graph.moved_homes([moved(1, "a", "core", "b"), moved(2, "b", "core", "a")], roles), {"b:core": "a:core"})
         self.assertEqual(ui_graph.moved_homes([moved(1, "a", "q", "b"), moved(2, "b", "q", "a")], roles), {})
 
+    def test_an_outside_seat_is_the_role_of_its_name_even_when_its_own_shoal_mailed_it(self):
+        import ui_graph
+        roles = {"a": {"core", "lens"}, "b": {"lens"}, "c": {"rows"}}
+        home = lambda slug, wrote=(), mailed=(): ui_graph.seat_home(slug, roles, set(wrote), set(mailed))
+        self.assertEqual(home("lens", wrote=["a"]), "b:lens")     # it wrote to a from outside: not a's own
+        self.assertEqual(home("lens", mailed=["a"]), "b:lens")    # a mailed it from a shoal that has its own: the other's
+        self.assertEqual(home("rows", wrote=["a"], mailed=["c"]), "c:rows")  # the only one of its name, mailed at home
+        self.assertIsNone(home("rows", wrote=["c"]))              # a session outside c that took a name c has
+        self.assertIsNone(home("someone"))
+
 
 if __name__ == "__main__":
     unittest.main(warnings="ignore")

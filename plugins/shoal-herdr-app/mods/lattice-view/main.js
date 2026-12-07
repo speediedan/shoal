@@ -583,13 +583,14 @@ export default class Lattice extends View {
     const batch = ++this.batch;
     let added = 0;
     for (const e of fresh) {
-      const dst = typeof e.dst === "string" ? e.dst : null;
+      // a role's other name is drawn as the role in the global view
+      const src = this.vm.foldOf.get(e.src) ?? e.src, dst = typeof e.dst === "string" ? this.vm.foldOf.get(e.dst) ?? e.dst : null;
       const broadcast = e.class === "broadcast" || (dst && dst.endsWith(":*"));
       const kind = broadcast ? "broadcast" : !dst || e.type === "done" ? "done" : "packet";
-      if (!this.vm.byId.has(e.src)) continue;
-      if (kind === "packet" && !this.vm.byId.has(dst)) continue;
+      if (!this.vm.byId.has(src)) continue;
+      if (kind === "packet" && (src === dst || !this.vm.byId.has(dst))) continue;
       const color = kind === "done" ? P.mint : kind === "broadcast" ? P.cyan : EDGE_COLOR[e.class] ?? EDGE_COLOR.msg;
-      this.packets.push({ seq: e.seq, kind, src: e.src, dst, color, phase: "start", ms: kind === "packet" ? 1100 : 900, batch });
+      this.packets.push({ seq: e.seq, kind, src, dst, color, phase: "start", ms: kind === "packet" ? 1100 : 900, batch });
       added++;
     }
     if (!added) return false;

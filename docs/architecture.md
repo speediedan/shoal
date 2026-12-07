@@ -2408,6 +2408,16 @@ limb) with its shading, highlight and shadow as before; the count badge says how
 apart in Lab from every host color and pastel (the rose host the nearest); a green you would be 22 from the mint pastel.
 A role in the bowl kept a fifth of its lune's width in azimuth from either edge.
 
+**A role's other names are the role, in the global view (2026-12-07).** A role that moved to another shoal left its old
+name in the old ledger, and a role that writes to another shoal signs there as `ext:<slug>`. Each was a dashed node with
+edges of its own, so three moved roles added seven nodes and ten edges to a picture of fourteen roles. The feed marks
+them with `alias_of` (`ui_graph.moved_homes` for a move, `seat_home` for an outside seat) and `model.js` folds them: the
+node is not drawn, its edges and broadcasts join the role's (`mergePairs`, each event once), what it wrote to its own
+role is left out, and a packet to it flies to the role (`vm.foldOf`). A saved standalone session of a role's name keeps
+its node, as its card has actions of its own, and a shoal's own view keeps the names in its ledger. `seat_home` takes the
+role of the seat's slug in a shoal the seat did not write to, first one that did not mail it: a seat that the role's own
+shoal had mailed as `ext:<slug>` had no alias at all before.
+
 **A role is clear of the line between two hosts (2026-12-07).** That margin was an angle about the bowl's axis, and the
 lines between the hosts' lunes meet at the bowl's bottom, where an angle is no distance: a role near the bottom passed it
 lying on the line. A role's ball also stands in from the wall, so it is drawn nearer the bottom than where it touches. Over

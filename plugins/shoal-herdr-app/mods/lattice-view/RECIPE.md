@@ -17,8 +17,10 @@ you, per-shoal throughput and per-host load.
   so you stand apart from every globe and host color; a count badge when asks or grants are open). Each shoal is a translucent disc in a pastel tint (olive
   `#b0b070`, mint `#50d090`, teal `#70b090`, ...), its name above, `N need you` in
   magenta. Roles sit on a ring inside; hovering the middle of the disc shows the shoal's status. External writers (dashed circles) sit
-  outside, an aliased one beside its home role with no label of its own (the alias tether says
-  it). Hosts show as the dot before each label and in the rail; a role whose CI job runs on
+  outside. A role's other names (`alias_of`: the one it left in its old shoal when it moved, the `ext:` one it writes to
+  another shoal with) are the role: no node, their traffic on the role's own edges, each message counted once (`model.js`
+  `foldedNames`, `vm.foldOf`; its old shoal's own view still shows them). Only a saved standalone session of a role's name
+  keeps a node, beside the role with no label of its own (the alias tether says it). Hosts show as the dot before each label and in the rail; a role whose CI job runs on
   another host gets a small chip (`remote-ci -> host-b`) in that host's color.
 - **Per-shoal view** (flat; in depth it is the cutout sphere, below): the shoal's roles on one ring split into host sectors: translucent annular
   bands in the host color, labeled with the host name (`⌂` marks the shoal's home). The hub in the
