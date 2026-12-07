@@ -83,6 +83,7 @@ python3 "$TESTD/test_held_asks.py" || fail "an ask the maintainer deferred is he
 python3 "$TESTD/test_question_attached.py" || fail "a client left at an open question while offline: shoal detach, the seats paged (tests/test_question_attached.py)"
 python3 "$TESTD/test_question_held.py" || fail "a question only the agents row shows: the answer goes through it, a long hold offline is paged (tests/test_question_held.py)"
 python3 "$TESTD/test_parked.py" || fail "parked means no session, and every unpark is said (tests/test_parked.py)"
+python3 "$TESTD/test_move_role.py" || fail "move-role: a role changes shoals with its open work, and any interruption is finished by a re-run (tests/test_move_role.py)"
 python3 "$TESTD/test_wakes_deferred.py" || fail "wakes held for a session's own background work: an artifact watch is none, proven-over work delivers, a long hold is paged once (tests/test_wakes_deferred.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"
 

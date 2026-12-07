@@ -88,6 +88,7 @@ import aux as _aux  # noqa: E402
 import upgrade as _upgrade  # noqa: E402
 import context_cost as _context_cost  # noqa: E402
 import park as _park  # noqa: E402
+import move_role as _move_role  # noqa: E402
 import grants as _grants  # noqa: E402
 import startdoc as _startdoc  # noqa: E402
 import doctrim as _doctrim  # noqa: E402
@@ -1057,6 +1058,10 @@ def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
                 print(f"  {h}: ssh {h} shoal restart --spec <its ledger clone>/shoals/{spec.sid}/shoal.json "
                       f"--only {','.join(r.slug for r in rs)}")
             return 1
+    moving = [w for w in (_park.under_move(r) for r in spec.roles if only is None or r.slug in only) if w]
+    if want(stages, "restart") and moving:
+        print("REFUSED:", *moving, sep="\n  ")
+        return 1
     old = list(args.old_session or [])
     if getattr(args, "spec", ""):
         old += old_sessions_for_roles(args.spec, only)
@@ -1565,6 +1570,7 @@ def main(argv: list[str] | None = None) -> int:
     _upgrade.add_parser(sub)
     _context_cost.add_parser(sub)
     _park.add_parser(sub)
+    _move_role.add_parser(sub)
     _grants.add_parsers(sub)
     _startdoc.add_parser(sub)
     _doctrim.add_parser(sub)

@@ -148,6 +148,9 @@ ladders.
   approval or a slot, not on B's work): `next` prints `BLOCKING <role> ... on its own <item>: it waits on you`, with
   nothing to schedule, health raises no `blocking-unscheduled` for it, and the matcher does not lift it. Before this,
   B was told to schedule the item and then, once it had, that the item was TAKEN, so no queue satisfied both.
+  An entry is answered once the item is done, or once B has passed on it since A recorded it, and no longer reads as
+  blocking: A's blocker is stale then, and A's to update. (A parked peer does not update its queue, so a finished
+  item went on waking the role that had finished it.)
 - **Signature:** `BLOCKING` or `HELD-UNSCHEDULED` lines in `next`; `blocking-unscheduled` wakes.
 
 ## Transfer attempted by mail

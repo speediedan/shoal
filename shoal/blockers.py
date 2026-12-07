@@ -142,8 +142,8 @@ def check(spec, view, slug: str, q: dict, item_k: str, blocker: str, meta: dict 
     if k == "role":
         from ledger import item_key
         other = blocker.split(":", 1)[1] if ":" in blocker else ""
-        if other and item_key(other) in view.done:
-            d = view.done[item_key(other)]
+        d = view.item_done(other)
+        if d is not None:
             return "resolved", f"{item_key(other)} done by {d['by']} {d['ts']}"
         # a carried-forward blocker naming a role that cannot take the item parks nothing: `queue`
         # refuses it when recorded, and one carried forward is stale, so the writer is woken
