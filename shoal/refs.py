@@ -146,6 +146,8 @@ def roots(all_hosts: bool = False, refresh: bool = False) -> dict:
         out["specs_live"] += 1
         sid = d.get("shoal") or os.path.basename(os.path.dirname(f))
         for r in d.get("roles", []):
+            if (r.get("parked") or {}).get("ended"):
+                continue  # a role its shoal's retirement has ended: its folder is the archive hook's to move
             if r.get("doc"):
                 add(r["doc"], d.get("dir", ""), {"kind": "role", "shoal": sid, "slug": r.get("slug", ""),
                                                  "parked": bool(r.get("parked"))})

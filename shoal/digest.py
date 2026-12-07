@@ -79,6 +79,7 @@ query($login:String!, $number:Int!, $after:String, $first:Int!) {
     projectV2(number:$number) {
       title
       url
+      closed
       items(first:$first, after:$after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -138,10 +139,10 @@ def _short(repo: str) -> str:
 
 def fetch_board(owner: str, number: int) -> list[dict]:
     """All board items in board order, with the fields the digest needs."""
-    from sources import board_fixture, project_pages
+    from sources import board_fixture, fixture_closed, project_pages
     fixture = board_fixture()  # SHOAL_BOARD_FIXTURE (tests): no board read
     if fixture is not None:
-        return fixture
+        return [] if fixture_closed(owner, number) else fixture
     items: list[dict] = []
     for data in project_pages(QUERY, owner, number, 50):  # a page GitHub refuses is read again smaller
         BOARD_META[f"{owner}/{number}"] = {"title": data.get("title") or "", "url": data.get("url") or ""}
@@ -416,6 +417,7 @@ def semantic_roles(spec: ShoalSpec, view, items: list[dict], sem: dict, eff: dic
 def build(spec: ShoalSpec, view=None, items: list[dict] | None = None, no_model: bool = False) -> dict:
     """The digest document: eligible items, per-role ranked candidates, unowned. With
     features.matcher in shadow mode the semantic document rides along under `shadow`."""
+    import sources
     from ledger import item_key
     fillers = [r for r in spec.roles if r.fill == "self"]
     src_desc, boards = [], []
@@ -438,6 +440,8 @@ def build(spec: ShoalSpec, view=None, items: list[dict] | None = None, no_model:
                     continue
                 items.append(dict(it, source=src_desc[-1]))
             board.update(BOARD_META.get(f"{src['owner']}/{src['number']}") or {})
+            if sources.CLOSED.get(f"{src['owner']}/{src['number']}"):
+                board["closed"] = True  # nothing of it is offered; `digest`, `next` and `show` say so
             boards.append(board)
         seen = {item_key(it["item"]) for it in items}
         # a board item keeps its place among every item of its board, done ones included, so the unboarded follow the
@@ -659,6 +663,12 @@ def load(sid: str, max_age_min: float = DIGEST_MAX_AGE_MIN) -> dict | None:
         return None
 
 
+def closed_boards(doc: dict | None) -> list[str]:
+    """One line per board the digest found closed."""
+    return [f"BOARD CLOSED {b.get('source')}: its items are not offered (reopen it, or take it out with `shoal spec "
+            f"sources --remove`)" for b in (doc or {}).get("boards") or [] if b.get("closed")]
+
+
 def candidates(sid: str, slug: str, taken: set[str], declined: set[str], limit: int = 5,
                min_score: float = DEFAULT_MIN_SCORE) -> list[dict] | None:
     """Ranked digest candidates for one role with excerpts; None when no fresh digest. Strong
@@ -726,6 +736,8 @@ def cmd_digest(a) -> int:
                       f"unscored={m.get('unscored')}" if m else ""))
         for note in m.get("notes") or []:
             print(f"matcher: {note}", file=sys.stderr)
+        for line in closed_boards(doc):
+            print(line)
         if doc.get("moved"):
             summary += f"; moved roles: {len(doc['moved'])} ({doc['moved'][-1]})"
         if a.dry_run:

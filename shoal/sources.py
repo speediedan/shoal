@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Priority-table sources for self-filling roles (readme 5.k, 2026-09-20).
 
+A source names a **board**: the shared, priority-ordered list of work that one or more shoals
+draw from. It has its own name and life, and no owner among the shoals. Today a board is a
+GitHub project or a label; the plan is to support any work list that meets a defined protocol.
+
 A source is where a self-filling role looks when its queue is empty. The
-only kind today is a GitHub Projects (v2) board, read in board order —
+only kind read here is a GitHub Projects (v2) board, in board order:
 item order IS the priority (board convention: "the sessions pop
 from the top"). Reading uses `gh api graphql` so the item's open/closed
 state and repository come back in one call (`gh project item-list` omits
@@ -28,12 +32,14 @@ import config  # sibling module: the package dir is on sys.path wherever this is
 
 GH_ENV = dict(os.environ, PATH="/usr/bin:/bin:/usr/local/bin:" + os.environ.get("PATH", ""))
 _CACHE: dict[str, tuple[float, list[dict]]] = {}
+CLOSED: dict[str, bool] = {}  # `<owner>/<number>` -> whether its last read said the board is closed
 
 QUERY = """
 query($login:String!, $number:Int!, $after:String, $first:Int!) {
   %s(login:$login) {
     projectV2(number:$number) {
       title
+      closed
       items(first:$first, after:$after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -96,11 +102,92 @@ def project_pages(query: str, owner: str, number: int, first: int):
                 continue
             raise RuntimeError(f"project {owner}/{number} not readable as user or organization project"
                                + (f": {err[-200:]}" if err else ""))
+        CLOSED[f"{owner}/{number}"] = bool(data.get("closed"))
+        if data.get("closed"):
+            return  # a closed board offers nothing, whatever it still lists
         yield data
         pi = data["items"]["pageInfo"]
         if not pi.get("hasNextPage"):
             return
         after = pi.get("endCursor") or ""
+
+
+def fixture_closed(owner: str, number) -> bool:
+    """Test hook beside the board fixture: `SHOAL_BOARD_CLOSED=<owner>/<number>[,...]` names the closed boards."""
+    key = f"{owner}/{number}"
+    CLOSED[key] = key in (config.env("BOARD_CLOSED") or "").split(",")
+    return CLOSED[key]
+
+
+def closed_notes(sources: list[dict]) -> list[str]:
+    """One line per board of these sources that its last read in this process found closed."""
+    return [f"BOARD CLOSED {board_name(s)}: its items are not offered (reopen it, or take it out with "
+            f"`shoal spec sources --remove`)" for s in sources or []
+            if s.get("kind") == "github-project" and CLOSED.get(f"{s.get('owner')}/{s.get('number')}")]
+
+
+def close_board(owner: str, number) -> None:
+    """Close a GitHub project (`gh project close`): the only place shoal closes a board."""
+    r = subprocess.run(["gh", "project", "close", str(number), "--owner", str(owner)], capture_output=True, text=True,
+                       timeout=90, env=GH_ENV)
+    if r.returncode != 0:
+        raise RuntimeError(f"gh project close {number} --owner {owner} failed: {(r.stderr or r.stdout).strip()[-300:]}")
+
+
+def board_name(src: dict) -> str:
+    """A source's board in the form `--source` takes, without its filter."""
+    if src.get("kind") == "github-label":
+        return f"github-label:{'|'.join(src.get('repos') or []) or src.get('owner', '')}:{src.get('label')}"
+    return f"github-project:{src.get('owner')}/{src.get('number')}"
+
+
+def same_board(a: dict, b: dict) -> bool:
+    """Whether two sources draw on one board: the same project, or the same label in a repository both read."""
+    if a.get("kind") != b.get("kind"):
+        return False
+    if a.get("kind") == "github-label":
+        ra, rb = ({r.lower() for r in x.get("repos") or []} for x in (a, b))
+        return str(a.get("label")) == str(b.get("label")) and (bool(ra & rb) or not ra or not rb)
+    return (str(a.get("owner")).lower(), str(a.get("number"))) == (str(b.get("owner")).lower(), str(b.get("number")))
+
+
+def board_users(src: dict, specs: list, but: str = "") -> list[str]:
+    """The live shoals among `specs` that draw on this source's board, except `but`."""
+    return sorted({s.sid for s in specs if s.sid != but and not s.retired_utc
+                   and any(same_board(src, x) for x in s.sources or [])})
+
+
+def unfiltered_sharing(spec, specs: list) -> list[str]:
+    """One warning per live shoal that shares a board with `spec` where neither reads it through a filter (a project
+    source's `repos`). Claims live in each shoal's own ledger, so both could claim one item."""
+    out = []
+    for src in spec.sources or []:
+        for sid in [] if spec.retired_utc else board_users(src, specs, but=spec.sid):
+            theirs = [x for s in specs if s.sid == sid for x in s.sources or [] if same_board(src, x)]
+            project = src.get("kind") != "github-label"
+            if project and (src.get("repos") or all(x.get("repos") for x in theirs)):
+                continue
+            out.append(f"{board_name(src)} is shared with {sid}{' and neither filters it' if project else ''}: claims are "
+                       f"kept per shoal, so both could take one item (give one shoal a filter: "
+                       + ("a source with `:<owner>/<repo>`" if project else "a label of its own") + ")")
+    return out
+
+
+def live_specs(root: str = "") -> list:
+    """Every live shoal's spec in the ledger clone (this host's, or `root`); one that does not load is left out."""
+    import glob
+    import layout
+    from roles import ShoalSpec
+    out = []
+    for p in sorted(glob.glob(layout.spec_path(root or config.ledger_dir(), "*"))):
+        try:
+            s = ShoalSpec.load(p)
+        except Exception:  # noqa: BLE001 - one unreadable spec never hides the others
+            continue
+        s.sid = s.sid or os.path.basename(os.path.dirname(p))
+        if not s.retired_utc:
+            out.append(s)
+    return out
 
 
 def board_fixture() -> list[dict] | None:
@@ -133,7 +220,7 @@ def github_project_items(owner: str, number: int, ttl_s: float = 120) -> list[di
     state, status, labels, url, draft}]. Cached per process for ttl_s."""
     fixture = board_fixture()
     if fixture is not None:
-        return fixture
+        return [] if fixture_closed(owner, number) else fixture
     ck = f"{owner}/{number}"
     now = time.time()
     if ck in _CACHE and now - _CACHE[ck][0] < ttl_s:

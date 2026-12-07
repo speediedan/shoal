@@ -14,9 +14,11 @@ Subcommands:
                 sync-plans, retire, restart. Every stage honors --dry-run.
                 Non-opencode roles auto-launch (claude --bg) unless
                 --consumer-launched SLUG:ID or --defer-consumers.
-  retire        close the current generation (ended_utc), mark the spec
-                retired, optionally uninstall its watcher units. Deletes no
-                session (`prune-incarnations` removes old ones, guarded).
+  retire        end a shoal (retirement.py): --plan drafts the file the operator
+                edits, --apply runs settle, move, archive and close from it,
+                --verify proves nothing is left on any host. With --spec alone:
+                one step for a small test shoal.
+  unretire      bring a retired shoal's spec back (its grants stay ended).
   prune-incarnations  remove old role incarnations from each harness's
                 session listing (prune.py; --dry-run first).
   detach        end the interactive client attached to a role's session on its
@@ -33,7 +35,7 @@ Subcommands:
   install-systemd / uninstall-systemd   watcher units per shoal generation.
   claude-daemon  run each Claude account's daemon as a durable systemd --user service (claude_daemon.py).
   spec absolutize-docs   rewrite relative role docs to absolute paths under --base.
-  spec sources           list, add or remove a live shoal's priority-table sources (a board, a label).
+  spec sources           list, add or remove the boards a live shoal draws on (a GitHub project, a label).
   ledger verbs  offer | withdraw | claim | release | done | msg | show | fill |
                 sync | ledger-init | ledger-lint | ledger-watch (ledger_cli.py,
                 ledger_watch.py): the unified primitive, 2026-09-20.
@@ -104,8 +106,9 @@ import ci_wait as _ci_wait  # noqa: E402
 import efficiency as _efficiency  # noqa: E402
 import prune as _prune  # noqa: E402
 import detach as _detach  # noqa: E402
+import retirement as _retirement  # noqa: E402
 from roles import (ECOSYSTEMS, SHOAL_DATA_ROOT, ShoalSpec, Role, default_spec_path, host_of, is_local,  # noqa: E402
-                   home_dir, state_dir, utcnow_iso)
+                   home_dir, retired_text, state_dir, utcnow_iso)
 from systemd import cmd_install as cmd_install_systemd  # noqa: E402
 from systemd import cmd_uninstall as cmd_uninstall_systemd  # noqa: E402
 from watchers import cmd_lanes, cmd_pipeline, shoal_emit  # noqa: E402
@@ -893,8 +896,8 @@ OLD_SESSION_WAIT_S = 30
 
 
 def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
-    if spec.retired_utc and not getattr(args, "force", False):
-        print(f"spec is retired ({spec.retired_utc}); start a fresh shoal or pass --force")
+    if spec.retired_utc:
+        print(f"REFUSED: {retired_text(spec)}")
         return 1
     errs = spec.validate()
     if errs:
@@ -1199,8 +1202,8 @@ def cmd_add_role(a: argparse.Namespace) -> int:
     the ledger spec snapshot refreshes inside stage_restart.
     """
     spec = ShoalSpec.load(a.spec)
-    if spec.retired_utc and not getattr(a, "force", False):
-        print(f"spec is retired ({spec.retired_utc}); pass --force")
+    if spec.retired_utc:
+        print(f"REFUSED: {retired_text(spec)}")
         return 1
     new_roles = [parse_role(r) for r in (a.role or [])]
     for r in new_roles:
@@ -1256,7 +1259,22 @@ def cmd_add_role(a: argparse.Namespace) -> int:
 def cmd_retire(a: argparse.Namespace) -> int:
     import contextlib
     import retire_hooks as rh
+    if a.mode or not a.spec:
+        return _retirement.cmd_retire(a)
     spec = ShoalSpec.load(a.spec)
+    if spec.retired_utc:
+        print(f"{spec.sid} is already retired (since {spec.retired_utc}): check it with `shoal retire --verify --shoal {spec.sid}`")
+        return 0
+    import sources
+    half = _retirement.unfinished_moves(spec, sources.live_specs(spec.ledger_dir))
+    if half:
+        print("REFUSED:", *(h["text"] for h in half.values()), sep="\n  ")
+        return 1
+    if len(spec.roles) > _retirement.PLAIN_MAX_ROLES and not a.plain:
+        print(f"REFUSED: {spec.sid} has {len(spec.roles)} roles. One-step retirement is for a small test shoal: it leaves "
+              f"sessions, claims and the other hosts as they are. Draft a plan instead: `shoal retire --plan --shoal "
+              f"{spec.sid}` (or pass --plain to do it anyway)")
+        return 1
     try:
         with contextlib.ExitStack() as stack:
             operations = [rh.Operation(rh.role_target(spec, r), rh.ledger_for(spec), stack,
@@ -1304,12 +1322,17 @@ def _retire(a, spec) -> int:
         return 0
     spec.retired_utc = utcnow_iso()
     persist_spec(spec, a.spec, note="retire")
+    try:
+        _retirement.record_end(spec, a.note or "")
+    except (RuntimeError, OSError) as exc:
+        print(f"WARN no shoal-retired event in the ledger ({exc}): `shoal retire --verify --shoal {spec.sid} --fix` writes it")
     shoal_emit(spec.sid, "shoal", "script", "generation", event="retired", gen=spec.display_gen,
              incarnation=str(spec.incarnation), note=a.note or "")
     print(f"retired {spec.sid} gen {spec.display_gen} at {spec.retired_utc} (sessions untouched; "
           f"`shoal prune-incarnations --spec {a.spec} --dry-run` shows what can be removed)")
     if a.uninstall_units:
         cmd_uninstall_systemd(spec.sid)
+    print(f"check every host, and clean what is left there: `shoal retire --verify --shoal {spec.sid}` (then `--fix`)")
     print("next: `shoal report --spec <spec> --gen <gen>` writes the incarnation report; "
           "review it in shoal_system_reviews.md before the next protocol change.")
     return 0
@@ -1437,6 +1460,9 @@ def cmd_status(spec: ShoalSpec) -> int:
     print("  watcher ticks: " + " ".join(ticks) + "  (! = older than 3x interval)")
     timers = _doctor.timer_state(spec.sid)
     print(f"  systemd timers: {timers or 'none installed'}")
+    import sources
+    for why in sources.unfiltered_sharing(spec, sources.live_specs(spec.ledger_dir)):
+        print(f"  WARN shared board: {why}")
     return 0
 
 
@@ -1518,7 +1544,7 @@ def main(argv: list[str] | None = None) -> int:
                                             "$SHOAL_SLUG, else user)")
     p.add_argument("--unpark-cause", default="", help=argparse.SUPPRESS)  # `unpark` and the quorum say what they are
     p.add_argument("--unpark-note", default="", help=argparse.SUPPRESS)
-    p.add_argument("--force", action="store_true", help="restart a retired spec anyway")
+    p.add_argument("--force", action="store_true", help="no effect: a retired shoal comes back with `shoal unretire`")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=lambda a: cmd_restart(a))
 
@@ -1544,9 +1570,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=lambda a: cmd_add_role(a))
 
-    p = sub.add_parser("retire", help="close the generation, mark the spec retired")
-    p.add_argument("--no-archive", action="store_true", help="skip retirement hooks and record the opt-out")
-    p.add_argument("--spec", required=True)
+    p = sub.add_parser("retire", help="end a shoal in reviewed steps: --plan, --apply, --verify (a small test shoal: "
+                                      "--spec alone, in one step)")
+    _retirement.add_retire_args(p)
+    p.add_argument("--no-archive", action="store_true", help="one step: skip retirement hooks and record the opt-out")
+    p.add_argument("--spec", default="")
     p.add_argument("--uninstall-units", action="store_true")
     p.add_argument("--note", default="")
     p.add_argument("--dry-run", action="store_true")
@@ -1586,6 +1614,7 @@ def main(argv: list[str] | None = None) -> int:
     _efficiency.add_parser(sub)
     _prune.add_parser(sub)
     _detach.add_parser(sub)
+    _retirement.add_parsers(sub)
     _ui_parsers(sub)
 
     p = sub.add_parser("watch", help="systemd-timer watchers that fire into the ledger")
@@ -1647,7 +1676,7 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--base", required=True, help="directory the relative docs are relative to")
     q.add_argument("--dry-run", action="store_true")
     q.set_defaults(func=cmd_spec_absolutize_docs)
-    q = ssub.add_parser("sources", help="list, add or remove the shoal's priority-table sources (self-filling roles' "
+    q = ssub.add_parser("sources", help="list, add or remove the shoal's boards (self-filling roles' "
                                         "pool; the digest reads them at its next refresh)")
     q.add_argument("--spec", required=True)
     q.add_argument("--add", action="append", default=[], help="a source in --source form (repeatable)")
@@ -1671,6 +1700,9 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=lambda a: cmd_uninstall_systemd(a.sid, dry_run=a.dry_run))
 
     args = ap.parse_args(argv)
+    over = _retirement.gate(args)  # a retired shoal is over: one line, whatever the verb
+    if over is not None:
+        return over
     return args.func(args)
 
 
@@ -1700,7 +1732,7 @@ def cmd_spec_absolutize_docs(a: argparse.Namespace) -> int:
 
 
 def cmd_spec_sources(a: argparse.Namespace) -> int:
-    """`spec sources`: the shoal's priority-table sources, changed through the usual save (commit + push when the spec
+    """`spec sources`: the boards the shoal draws on, changed through the usual save (commit + push when the spec
     lives in the ledger clone). A live shoal had no way to add one short of editing its spec by hand."""
     from sources import parse_source
     spec = ShoalSpec.load(a.spec)

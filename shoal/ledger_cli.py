@@ -698,6 +698,9 @@ def cmd_fill(a) -> int:
               "(pass --force to list candidates anyway)")
         return 0
     cands = _candidates(spec, view, a.slug, limit=a.limit)
+    from sources import closed_notes
+    for line in closed_notes(spec.sources):
+        print(line)
     if not cands:
         print("no eligible board candidates (all taken, declined, closed, or out of scope)")
         return 0

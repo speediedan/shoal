@@ -95,6 +95,7 @@ to match against), so a group can work from other trackers or a plain file.
 | incarnation pruning | `shoal/prune.py` (`prune-incarnations`), `Backend.prune` per harness | by hand; automatic with `prune` (roles) and host `prune_standalone` (standalone seats, default on) | remove old role incarnations and a handed-off seat's older Claude jobs from each harness's session listing, behind guards (section 7) |
 | sensors | `shoal/watchers.py` (`watch lanes`, `watch pipeline`) | always | harness server respawn, CI pipeline starvation |
 | heartbeat daemon | `shoal/heartbeat.py` | when `health` is off | stall detection without the quorum |
+| retirement | `shoal/retirement.py`, `shoal/retire_host.py` (`retire --plan`, `--apply`, `--verify`, `unretire`) | run by the operator | end a shoal in reviewed, resumable steps on every host (section 10) |
 | live upgrade | `shoal/upgrade.py` (`upgrade`) | always | roll new code and feature edits into a running group |
 | telemetry and reports | `shoal/telemetry/` (`transition`, `report`, reconcile) | always | events, ground truth, the review artifact |
 | host instruments | `shoal/psi_watch.py`, `shoal/kill_audit.py` (`kill-audit`) | run by the operator | memory-pressure fires and harness reaps, joined |
@@ -472,6 +473,20 @@ role of the program using GPUs for other work (that stays a rule by mail).
 - held claims in neither the active nor the next list are flagged `HELD-UNSCHEDULED`.
 
 ## 5. Work selection
+
+**Board:** the shared, priority-ordered list of work that one or more shoals draw from. It has its own short name, its own
+life, and no owner among the shoals. A spec names its boards in `sources`.
+
+*Today a board is a GitHub project or a label (`github-project:<owner>/<number>`, `github-label:<owner>/<repo>:<label>`).
+The plan is to support any work list that meets a defined protocol later: an ordered read of its items with their state,
+and a way to tell that it is closed. `shoal/sources.py` is the one place that reads or closes a board.*
+
+- **A closed board offers nothing.** Each read asks the project whether it is closed. If so its items are never
+  candidates, and `digest`, `next` and `fill` print `BOARD CLOSED <board>`.
+- **Claims are per shoal.** They live in each shoal's ledger, so two live shoals on one board could take the same item.
+  `doctor` and `status` warn when two share one and neither reads it through a filter (`:<owner>/<repo>`). Until claims are
+  shared, give the second shoal a filter or its own label.
+- **Retiring a shoal leaves its boards open**, unless the operator's plan says to close one (section 10).
 
 **The board digest** (`digest`) is the only board read: a timer every 10 minutes plus
 `digest --refresh` on demand, writing one file per group. For each open item it holds position,
@@ -2064,6 +2079,75 @@ relaunches; a problem in a kept role's doc prints as info. Once any session has 
 id is never lost. Effect-verification ignores a `ledger-watch` sidecar bound to a replaced session
 or armed before the launch, and adopts a sidecar's id only when it is a longer form of the launched
 id (a Claude short id against its full uuid) or the launched id is unknown.
+
+### Retiring a shoal
+
+A shoal ends in six steps, driven by one reviewed plan file: plan, settle, move, archive, close, verify. History is never
+deleted: the ledger and the spec stay in place, read only, with `RETIRED.md` beside them.
+
+```bash
+shoal retire --plan --shoal <id> [--out plan.json]                 # reads only; writes plan.json and plan.md
+shoal retire --apply plan.json --dry-run                           # what each step would do
+shoal retire --apply plan.json [--step settle|move|archive|close] [--yes-delete] [--yes-close-board]
+shoal retire --verify --shoal <id> [--fix]
+shoal unretire --shoal <id>
+```
+
+**The plan** lists every role, claim, open offer, ask, running job, live grant, unit, worktree, data directory (with size and
+kind), host-configuration entry and board the shoal has, on every host. Each entry carries a proposed outcome, and the
+operator edits these:
+
+| entry | outcomes | proposed |
+| --- | --- | --- |
+| role | `move:<shoal>`, `archive` (its repository's `on_retire` hook moves its folder), `drop` (end it, leave its folder) | `archive`, or `drop` when there is no hook or the folder also holds another live start doc |
+| role `distill` | `true`: ask for one final checkpoint before it ends, and wait up to `distill_wait_min` | `false` |
+| board | `keep`, `close` (GitHub projects only) | `keep` |
+| bulk data | `keep`, `delete` | `keep` (reports, telemetry and records are always kept, job logs are compressed) |
+| worktree | a role's: `check`, `keep`. A pool one: `remove`, `keep` | `check`; `remove`, or `keep` when a run left output in it |
+
+It also needs a `why`, the first line of `RETIRED.md`. Applying the plan is the approval.
+
+**The steps.** Each can be run again, and an interrupted run continues with the same command: progress is
+`retirement.json` beside the spec, and every action checks whether it already happened.
+
+1. **Settle** goes on only when nothing is in the way, and lists everything that is: a running job, an active item, an open
+   or held ask of a role that ends, a worktree with unpushed work, a host that does not answer, or an archive hook the role's
+   host does not trust (with the exact `[lifecycle] trusted_repos` line to add there). A moving role takes its worktrees and
+   asks along (the plan notes unpushed work in them), and a parked one its active item. It is checked again before close, and before any step run alone.
+2. **Move** runs `shoal move-role` for the `move:<shoal>` roles, all that go to one shoal together. A move that was interrupted
+   is finished by this step, or by the command settle prints when the plan says something else. Until then the role is
+   never ended or archived.
+3. **Archive** ends each other role on its own host: the optional final checkpoint, then its session and watcher stop, its
+   claims and offers go back, the spec records it as parked with `ended`, and its hook runs
+   ([`lifecycle.md`](lifecycle.md), "Retirement and recovery").
+4. **Close** writes the final report and marks the spec retired. It then removes units, processes, `/tmp/<id>` and pool
+   worktrees on every host over the `[hosts]` routes, and writes `RETIRED.md`. A file in `/tmp/<id>` that shoal did not write
+   moves to `state-kept/` in the data directory. Job logs are compressed and kept for good; no timer removes them. A moved
+   role's job records and exit codes stay in the old shoal's `/tmp/<id>/jobs`, so close and `--verify` refuse, naming the role
+   and target, while a live shoal's current wait, queue blocker or `parked.until` names a job of this shoal. Once the role has
+   taken the result up, run the same command again. The links it brought to its new shoal (`moved-*`) go with the records.
+5. **Verify** proves that nothing is left running or rewritten on any host, and lists what was kept. It exits 0 only when
+   clean; a host a role ran on that does not answer is not clean. `--fix` cleans leftovers, also those of a shoal retired
+   before these steps existed. It never removes data or transcripts.
+
+**What cannot be undone.** Deleting data and closing a board happen only for entries the plan marks, and only with
+`--yes-delete` and `--yes-close-board`. Each is printed. Only a top-level bulk entry of the shoal's own data directory can be
+deleted, and a board that another live shoal draws on is never closed. Everything before close can be undone, and
+`shoal unretire` then cancels the retirement. After close it brings the spec back with its remaining roles parked, but not
+the grants.
+
+**Grants end without the maintainer's key.** Giving authority takes a signature; ending it does not. The `shoal-retired`
+event (system writer only) ends every grant signed up to then (`grants.ended_before`), and readers also treat every grant of
+a retired shoal as ended. The signed records stay as history, and `shoal grants` shows them as `ended`. Bringing the shoal back
+writes `shoal-unretired`, which ends them too, so what is still needed is signed again.
+
+**A retired shoal is over.** `cli.main` asks `retirement.gate` first: every verb that writes or launches, and `next`, is
+refused with one line (exit 1). Timers and watchers (`health`, `digest --refresh`, `ledger-watch`, `watch`, `heartbeat`,
+reconcile) skip it with the same line (exit 0). `ci-wait observe` and `role-time observe` skip it on each pass, because their
+services restart. `Ledger.append` refuses underneath. `show`, `grants`, `report` and the files still read.
+
+A test shoal of at most three roles can still end in one step, `shoal retire --spec <spec>`. A larger one is refused with a
+pointer to `--plan` (`--plain` overrides). Afterwards run `--verify --fix`.
 
 ## 11. Feature flags
 

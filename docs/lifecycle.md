@@ -237,7 +237,10 @@ caller completes or disconnects. Immediately before the hook, cleanliness, live 
 Root snapshots are refreshed from the ledger and routed caches are bypassed (`refs --roots --all-hosts --refresh`).
 There is no dependency on a context advisory timestamp or a restart-ready declaration.
 
-Whole-group `retire` normally leaves sessions intact. With a trusted hook enabled, every target role must instead be
+A shoal of more than a few roles retires by a plan, and its archive step runs these hooks on each role's own host
+([`architecture.md`](architecture.md#retiring-a-shoal)). What follows is the one-step form for a small test shoal.
+
+One-step `retire --spec` normally leaves sessions intact. With a trusted hook enabled, every target role must instead be
 parked or have no live session. A live role blocks retirement before the spec changes and the CLI prints its park
 command. `--no-archive` explicitly skips hooks, preserves ordinary teardown behavior and records the opt-out:
 

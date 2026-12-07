@@ -21,7 +21,9 @@ Grammar (every line: ts, by, type, id; the rest per type):
   msg      to text [kind re ack]               to=slug|*|user; kind=info|ack|ask|instruct|
                                                stall-suspect|server-respawned|starved|hold
   state    state [sub holder rescan_utc monitor note session host]   row state
-  system   event [note]                        ledger-init|generation-*
+  system   event [note]                        ledger-init|generation-*|shoal-retired|shoal-unretired
+
+A retired shoal's ledger is read only: `append` refuses (retirement.py writes its own last events).
 
 Permissions (checked at read time, so a bad line is flagged and ignored,
 never silently honored): only `user` (and the `shoal` system writer) may
@@ -380,10 +382,26 @@ class Ledger:
             sync_push(self.root)
 
     # -- write
+    def read_only(self) -> str:
+        """Why this ledger takes no more events ('' while it does): its shoal is retired."""
+        from layout import spec_file
+        try:
+            with open(spec_file(self.dir)) as fh:
+                when = json.load(fh).get("retired_utc")
+        except (OSError, ValueError, AttributeError):
+            return ""
+        return f"{self.sid} is retired (since {when}): its ledger is read only (nothing written)" if when else ""
+
     def append(self, by: str, typ: str, _commit: bool = True, _push: bool | None = None,
-               _finalize=None, **fields) -> dict:
+               _finalize=None, _retiring: bool = False, **fields) -> dict:
+        """Append one event. A retired shoal's ledger refuses every event except the retirement's own: its hook outcomes,
+        and what retirement.py writes with `_retiring`."""
         if typ not in TYPES:
             raise LedgerError(f"unknown event type {typ!r} (want one of {TYPES})")
+        if not _retiring and not (by == SYSTEM_WRITER and typ == "system" and fields.get("event") == "retire-hook"):
+            why = self.read_only()
+            if why:
+                raise LedgerError(why)
         ev = {"ts": iso(), "by": by, "type": typ}
         ev["id"] = new_id(ev["ts"], by, typ, str(fields.get("item") or fields.get("to") or ""))
         for k, v in fields.items():
@@ -484,6 +502,7 @@ class Ledger:
 # The system writer: `shoal`.
 SYSTEM_WRITER = "shoal"
 SYSTEM_WRITERS = (SYSTEM_WRITER,)
+RETIRE_EVENTS = ("shoal-retired", "shoal-unretired")  # each ends every grant signed before it (grants.ended_before)
 OFFER_WRITERS = ("user",) + SYSTEM_WRITERS  # the only writers that may offer or withdraw
 
 
@@ -554,6 +573,7 @@ class View:
         self.contested: dict[str, list[dict]] = {}
         self.dismissals: dict[str, dict] = {}     # slug -> latest needs-dismissed or needs-restored event
         self.fills: dict[str, str] = {}           # slug -> ts of its latest role-fill change
+        self.retirements: list[dict] = []         # shoal-retired and shoal-unretired events, oldest first
         self._transfers: list[dict] = []          # `shoal transfer` records, each with its status (transfers())
         self.moves: list[dict] = []               # `role-moved` events (move_role.py): a role that left or came
         self._fold()
@@ -680,6 +700,11 @@ class View:
                     self._viol(e, f"{by} may not dismiss a role's needs-you")
                     continue
                 self.dismissals[str(e.get("role") or "")] = e
+            elif typ == "system" and e.get("event") in RETIRE_EVENTS:
+                if by != SYSTEM_WRITER or e.get("_writer_file") != SYSTEM_WRITER:
+                    self._viol(e, f"{by} may not end or bring back the shoal")
+                    continue
+                self.retirements.append(e)
             elif typ == "system" and e.get("event") == "role-fill":
                 self.fills[str(e.get("role") or "")] = e.get("ts", "")  # the latest fill change: older passes lapse
             elif typ == "system" and e.get("event") == "role-moved":

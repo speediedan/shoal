@@ -37,6 +37,23 @@ registered session, a live one, or one whose worktree still exists. A saved stan
 handoff prunes that seat's older Claude jobs by itself, keeping the session it left and the new one
 (host `prune_standalone`, default on; `SHOAL_PRUNE_STANDALONE=0` keeps them for a hand prune).
 
+## Retire
+
+Propose it to the maintainer when a shoal has no open items, or when all its remaining work belongs to another shoal. Never
+start it on your own: the maintainer decides which roles move or end, what happens to each board, and which bulk data goes.
+
+1. `shoal retire --plan --shoal <id> --note "<why>" --out plan.json` reads every host and drafts the outcomes. Go through them
+   with the maintainer and edit `plan.json`. `distill` is off; turn it on for a role whose start doc needs a last clean-up.
+2. `shoal retire --apply plan.json --dry-run`, then `--step settle` until nothing is listed, then the whole `--apply`. Run the
+   same command again if it stops. `--yes-delete` and `--yes-close-board` need the maintainer's word for each entry they
+   cover, and neither can be undone. If close says that a moved role still waits on a job of this shoal, let that role take the
+   result up first.
+3. `shoal retire --verify --shoal <id>` must exit 0. Then edit the shared units and host configuration it names, and report
+   what was kept.
+
+Every grant ends with the shoal; a moved role that still needs one gets it signed again in its new shoal. `shoal unretire`
+brings the spec back, not the grants. For a shoal retired before these steps existed, run `--verify`, then `--verify --fix`.
+
 ## Accounts
 
 A provider can have more than one account on a host: declare each extra one in the host config

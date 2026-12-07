@@ -349,16 +349,16 @@ def candidates_for(spec: ShoalSpec, view: View, slug: str, exclude: set[str], li
     declined = set(view.declined(slug))
     try:
         if (spec.features or {}).get("digest"):
-            from digest import candidates as dc, fmt_candidate
+            from digest import candidates as dc, closed_boards, fmt_candidate, load as load_digest
             got = dc(spec.sid, slug, taken, declined, limit=limit)
             if got is not None:
-                return [fmt_candidate(c, excerpt=160) for c in got]
+                return [fmt_candidate(c, excerpt=160) for c in got] or closed_boards(load_digest(spec.sid))
         role = spec.role(slug)
         if role is None or role.fill != "self":
             return []
-        from sources import candidates
+        from sources import candidates, closed_notes
         return [f"BOARD {c['item']}:{c['verb']} pos={c['pos']} :: {short(c['title'], 80)}"
-                for c in candidates(spec.sources, role.scope, taken, declined, limit=limit)]
+                for c in candidates(spec.sources, role.scope, taken, declined, limit=limit)] or closed_notes(spec.sources)
     except Exception as exc:  # noqa: BLE001
         return [f"(candidates unavailable: {short(str(exc), 100)})"]
 

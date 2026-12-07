@@ -706,8 +706,12 @@ def _event_dirs():
 def cmd_observe(a):
     import roles
     spec = roles.ShoalSpec.load(a.spec)
+    over = roles.retired_text(spec)
+    if over and not a.watch:
+        print(f"ci-wait observe: skipped: {over}")
+        return 0
     cfg = feature(spec)
-    if not cfg.get("repos"):
+    if not cfg.get("repos") and not over:
         print("ci-wait: no repositories configured (features.ci_wait.repos)", file=sys.stderr)
         return 2
     root = store_dir(a.store or None)
@@ -715,6 +719,11 @@ def cmd_observe(a):
         t0 = time.time()
         try:
             spec = roles.ShoalSpec.load(a.spec)  # re-read: repositories and rules may change
+            over = roles.retired_text(spec)
+            if over:  # a service with Restart=always would only start it again: say it once a pass and write nothing
+                print(f"ci-wait observe: skipped: {over}", flush=True)
+                time.sleep(a.watch)
+                continue
             cfg = feature(spec) or cfg
             got = collect(cfg, root, meta_dirs=_meta_dirs([a.spec] + list(a.jobs_spec or [])),
                           event_dirs=_event_dirs(), now=t0)

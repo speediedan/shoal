@@ -767,7 +767,13 @@ def role_time_specs(a):
     for path in out:
         if os.path.realpath(path) not in seen:
             seen.add(os.path.realpath(path))
-            kept.append(path)
+            try:  # a named spec outlives its shoal: a retired one's cache was still rewritten every sample (2026-12-07)
+                with open(path) as fh:
+                    over = bool(json.load(fh).get("retired_utc"))
+            except (OSError, ValueError, AttributeError):
+                over = False  # unreadable: the probe itself reports it
+            if not over:
+                kept.append(path)
     return kept
 
 

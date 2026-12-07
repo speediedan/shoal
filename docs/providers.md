@@ -65,7 +65,9 @@ wakes, and their detail says UNVERIFIABLE with the provider's reason.
 
 ## Board source
 
-The priority table the digest reads. Today: a GitHub Projects v2 board (`gh` GraphQL). A source
+The board the digest reads (defined in [`architecture.md`](architecture.md#5-work-selection)). Today: a GitHub Projects
+v2 project or a label (`gh` GraphQL); the plan is any work list that meets a defined protocol. A closed project offers
+nothing. A source
 returns items in board order with `item`, `repo`, `number`, `kind`, `title`, `state`, `status`,
 `labels`, `excerpt`, `blocked_by`, `parent` and `linked_prs`.
 

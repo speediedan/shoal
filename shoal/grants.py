@@ -105,17 +105,24 @@ def key_loaded(key: str) -> bool:
         return False
 
 
+def ended_before(view) -> str:
+    """The time of the shoal's last retirement (or return from one): every grant signed up to then is over, for good.
+    The record needs no signature because it can only take authority away. Giving it back takes a new signed grant."""
+    return max((e["ts"] for e in getattr(view, "retirements", [])), default="")
+
+
 def live_grants(view, spec, now: str = "") -> list[dict]:
-    """Verified, unexpired, unrevoked grants from a folded View (feature off: none)."""
-    if spec is None or not enabled(spec):
+    """Verified, unexpired, unrevoked grants from a folded View (feature off, or a retired shoal: none)."""
+    if spec is None or not enabled(spec) or getattr(spec, "retired_utc", ""):
         return []
+    ended = ended_before(view)
     from ledger import iso
     now = now or iso()
     revoked = {e.get("grant") for e in view.grant_events
                if e.get("state") == "revoked" and verify(e)}
     out = []
     for e in view.grant_events:
-        if e.get("state") != "granted" or e["id"] in revoked:
+        if e.get("state") != "granted" or e["id"] in revoked or e["ts"] <= ended:
             continue
         if e.get("until") and str(e["until"]) <= now:
             continue
@@ -129,7 +136,7 @@ def grants_for(view, spec, slug: str) -> list[dict]:
 
 
 def state_of(view, spec, ev: dict, now: str = "") -> str:
-    """active | expired | revoked | unverified, for listings (verification runs regardless of the flag)."""
+    """active | expired | revoked | ended (the shoal retired) | unverified, for listings (verification runs regardless of the flag)."""
     from ledger import iso
     if not verify(ev):
         return "unverified"
@@ -138,6 +145,8 @@ def state_of(view, spec, ev: dict, now: str = "") -> str:
     revoked = {e.get("grant") for e in view.grant_events if e.get("state") == "revoked" and verify(e)}
     if ev["id"] in revoked:
         return "revoked"
+    if getattr(spec, "retired_utc", "") or ev["ts"] <= ended_before(view):
+        return "ended"
     if ev.get("until") and str(ev["until"]) <= (now or iso()):
         return "expired"
     return "active"
