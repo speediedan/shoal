@@ -813,7 +813,7 @@ export function buildScene(vm, lay, opts) {
     const loud = v.needsYou || focus;
     const isRole = n.kind === "role";
     // an aliased external whose home role is in view: the alias tether says it, the label repeats it
-    const aliased = n.kind === "external" && n.alias_of && vm.byId.has(n.alias_of);
+    const aliased = (n.kind === "external" || n.kind === "writer") && n.alias_of && vm.byId.has(n.alias_of);
     if (aliased && !focus) continue;
     const size = isRole ? 10.5 : n.kind === "user" ? 11 : 9;
     const away = vm.global && n.awayHost ? ` @${n.awayHost}` : "";

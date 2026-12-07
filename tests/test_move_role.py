@@ -626,6 +626,21 @@ class Answered(Fixture):
         o("tune", "release", item="app#2", kind="decline", reason="no")
         self.assertNotIn("docs", [b["role"] for b in self.view(self.old).blocked_by("tune")])
 
+    def test_the_graph_draws_a_moved_role_at_its_new_shoal(self):
+        import ui_graph
+
+        def moved(n, sid, role, to, name=None):
+            return {"ts": f"2026-12-07T20:0{n}:00Z", "type": "system", "event": "role-moved", "_sid": sid, "role": role, "to_shoal": to, "other_role": name or role}
+        roles = {"a": {"core"}, "b": {"lens"}, "c": {"data"}}
+        self.assertEqual(ui_graph.moved_homes([moved(1, "a", "lens", "b")], roles), {"a:lens": "b:lens"})
+        # moved twice, the second time under a new name: every old name points at where it is now
+        twice = [moved(1, "a", "rows", "b"), moved(2, "b", "rows", "c", "data")]
+        self.assertEqual(ui_graph.moved_homes(twice, roles), {"a:rows": "c:data", "b:rows": "c:data"})
+        # gone to a shoal that is not on the picture, removed there, or back again: no link, and no endless loop
+        self.assertEqual(ui_graph.moved_homes([moved(1, "a", "x", "z"), moved(2, "a", "y", "b")], roles), {})
+        self.assertEqual(ui_graph.moved_homes([moved(1, "a", "core", "b"), moved(2, "b", "core", "a")], roles), {"b:core": "a:core"})
+        self.assertEqual(ui_graph.moved_homes([moved(1, "a", "q", "b"), moved(2, "b", "q", "a")], roles), {})
+
 
 if __name__ == "__main__":
     unittest.main(warnings="ignore")
