@@ -46,7 +46,7 @@ import {
 import { freshSignature } from "./fresh.js";
 import { Layout } from "./layout.js";
 import { motionPolicy, resolveTier, rendererFromProcess, shouldRender, MOTION_CYCLE } from "./motion.js";
-import { buildScene, fitScene, fitText, headerText, GLOBE } from "./scene.js";
+import { buildScene, fitScene, fitText, headerText, shoalFocus, GLOBE } from "./scene.js";
 import { hitNode, hitEdge, hitDisc, hitHole, hitTitle, hitGlobe, panBy, zoomAt, wheelFactor, placeCard, clamp, withAlpha } from "./geom.js";
 import { replayModel, replayStep, replayAdvance, replayOfDoc, binStart, binOf, clock, REPLAY_BINS, REPLAY_TICK_MS, REPLAY_SPEEDS, REPLAY_DAY_S } from "./replay.js";
 import { camera, projectLayout, nextDepth, depthFor, orbitBy, planePointAt, heightPx, YAW_STEP, ORBIT_STEP, DEFAULT_DEPTH, DEPTH_CYCLE, GLOBAL_FRAME } from "./depth.js";
@@ -58,6 +58,7 @@ const TIER_MS = 2000;
 const LITE_MS = 40; // two renders in a row at least this long turn the lite scene on (the native deadline is about 50 ms)
 const LITE_WARMUP = 3; // the first renders build every cache, so they are slower, and are not counted
 const YOU_KEY = "lattice.you"; // where you were dragged in the global view (world units), shared by every copy
+const HOVER_LEAVE_MS = 140; // how long a shoal stays in focus once the pointer is on nothing
 const P = PALETTE;
 const MONO = "Geist Mono";
 const ARROWS = ["left", "right", "up", "down"];
@@ -696,10 +697,27 @@ export default class Lattice extends View {
     const globe = hitGlobe(this.discs, p);
     const id = hitNode(this.hits, p, 4) ?? hitNode(this.satHits, p, 5) ?? (named ? BOARD_CARD + named : null) ?? hitEdge(this.edgeHits, p)
       ?? (hole ? SHOAL_CARD + hole : null) ?? (globe ? GLOBE + globe : null);
-    if (id !== this.hover) {
-      this.hover = id;
-      cx.notify();
+    this.setHover(id, cx);
+  }
+
+  /** The hover's target. Off a shoal, onto nothing, it is let go a moment later: the way from a globe to its name crosses
+   * empty canvas, and every edge would flash back and away again. */
+  setHover(id, cx) {
+    if (id === null && shoalFocus(this.vm, this.hover)) {
+      if (this.leaving) return; // the first move off it started the wait: the next ones do not put it off
+      const leaving = this.leaving = {};
+      cx.timer.after(HOVER_LEAVE_MS, (cx) => {
+        if (this.leaving !== leaving) return; // back on something
+        this.leaving = null;
+        this.hover = null;
+        cx.notify();
+      });
+      return;
     }
+    this.leaving = null;
+    if (id === this.hover) return;
+    this.hover = id;
+    cx.notify();
   }
 
   release(e, cx) {

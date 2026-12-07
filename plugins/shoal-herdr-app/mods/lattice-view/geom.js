@@ -294,7 +294,8 @@ export function hitEdge(edges, p, slop = 5, steps = 16) {
 
 /** The cluster disc ({id, x, y, r, title?}) under a pointer, its title above it included, or null. */
 export function hitDisc(discs, p) {
-  for (const c of discs) if (Math.hypot(c.x - p.x, c.y - p.y) <= c.r || inRect(c.title, p)) return c.id;
+  // drawn far to near: the last one under the pointer is the one seen there
+  for (const c of [...discs].reverse()) if (Math.hypot(c.x - p.x, c.y - p.y) <= c.r || inRect(c.title, p)) return c.id;
   return null;
 }
 
@@ -304,9 +305,10 @@ export function hitTitle(discs, p) {
   return null;
 }
 
-/** The disc whose middle ({hole}: a radius) is under a pointer, or null. */
+/** The disc whose middle ({hole}: a radius) is under a pointer, or null; a globe in front of it covers it. */
 export function hitHole(discs, p) {
-  for (const c of discs) if (c.hole && Math.hypot(c.x - p.x, c.y - p.y) <= c.hole) return c.id;
+  const front = hitGlobe(discs, p);
+  for (const c of discs) if (c.hole && (!front || c.id === front) && Math.hypot(c.x - p.x, c.y - p.y) <= c.hole) return c.id;
   return null;
 }
 

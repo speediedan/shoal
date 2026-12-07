@@ -60,6 +60,16 @@ export function focusedShoals(vm, focus) {
   return out;
 }
 
+/** The one shoal a hover or pin id is about in the global view (its globe, its middle or its name), or null: its edges
+ * stand out and the others recede. A role or an edge has its own focus. */
+export function shoalFocus(vm, focus) {
+  if (!vm.global || typeof focus !== "string") return null;
+  const pre = [GLOBE, SHOAL_CARD, BOARD_CARD].find((x) => focus.startsWith(x)), id = pre ? focus.slice(pre.length) : null;
+  return id && vm.shoals.some((s) => s.id === id) ? id : null;
+}
+/** Every edge with an end in the shoal: its own, to other shoals, to you and to outside seats, whichever way they run. */
+export const shoalEdges = (vm, sid) => new Set(vm.edges.filter((e) => [e.src, e.dst].some((id) => vm.byId.get(id)?.shoal === sid)).map((e) => e.id));
+
 /**
  * Depth mode: an edge over a globe or the bowl gets a dark casing under its core (a map road's), its core a little more
  * alpha and a lighter ink (its color toward white by EDGE_INK.lift), so it stands out against a pale surface and a dark
@@ -195,7 +205,7 @@ export const pulseFrames = (kind) => (kind === "needs" ? [PULSE_GLYPH, " "] : [P
 
 /**
  * Builds the display list. `opts`: {width, height, tf, hover, selected, policy (motion.js) or
- * motion (a tier name), packets}; `hover` is a node or an edge id. Returns {items, hits, edgeHits,
+ * motion (a tier name), packets}; `hover` is a node or an edge id, or a shoal's (GLOBE, SHOAL_CARD, BOARD_CARD). Returns {items, hits, edgeHits,
  * discs, nodeScreen, edgeScreen, animated, extent}:
  * `animated` counts elements that make the window redraw on their own (loops, frames, spins,
  * transitions); `extent` {x0, y0, x1, y1} is the screen box of everything drawn for the graph
@@ -552,13 +562,16 @@ export function buildScene(vm, lay, opts) {
   }
   const edgeHits = [...curves].map(([id, c]) => ({ id, c }));
   const edgeScreen = new Map(edgeHits.map(({ id, c }) => [id, { ...pointAt(c, 0.5), r: 2 }]));
-  const keep = hover ? incidentEdges(vm, hover) : hoverEdge ? new Set([hoverEdge.id]) : null;
+  // the pointer on a shoal: every edge of it drawn stronger, the rest faded (2026-12-07: with several shoals the
+  // connections were too hard to tell apart)
+  const onShoal = hover || hoverEdge ? null : shoalFocus(vm, edgeFocus);
+  const keep = hover ? incidentEdges(vm, hover) : hoverEdge ? new Set([hoverEdge.id]) : onShoal ? shoalEdges(vm, onShoal) : null;
   // in the bowl an arrowhead is sized in perspective with the node it is at: small on the far wall, large at you, so an
   // edge from you reads as pointing away, into the bowl
   const headScale = lay.bowl ? (id) => headScaleOf(lay.scaleOf?.get(id) ?? BOWL_UNIT) : null;
   // and an edge from you tapers with depth (taperOf): a ribbon wide and bright at you, thin and dim at the far wall
   const tapers = lay.bowl && hub ? (e) => (e.src === hub.id || e.dst === hub.id) && e.src !== e.dst : () => false;
-  for (const bk of edgeBuckets(vm.edges.filter((e) => curves.has(e.id)), keep)) {
+  for (const bk of edgeBuckets(vm.edges.filter((e) => curves.has(e.id)), keep, !!onShoal)) {
     const tapered = bk.dash ? [] : bk.edges.filter(tapers), plain = tapered.length ? bk.edges.filter((e) => !tapered.includes(e)) : bk.edges;
     const cmds = plain.flatMap((e) => curveCmds(curves.get(e.id)));
     const casing = lay.cam ? edgeCasing(bk) : null; // depth mode: a dark casing so the line reads over a surface

@@ -1412,6 +1412,70 @@ test("2026-11-10: a globe in focus: the pointer on it, its middle or name, its r
   assert.equal(G.hitGlobe([{ id: "flat", x: 0, y: 0, r: 50 }], { x: 0, y: 0 }), null, "a flat disc is not a globe");
 });
 
+test("2026-12-07: the pointer on a shoal's globe, middle or name: its edges stand out, every other recedes", () => {
+  // three shoals: the fixture's two, and a third with a role that writes to one of each, to you and to an outside seat
+  const C = "gamma-20261101-000000", d = structuredClone(doc), r = (slug) => ({ ...structuredClone(d.nodes.find((n) => n.id === `${A}:core`)), id: `${C}:${slug}`, slug, label: slug, shoal: C });
+  d.shoals.push({ ...structuredClone(d.shoals[0]), id: C });
+  d.nodes.push(r("one"), r("two"));
+  const msg = (src, dst, n = 1, age = 4000) => d.edges.push({ id: `${src}|${dst}|msg`, src, dst, class: "msg", n_rate: 0, n_1h: 0, n_24h: n, rate_per_h: 0, last_ts: null, last_age_s: age, shoal: C });
+  const other = d.nodes.find((n) => n.kind === "external" && !n.alias_of).id, b = d.nodes.find((n) => n.kind === "role" && n.shoal === B).id;
+  msg(`${C}:one`, `${C}:two`); msg(`${C}:one`, b); msg(`${A}:core`, `${C}:two`); msg(`${C}:two`, "user"); msg("user", `${C}:one`); msg(other, `${C}:one`);
+  const vm = M.buildModel(d, "global"), la = L.layoutGraph(vm), size = { width: 1400, height: 860 };
+  const mine = vm.edges.filter((e) => e.src.startsWith(C) || e.dst.startsWith(C));
+  assert.equal(S.shoalEdges(vm, C).size, mine.length);
+  assert.ok(mine.length >= 6 && mine.some((e) => e.src === "user" || e.dst === "user") && mine.some((e) => [e.src, e.dst].includes(other)), "both ways, to you and to outside seats");
+  for (const [name, pl] of [["iso", D.projectLayout(vm, la, D.camera("iso", 0, null, true))], ["flat", la]]) {
+    const tf = S.fitScene(vm, pl, size, { pad: 24, top: 48, kMax: 1.6 }), draw = (hover, selected = null) => S.buildScene(vm, pl, { ...size, tf, hover, selected, motion: "full" });
+    const idle = draw(null), of = (sc) => sc.items.filter((it) => /^(ec|eg|ek|ea|eak)-/.test(it.id));
+    const on = draw(S.GLOBE + C);
+    // the same picture for its middle and its name, and for its pinned card with the pointer elsewhere
+    for (const id of [M.SHOAL_CARD + C, M.BOARD_CARD + C]) assert.deepEqual(of(draw(id)), of(on), `${name}: ${id}`);
+    assert.deepEqual(of(draw(null, M.SHOAL_CARD + C)), of(on));
+    // per edge, its core stroke in each scene: found by the curve it draws
+    const core = (sc, e) => {
+      const c = sc.edgeHits.find((x) => x.id === e.id).c, at = (cmds) => cmds.some((q, i) => q[0] === "M" && q[1] === c.p0.x && q[2] === c.p0.y && cmds[i + 1][5] === c.p3.x);
+      const it = sc.items.find((x) => x.id.startsWith("ec-") && at(x.cmds));
+      return { width: it.width, alpha: alphaOf(it.bg.color) };
+    };
+    for (const e of vm.edges) {
+      const was = core(idle, e), now = core(on, e);
+      if (S.shoalEdges(vm, C).has(e.id)) assert.ok(now.width >= was.width + 0.6 && now.alpha >= Math.min(0.99, was.alpha + 0.2), `${name}: ${e.id} stands out: ${JSON.stringify([was, now])}`);
+      else assert.ok(now.alpha <= 0.13 && now.width <= was.width, `${name}: ${e.id} recedes: ${JSON.stringify([was, now])}`);
+    }
+    // no dots march on a faded edge; nodes and their labels are as they were
+    assert.ok(on.items.filter((it) => it.id.startsWith("dot-")).every((it) => [...S.shoalEdges(vm, C)].some((id) => it.id.startsWith(`dot-${id}-`))));
+    assert.deepEqual(on.items.filter((it) => it.id.startsWith("body-")), idle.items.filter((it) => it.id.startsWith("body-")));
+    // a role's hover and an edge's are as before: theirs alone, at their own weight
+    const role = `${C}:two`, hovered = draw(role), e0 = mine.find((e) => e.src === role || e.dst === role), e1 = mine.find((e) => e.src !== role && e.dst !== role);
+    assert.deepEqual(core(hovered, e0), core(idle, e0));
+    assert.ok(core(hovered, e1).alpha <= 0.13);
+    assert.deepEqual(core(draw(e1.id), e1), core(idle, e1));
+    const cmds = (sc) => cmdCount(sc.items.filter((it) => it.t === "path"));
+    assert.ok(cmds(on) <= cmds(idle) + 2 * vm.edges.length, `${name}: ${cmds(on)} path commands, ${cmds(idle)} idle`);
+  }
+  // a shoal's own view has one shoal: no edge of it fades
+  assert.equal(S.shoalFocus(alpha, M.SHOAL_CARD + A), null);
+  // globes drawn one over the other: the front one is what the pointer is on, its middle and the rest of it
+  const discs = [{ id: "far", x: 0, y: 0, r: 50, hole: 25, sphere: true }, { id: "near", x: 45, y: 0, r: 50, hole: 25, sphere: true }];
+  const p = { x: 5, y: 0 };
+  assert.deepEqual([G.hitGlobe(discs, p), G.hitHole(discs, p), G.hitDisc(discs, p)], ["near", null, "near"]);
+  assert.equal(G.hitHole(discs, { x: -10, y: 0 }), "far");
+  // leaving for empty canvas waits a moment, so the way from a globe to its name does not flash every edge
+  const body = readFileSync(join(MOD, "main.js"), "utf8").match(/\n  setHover\(id, cx\) \{\n([\s\S]*?)\n  \}\n/)[1];
+  const setHover = new Function("id", "cx", "shoalFocus", "HOVER_LEAVE_MS", body);
+  const timers = [], notes = [], view = { vm, hover: S.GLOBE + C }, cx = { notify: () => notes.push(1), timer: { after: (ms, f) => timers.push([ms, f]) } };
+  const on = (id) => setHover.call(view, id, cx, S.shoalFocus, 140);
+  on(null); on(null);
+  assert.deepEqual([view.hover, timers.length, notes.length], [S.GLOBE + C, 1, 0], "still in focus, one wait however far the pointer goes");
+  on(M.BOARD_CARD + C);
+  timers[0][1](cx);
+  assert.deepEqual([view.hover, notes.length], [M.BOARD_CARD + C, 1], "on its name in time: one change");
+  on(null); timers[1][1](cx);
+  assert.deepEqual([view.hover, notes.length], [null, 2], "then let go, once");
+  view.hover = `${C}:one`; on(null);
+  assert.deepEqual([view.hover, timers.length], [null, 2], "a role's hover ends at once, as before");
+});
+
 test("2026-11-10: a label on a globe or in the bowl gets the ink that reads there, idle or in focus", () => {
   assert.equal(G.readableInk("#ffffff"), G.INK_DARK);
   assert.equal(G.readableInk("#0a0f18"), G.INK_LIGHT);

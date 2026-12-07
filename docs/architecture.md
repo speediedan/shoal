@@ -2408,6 +2408,11 @@ limb) with its shading, highlight and shadow as before; the count badge says how
 apart in Lab from every host color and pastel (the rose host the nearest); a green you would be 22 from the mint pastel.
 A role in the bowl kept a fifth of its lune's width in azimuth from either edge.
 
+**The pointer on a shoal brings out its edges (2026-12-07).** With three shoals the global view's edges were too hard to
+follow. `scene.js` `shoalFocus` reads the hover (or the pinned card) on a globe, its middle or its name as that shoal, and
+`edgeBuckets` draws every edge with an end in it stronger and every other at the faded tier a role's hover uses. A role's
+and an edge's own hover are as they were.
+
 **A role's other names are the role, in the global view (2026-12-07).** A role that moved to another shoal left its old
 name in the old ledger, and a role that writes to another shoal signs there as `ext:<slug>`. Each was a dashed node with
 edges of its own, so three moved roles added seven nodes and ten edges to a picture of fourteen roles. The feed marks

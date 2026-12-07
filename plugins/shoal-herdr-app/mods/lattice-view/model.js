@@ -345,7 +345,11 @@ export const flowMs = (ratePerH) => Math.round(Math.min(420, Math.max(90, 760 / 
 /** Messages per hour as a width step: 0 under 1/h, 1 under 4/h, 2 above. */
 export const rateBand = (rate) => (num(rate) >= 4 ? 2 : num(rate) >= 1 ? 1 : 0);
 
-export function edgeBuckets(edges, keepBright = null) {
+/** What a focused shoal's edges gain over their tier's style (`edgeBuckets` `strong`): a cold one then reads as a warm one
+ * does, and a hot one is still the widest. */
+export const STRONG = { core: 0.7, alpha: 0.3, glow: 2.5, glowAlpha: 0.1 };
+
+export function edgeBuckets(edges, keepBright = null, strong = false) {
   const buckets = new Map();
   for (const e of edges) {
     const tier = keepBright && !keepBright.has(e.id) ? "fade" : e.tier;
@@ -359,6 +363,12 @@ export function edgeBuckets(edges, keepBright = null) {
       st.core += band * 0.55;
       st.coreAlpha = Math.min(1, st.coreAlpha + band * 0.08);
       if (st.glow) st.glow += band * 1.2;
+      if (strong && tier !== "fade") {
+        st.core += STRONG.core;
+        st.coreAlpha = Math.min(1, st.coreAlpha + STRONG.alpha);
+        st.glow = (st.glow || 3) + STRONG.glow;
+        st.glowAlpha += STRONG.glowAlpha;
+      }
       b = { key, cls: e.cls, tier, cross, band, color: e.color, dash: EDGE_DASH[e.cls] ?? (cross ? CROSS_HOST_DASH : null), ...st, edges: [] };
       buckets.set(key, b);
     }

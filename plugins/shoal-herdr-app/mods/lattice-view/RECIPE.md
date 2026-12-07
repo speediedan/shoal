@@ -204,6 +204,11 @@ you, per-shoal throughput and per-host load.
   carry the rate), and a data poll redraws only when what is shown changed. Every role that needs you
   or asks you pulses at `full` and `balanced` in flat and depth alike: only a hover's fading stops a
   pulse, a far node's depth fog makes it fainter (gated on both, almost none pulsed in depth).
+- Hover a shoal in the global view (anywhere on its globe, its middle or its name): every edge with an end in it, to
+  other shoals, to you and to outside seats, is drawn wider and brighter (`model.js` `STRONG`), every other fades to a
+  trace (`scene.js` `shoalFocus`, `shoalEdges`); nodes and labels stay. A pinned shoal card does the same. Where globes
+  overlap, the pointer is on the front one. Leaving for empty canvas lets go 140 ms later, so crossing to the name does
+  not flash every edge.
 - Hover a node: everything not connected fades, a card shows its state and age, ecosystem, model,
   host, CI job host, grants, done and messages, context size, asks, items with blockers (stale in
   red) and the `shoal view` command. Click pins the card; item lines become links; the command
