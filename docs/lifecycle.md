@@ -207,7 +207,8 @@ hooks. A hook trusted for a main checkout is not trusted in that checkout's work
 has left the live start-doc roots. A role's `dir` field overrides its document directory; otherwise it is the directory
 of its start doc. Relative overrides resolve against the group's working directory (a standalone seat's `cwd`). The
 document directory must contain the start doc and stay inside its repository. A target with no start doc has nothing
-to archive: the hook is skipped and the removal proceeds as before.
+to archive: the hook is skipped and the removal proceeds as before. `move-role` never runs the hook: a role that goes to another
+shoal keeps its folder.
 
 The hook command is split into argv using shell-style quoting, with no implicit shell. Its first executable must
 resolve before anything is removed: a relative path containing a slash resolves against the repository root, a bare

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Staged retirement (retirement.py, retire_host.py) through the real CLI on two fake hosts: each has its own clone of the
-ledger, units, scratch state and data. `ssh`, `systemctl`, `move-role` and the board are fakes; nothing real is touched."""
+ledger, units, scratch state and data. `ssh`, `systemctl` and the board are fakes, `move-role` is the real command; nothing
+outside the scratch directory is touched."""
 from __future__ import annotations
 
 import gzip
@@ -28,8 +29,7 @@ SESSION = "abcdef01-0000-4000-8000-000000000000"
 
 DRIVER = '''import json, os, sys
 sys.path.insert(0, SOURCE)
-import cli, retire_hooks, retirement, sources
-from roles import ShoalSpec, find_spec
+import cli, move_role as mover, retire_hooks, retirement, sources
 T = os.environ["RT_DIR"]
 
 def log(*words):
@@ -45,16 +45,16 @@ def point(name):
             fh.write(name + "\\n")
         os._exit(137)
 
-def move_role(host, src, to, slugs):
-    log("move", host, src, to, *slugs)
-    if os.path.exists(os.path.join(T, "move-fails")):
-        return 1
-    a, b = (ShoalSpec.load(find_spec(x)) for x in (src, to))
-    b.roles += [r for r in a.roles if r.slug in slugs]
-    cli.persist_spec(b, find_spec(to), note="moved in")
-    a.roles = [r for r in a.roles if r.slug not in slugs]
-    cli.persist_spec(a, find_spec(src), note="moved out")
-    return 0
+real_move = retirement.move_role
+def move_role(src, to, slugs, dry_run=False):
+    if not dry_run:
+        log("move", src, to, *slugs)
+    return 1 if os.path.exists(os.path.join(T, "move-fails")) else real_move(src, to, slugs, dry_run)
+
+def step(name, slug):
+    if os.environ.get("RT_CUT") == name:  # `move-role` itself dies before this step
+        os._exit(137)
+mover.step = step
 
 finish = retire_hooks.Operation.finish
 def hooked(op):
@@ -360,7 +360,8 @@ class Staged(Fixture):
         self.assertIn("close: CLOSE BOARD github-project:o/3", out)
         self.assert_retired()
         self.assertEqual(self.calls("close-board"), ["close-board o/3"])
-        self.assertEqual(self.calls("move"), [f"move host-b {self.sid} {self.other} mover"])
+        self.assertEqual(self.calls("move"), [f"move {self.sid} {self.other} mover"])
+        self.assertEqual(len(self.events(event="role-moved")), 1)
         out = self.call("retire", "--verify", "--shoal", self.sid)
         self.assertIn("clean: nothing is left running or rewritten on host-a, host-b", out)
         self.assertIn("exporter.service still names this shoal", out)
@@ -421,7 +422,8 @@ class Staged(Fixture):
         for want in ("settle", "role:mover", "before-hook:lane", "after-hook:far", "role:far", "close:ledger", "close:report",
                      "close:retired-spec", "close:retired", "close:host:host-b", "close:board:github-project:o/3", "close:note"):
             self.assertIn(want, killed)
-        self.assertEqual(len(self.calls("move")), 1, "a role already moved is not moved again")
+        self.assertEqual(len(self.calls("move")), 2, "the command runs again after a kill before its record")
+        self.assertEqual((len(self.events(event="role-moved")), len(self.events(self.other, event="role-moved"))), (1, 1))
         self.assert_retired()
         self.call("retire", "--verify", "--shoal", self.sid)
 
@@ -514,6 +516,125 @@ class Settle(Fixture):
             self.assertIn(why, r.stdout, r.stderr)
         self.assertIn("is not a shoal id", self.call("_retire-host", "--shoal", "", "--action", "close", expect=1))
         self.assertIn("is not retired", self.call("_retire-host", "--shoal", self.sid, "--action", "close", expect=1))
+
+
+class Moves(Fixture):
+    """The real `move-role` on one host, with a job whose result the moved role has not read yet."""
+
+    def pair(self, **mover):
+        T, sid = self.root, self.sid
+        self.make(self.other, [self.role("resident")])
+        self.make(sid, [self.role("lane"), self.role("mover", **mover)])
+        self.unit = f"shoal-{sid}-mover-suite"
+        d = f"state-a/{sid}/jobs"
+        self.put(f"{d}/{self.unit}.rc", "0")
+        self.put(f"{d}/{self.unit}.json", json.dumps({"unit": self.unit, "shoal": sid, "slug": "mover", "name": "suite", "cmd": ["true"],
+                                                      "cwd": str(T), "started_utc": "2026-01-02T00:00:00Z", "rc_file": str(T / d / f"{self.unit}.rc")}))
+        self.git(T, "clone", "-q", "origin.git", "clone-b")
+
+    def write(self, slug, sid, *events):
+        with (self.path(sid).parent / f"ledger/{slug}.jsonl").open("a") as fh:
+            for e in events:
+                fh.write(json.dumps(dict({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "by": slug, "id": uuid.uuid4().hex[:10]}, **e)) + "\n")
+        self.push(slug)
+
+    def test_a_moved_roles_job_result_is_not_taken_from_it(self):
+        self.pair(parked={"at": "2026-01-03T00:00:00Z", "by": "user", "note": "rest", "until": "job:suite", "session": ""})
+        self.write("mover", self.sid, {"type": "state", "state": "waiting", "sub": "local-ci", "target": "job:suite"},
+                   {"type": "queue", "version": 3, "active": "app#4", "next": ["app#5"], "next_blocked": {"app#5": "job:suite"}})
+        self.put(f"state-a/{self.sid}/wait-mover", json.dumps({"slug": "mover", "sub": "local-ci", "target": "job:suite"}))
+        self.plan(mover=f"move:{self.other}")
+        (self.root / "killed").touch()
+        for _ in range(20):  # killed, among others, between move-role's end and its record
+            out = self.apply(expect=None)
+            if self.rc != 137:
+                break
+        self.assertIn("role:mover", (self.root / "killed").read_text().split("\n"))
+        self.assertEqual(self.rc, 1, out)
+        self.assertIn("close: not started", out)
+        for how in ("waits on", "is parked until", "has app#5 blocked on"):
+            self.assertIn(f"mover of {self.other} {how} job:{self.unit}, a job of this shoal", out)
+        self.assertFalse(self.spec()["retired_utc"])
+        link = self.root / f"state-a/{self.other}/jobs/moved-{self.unit}.json"
+        self.assertTrue(link.is_symlink() and link.exists())
+        self.assertIn(f"{self.unit}: ", self.call("job", "status", "--shoal", self.other))
+        self.assertTrue((self.root / f"state-a/{self.sid}/jobs/{self.unit}.rc").exists())
+        # the short name, through the link the role brought, counts as well
+        spec = self.spec(self.other)
+        next(r for r in spec["roles"] if r["slug"] == "mover")["parked"]["until"] = ""
+        self.path(self.other).write_text(json.dumps(spec))
+        time.sleep(1.1)
+        self.write("mover", self.other, {"type": "state", "state": "active"}, {"type": "queue", "version": 9, "active": "app#4", "next": []})
+        wait = self.put(f"state-a/{self.other}/wait-mover", json.dumps({"slug": "mover", "target": "job:suite"}))
+        self.assertIn(f"mover of {self.other} waits on job:suite", self.apply(expect=1))
+        wait.unlink()
+        for _ in range(20):
+            out = self.apply(expect=None)
+            if self.rc != 137:
+                break
+        self.assertEqual(self.rc, 0, out)
+        self.assertFalse(link.is_symlink(), "a link into the removed directory was left")
+        self.assertEqual(self.call("job", "status", "--shoal", self.other).strip(), "no jobs recorded")
+        self.assertIn("clean: nothing is left", self.call("retire", "--verify", "--shoal", self.sid))
+        self.assertTrue((self.repo / "archive/lane").exists() and (self.repo / "mover").exists())
+        # a live shoal that names one later is said, and --fix leaves everything as it is
+        self.write("mover", self.other, {"type": "queue", "version": 10, "active": "app#4", "next": ["app#5"],
+                                         "next_blocked": {"app#5": f"job:{self.unit}"}})
+        kept = self.put(f"state-a/{self.sid}/jobs/{self.unit}.rc", "0")
+        out = self.call("retire", "--verify", "--shoal", self.sid, "--fix", expect=1)
+        self.assertIn(f"mover of {self.other} has app#5 blocked on job:{self.unit}", out)
+        self.assertTrue(kept.exists())
+
+    def test_a_dangling_record_is_passed_over(self):
+        self.pair()
+        d = self.root / f"state-a/{self.sid}/jobs"
+        (d / "moved-shoal-gone-mover-x.json").symlink_to(self.root / "gone.json")
+        self.assertIn(self.unit, self.call("job", "status", "--shoal", self.sid))
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import jobs, runblock; s = sys.argv[2]\n"
+                "print(jobs.job_meta(s, 'suite', 'mover')['unit'], len(runblock.role_metas(s, 'mover')), len(runblock.job_states(s, 'mover')), "
+                "jobs.running_siblings(s, 'mover'))")
+        out = subprocess.run([sys.executable, "-c", code, str(SOURCE), self.sid], env=self.env, capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), f"{self.unit} 1 1 []", out.stderr)
+
+    def test_a_half_moved_role_is_neither_ended_nor_archived(self):
+        for cut in ("leave", "settle"):  # in both specs; gone from the old one, not settled in the new one
+            with self.subTest(cut):
+                if cut == "settle":
+                    self.doCleanups()
+                    self.setUp()
+                self.pair(parked={"at": "2026-01-03T00:00:00Z", "by": "user", "note": "rest", "until": "", "session": ""})
+                before = self.plan(mover="archive")
+                args = ["move-role", "--from", self.sid, "--to", self.other, "--only", "mover", "--yes"]
+                self.call(*args, env={"RT_CUT": cut}, expect=137)
+                say, cmd = f"mover is being moved from {self.sid} to {self.other} and the move did not finish", f"`shoal {' '.join(args)}`"
+                for step in ("settle", "archive", "close"):
+                    out = self.apply("--step", step, expect=1)
+                    self.assertIn(say, out)
+                    self.assertIn(cmd, out)
+                self.assertIn(say if cut == "leave" else "no role mover", self.call(
+                    "_retire-host", "--shoal", self.sid, "--action", "end-role", "--payload", '{"role": "mover", "outcome": "archive"}', expect=1))
+                self.assertIn(say, self.call("retire", "--spec", self.path(), expect=1))
+                self.assertTrue((self.repo / "mover").exists() and (self.repo / "lane").exists())
+                if cut == "leave":
+                    self.assertEqual({r["slug"]: r["outcome"] for r in self.plan()["roles"]}, {"lane": "archive", "mover": f"move:{self.other}"})
+                else:
+                    before["roles"][1]["outcome"] = f"move:{self.other}"
+                    self.save(before)
+                self.assertIn(f"note: {say}", self.apply("--step", "settle"))
+                self.apply()
+                self.assertEqual([r["slug"] for r in self.spec(self.other)["roles"]], ["resident", "mover"])
+                self.assertNotIn("moving", self.spec(self.other)["roles"][1]["parked"])
+                self.call("retire", "--verify", "--shoal", self.sid)
+
+    def test_a_moving_roles_unpushed_worktree_is_a_note(self):
+        self.pair()
+        self.git(self.repo, "worktree", "add", "-q", "-b", "topic", str(self.root / "wt"))
+        (self.root / "wt/new.py").write_text("x")
+        self.put(f"state-a/{self.sid}/jobs/y.json", json.dumps({"unit": "y", "slug": "mover", "name": "y", "cwd": str(self.root / "wt")}))
+        plan = self.plan(mover=f"move:{self.other}")
+        self.assertIn("no hindrance if mover moves", plan["worktrees"][0]["note"])
+        self.assertIn("no hindrance if mover moves", (self.root / "plan.md").read_text())
+        self.assertIn(f"note: worktree {self.root}/wt on host-a holds unpushed work of mover, which takes it along", self.apply("--step", "settle"))
 
 
 class PoolWorktrees(Fixture):
@@ -698,7 +819,7 @@ class RealCommands(unittest.TestCase):
                 "seen = []\n"
                 "subprocess.run = lambda argv, **kw: seen.append(argv) or types.SimpleNamespace(returncode=0, stdout='', stderr='')\n"
                 "sources.close_board('o', 3)\n"
-                "retirement.move_role(config.server(), 'one', 'two', ['r'])\n"
+                "retirement.move_role('one', 'two', ['r'])\n"
                 "print(seen[0], seen[1][2:])\n")
         out = subprocess.run([sys.executable, "-c", code, str(SOURCE)], capture_output=True, text=True)
         self.assertEqual(out.stdout.strip(), "['gh', 'project', 'close', '3', '--owner', 'o'] "

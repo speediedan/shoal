@@ -575,6 +575,7 @@ class View:
         self.fills: dict[str, str] = {}           # slug -> ts of its latest role-fill change
         self.retirements: list[dict] = []         # shoal-retired and shoal-unretired events, oldest first
         self._transfers: list[dict] = []          # `shoal transfer` records, each with its status (transfers())
+        self.moves: list[dict] = []               # `role-moved` events (move_role.py): a role that left or came
         self._fold()
 
     def _viol(self, e: dict, why: str) -> None:
@@ -706,6 +707,11 @@ class View:
                 self.retirements.append(e)
             elif typ == "system" and e.get("event") == "role-fill":
                 self.fills[str(e.get("role") or "")] = e.get("ts", "")  # the latest fill change: older passes lapse
+            elif typ == "system" and e.get("event") == "role-moved":
+                if by not in OFFER_WRITERS:
+                    self._viol(e, f"{by} may not move a role")
+                    continue
+                self.moves.append(e)
             elif typ == "system" and e.get("event") == "transfer":
                 if by not in OFFER_WRITERS:
                     self._viol(e, f"{by} may not transfer an item")
@@ -869,14 +875,31 @@ class View:
             return not q.get("active")
         return not self.active(slug)
 
+    def item_done(self, item: str) -> dict | None:
+        """The `done` that resolves a blocker on `item` (BLOCKER STALE, blocked_by), or None while it is open."""
+        return self.done.get(item_key(item)) if item else None
+
+    def passed_since(self, slug: str, item: str, since: str) -> bool:
+        """True when `slug` passed on `item` at or after `since`: its answer to a peer that waits on the item."""
+        key = item_key(item)
+        return any(r["by"] == slug and r.get("kind") == "decline" and item_key(r.get("item", "")) == key
+                   and r["ts"] >= since for r in self.releases)
+
     def blocked_by(self, slug: str) -> list[dict]:
         """Roles whose latest state waits on `slug` (state `blocked_on` = `<slug>[:item]`):
         [{role, item, since, holder, own}]. The blocker's `next` and the health quorum read this.
         An item the waiter itself holds is not the blocker's to schedule: the waiter waits on the blocker (an
         approval, a slot), not on its work. That entry has no item, and `own` names it (measured 2026-12-03: a peer
         recorded `<slug>:<its own claim>`, and the blocker's `next` asked it to schedule an item it would then be told
-        to drop as TAKEN, while health woke it for not scheduling it)."""
+        to drop as TAKEN, while health woke it for not scheduling it).
+        An entry is answered, and left out, once its item is done (what makes the waiter's blocker stale) or once `slug`
+        has passed on it since the waiter recorded it: the rest is the waiter's to do (measured 2026-12-07: two parked
+        peers' queues still named an item its role had finished, and health woke that role to schedule it)."""
         out = []
+
+        def answered(b: str, since: str) -> bool:
+            item = b.split(":", 1)[1] if ":" in b else ""
+            return bool(item) and (self.item_done(item) is not None or self.passed_since(slug, item, since))
 
         def entry(r: str, b: str, since: str, holder: str) -> dict:
             item = b.split(":", 1)[1] if ":" in b else ""
@@ -886,7 +909,7 @@ class View:
             return {"role": r, "item": item, "own": "", "since": since, "holder": holder}
         for r, st in self.states.items():
             b = str(st.get("blocked_on") or "")
-            if st.get("state") == "waiting" and b and b.split(":", 1)[0] == slug and r != slug:
+            if st.get("state") == "waiting" and b and b.split(":", 1)[0] == slug and r != slug and not answered(b, st["ts"]):
                 out.append(entry(r, b, st["ts"], st.get("holder", "")))
         # next items a peer recorded as blocked on this role (`queue --blocked ITEM=<slug>:<item>`)
         for r, q in self.queues.items():
@@ -894,7 +917,9 @@ class View:
                 continue
             for waiting_item, b in (q.get("next_blocked") or {}).items():
                 b = str(b)
-                if b.split(":", 1)[0] == slug:
+                # when this blocker was recorded, not the peer's latest queue write that only carried it on
+                since = ((q.get("next_blocked_meta") or {}).get(waiting_item) or {}).get("since") or q.get("ts", "")
+                if b.split(":", 1)[0] == slug and not answered(b, since):
                     out.append(entry(r, b, q.get("ts", ""), f"{r}'s {waiting_item} waits on it"))
         return out
 
@@ -985,6 +1010,7 @@ def render_role(view: View, slug: str, candidates: list[dict] | None = None,
         if pin:
             L.append(f"provider: {role.ecosystem}, kept there by automatic balancing: {pin}"
                      + ("" if pin.startswith("[accounts]") else " (`handoff --ecosystem` changes it, `--no-pin` clears it)"))
+    L += [f"{move_line(e)} ({e['ts']})" for e in view.moves if e.get("role") == slug]
     st = view.role_state(slug)
     if st:
         sub = f"/{st['sub']}" if st.get("sub") else ""
@@ -1116,6 +1142,10 @@ def render_all(view: View, spec, candidates_for=None, hb_ages: dict[str, float] 
         L.append("")
         L.append("parked and unparked (last 5):")
         L += [f"- {e['ts']} {park_line(e)}" for e in parks]
+    if view.moves:
+        L.append("")
+        L.append("moved between shoals:")
+        L += [f"- {e['ts']} {move_line(e)}" for e in view.moves]
     to_user = [m for m in view.msgs if m.get("to") == "user"][-5:]
     if to_user:
         L.append("")
@@ -1142,6 +1172,17 @@ def park_line(e: dict) -> str:
             (f" until {e['until']}" if e.get("until") else "") + note
     auto = {"until": " (its park's end came)", "offer": " (an offer to it landed)"}.get(str(e.get("cause") or ""), "")
     return f"{e.get('role')} unparked by {e.get('unparked_by') or '?'}{auto}{note}"
+
+
+def move_line(e: dict) -> str:
+    """One `role-moved` event as `show` and the digest print it: where the role went or came from, its last incarnation
+    there and the matching event in the other shoal's ledger."""
+    out = bool(e.get("to_shoal"))
+    other, name = str(e.get("to_shoal") if out else e.get("from_shoal") or "?"), str(e.get("other_role") or e.get("role"))
+    return (f"{e.get('role')} moved {'to' if out else 'here from'} shoal {other}"
+            + (f" ({'as' if out else 'was'} {name})" if name != e.get("role") else "")
+            + f"; last incarnation {'here' if out else 'there'} {e.get('tag') or '?'}"
+            + (f", session {str(e['session'])[:12]}" if e.get("session") else "") + f"; event {e.get('other_event')} there")
 
 
 # ---- lint --------------------------------------------------------------------

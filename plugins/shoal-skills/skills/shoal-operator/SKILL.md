@@ -46,7 +46,8 @@ start it on your own: the maintainer decides which roles move or end, what happe
    with the maintainer and edit `plan.json`. `distill` is off; turn it on for a role whose start doc needs a last clean-up.
 2. `shoal retire --apply plan.json --dry-run`, then `--step settle` until nothing is listed, then the whole `--apply`. Run the
    same command again if it stops. `--yes-delete` and `--yes-close-board` need the maintainer's word for each entry they
-   cover, and neither can be undone.
+   cover, and neither can be undone. If close says that a moved role still waits on a job of this shoal, let that role take the
+   result up first.
 3. `shoal retire --verify --shoal <id>` must exit 0. Then edit the shared units and host configuration it names, and report
    what was kept.
 
@@ -216,6 +217,13 @@ hand, or its stop did not take. Detach any client and `shoal park` it again, or 
 
 The overview and `shoal ui status` say when live roles have no card in the Herdr app (their tabs were closed), with the
 `shoal ui app-open` line that opens them; the app's status bar counts them too, and a click there opens them.
+
+**To move a role to another shoal**, use `shoal move-role --from <shoal> --to <shoal> --only <role>[,<role>]`, never
+`remove-role` and `add-role` by hand: those drop its queue, claims and asks, and run the archive hook on a folder still in use.
+Run it with `--dry-run` first and show the maintainer the plan: `LEFT` items cannot come, `outside` items are not covered by
+the new shoal's board, and each `GRANT` line is one only the maintainer can sign there. Name roles that wait on each other in
+one command. The role must be parked or at a boundary; wait for that rather than cut a turn off. If the command stops
+halfway, run it again: it finishes the move, and until then both copies refuse to start.
 
 With `features.autopark`, an idle role holding nothing is parked after a grace (`parked until
 offer:<role>` in `show`). Offer it work and the quorum relaunches it from its start doc within a

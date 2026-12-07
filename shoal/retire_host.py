@@ -378,6 +378,55 @@ def hook_state(spec, role) -> dict:
     return dict(out, state="trusted", why="")
 
 
+def job_waits(sid: str, root: str) -> list[dict]:
+    """What a role of a live shoal still needs from a job of this one: its current wait, a queue blocker or its park's end
+    names the unit. A role that moved left its jobs' records and exit codes in this shoal's scratch directory, so removing
+    it before the role has taken the result up would leave it waiting for good. A short job name (through the link the
+    role brought) and the wait file are known only on the role's own host; a full unit name is seen from every host."""
+    import jobs
+    import sources
+    import state
+    from ledger import Ledger, View
+    from roles import is_local
+    others, out = other_ids(sid), []
+    for s in sources.live_specs(root):
+        if s.sid == sid:
+            continue
+        view = View(Ledger(s.sid, root=root, sync=False), s)
+        for r in s.roles:
+            st, parked = view.role_state(r.slug) or {}, r.parked or {}
+            named = [("waits on", st.get("target") if st.get("state") == "waiting" else ""),
+                     ("waits on", (state.read_wait(s.sid, r.slug) or {}).get("target") if is_local(r, s) else ""),
+                     ("is parked until", parked.get("until")), ("is parked until", (parked.get("moving") or {}).get("until"))]
+            named += [(f"has {item} blocked on", b) for item, b in ((view.current_queue(r.slug) or {}).get("next_blocked") or {}).items()]
+            for how, target in named:
+                kind, _, ref = str(target or "").partition(":")
+                if kind != "job" or not ref:
+                    continue
+                unit = ref.removesuffix(".service") if ref.startswith("shoal-") else jobs.find_unit(s.sid, r.slug, ref)
+                row = {"shoal": s.sid, "role": r.slug, "how": how, "target": str(target)}
+                if is_own(unit, sid, others) and row not in out:
+                    out.append(row)
+    return out
+
+
+def wait_text(w: dict) -> str:
+    return (f"{w['role']} of {w['shoal']} {w['how']} {w['target']}, a job of this shoal: its record and exit code are here until "
+            f"that role has taken the result up and writes its next queue")
+
+
+def drop_moved_links(sid: str) -> int:
+    """Remove the records of this shoal's jobs that a moved role lists in its new shoal: they point into what `clear_tmp`
+    removes, and nothing waits on them any more (`job_waits`)."""
+    from roles import state_dir
+    others, n = other_ids(sid), 0
+    for p in glob.glob(os.path.join(os.path.dirname(state_dir(check_sid(sid))), "*", "jobs", f"moved-shoal-{sid}-*.json")):
+        if is_own(os.path.basename(p)[len("moved-"):], sid, others):
+            os.remove(p)
+            n += 1
+    return n
+
+
 def tmp_entries(sid: str) -> list[str]:
     from roles import state_dir
     d = state_dir(check_sid(sid))
@@ -408,13 +457,13 @@ def rewritten(sid: str, since: float) -> list[str]:
 def survey(sid: str, payload: dict) -> dict:
     """Everything this host holds for the shoal. Reads only."""
     from roles import is_local
-    spec, _path, _led = load(sid)
+    spec, _path, led = load(sid)
     files = unit_files(sid)
     sessions, notes = live_sessions(spec)
     since = payload.get("since")
     out = {"host": config.server(), "units": files, "loaded": [u for u in loaded_units(sid) if u.endswith(".timer")],
            "shared_units": shared_units(sid), "jobs": running_jobs(sid, files), "processes": processes(sid),
-           "sessions": sessions, "notes": notes, "tmp": tmp_entries(sid), 
+           "waits": job_waits(sid, led.root), "sessions": sessions, "notes": notes, "tmp": tmp_entries(sid), 
            "worktrees": worktrees(sid, (payload.get("worktrees") or {}).get(config.server())),
            "host_config": config_entries(sid, payload.get("roles") or [r.slug for r in spec.roles]),
            "rewritten": rewritten(sid, float(since)) if since else []}
@@ -441,6 +490,8 @@ def end_role(sid: str, payload: dict) -> dict:
         raise Refused(f"no role {slug} in {sid}")
     if not is_local(role, spec):
         raise Refused(f"{slug} runs on {host_of(role, spec)}, not on {config.server()}")
+    if park.under_move(role):
+        raise Refused(park.under_move(role))
     target = rh.role_target(spec, role)
     ended = (role.parked or {}).get("ended")
     hook = [e for e in rh.latest(led) if e["target_key"] == target.key]
@@ -550,10 +601,14 @@ def compress_logs(sid: str) -> int:
 
 
 def close(sid: str, payload: dict) -> dict:
-    """Leave nothing of a retired shoal running or rewritten here. Refuses a live shoal and a running job."""
-    spec, _path, _led = load(sid)
+    """Leave nothing of a retired shoal running or rewritten here. Refuses a live shoal, a running job, and a job whose
+    result a role of another shoal still waits for."""
+    spec, _path, led = load(sid)
     if not spec.retired_utc:
         raise Refused(f"{sid} is not retired")
+    waits = job_waits(sid, led.root)
+    if waits:
+        raise Refused("; ".join(wait_text(w) for w in waits))
     jobs = running_jobs(sid, unit_files(sid))
     if jobs:
         raise Refused(f"{config.server()} still runs {', '.join(jobs)}: let each end, or stop it with `systemctl --user stop`")
@@ -588,6 +643,7 @@ def close(sid: str, payload: dict) -> dict:
             raise Refused(f"could not remove worktree {w['path']}: {r.stderr.strip()[-200:]}")
         out["worktrees"].append(w["path"])
     out["logs"] = compress_logs(sid) if payload.get("compress_logs") else 0
+    drop_moved_links(sid)
     out["tmp"] = clear_tmp(sid)
     return out
 

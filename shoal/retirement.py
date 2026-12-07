@@ -185,6 +185,8 @@ def draft(sid: str, why: str = "") -> dict:
                   + [{"host": h, "required": h in need, "answered": False, "why": w} for h, w in {**failed, **skipped}.items()],
                   "roles": [], "items": [], "asks": [], "jobs": [], "grants": [], "units": [], "shared_units": [],
                   "worktrees": [], "data": [], "host_config": [], "boards": []}
+    live = sources.live_specs(led.root)
+    half = unfinished_moves(spec, live)
     for r in spec.roles:
         host = host_of(r, spec) or config.server()
         q = view.current_queue(r.slug) or {}
@@ -194,6 +196,8 @@ def draft(sid: str, why: str = "") -> dict:
                               "folder": hook.get("folder", ""), "doc": r.doc, "parked": bool(r.parked),
                               "active": q.get("active") or "", "next": list(q.get("next") or []),
                               "hook": hook["state"], "note": hook["why"]})
+        if r.slug in half:
+            plan["roles"][-1].update(outcome=f"move:{half[r.slug]['to']}", note=half[r.slug]["text"])
         for c in view.active(r.slug):
             plan["items"].append({"item": item_key(c["item"]), "kind": "claim", "role": r.slug, "note": ""})
         for a, held in [(x, False) for x in q.get("asks") or []] + [(h.get("ask"), True) for h in q.get("asks_held") or []]:
@@ -208,9 +212,11 @@ def draft(sid: str, why: str = "") -> dict:
         plan["units"] += [{"host": h, "unit": u} for u in s["units"]]
         plan["shared_units"] += [dict(u, host=h) for u in s["shared_units"]]
         plan["host_config"] += [dict(e, host=h) for e in s["host_config"]]
+        for w in s["worktrees"]:
+            w["note"] = (f"unpushed work: no hindrance if {w['role']} moves (it goes along); if it ends, push it first"
+                         if w["unpushed"] and w["role"] else "")
         plan["worktrees"] += [dict(w, host=h, outcome="check" if w["kind"] != "pool" else "keep" if w["outputs"] else "remove") for w in s["worktrees"]]
         plan["data"] += [dict(d, host=h, outcome="compress" if d["kind"] == "logs" else "keep") for d in s["data"]]
-    live = sources.live_specs(led.root)
     for src in spec.sources or []:
         plan["boards"].append({"board": sources.board_name(src), "source": src, "outcome": "keep",
                                "used_by": sources.board_users(src, live, but=sid)})
@@ -241,8 +247,8 @@ def render(plan: dict) -> str:
              lambda g: [g["id"], g["role"], g["scope"], g["until"] or "no end date"]),
             ("Data", "data", ["host", "path", "kind", "size", "outcome"],
              lambda d: [d["host"], d["path"], d["kind"], gib(d["bytes"]), d["outcome"]]),
-            ("Worktrees", "worktrees", ["host", "path", "kind", "role", "holds", "outcome"],
-             lambda w: [w["host"], w["path"], w["kind"], w["role"], w["unpushed"] or w.get("outputs"), w["outcome"]]),
+            ("Worktrees", "worktrees", ["host", "path", "kind", "role", "holds", "outcome", "note"],
+             lambda w: [w["host"], w["path"], w["kind"], w["role"], w["unpushed"] or w.get("outputs"), w["outcome"], w.get("note")]),
             ("Units and timers (removed)", "units", ["host", "unit"], lambda u: [u["host"], u["unit"]]),
             ("Shared units that name this shoal (yours to edit)", "shared_units", ["host", "unit", "file"],
              lambda u: [u["host"], u["unit"], u["file"]]),
@@ -370,6 +376,29 @@ def board_blockers(run: Run) -> list[str]:
     return out
 
 
+def unfinished_moves(spec, live: list) -> dict[str, dict]:
+    """{slug here: {to, text}} of the roles an interrupted `shoal move-role` left between this shoal and another. Only
+    finishing the move says which shoal such a role belongs to, so nothing here may end or archive it."""
+    import park
+    rows = [(r, spec.sid) for r in spec.roles] + [(r, s.sid) for s in live if s.sid != spec.sid for r in s.roles]
+    out = {}
+    for r, where in rows:
+        m = (r.parked or {}).get("moving") or {}
+        if park.under_move(r) and (where == spec.sid or m.get("from") == spec.sid):
+            out.setdefault(str(m.get("role")) if m.get("from") == spec.sid else r.slug, {"to": m.get("to"), "text": park.under_move(r)})
+    return out
+
+
+def moved_as(run: Run, slug: str, to: str) -> str:
+    """The name the role has in the shoal it moved to."""
+    return next((str(e.get("other_role") or slug) for e in reversed(run.view.moves)
+                 if e.get("role") == slug and e.get("to_shoal") == to), slug)
+
+
+def job_wait_lines(got: dict) -> list[str]:
+    return list(dict.fromkeys(retire_host.wait_text(w) for s in got.values() for w in s["waits"]))
+
+
 def blockers(run: Run) -> list[str]:
     """Everything that keeps the shoal from moving on, for the roles that are not done yet."""
     plan, spec, view = run.plan, run.spec, run.view
@@ -390,10 +419,18 @@ def blockers(run: Run) -> list[str]:
         out += [f"a job runs on {h}: {u} (wait for it, or `systemctl --user stop {u}` there)" for u in s["jobs"]]
     live = {s.sid: s for s in sources.live_specs(run.led.root)}
     left = [r for r in plan["roles"] if not run.done("role:" + r["slug"])]
+    half = unfinished_moves(spec, list(live.values()))
+    out += [h["text"] for slug, h in half.items() if slug not in planned]
     for p in left:
         slug, role, to = p["slug"], spec.role(p["slug"]), moving(p)
+        if slug in half:
+            if to == half[slug]["to"]:
+                print(f"note: {half[slug]['text']} (the move step runs it)")
+            else:
+                out.append(f"{half[slug]['text']}; then draft a new plan")
+            continue
         if role is None:
-            if not (to and to in live and live[to].role(slug)):  # moved by a run that died before it wrote it down
+            if not (to and to in live and live[to].role(moved_as(run, slug, to))):  # moved by a run that died before its record
                 out.append(f"role {slug} is in the plan but not in the shoal: draft a new one")
             continue
         if (role.parked or {}).get("ended"):
@@ -421,8 +458,11 @@ def blockers(run: Run) -> list[str]:
     for h, s in got.items():
         for w in s["worktrees"]:
             who = planned.get(w["role"])
-            if not w["unpushed"] or (h, w["path"]) in kept or (who and moving(who)):
-                continue  # a moving role takes its worktree with it
+            if not w["unpushed"] or (h, w["path"]) in kept:
+                continue
+            if who and moving(who):
+                print(f"note: worktree {w['path']} on {h} holds unpushed work of {w['role']}, which takes it along: {w['unpushed']}")
+                continue
             out.append(f"worktree {w['path']} on {h}{' (' + w['role'] + ')' if w['role'] else ''} holds unpushed work: "
                        f"{w['unpushed']} (push it, or set its outcome to keep)")
     return out + board_blockers(run)
@@ -449,16 +489,11 @@ def step_settle(run: Run) -> bool:
 
 # ---- move -----------------------------------------------------------------------------------
 
-def move_role(host: str, src: str, to: str, slugs: list[str]) -> int:
-    """`shoal move-role` as its own command, on the roles' host."""
-    import routes
-    args = ["move-role", "--from", src, "--to", to, "--only", ",".join(slugs), "--yes"]
-    if host == config.server():
-        return subprocess.run([sys.executable, os.path.join(HERE, "cli.py"), *args], timeout=3600).returncode
-    r = routes.route(host)
-    if r is None:
-        raise Refused(f"{host}: no [hosts.{host}] route in {config.config_path()}")
-    return subprocess.run(routes.ssh_argv(r) + [routes.remote_cmd(r, *args)], stdin=subprocess.DEVNULL, timeout=3600).returncode
+def move_role(src: str, to: str, slugs: list[str], dry_run: bool = False) -> int:
+    """`shoal move-role` as its own command. It reaches the roles' host itself, finishes an interrupted move, and exits 0
+    for a role that has moved already, so it is simply run until its success is recorded."""
+    return subprocess.run([sys.executable, os.path.join(HERE, "cli.py"), "move-role", "--from", src, "--to", to, "--only",
+                           ",".join(slugs), "--dry-run" if dry_run else "--yes"], timeout=3600).returncode
 
 
 def step_move(run: Run) -> bool:
@@ -466,25 +501,26 @@ def step_move(run: Run) -> bool:
     if not todo:
         print("move: no role left to move")
         return True
-    for r in todo:
-        slug, to = r["slug"], moving(r)
+    for to in dict.fromkeys(moving(r) for r in todo):  # together, so that they keep their waits on each other
+        slugs = [r["slug"] for r in todo if moving(r) == to]
+        print(("[dry-run] " if run.dry_run else "move: ") + f"shoal move-role --from {run.sid} --to {to} --only {','.join(slugs)}", flush=True)
+        try:
+            rc = move_role(run.sid, to, slugs, run.dry_run)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Refused(f"move-role {','.join(slugs)}: {exc}") from exc
         if run.dry_run:
-            print(f"[dry-run] {r['host']}: shoal move-role --from {run.sid} --to {to} --only {slug} --yes")
             continue
-        if run.spec.role(slug) is not None:
-            try:
-                rc = move_role(r["host"], run.sid, to, [slug])
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise Refused(f"move-role {slug}: {exc}") from exc
-            if rc:
-                print(f"move: {slug} did not move to {to} (exit {rc}); fix what it named and run this again")
-                return False
-            run.load()
+        if rc:
+            print(f"move: {', '.join(slugs)} did not move to {to} (exit {rc}); fix what it named and run this again")
+            return False
+        run.load()
         there = next((s for s in sources.live_specs(run.led.root) if s.sid == to), None)
-        if there is None or there.role(slug) is None:
-            raise Refused(f"{to} has no role {slug} after the move")
-        run.mark("role:" + slug, outcome=r["outcome"])
-        print(f"move: {slug} is in {to}")
+        for slug in slugs:
+            new = moved_as(run, slug, to)
+            if run.spec.role(slug) is not None or there is None or there.role(new) is None:
+                raise Refused(f"{slug} is not in {to} alone after the move: run `shoal move-role` by hand and read what it says")
+            run.mark("role:" + slug, outcome=f"move:{to}", new=new)
+            print(f"move: {slug} is in {to}" + (f" as {new}" if new != slug else ""))
     return True
 
 
@@ -646,7 +682,10 @@ def step_close(run: Run, a) -> bool:
             print(f"[dry-run] CLOSE BOARD {b['board']}")
         print(f"[dry-run] write {NOTE_FILE} beside the spec")
         return True
-    refuse = unconfirmed(run, a) + board_blockers(run)
+    live = sources.live_specs(run.led.root)
+    refuse = unconfirmed(run, a) + board_blockers(run) + [h["text"] for h in unfinished_moves(run.spec, live).values()]
+    if any(not did("close:host:" + h) for h in hosts):
+        refuse += job_wait_lines(survey(run.spec, run.view, plan, light=True)[0])
     if refuse:
         print("close: not started:\n  - " + "\n  - ".join(refuse))
         return False
@@ -715,7 +754,8 @@ def retired_note(run: Run) -> str:
          f"--shoal {run.sid}`. `shoal unretire --shoal {run.sid}` brings the spec back, without its grants.", "", "## Roles", ""]
     for r in plan["roles"]:
         to = moving(r)
-        L.append(f"- **{r['slug']}** " + (f"moved to `{to}`" if to else f"ended; its folder went to its repository's archive (it was "
+        new = (run.done("role:" + r["slug"]) or {}).get("new") or r["slug"]
+        L.append(f"- **{r['slug']}** " + (f"moved to `{to}`" + (f" as {new}" if new != r["slug"] else "") if to else f"ended; its folder went to its repository's archive (it was "
                  f"`{r['folder']}` on {r['host']})" if r["outcome"] == "archive" else
                  f"ended; its folder stays at `{r['folder'] or 'none'}` on {r['host']}")
                  + (f". {r['note']}" if r.get("note") and not to else ""))
@@ -832,11 +872,13 @@ def cmd_verify(sid: str, fix: bool = False) -> int:
         spec, view, led = run.spec, run.view, run.led
     issues, notes, kept = spec_issues(spec, view, led), [], []
     issues += retire_hooks.warning_lines(led)
+    issues += [h["text"] for h in unfinished_moves(spec, sources.live_specs(led.root)).values()]
     got, failed, skipped = survey(spec, view, plan, since=since)
     issues += [f"{h} was not checked: {w}" for h, w in failed.items()]
     notes += [f"{h} runs no role here and was not checked: {w}" for h, w in skipped.items()]
     keep_wt = {(w["host"], w["path"]) for w in plan.get("worktrees") or [] if w["outcome"] == "keep"}
     for h, s in got.items():
+        issues += [x for x in job_wait_lines({h: s}) if x not in issues]
         issues += [f"{h}: unit {u}" for u in sorted(set(s["units"]) | set(s["loaded"]))]
         issues += [f"{h}: running job {u}" for u in s["jobs"]]
         issues += [f"{h}: process {p['pid']} `shoal {p['command']}`{' for ' + p['role'] if p['role'] else ''}" for p in s["processes"]]

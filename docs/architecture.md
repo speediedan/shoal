@@ -72,6 +72,7 @@ to match against), so a group can work from other trackers or a plain file.
 | RUNNING block | `shoal/runblock.py` (`doc-check --refresh-running`) | on demand (the role's checkpoint) | rewrites only the lines between a start doc's `shoal:running` markers from the role's job records (unit state here, or the cached remote read with a 5 s timeout, in parallel), its ledger watcher sidecar and liveness, and its pool reservations (here and each pool host's probe, same timeout); `--create-running` adds the block under the doc's Running heading or as a new `## Running` section; doc-trim never moves it ([`start-doc.md`](start-doc.md)) |
 | lifecycle settings | `shoal/lifecycle.py` (`lifecycle show`), `<repository>/.shoal/lifecycle.toml` | always | a repository's role-document layout, tiers, header cap, cadences and hooks; hooks only for repositories in the host's `[lifecycle] trusted_repos` ([`lifecycle.md`](lifecycle.md)) |
 | checkpoint advice | `shoal/checkpoint.py` (`lifecycle checkpoint`, `queue --restart-ready`) | restart-ready (unless checkpoint mode is `off`) | read-only doc and refs checks in a bounded child (15 s); the reference scan reads for at most 9 s, the directory's own files first, and past that reports `partial: N of M files` with candidates withheld instead of timing out; counts and samples in the queue event, always advisory; for a role whose `[checkpoint] archive` mode is `auto` (one mode, or per role), the `shoal archive --strict` command, with absolute paths, the role runs itself, never for a directory another role's start doc shares (scoped where a symlinked start doc's target lives); model distillation is the role's own work ([`lifecycle.md`](lifecycle.md)) |
+| role moves | `shoal/move_role.py` (`move-role`) | on demand | takes a role to another shoal with its queue, claims, offers, asks, wait and mail, references rewritten; `role-moved` in both ledgers; a re-run finishes an interrupted move ("Moving a role to another shoal", below) |
 | retirement hooks | `shoal/retire_hooks.py`, `retire`, `remove-role`, `remove-session`, `lifecycle retire-hook` | trusted `[hooks] on_retire` (opt-out: `--no-archive`) | lock and preflight before teardown, hook after root removal, fresh safety recheck, durable operator-visible outcomes and idempotent retry; routed workers retain the document-host lock ([`lifecycle.md`](lifecycle.md)) |
 | archive | `shoal/archive.py` (`archive`, `--restore`, `--cold`) | always | reference-aware warm archival of role documents: refuses roots and live-referenced files (a directory the run empties counts as a file), one commit of exactly its paths, an append-only manifest per directory, undone when the commit does not land, a refusing hook's output kept whole under the git directory ([`archive.md`](archive.md)) |
 | references | `shoal/refs.py` (`refs`) | always | read-only: the start-doc roots live specs and standalone sessions name, what names each file of a role directory (classes, archive candidates, untracked and dangling), and `--resolve`: where a path a document names is now (live, warm, cold, restored, gone), from the manifests checked against the tree; text files include data tables (`.csv`, `.tsv`) and any `[refs] text_ext`; owners are per start doc, a symlinked start doc's target is a root, and `--age-floor-all` holds back fresh history-only files ([`refs.md`](refs.md)) |
@@ -993,7 +994,7 @@ attempt(s)"). A restart already under way (the role's restart lock) is not a fai
 | `checkout-stuck` (when `watch_checkouts` lists it) | a shared checkout has an operation left in progress, a local file differing from one its upstream changed, or commits on both sides; behind alone is not stuck | page 60 |
 | `stale-active` (when `continuation` is off) | status `active`, no ledger write, session between turns | wake 90, page 180 |
 | `wait-expired` (`waitdiscipline`) | a waiting status past its capped rescan | wake 0, wake 60, page 120 |
-| `blocking-unscheduled` (`waitdiscipline`) | a peer's `session-blocked` wait names this role's item and the item is not in its queue (an item the peer holds itself never counts: it waits on this role, not on its queue) | wake 30, page 120 |
+| `blocking-unscheduled` (`waitdiscipline`) | a peer's `session-blocked` wait names this role's item and the item is not in its queue (an item the peer holds itself never counts: it waits on this role, not on its queue; nor does one that is done, or that this role passed on since the peer recorded the wait: the peer's blocker is then stale, and the peer's to update) | wake 30, page 120 |
 | `parked-work` | idle, or waiting on anything but `local-ci`, while a next item has no recorded blocker, or (`blockers`) only a stale one (not `fill=none`, not during a freeze); keyed by the items | wake 30, wake 90, page 180 |
 | `blocker-resolved` (`blockers`) | as `parked-work`, for a next item whose `<role>:<repo#n>`, `upstream:`, `lease:` or own-run (`job:`, `gh-run:`, `az-build:`, `time:`) blocker cleared (not one that expired, not an `ask:`); keyed by item, blocker and when it was recorded: `queue` refuses to record a blocker that has cleared, so a new `since` means the role saw it pending again (a lease taken again, a build or run re-run under its id), and the same instance is woken at most once per `rewake_min`. Skipped, said once, when the role already has the news: the blocker is the target the role waits on (its waiter, the watcher's WAIT RESOLVED and `wait-resolved` cover that), the watcher delivered WAIT RESOLVED for it (its sidecar's `waitdone:` ids), or a `wait-resolved` wake named it (the quorum's `told`, kept `rewake_min`). Measured 2026-11-20..26: 165 such wakes, 59 naming the role's wait target; where one blocker cleared twice, it was mostly a re-run under one id that the role also waited on. A `time:` blocker the role set itself was the only one in 20 of the 165, so `time:` blockers are not held while offline; nor is the condition, since it needs only the role. The wake asks the role to look (mail, the item's notes) before starting: a cleared blocker is not by itself a go | wake at sighting, once; `parked-work` escalates if the role does nothing |
 | `asks-on-return` | the maintainer came back (`user-offline` off, 3 min to 12 h ago) and a role holding asks (or waiting on the maintainer) has not written since; keyed by the return. `offline off` asks each other host to wake its own roles at once; this is the fallback when a host could not be reached; not held by the settle window | wake, once a return |
@@ -1204,7 +1205,7 @@ own, so it runs to its end and its result waits too. The code holds this in four
 
 Both ends of a park are in the ledger, written by `shoal`: `role-parked` {role, parked_by, note, until} and
 `role-unparked` {role, unparked_by, cause, note, until, parked_at, parked_by, park_note, session}. `cause` is what ended it:
-`unpark`, `restart` (`restart --only`), `aux-launch`, `until` (the quorum, its target resolved) or `offer` (the quorum, an
+`unpark`, `restart` (`restart --only`), `move` (`move-role`), `aux-launch`, `until` (the quorum, its target resolved) or `offer` (the quorum, an
 offer to an auto-parked role). `unparked_by` is `--by` (an operator seat gives its label), else `$SHOAL_SLUG`, else `user`;
 `shoal` for the quorum. `show` lists the last five of both and `ui tail` names them. The maintainer is told of the automatic
 ones (`until`, `offer`) once, as plain mail and not as a page: one `info` message for the roles that came back together
@@ -1237,6 +1238,48 @@ its brief keeps the old fill until its next restart. A running watcher reloads t
 self-filling role's board wakes follow at its next tick. The aux lane always fills itself. A `parked.until` wait target is checked
 by the quorum each run, outside a freeze: once its provider reads it resolved (unknown never counts), the role
 is restarted, at most once per 30 minutes.
+
+**Moving a role to another shoal.** `shoal move-role --from <shoal> --to <shoal> --only <role>[,<role>]` (`move_role.py`) runs on the role's own host (from another
+host it goes over the route, or prints the command to run there). What moves:
+
+- the role's definition: harness, model, account, host, start doc, fill, working context, its entries under
+  `features.health` and `features.autopark`, and its `seq`, so its tags go on (`<role>-r4` there, `<role>-r5` here);
+- its latest queue (active, next, blockers, open and held asks: an ask's id is a hash of its text, so it stays the same), its
+  open claims, the offers addressed to it, its unread mail and unanswered requests, and its recorded wait.
+
+References are rewritten. `<role>:<item>` keeps its form when that role moves in the same command or moved before, with its
+new name; when it stays, it becomes `hold:<old shoal>/<role>:<item>`, since the new shoal may have a role of that name.
+`job:<name>` becomes the full unit name. Mail from the maintainer keeps its writer; a peer's comes from `shoal` and
+names the peer, and a reply goes to the old ledger as `ext:<role>`.
+
+What does not move:
+
+- **Grants.** They are signed per shoal. The plan prints the `shoal grant` command for each that the new shoal lacks, and nothing
+  is signed.
+- **History.** It stays in the old ledger. Both ledgers get a `role-moved` system event {role, `to_shoal` or `from_shoal`, other_role,
+  other_event, tag, session}, which `show`, the digest (`moved`) and role-time (the end of its membership) read.
+- **The session.** It must be parked or at a boundary (idle, or waiting with no turn, no open question, no attached client and no
+  background work but its own waiters). A live role is stopped and a fresh session starts in the new shoal from its
+  start doc; a parked one arrives parked (`--launch` starts it). The archive hook does not run: the folder is in use.
+- **An item the new shoal has done, or that another role there holds or was offered.** It is left out of the queue, printed as
+  `LEFT` and named in the role's arrival message. An item outside the new shoal's repositories or board does move, and is
+  printed as `outside`.
+- **Passes, pool reservations and pending `transfer` requests**, which are about the old shoal.
+
+**Running jobs carry on.** A job unit is named for the shoal that started it, and its record, log and exit code stay there.
+The role's wait names the full unit (`job:shoal-<old shoal>-<role>-<name>`), and `jobs.unit_shoal` finds the files from that name, so
+the wait resolves, wakes the role and shows the exit code as before. The job's record is also linked into the new shoal's job
+directory, so `job status`, the RUNNING block and plain `job:<name>` find it until the role starts one of that name. Keep
+the old shoal's state directory (`/tmp/<id>`) until these jobs have ended.
+
+**An interruption is finished by the same command.** The steps are `stop`, `mark` (the old spec: no session, `parked.moving`,
+the journal), `arrive` (the new spec: parked, the same record), `carry` (the new ledger), `leave` (the old ledger: a
+goodbye, releases, withdrawals), `link` (both `role-moved` events), `drop` (the old spec), `settle` and `launch`. Event ids are
+made from the move's id and the event carried, so a re-run writes only what is missing. From `mark` to `settle` the role has
+no session, and `restart`, `unpark`, `park` and `remove-role` refuse both copies (`park.under_move`), so there are never two live
+ones. The move holds the context restarter's lock for both names. `--dry-run` prints the whole plan from the local clone and
+writes nothing: no pull, no lock. A source left with no roles takes no restart until it gets one or is retired. Claims are
+per ledger: an item that moved is free in the old shoal, whose roles are told not to take it.
 
 **Timers in `doctor`.** Each `shoal-<id>-*.timer` is judged by its own `ActiveState`: `active`
 (sub-state `waiting`, `running` or `elapsed`) is good, so a timer whose service is activating or
@@ -1776,7 +1819,7 @@ wakes a role or runs a model turn.
   ledger watcher is alive and armed for the same session is between turns, not missing; the probe
   reports it as `between` and the ledger status classifies it. The watcher sidecar is host-local,
   so this is decided where the session runs and travels in the native cache.
-- **Population exit**: a `role-removed` system event (written by the `shoal` writer) ends the role's
+- **Population exit**: a `role-removed` system event, or a `role-moved` one to another shoal (written by the `shoal` writer), ends the role's
   membership at its `ts`; a role added back later keeps its later spans. A role that leaves the
   spec without that event gets a closing membership record at the first tick that no longer finds
   it. Membership is rewritten whenever it changes, and the last record for a role wins.
@@ -2070,14 +2113,19 @@ It also needs a `why`, the first line of `RETIRED.md`. Applying the plan is the 
 1. **Settle** goes on only when nothing is in the way, and lists everything that is: a running job, an active item, an open
    or held ask of a role that ends, a worktree with unpushed work, a host that does not answer, or an archive hook the role's
    host does not trust (with the exact `[lifecycle] trusted_repos` line to add there). A moving role takes its worktrees and
-   asks along, and a parked one its active item. It is checked again before close, and before any step run alone.
-2. **Move** runs `shoal move-role` for each `move:<shoal>` role on the role's own host.
+   asks along (the plan notes unpushed work in them), and a parked one its active item. It is checked again before close, and before any step run alone.
+2. **Move** runs `shoal move-role` for the `move:<shoal>` roles, all that go to one shoal together. A move that was interrupted
+   is finished by this step, or by the command settle prints when the plan says something else. Until then the role is
+   never ended or archived.
 3. **Archive** ends each other role on its own host: the optional final checkpoint, then its session and watcher stop, its
    claims and offers go back, the spec records it as parked with `ended`, and its hook runs
    ([`lifecycle.md`](lifecycle.md), "Retirement and recovery").
 4. **Close** writes the final report and marks the spec retired. It then removes units, processes, `/tmp/<id>` and pool
    worktrees on every host over the `[hosts]` routes, and writes `RETIRED.md`. A file in `/tmp/<id>` that shoal did not write
-   moves to `state-kept/` in the data directory.
+   moves to `state-kept/` in the data directory. Job logs are compressed and kept for good; no timer removes them. A moved
+   role's job records and exit codes stay in the old shoal's `/tmp/<id>/jobs`, so close and `--verify` refuse, naming the role
+   and target, while a live shoal's current wait, queue blocker or `parked.until` names a job of this shoal. Once the role has
+   taken the result up, run the same command again. The links it brought to its new shoal (`moved-*`) go with the records.
 5. **Verify** proves that nothing is left running or rewritten on any host, and lists what was kept. It exits 0 only when
    clean; a host a role ran on that does not answer is not clean. `--fix` cleans leftovers, also those of a shoal retired
    before these steps existed. It never removes data or transcripts.

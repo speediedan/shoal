@@ -522,12 +522,15 @@ def build(spec: ShoalSpec, view=None, items: list[dict] | None = None, no_model:
                 unowned.append(it["item"])
     rel = release_items(items, release, view)
     unboarded = [it["item"] for it in items if it.get("unboarded")]
+    from ledger import move_line  # a lane that left or came: whose items these were, and where to ask
+    moved = [f"{e['ts']} {move_line(e)}" for e in (view.moves if view is not None else [])]
     if live:
-        doc = dict(sem_doc, unowned=unowned, boards=boards, release=rel, unboarded=unboarded)
+        doc = dict(sem_doc, unowned=unowned, boards=boards, release=rel, unboarded=unboarded, moved=moved)
         return doc
     doc = {"shoal": spec.sid, "generated_utc": now_iso(), "sources": src_desc, "ranking": "keyword",
            "n_items": len(items), "items": {it["item"]: it for it in items},
-           "roles": roles, "unowned": unowned, "boards": boards, "release": rel, "unboarded": unboarded}
+           "roles": roles, "unowned": unowned, "boards": boards, "release": rel, "unboarded": unboarded,
+           "moved": moved}
     if sem_doc is not None:
         for r in fillers:  # the keyword ranking means nothing for a lane with no brief
             if getattr(r, "aux", False):
@@ -735,6 +738,8 @@ def cmd_digest(a) -> int:
             print(f"matcher: {note}", file=sys.stderr)
         for line in closed_boards(doc):
             print(line)
+        if doc.get("moved"):
+            summary += f"; moved roles: {len(doc['moved'])} ({doc['moved'][-1]})"
         if a.dry_run:
             print("[dry-run] " + summary)
         else:
@@ -758,6 +763,8 @@ def cmd_digest(a) -> int:
                   f"`shoal digest --shoal {spec.sid} --refresh`")
             return 1
     if a.slug:
+        for line in docmem.get("moved") or []:
+            print(f"# {line}")
         rows = (docmem.get("roles") or {}).get(a.slug)
         if rows is None:
             print(f"{a.slug} is not a self-filling role in the digest")

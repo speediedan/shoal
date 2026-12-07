@@ -105,10 +105,12 @@ def foreground_roles(spec):
 
 
 def removals(events):
-    """{slug: removal time} from the ledger's `role-removed` system events (the latest per role)."""
+    """{slug: removal time} from the ledger's `role-removed` system events, and `role-moved` ones to another shoal (the
+    latest per role)."""
     out = {}
     for e in events or []:
-        if e.get("type") == "system" and e.get("event") == "role-removed" and e.get("role"):
+        if e.get("type") == "system" and e.get("role") and \
+                (e.get("event") == "role-removed" or (e.get("event") == "role-moved" and e.get("to_shoal"))):
             t = _epoch(e.get("ts"))
             if t is not None:
                 out[e["role"]] = t

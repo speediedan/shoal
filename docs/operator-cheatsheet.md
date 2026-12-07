@@ -254,6 +254,19 @@ export S=<id> SPEC=<path to the group's spec>
     shoal remove-session --session <label> [--force] [--dry-run]           # a saved standalone session, out for good
     ```
 
+- Move a role to another shoal, with its queue, claims, offers, asks, wait and unread mail. It must be parked or at a
+  boundary; a live role starts fresh there from its start doc, a parked one stays parked. Read the plan first: `LEFT` is an
+  item that cannot come (done there, or in another role's hands), `outside` one the new shoal's board does not cover, `GRANT`
+  one you would sign there yourself (grants never move). History stays in the old ledger, and `show` in both says where
+  the role went. Interrupted: run the same command again; until then nothing else can start either copy:
+
+    ```bash
+    shoal move-role --from <shoal> --to <shoal> --only <role>[,<role>] --dry-run   # the whole plan; writes nothing
+    shoal move-role --from <shoal> --to <shoal> --only <role>[,<role>] [--as <new name>] [--launch] [--yes]
+                                                  # name roles that wait on each other in one command; --as <role>=<new>
+                                                  # with several; --launch starts a parked one
+    ```
+
 - A role past its context limit may defer its own handover once at a time, for an active critical path only (a
   deferral grows the context every later cold wake pays for). It ends at the earliest of its end resolving,
   `features.health.context_defer_h` (6 h) or `context_defer_k` (750k); the handover follows at the first quiet boundary

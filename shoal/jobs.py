@@ -68,25 +68,30 @@ PASS_ENV = ("PATH", "HOME", "USER", "LANG", "VIRTUAL_ENV", "PYTHONPATH", "HF_HOM
             "GH_TOKEN_FILE")
 
 
+def records(sid: str) -> list[dict]:
+    """Every job record a shoal lists on this host, by file name. One that does not read is left out, never an error: a link
+    a role brought from another shoal (`bring_record`) dangles once that shoal's scratch directory is gone."""
+    sdir, out = paths(sid, "x")["sdir"], []
+    for f in sorted(os.listdir(sdir)) if os.path.isdir(sdir) else []:
+        if not f.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(sdir, f)) as fh:
+                m = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict):
+            out.append(m)
+    return out
+
+
 def running_siblings(sid: str, slug: str, name: str = "") -> list[str]:
     """The names of `slug`'s other jobs whose units are still active on this host (a placed job on another host is not
     read here: that would be an ssh per health run). A wait on a job that ended while its siblings run is a wait to
     re-point, not a job to act on (2026-11-18: a role's `job:` wait resolved with two sibling jobs queued for a lease,
     and it slept on, its target done)."""
-    sdir = paths(sid, "x")["sdir"]
-    out = []
-    try:
-        for f in sorted(os.listdir(sdir)):
-            if not f.endswith(".json"):
-                continue
-            m = json.load(open(os.path.join(sdir, f)))
-            if m.get("slug") != slug or m.get("name") == name or m.get("host"):
-                continue
-            if unit_state(m.get("unit", "")).get("ActiveState") in ("active", "activating"):
-                out.append(str(m.get("name")))
-    except (OSError, ValueError):
-        pass
-    return out
+    return [str(m.get("name")) for m in records(sid) if m.get("slug") == slug and m.get("name") != name and not m.get("host")
+            and unit_state(m.get("unit", "")).get("ActiveState") in ("active", "activating")]
 
 
 def now_iso() -> str:
@@ -102,11 +107,50 @@ def unit_name(sid: str, slug: str, name: str, prefix: str = UNIT_PREFIX) -> str:
 
 
 def find_unit(sid: str, slug: str, name: str) -> str:
-    """The unit a job name refers to."""
-    return unit_name(sid, slug, name)
+    """The unit a job name refers to: the role's own, or, with no record of that, the one a role that moved here brought
+    with it (move_role.py links its record), whose unit keeps the name of the shoal it was started in."""
+    unit = unit_name(sid, slug, name)
+    if slug and name and not os.path.exists(paths(sid, unit)["meta"]):
+        return str(job_meta(sid, name, slug).get("unit") or unit)
+    return unit
+
+
+def unit_shoal(sid: str, unit: str) -> str:
+    """The shoal whose directories hold `unit`'s record and status files: `sid`, unless the unit's own name starts with
+    another shoal that has its record. A role that moved waits on the jobs it left running by their full unit names
+    (`job:shoal-<old shoal>-<role>-<name>`), and reading them under the new shoal would find no exit code: the wait
+    would never resolve."""
+    if not unit.startswith(UNIT_PREFIX + "-") or "/" in unit:
+        return sid
+    parts = unit.split("-")[1:]
+    for other in [sid] + ["-".join(parts[:n]) for n in range(1, len(parts))]:
+        if os.path.exists(os.path.join(state_dir(other), "jobs", f"{unit}.json")):
+            return other
+    return sid
+
+
+def bring_record(sid: str, slug: str, meta: dict) -> str:
+    """List a job of a role that moved to `sid` among its jobs there (`job status`, its name as a wait target, the RUNNING
+    block). The unit, its log and its exit code stay where they are (`unit_shoal`), so this is a link to the record,
+    or a copy naming the role's new slug. Its file name is not the unit's, which is how the record itself is found."""
+    src = os.path.realpath(paths(sid, meta["unit"])["meta"])
+    sdir = paths(sid, "x")["sdir"]
+    dst = os.path.join(sdir, f"moved-{meta['unit']}.json")
+    os.makedirs(sdir, exist_ok=True)
+    tmp = f"{dst}.tmp"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    if meta.get("slug") == slug:
+        os.symlink(src, tmp)
+    else:
+        with open(tmp, "w") as fh:
+            json.dump(dict(meta, slug=slug), fh, indent=1)
+    os.replace(tmp, dst)
+    return dst
 
 
 def paths(sid: str, unit: str) -> dict[str, str]:
+    sid = unit_shoal(sid, unit)
     jdir = os.path.join(data_dir(sid), "jobs")
     sdir = os.path.join(state_dir(sid), "jobs")
     return {"log": os.path.join(jdir, f"{unit}.log"), "rc": os.path.join(sdir, f"{unit}.rc"),
@@ -710,16 +754,7 @@ def last_line(path: str) -> str:
 
 def job_meta(sid: str, name: str, slug: str = "") -> dict:
     """The recorded meta of a job by name (any role's, or `slug`'s), or {}."""
-    sdir = paths(sid, "x")["sdir"]
-    try:
-        for f in os.listdir(sdir):
-            if f.endswith(".json"):
-                m = json.load(open(os.path.join(sdir, f)))
-                if m.get("name") == name and (not slug or m.get("slug") == slug):
-                    return m
-    except (OSError, ValueError):
-        pass
-    return {}
+    return next((m for m in records(sid) if m.get("name") == name and (not slug or m.get("slug") == slug)), {})
 
 
 def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
@@ -1214,17 +1249,11 @@ def _swap_text(meta: dict) -> str:
 
 
 def cmd_status(a) -> int:
-    sdir = paths(a.sid, "x")["sdir"]
-    try:
-        metas = sorted(f for f in os.listdir(sdir) if f.endswith(".json"))
-    except OSError:
-        metas = []
+    metas = [m for m in records(a.sid) if m.get("unit")]
     if not metas:
         print("no jobs recorded")
         return 0
-    for f in metas:
-        with open(os.path.join(sdir, f)) as fh:
-            m = json.load(fh)
+    for m in metas:
         if a.slug and m.get("slug") != a.slug:
             continue
         if m.get("host"):
