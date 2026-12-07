@@ -169,6 +169,24 @@ test("an open ask reads as an ask over a CI wait, and a seat's card names its ho
   assert.ok(M.cardLines(vm, "ext:seat").rows.some(([k, v]) => k === "host" && v === "host-z"));
 });
 
+test("writers that are no roles and wrote to each other lay out, and a moved one sits beside its role", () => {
+  // 2026-12-07: three roles moved to a new shoal; their old shoal's messages between them broke the global view
+  const d = structuredClone(doc);
+  const gone = [`${A}:gone-a`, `${A}:gone-b`];
+  for (const id of gone) d.nodes.push({ id, kind: "writer", shoal: A, label: id.split(":")[1], alias_of: null, state: { class: "unknown" }, metrics: {} });
+  const home = d.nodes.find((n) => n.kind === "role" && n.shoal === B).id;
+  d.nodes.push({ id: `${A}:moved`, kind: "writer", shoal: A, label: "moved", alias_of: home, state: { class: "unknown" }, metrics: {} });
+  const msg = (src, dst) => d.edges.push({ id: `${src}|${dst}|msg`, src, dst, class: "msg", n_rate: 1, n_1h: 1, n_24h: 1, rate_per_h: 1, last_ts: null, last_age_s: 30, shoal: A });
+  msg(gone[0], gone[1]); msg(gone[1], gone[0]); msg(`${A}:moved`, gone[0]);
+  for (const view of ["global", A, B]) {
+    const vm = M.buildModel(d, view), lay = L.layoutGraph(vm);
+    assert.ok(finiteDeep([...lay.pos.values()]), view);
+    assert.ok(finiteDeep(S.buildScene(vm, lay, { width: 1000, height: 700, tf: G.identity() }).items), view);
+  }
+  const lay = L.layoutGraph(M.buildModel(d, "global")), at = (id) => lay.pos.get(id), c = (s) => lay.clusters.find((x) => x.id === s);
+  assert.ok(G.dist(at(`${A}:moved`), c(B)) < G.dist(at(`${A}:moved`), c(A)), "a moved role's old name is drawn at its new shoal");
+});
+
 test("blocked-on edges present; alias edge in global view only", () => {
   const bo = (vm) => vm.edges.filter((e) => e.cls === "blocked-on").map((e) => e.id).sort();
   // the multi-shoal view merges each pair into one edge, drawn as its most important class (a blocker)

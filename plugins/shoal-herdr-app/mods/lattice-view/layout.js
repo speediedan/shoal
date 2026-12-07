@@ -95,7 +95,8 @@ export function layoutTargets(vm) {
         placed.push({ id: n.id, c, a, r: cr });
         continue;
       }
-      const nb = [...(vm.neighbors.get(n.id) ?? [])].map((id) => vm.byId.get(id)).filter((m) => m && m.shoal && clusterOf.has(m.shoal));
+      // only neighbours that have a place: two writers that are no roles (two removed or moved ones) may have written to each other
+      const nb = [...(vm.neighbors.get(n.id) ?? [])].map((id) => vm.byId.get(id)).filter((m) => m && clusterOf.has(m.shoal) && m.kind === "role" && targets.has(m.id));
       if (!nb.length) {
         // no traffic in view: a quiet arc above the hub, not a far ring that shrinks the fit
         loose.push(n.id);

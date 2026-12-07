@@ -192,6 +192,25 @@ def node_id(sid: str, name: str, roles: set[str]) -> str:
     return f"{sid}:{name}"
 
 
+def moved_homes(events: list[dict], roles: dict[str, set[str]]) -> dict[str, str]:
+    """{node id in the old shoal: node id now} for roles that `shoal move-role` took to a shoal on this picture. Its old
+    ledger still names it, so its traffic there would show as a writer nobody knows."""
+    hop = {}
+    for e in sorted(events, key=lambda e: e["ts"]):
+        if e.get("type") == "system" and e.get("event") == "role-moved" and e.get("to_shoal"):
+            hop[f"{e['_sid']}:{e.get('role')}"] = f"{e['to_shoal']}:{e.get('other_role') or e.get('role')}"
+    out = {}
+    for old in hop:
+        at, seen = old, set()
+        while at in hop and at not in seen and at.split(":", 1)[1] not in roles.get(at.split(":", 1)[0], set()):
+            seen.add(at)
+            at = hop[at]
+        sid, _, slug = at.partition(":")
+        if at != old and slug in roles.get(sid, set()):
+            out[old] = at
+    return out
+
+
 def repo_map(spec) -> dict[str, str]:
     """{repo name (lower): `owner/repo`} from the spec's repos (else the host's default repos)."""
     out = {}
@@ -829,7 +848,8 @@ class GraphBuilder:
             if alias:
                 edge(eid, alias, "alias", None, structural=True)
 
-        # -- every edge and event endpoint is a node (a removed role, an unknown writer)
+        # -- every edge and event endpoint is a node (a removed role, one that moved to another shoal, an unknown writer)
+        homes = moved_homes([e for s in role_slugs for e in self.tail.events(s)], {s: set(sl) for s, sl in role_slugs.items()})
         tail_events = self._tail(since)
         ends = {x for e in edges.values() for x in (e.src, e.dst)}
         ends |= {x for ev in tail_events["events"] for x in (ev["src"], ev["dst"]) if x}
@@ -837,7 +857,7 @@ class GraphBuilder:
             if x in nodes or x.endswith(":*"):
                 continue
             sid, _, name = x.partition(":")
-            nodes[x] = {"id": x, "kind": "writer", "shoal": sid or None, "label": name or x,
+            nodes[x] = {"id": x, "kind": "writer", "shoal": sid or None, "label": name or x, "alias_of": homes.get(x),
                         "state": {"class": "unknown", "event": "", "group": ""}, "metrics": {}}
 
         hagg = {h: collections.Counter() for h in hosts}
