@@ -122,6 +122,17 @@ def stop_session(role, dry_run: bool = False) -> str:
     return f"no {role.ecosystem} stop: the session is idle between wakes, and clearing it ends them"
 
 
+def under_move(role) -> str:
+    """Why nothing else may restart, park or remove this role now ('' when it may): an interrupted `shoal move-role` left
+    its record in both shoals, stopped, and only finishing the move says which one it belongs to. Once the role is in the
+    new shoal alone (phase `launch`) it is an ordinary parked role there."""
+    m = (getattr(role, "parked", None) or {}).get("moving") or {}
+    if not m or m.get("phase") == "launch":
+        return ""
+    return (f"{role.slug} is being moved from {m.get('from')} to {m.get('to')} and the move did not finish: run it again "
+            f"to finish it: `{m.get('cmd')}`")
+
+
 def park(spec, spec_path: str, slugs: list[str], note: str = "", until: str = "", by: str = "user",
          force: bool = False, dry_run: bool = False) -> int:
     from ledger import SYSTEM_WRITER, Ledger, View
@@ -143,6 +154,9 @@ def park(spec, spec_path: str, slugs: list[str], note: str = "", until: str = ""
             return 1
         if not is_local(r, spec):
             print(f"park: {s} runs on another host: park it there (shoal park --spec <its clone's spec> --only {s})")
+            return 1
+        if under_move(r):
+            print(f"park: REFUSED: {under_move(r)}")
             return 1
         q = view.current_queue(s) or {}
         if q.get("active") and not force:
@@ -768,6 +782,9 @@ def _remove_role(spec, spec_path: str, slug: str, force: bool = False, dry_run: 
         return 2
     if not is_local(role, spec):
         print(f"REFUSED: {slug} runs on {host_of(role, spec)}: remove it on its own host")
+        return 1
+    if under_move(role):
+        print(f"REFUSED: {under_move(role)}")
         return 1
     if role.session and session_held(role, spec.dir):
         print(f"REFUSED: {slug}'s {role.ecosystem} session is held by a running turn or an attached client, and nothing here "

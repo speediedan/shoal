@@ -102,11 +102,50 @@ def unit_name(sid: str, slug: str, name: str, prefix: str = UNIT_PREFIX) -> str:
 
 
 def find_unit(sid: str, slug: str, name: str) -> str:
-    """The unit a job name refers to."""
-    return unit_name(sid, slug, name)
+    """The unit a job name refers to: the role's own, or, with no record of that, the one a role that moved here brought
+    with it (move_role.py links its record), whose unit keeps the name of the shoal it was started in."""
+    unit = unit_name(sid, slug, name)
+    if slug and name and not os.path.exists(paths(sid, unit)["meta"]):
+        return str(job_meta(sid, name, slug).get("unit") or unit)
+    return unit
+
+
+def unit_shoal(sid: str, unit: str) -> str:
+    """The shoal whose directories hold `unit`'s record and status files: `sid`, unless the unit's own name starts with
+    another shoal that has its record. A role that moved waits on the jobs it left running by their full unit names
+    (`job:shoal-<old shoal>-<role>-<name>`), and reading them under the new shoal would find no exit code: the wait
+    would never resolve."""
+    if not unit.startswith(UNIT_PREFIX + "-") or "/" in unit:
+        return sid
+    parts = unit.split("-")[1:]
+    for other in [sid] + ["-".join(parts[:n]) for n in range(1, len(parts))]:
+        if os.path.exists(os.path.join(state_dir(other), "jobs", f"{unit}.json")):
+            return other
+    return sid
+
+
+def bring_record(sid: str, slug: str, meta: dict) -> str:
+    """List a job of a role that moved to `sid` among its jobs there (`job status`, its name as a wait target, the RUNNING
+    block). The unit, its log and its exit code stay where they are (`unit_shoal`), so this is a link to the record,
+    or a copy naming the role's new slug. Its file name is not the unit's, which is how the record itself is found."""
+    src = os.path.realpath(paths(sid, meta["unit"])["meta"])
+    sdir = paths(sid, "x")["sdir"]
+    dst = os.path.join(sdir, f"moved-{meta['unit']}.json")
+    os.makedirs(sdir, exist_ok=True)
+    tmp = f"{dst}.tmp"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    if meta.get("slug") == slug:
+        os.symlink(src, tmp)
+    else:
+        with open(tmp, "w") as fh:
+            json.dump(dict(meta, slug=slug), fh, indent=1)
+    os.replace(tmp, dst)
+    return dst
 
 
 def paths(sid: str, unit: str) -> dict[str, str]:
+    sid = unit_shoal(sid, unit)
     jdir = os.path.join(data_dir(sid), "jobs")
     sdir = os.path.join(state_dir(sid), "jobs")
     return {"log": os.path.join(jdir, f"{unit}.log"), "rc": os.path.join(sdir, f"{unit}.rc"),

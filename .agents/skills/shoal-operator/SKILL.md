@@ -201,6 +201,13 @@ hand, or its stop did not take. Detach any client and `shoal park` it again, or 
 The overview and `shoal ui status` say when live roles have no card in the Herdr app (their tabs were closed), with the
 `shoal ui app-open` line that opens them; the app's status bar counts them too, and a click there opens them.
 
+**To move a role to another shoal**, use `shoal move-role --from <shoal> --to <shoal> --only <role>[,<role>]`, never
+`remove-role` and `add-role` by hand: those drop its queue, claims and asks, and run the archive hook on a folder still in use.
+Run it with `--dry-run` first and show the maintainer the plan: `LEFT` items cannot come, `outside` items are not covered by
+the new shoal's board, and each `GRANT` line is one only the maintainer can sign there. Name roles that wait on each other in
+one command. The role must be parked or at a boundary; wait for that rather than cut a turn off. If the command stops
+halfway, run it again: it finishes the move, and until then both copies refuse to start.
+
 With `features.autopark`, an idle role holding nothing is parked after a grace (`parked until
 offer:<role>` in `show`). Offer it work and the quorum relaunches it from its start doc within a
 few minutes; a message alone does not. An attached client keeps a role out, so a role you leave
