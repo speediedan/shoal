@@ -2406,10 +2406,22 @@ needs-you color, the rail's), not the ink grey with nothing open, so the glass y
 glass bowl, and the glass ball's body is colored glass (`YOU_BODY`: 62 to 95 percent of your color, deepened at the far
 limb) with its shading, highlight and shadow as before; the count badge says how much is open. Magenta is at least 33
 apart in Lab from every host color and pastel (the rose host the nearest); a green you would be 22 from the mint pastel.
-And a role in the bowl sits at least `LUNE_MARGIN` (0.2) of its lune's width in azimuth from either edge (`depth.js`
-`luneInner`, with two or more hosts): its sector of the flat view is clamped into that, and the clear-place search
-across a lune keeps to it, so the lune under a role plainly is its host's (before, roles came within 6 percent of a
-lune's width of the line between two hosts). Their order across the lune is the flat view's, as before.
+A role in the bowl kept a fifth of its lune's width in azimuth from either edge.
+
+**A role is clear of the line between two hosts (2026-12-07).** That margin was an angle about the bowl's axis, and the
+lines between the hosts' lunes meet at the bowl's bottom, where an angle is no distance: a role near the bottom passed it
+lying on the line. A role's ball also stands in from the wall, so it is drawn nearer the bottom than where it touches. Over
+the orbits and spins of one to nine roles on two and three hosts, 13 to 42 percent of the roles were drawn over a line, at
+the opening view of a two-host shoal too. The margin is now a distance, `LUNE_MARGIN` (0.06 of the sphere's radius), from
+the line to the role's edge, both along the surface (`depth.js` `meridianGap`) and as drawn. `projectBowl`'s `place` asks
+for it together with the clearances from you, from every other role and from what is in view; a role whose place fails
+one goes to the nearest place on its lune that meets them all (azimuth too, where an orbit moved it only along its
+meridian before). A lune on the camera's side is seen only between the bottom and the near rim, a strip a role's width
+across with the bottom 0.84 of the way out, so with two hosts or more the cut holds the bottom at 0.78
+(`LUNES_POLE_SEEN`: the outer wall shows about 20 degrees at the opening view, from 25; one host is as before). Where the
+strip is still too small for its roles, they go where the least of their clearances is largest, drawn down to 0.7 of their
+size (`ROLE_SMALLEST`). Over the same views every role is now clear of every line, 19 in 20 of them by 0.05 or more. The
+places found are kept (`PLACED`), as polls and orbits ask for the same ones again.
 
 The global view floats you among the globes: `projectLayout` puts your world point at the height halfway between the
 globes' middles, over the hub (your place in the layout, between the shoals), moved `YOU_FORWARD` (0.7) globe radii
@@ -2492,12 +2504,10 @@ of the surface's own color there (`under-`, a box: no path commands), so a faint
 no longer shows its contact shadow through it as if the shadow lay over it. The bowl shows more of its outside from the
 side: the cut is made up to 26 degrees past the last that keeps no camera-facing point (`CUT_MARGIN_MAX`), 17 seen from
 in front (`CUT_MARGIN_FRONT`), easing up with how far round the side the view is (`sideOf`, the 55 to 72 degree ease of
-`bowlSide`), and held at each view so the bottom stays at most 0.84 of the way out to the rim (`BOWL_POLE_SEEN`, the
+`bowlSide`), and held at each view so the bottom stays at most 0.84 of the way out to the rim (`BOWL_POLE_SEEN`; 0.78 with two hosts or more; the
 frame's `cutMargin`: 24.8 degrees at the opening view, 18.4 at the furthest orbit); the far wall rises 29 degrees past
 the equator (from 22). The taller near wall hides most of a lune on the camera's side, so a role not clear of you or of
-the roles placed before it is moved along its meridian, down or up, to the nearest clear place, and at the preset's
-view, if none is, to the clear place on its lune nearest where it was wanted (`LUNE_SEARCH`); orbiting keeps its
-azimuth. In the fixture the global depth scene's worst case at the canvas fit and 1.6x zoom is 2,284 path commands
+another role is moved to the nearest clear place on its lune. In the fixture the global depth scene's worst case at the canvas fit and 1.6x zoom is 2,284 path commands
 (2,278 before) and the bowls 1,428 and 1,005 (1,365 and 969).
 
 Subscription meters are account observations, not per-role token estimates.

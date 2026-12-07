@@ -1425,14 +1425,13 @@ test("2026-11-10: per shoal in depth, the cutout sphere: you at its middle, a lu
       assert.ok(Math.hypot(w.x - (1 - rw) * u.x, w.y - (1 - rw) * u.y, w.z - (1 - rw) * u.z) < 1e-9 && rw > 0.02 && rw < 0.12, "a ball on the inner surface");
       // (below the rim: the far wall rises past the equator, BOWL_FAR_EXTRA, and a role may sit up it)
       assert.ok(Math.hypot(p.x - Rs * q.x, p.y - Rs * q.y) < 1e-9 && s.theta < SP.rimTheta(fr, s.phi), "on the inner surface, in perspective");
-      assert.ok(SP.bowlSeen(fr, u) <= 0.86 + 1e-6 && SP.bowlKept(fr, u), "on the inside, seen through the rim");
+      assert.ok(SP.bowlSeen(fr, u) <= 1.005 && SP.bowlKept(fr, u) && SP.rimNorm(fr, q) <= D.BOWL_VIEW + 0.03, "on the inside, seen through the rim");
       // behind the middle by BOWL_BEHIND, or seen far round the side (the opening view since 2026-11-13) no further forward
-      // than bowlBehind lets it, and well behind you
-      assert.ok(u.z <= D.bowlBehind(fr) + 1e-9 && u.z <= pa.bowl.you.z - 0.2, `${n.label} sits behind you`);
-      // the lune it sits on is its host's: the one under the point of the wall its ball touches (near the bottom, where
-      // the lunes meet, a ball drawn at its middle can be seen over the neighbouring lune by part of its radius)
-      const qu = SP.bowlProject(fr, u), seen = SP.bowlSurfaceAt(fr, p.x / Rs, p.y / Rs);
-      assert.equal(S.bowlHostAt(fr, pa.bands, qu.x, qu.y)?.host, n.host, "the lune under it is its host's");
+      // than bowlNearest lets it, and well behind you
+      assert.ok(u.z <= D.bowlNearest(fr) + 5e-3 && u.z <= pa.bowl.you.z - 0.2, `${n.label} sits behind you`);
+      // the lune seen under its middle is its host's (its edge's margin from the lines: the 2026-12-07 test below)
+      const seen = SP.bowlSurfaceAt(fr, p.x / Rs, p.y / Rs);
+      assert.equal(S.bowlHostAt(fr, pa.bands, p.x / Rs, p.y / Rs)?.host, n.host, "the lune under it is its host's");
       assert.ok(seen && Math.acos(Math.min(1, u.x * seen.x + u.y * seen.y + u.z * seen.z)) < 3 * rw, "and the wall seen under its middle is within its ball of where it sits");
       assert.ok(pa.order.indexOf(n) < pa.order.indexOf(user), "you are drawn nearer than every role");
     }
@@ -1994,7 +1993,6 @@ test("2026-11-12: the arrows orbit the camera, kept in range; the bowl never fli
 
 test("2026-11-12: you float in front of the inside: nearer than the surface behind you at every orbit", () => {
   const la = L.layoutGraph(alpha), user = alpha.nodes.find((n) => n.kind === "user"), roles = alpha.nodes.filter((n) => n.kind === "role");
-  const home = D.projectLayout(alpha, la, D.camera("tilt"));
   for (const name of ["tilt", "iso"]) for (const [ox, oy] of [[0, 0], [-24, 24], [24, -16], [40, 30], [-40, -30], [0, 30], [-30, -10], [90, 0], [90, 40],
     // 2026-11-12, the wider range: each limit, the corners and past them (held at the combined limit)
     [-40, 0], [120, 0], [0, 60], [0, -30], [120, 60], [-120, 60], [-120, -60], [120, -60], [60, 54], [-16, 54]]) {
@@ -2010,14 +2008,11 @@ test("2026-11-12: you float in front of the inside: nearer than the surface behi
     for (const n of roles) {
       const s = pa.surfaceOf.get(n.id), u = SP.bowlPoint(fr, s.theta, s.phi), p = pa.pos.get(n.id);
       assert.ok(u.z < you.z - 0.3, `${at}: ${n.label} behind you`);
-      assert.ok(SP.bowlSeen(fr, u) <= 0.86 + 1e-6 && SP.bowlKept(fr, u), `${at}: ${n.label} still seen through the rim`);
+      assert.ok(SP.bowlSeen(fr, u) <= 1.005 && SP.rimNorm(fr, { x: p.x / Rs, y: p.y / Rs }) <= D.BOWL_VIEW + 0.03 && SP.bowlKept(fr, u), `${at}: ${n.label} still seen through the rim`);
       assert.ok(pa.order.indexOf(n) < pa.order.indexOf(user) && pa.scaleOf.get(user.id) > pa.scaleOf.get(n.id) * 1.12, `${at}: you drawn over ${n.label}, larger`);
       // you never hide a role: it is clear of your disc on screen
       const gap = Math.hypot(p.x - yp.x, p.y - yp.y) - user.visual.r * pa.scaleOf.get(user.id) - n.visual.r * pa.scaleOf.get(n.id);
       assert.ok(gap > 0, `${at}: ${n.label} clear of you by ${gap.toFixed(1)}`);
-      // and a role keeps its azimuth on the surface as the camera orbits; how far down the wall it sits follows the view
-      // and you (it moves down until it is clear of you, and you move on screen as the camera does)
-      if (name === "tilt") assert.ok(Math.abs(s.phi - home.surfaceOf.get(n.id).phi) < 1e-9, `${at}: ${n.label} kept its azimuth`);
     }
     // the scene: a plumb line from you down to the bottom, your shadow where the light's line through you meets the
     // wall, every ring of latitude drawn whole
@@ -2044,7 +2039,7 @@ test("2026-11-12: you float in front of the inside: nearer than the surface behi
   }
   // at the middle (no lift) the shadow is the point opposite its light
   // at the middle (no lift) the shadow is the far end of the light's ray through the middle
-  const fr = home.bowl.frame, L0 = SP.bowlLightDir(fr), s0 = SP.bowlShadowAt(fr);
+  const fr = D.projectLayout(alpha, la, D.camera("tilt")).bowl.frame, L0 = SP.bowlLightDir(fr), s0 = SP.bowlShadowAt(fr);
   assert.ok(Math.hypot(s0.x + L0.x, s0.y + L0.y, s0.z + L0.z) < 1e-12);
 });
 
@@ -2482,7 +2477,7 @@ test("2026-11-13: more of the bowl's outside from the side: the near wall cut up
     const ns = vm.nodes.filter((n) => n.kind === "role" || n.kind === "user").map((n) => [n, sc.nodeScreen.get(n.id)]);
     for (const [n] of ns.filter(([x]) => x.kind === "role")) {
       const s = pa.surfaceOf.get(n.id), u = SP.bowlPoint(f, s.theta, s.phi);
-      assert.ok(SP.bowlSeen(f, u) <= 0.86 + 1e-6 && SP.bowlKept(f, u), `${vm.view}: ${n.label} seen through the opening`);
+      assert.ok(SP.bowlSeen(f, u) <= 1.005 && SP.bowlKept(f, u), `${vm.view}: ${n.label} seen through the opening`);
     }
     for (let i = 0; i < ns.length; i++) for (let j = i + 1; j < ns.length; j++) {
       const [a, p] = ns[i], [b, q] = ns[j];
@@ -2860,8 +2855,12 @@ test("2026-11-18: you are magenta, the needs-you color, in every view, and stand
   }
 });
 
-test("2026-11-18: in the bowl every role sits well inside its own host's lune, LUNE_MARGIN of its width from either edge", () => {
-  const DEG = Math.PI / 180, TAU = 2 * Math.PI;
+// 2026-12-07 (maintainer: "a buffer/margin between the dividing line between the server surfaces"): a role's margin from
+// the line between two hosts was a fifth of its lune's AZIMUTH, and the lines meet at the bowl's bottom, so a role near the
+// bottom passed it lying on the line: 13 to 42 percent of the places below had a role's disc over a line, the opening view
+// of every two-host shoal among them.
+test("2026-12-07: in the bowl every role's edge is clear of the lines between the hosts, on the surface and as drawn, at every orbit", () => {
+  const DEG = Math.PI / 180;
   // the fixture's roles as templates, their CI job hosts dropped (a host that only runs jobs gets a lune of its own)
   const tmpl = doc.nodes.filter((n) => n.kind === "role" && n.shoal === A).map((n) => {
     const { job_host: _h, job: _j, ...state } = n.state ?? {};
@@ -2877,28 +2876,57 @@ test("2026-11-18: in the bowl every role sits well inside its own host's lune, L
     d.edges = d.edges.filter((e) => ids.has(e.src) && ids.has(e.dst));
     return d;
   };
-  assert.ok(D.LUNE_MARGIN >= 0.15 && D.LUNE_MARGIN < 0.5);
-  let checked = 0, least = Infinity;
+  // how far a point is from a line between two hosts as it is drawn (its part in view, finely sampled)
+  const lineOf = (fr, phi) => { const top = SP.seenTheta(fr, phi); return Array.from({ length: 61 }, (_, i) => SP.bowlProject(fr, SP.bowlPoint(fr, (top * i) / 60, phi))); };
+  const gapTo = (l, p) => Math.min(...l.slice(1).map((b, i) => {
+    const a = l[i], dx = b.x - a.x, dy = b.y - a.y, t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(a.x + t * dx - p.x, a.y + t * dy - p.y);
+  }));
+  // the surface's own measure, against a straight search along the meridian
+  for (const [th, phi, a] of [[0.3, 1, 0.2], [1.4, 2, 1.9], [0.8, 0, 2.5], [0.05, 3, 1.5]]) {
+    const v = (t, p) => [Math.sin(t) * Math.cos(p), Math.sin(t) * Math.sin(p), Math.cos(t)], q = v(th, phi);
+    const least = Math.min(...Array.from({ length: 4001 }, (_, i) => { const w = v((i * Math.PI) / 4000, a); return Math.acos(Math.min(1, w[0] * q[0] + w[1] * q[1] + w[2] * q[2])); }));
+    assert.ok(Math.abs(D.meridianGap(th, phi, a) - least) < 2e-3, `the distance to a meridian: ${D.meridianGap(th, phi, a)} and ${least}`);
+  }
+  assert.ok(D.LUNE_MARGIN >= 0.05 && D.ROLE_SMALLEST >= 0.7);
+  const gaps = [], aparts = [];
+  let moved = [];
   for (const counts of [[1], [5], [1, 1], [2, 1], [6, 1], [3, 3], [1, 6], [1, 1, 1], [4, 2, 1], [2, 2, 2], [5, 1, 1], [1, 6, 2]]) {
-    const vm = M.buildModel(shoalWith(counts), A), la = L.layoutGraph(vm);
-    for (const [ox, oy] of [[0, 0], [-8, 0], [40, 0], [80, 40], [120, 0], [0, 60], [-40, -30], [148, 0]]) for (const name of ["tilt", "iso"]) for (const yaw of [0, 1.1]) {
-      const pa = D.projectLayout(vm, la, D.camera(name, yaw, D.orbitBy(name, null, ox * DEG, oy * DEG, true))), fr = pa.bowl.frame;
+    const vm = M.buildModel(shoalWith(counts), A), la = L.layoutGraph(vm), user = vm.nodes.find((n) => n.kind === "user");
+    // the opening view, each limit of the orbit and its corners, between them, and the bowl spun round its axis
+    for (const [ox, oy] of [[0, 0], [-8, 0], [-8, 24], [-8, -16], [40, 0], [80, 40], [120, 0], [0, 60], [-40, -30], [148, 0], [148, 78], [-8, 78]]) for (const yaw of [0, 1.1, 2.2, 3.3, 4.4, 5.5]) {
+      const pa = D.projectLayout(vm, la, D.camera("iso", yaw, D.orbitBy("iso", null, ox * DEG, oy * DEG, true))), fr = pa.bowl.frame, Rs = pa.bowl.R;
       assert.equal(pa.bands.length, counts.length);
-      for (const [id, s] of pa.surfaceOf) {
-        const b = pa.bands.find((x) => x.host === s.host), w = b.a1 - b.a0;
-        assert.equal(s.host, vm.byId.get(id).host, `${id}: on its own host's lune`);
-        if (counts.length < 2) continue;
-        const off = ((s.phi - b.a0) % TAU + TAU) % TAU, edge = Math.min(off, w - off);
-        least = Math.min(least, edge / w);
-        assert.ok(off <= w + 1e-9 && edge >= D.LUNE_MARGIN * w - 1e-9, `${counts} ${name} ${ox},${oy} yaw ${yaw}: ${id} ${(edge / DEG).toFixed(1)} degrees from its lune's edge (${(w / DEG).toFixed(0)} wide)`);
-        // and the lune seen under it on screen is its host's
-        const q = SP.bowlProject(fr, SP.bowlPoint(fr, s.theta, s.phi));
-        assert.equal(S.bowlHostAt(fr, pa.bands, q.x, q.y)?.host, s.host, `${id}: its host's lune under it`);
-        checked++;
-      }
+      const where = `${counts} ${ox},${oy} yaw ${yaw}`, lines = counts.length > 1 ? pa.bands.map((b) => lineOf(fr, b.a0)) : [];
+      const discs = [...pa.surfaceOf].map(([id, s]) => { const p = pa.pos.get(id); return { id, s, x: p.x / Rs, y: p.y / Rs, r: (vm.byId.get(id).visual.r * pa.scaleOf.get(id)) / Rs, rw: pa.casts.find((c) => c.id === `r-${id}`).r0 / Rs }; });
+      const yp = pa.pos.get(user.id), you = { x: yp.x / Rs, y: yp.y / Rs, r: (user.visual.r * pa.scaleOf.get(user.id)) / Rs };
+      discs.forEach((d, i) => {
+        assert.equal(d.s.host, vm.byId.get(d.id).host, `${d.id}: on its own host's lune`);
+        // in view, behind you, clear of you and of every other role
+        assert.ok(SP.rimNorm(fr, d) <= D.BOWL_VIEW + 0.03 && SP.bowlPoint(fr, d.s.theta, d.s.phi).z <= D.bowlNearest(fr) + 5e-3, `${where}: ${d.id} in view`);
+        assert.ok(Math.hypot(d.x - you.x, d.y - you.y) - d.r - you.r > 0.03, `${where}: ${d.id} clear of you`);
+        for (const e of discs.slice(i + 1)) aparts.push(Math.hypot(d.x - e.x, d.y - e.y) - d.r - e.r);
+        assert.ok(!aparts.length || aparts.at(-1) > 0.02, `${where}: ${d.id} apart from the others`);
+        if (!lines.length) return;
+        assert.equal(S.bowlHostAt(fr, pa.bands, d.x, d.y)?.host, d.s.host, `${where}: ${d.id}'s own host's lune under its middle`);
+        const drawn = Math.min(...lines.map((l) => gapTo(l, d))) - d.r, surface = Math.min(...pa.bands.map((b) => D.meridianGap(d.s.theta, d.s.phi, b.a0))) - d.rw;
+        assert.ok(drawn > 0.015 && surface > 0.015, `${where}: ${d.id}'s edge ${drawn.toFixed(3)} from a line as drawn, ${surface.toFixed(3)} on the surface`);
+        if (!ox && !oy && !yaw) assert.ok(drawn > 0.6 * D.LUNE_MARGIN, `${where}: ${d.id} ${drawn.toFixed(3)} from a line at the opening view`);
+        gaps.push(drawn);
+      });
+    }
+    // a role keeps its place on the surface as the camera orbits, moving only to stay clear and in view
+    let prev = null;
+    for (let ox = -8; ox <= 148; ox += 8) {
+      const pa = D.projectLayout(vm, la, D.camera("iso", 0, D.orbitBy("iso", null, ox * DEG, 0, true)));
+      const now = new Map([...pa.surfaceOf].map(([id, s]) => [id, { x: Math.sin(s.theta) * Math.cos(s.phi), y: Math.sin(s.theta) * Math.sin(s.phi), z: Math.cos(s.theta) }]));
+      if (prev) for (const [id, p] of now) { const q = prev.get(id); moved.push(Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z)); }
+      prev = now;
     }
   }
-  assert.ok(checked > 1000 && least >= D.LUNE_MARGIN - 1e-9, `${checked} placements, the least ${least.toFixed(3)} of a lune's width from its edge`);
+  const at = (xs, f) => xs.sort((a, b) => a - b)[Math.floor(f * (xs.length - 1))];
+  assert.ok(gaps.length > 2000 && at(gaps, 0.05) > 0.75 * D.LUNE_MARGIN, `${gaps.length} places, 19 in 20 of them at least ${at(gaps, 0.05).toFixed(3)} from a line`);
+  assert.ok(at(moved, 0.5) < 0.02 && at(moved, 0.9) < 0.2, `a press moves a role ${at(moved, 0.5).toFixed(3)} on the surface, one in ten over ${at(moved, 0.9).toFixed(3)}`);
 });
 
 // ---- freshness (maintainer, 2026-11-22: at startup the lattice and rail showed status not live yet, with nothing to say so)

@@ -120,16 +120,19 @@ you, per-shoal throughput and per-host load.
   from you down the axis to a small ring at the bottom. An edge from you
   is a tapered ribbon (five commands), wide and bright at you and thinner and dimmer at the far wall by the two ends'
   perspective, and an arrowhead is sized with the node it is at, so the edge reads as running away, into the bowl. A
-  role keeps its place on the surface as the camera orbits (where the preset puts it), at least `LUNE_MARGIN` (a fifth
-  of its lune's width) in azimuth from either edge of its lune when there are two hosts or more (`depth.js`
-  `luneInner`), so the lune under it plainly is its host's, moved along its meridian only to
-  stay in view, clear of you, or clear of a role placed before it (at the preset's view, if no place on its meridian is
-  clear, to the nearest clear place on its lune, inside those margins). The cut is a slanted
+  role keeps its place on the surface as the camera orbits (where the preset puts it). With two hosts or more its edge
+  stays `LUNE_MARGIN` (0.06 of the sphere's radius) from the line between two hosts, measured along the surface and as
+  drawn (`depth.js` `meridianGap`, `place`), so the lune under it plainly is its host's: a margin in azimuth comes to
+  nothing at the bottom, where the lines meet. A role whose place is not clear of the lines, of you, of every other
+  role or of what is in view moves to the nearest place on its lune that is. A lune on the camera's side shows only a
+  strip between the bottom and the near rim: with two hosts or more the bottom is held 0.78 of the way out to the rim
+  (`LUNES_POLE_SEEN`), and roles still short of room there share it evenly, drawn down to 0.7 of their size. The search
+  costs a script-only engine about 5 ms (`node --jitless`), so its last results are kept (`PLACED`). The cut is a slanted
   plane: the far wall rises 29 degrees past a hemisphere's rim (so more of the back shows; seen within about 13 degrees
   of its axis, where no lean is needed, the cut is square to the axis at that same height, so the cut and the shade
   move on smoothly through that angle), the near wall is cut lower, but
   short of where the camera would see over it by up to 26 degrees seen from the side (17 from in front, held where the
-  bottom would come within 0.84 of the rim: about 25 at the opening view), so the sphere's outer wall shows as a shell
+  bottom would come within 0.84 of the rim, 0.78 with two hosts or more: about 25 and 20 at the opening view), so the sphere's outer wall shows as a shell
   beside the opening, from its top round to its bottom. The wall has a thickness, so the
   opening has a lip: a lit band between the rim (a turned ellipse) and its outer edge. Everything inside the rim is
   the inner surface, opaque (it hides its own floor behind it) and lit as a hollow is: the light pools where it falls
