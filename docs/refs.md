@@ -25,7 +25,8 @@ No file in the repository holding these docs says that shoal needs them, so a ch
 The JSON form is a versioned contract for such checks:
 
 ```json
-{"v": 1, "hosts": ["<host>"], "unreachable": [{"host": "<host>", "reason": "<why>"}], "specs_from": "<ledger clone>",
+{"v": 1, "hosts": ["<host>"], "unreachable": [{"host": "<host>", "reason": "<why>"}], "named": ["<host a live spec names>"],
+ "specs_from": "<ledger clone>",
  "specs_live": 2, "notes": [],
  "roots": {"<absolute path>": [{"kind": "role", "shoal": "<id>", "slug": "<role>", "parked": false},
                                {"kind": "standalone", "label": "<label>", "host": "<host>"}]}}

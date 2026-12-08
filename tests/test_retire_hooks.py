@@ -368,6 +368,33 @@ sys.exit(subprocess.run(argv,env=env).returncode)
         self.assertEqual(event["hook_env"]["SHOAL_HOST"], "host-b")
         self.assertTrue((self.repo / ".git/hook-complete").exists())
 
+    def test_remove_role_keeps_a_folder_another_host_uses_or_may_use(self):
+        """`remove-role` and the one-step `retire`: the folder of a role on host-b, used by a seat on this host, which
+        host-b has no route to."""
+        self.routed()
+        self.registry.parent.mkdir(parents=True, exist_ok=True)
+        self.registry.write_text(json.dumps({"v": 1, "sessions": [{"label": "seat", "session": "abcdef01-0000-4000-8000-000000000000",
+            "harness": "claude", "doc": str(self.repo / "lane/other.md"), "cwd": str(self.repo)}]}))
+        stub = Path(self.env["SHOAL_SSH"])  # host-b has no route, and a registry of its own
+        stub.write_text(stub.read_text().replace("SHOAL_SERVER='host-b'", f"SHOAL_SERVER='host-b',XDG_CONFIG_HOME={str(self.root / 'xdg-b')!r}"))
+        out = self.call("retire", "--spec", str(self.specfile), expect=1)
+        self.assertIn("(standalone session seat on host-a) still uses the role directory", out)
+        self.assertFalse(json.loads(self.specfile.read_text()).get("retired_utc"))
+        self.assertFalse((self.repo / ".git/hook-calls").exists())
+        self.registry.unlink()
+        self.call("retire", "--spec", str(self.specfile))
+        self.assertEqual(self.events()[-1]["status"], "ok", "what this host read is enough for host-b to go on")
+
+    def test_a_host_a_live_shoal_names_and_nobody_reaches_holds_the_archive(self):
+        self.spec["roles"].append({"slug": "away", "title": "away", "ecosystem": "claude", "session": "", "fill": "none", "server": "host-z",
+                                   "doc": str(self.repo / "away/plan.md")})
+        self.save_spec()
+        out = self.remove_role(expect=1)
+        self.assertIn("cannot read who works on host-z (a live shoal names it and there is no route to it)", out)
+        self.assertEqual(len(json.loads(self.specfile.read_text())["roles"]), 2)
+        self.remove_role("--no-archive")
+        self.assertTrue((self.repo / "lane/plan.md").exists())
+
     def test_routed_roots_are_refreshed_after_removal(self):
         self.routed()
         self.spec["roles"][0]["server"] = ""

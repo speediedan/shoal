@@ -2102,7 +2102,7 @@ operator edits these:
 
 | entry | outcomes | proposed |
 | --- | --- | --- |
-| role | `move:<shoal>`, `archive` (its repository's `on_retire` hook moves its folder), `drop` (end it, leave its folder) | `archive`, or `drop` when there is no hook or the folder also holds another live start doc |
+| role | `move:<shoal>`, `archive` (its repository's `on_retire` hook moves its folder), `drop` (end it, leave its folder) | `archive`, or `drop` when there is no hook or the folder also holds another live start doc, on any host |
 | role `distill` | `true`: ask for one final checkpoint before it ends, and wait up to `distill_wait_min` | `false` |
 | board | `keep`, `close` (GitHub projects only) | `keep` |
 | bulk data | `keep`, `delete` | `keep` (reports, telemetry and records are always kept, job logs are compressed) |
@@ -2115,7 +2115,12 @@ It also needs a `why`, the first line of `RETIRED.md`. Applying the plan is the 
 
 1. **Settle** goes on only when nothing is in the way, and lists everything that is: a running job, an active item, an open
    or held ask of a role that ends, a worktree with unpushed work, a host that does not answer, or an archive hook the role's
-   host does not trust (with the exact `[lifecycle] trusted_repos` line to add there). A moving role takes its worktrees and
+   host does not trust (with the exact `[lifecycle] trusted_repos` line to add there), a folder to archive that another role
+   or a standalone seat on any host uses, or a host that could not be read, so that nobody can say whether one does. The
+   operator's host reads every host's start docs and passes them to each role's host, which adds its own view
+   (`retire_hooks.live_roots`, `retire_host.hook_state`); sharing is checked before trust, so a plan never asks for the trust
+   line of a folder in use (2026-12-07: a role's folder on one host was a live seat's on another, and the plan said only that
+   the hook was not trusted). The archive step reads them again for each role. A moving role takes its worktrees and
    asks along (the plan notes unpushed work in them), and a parked one its active item. It is checked again before close, and before any step run alone.
 2. **Move** runs `shoal move-role` for the `move:<shoal>` roles, all that go to one shoal together. A move that was interrupted
    is finished by this step, or by the command settle prints when the plan says something else. Until then the role is

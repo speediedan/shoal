@@ -481,6 +481,60 @@ class Settle(Fixture):
         (self.root / "host-b-down").touch()
         self.assertIn("host host-b was not checked", self.apply(expect=1))
 
+    def seat(self, host, doc, label="seat"):
+        """A live standalone seat on one of the fake hosts."""
+        reg = {"a": "xdg", "b": "xdg-b", "c": "xdg-c"}[host]
+        self.put(f"{reg}/shoal/ui-standalone.json", json.dumps({"v": 1, "sessions": [
+            {"label": label, "session": "abcdef01-0000-4000-8000-000000000000", "harness": "claude", "doc": str(doc), "cwd": str(self.root)}]}))
+
+    def test_a_folder_a_seat_on_another_host_uses_is_not_archived(self):
+        """2026-12-07: a role on one host had its start doc in the folder of a live seat on another. The plan said only that
+        the hook was not trusted, so the operator's next step was the trust line for it."""
+        self.world()
+        self.seat("a", self.repo / "far/seat_state.md")  # the seat is on the operator's host, the role on host-b (no route back)
+        for trusted in ("/else", self.repo):
+            (self.root / "host-b.toml").write_text(f'[lifecycle]\ntrusted_repos = ["{trusted}"]\n')
+            plan = self.plan(mover=f"move:{self.other}")
+            far = next(r for r in plan["roles"] if r["slug"] == "far")
+            self.assertEqual((far["hook"], far["outcome"]), ("shared", "drop"), trusted)
+            self.assertIn("its folder also holds seat_state.md of standalone session seat on host-a", far["note"])
+            self.plan(mover=f"move:{self.other}", far="archive")
+            out = self.apply("--step", "settle", expect=1)
+            self.assertIn("far cannot be archived: its folder also holds seat_state.md of standalone session seat on host-a", out)
+            self.assertNotIn("under [lifecycle], set", out)
+        # the last check is the role's own host's, and it counts what the operator's read: a seat that came after settle
+        (self.root / "xdg/shoal/ui-standalone.json").unlink()
+        self.plan(mover=f"move:{self.other}")
+        self.apply("--step", "settle")
+        self.apply("--step", "move")
+        self.seat("a", "/elsewhere/repo/far/seat_state.md")  # in another clone of the repository: the same folder
+        out = self.apply("--step", "archive", expect=1)
+        self.assertIn("far cannot be archived: its folder also holds seat_state.md", out)
+        self.assertTrue((self.repo / "far/plan.md").exists())
+        self.seat("a", "/elsewhere/repo/farther/seat_state.md")
+        self.apply("--step", "archive")
+        self.assertFalse((self.repo / "far").exists())
+
+    def test_a_host_that_cannot_be_read_holds_the_archive(self):
+        self.world()
+        ssh = (self.root / "ssh").read_text()
+        with (self.root / "host-a.toml").open("a") as fh:  # a third host, routed from the operator's, that does not answer
+            fh.write('[hosts.host-c]\nssh = "u@host-c"\nresolve = "dns"\ncli = "shoal"\n')
+        self.script("ssh", ssh.split("\n", 1)[1].replace('T = os.environ["RT_DIR"]\n', 'T = os.environ["RT_DIR"]\nif "u@host-c" in sys.argv: sys.exit(255)\n', 1))
+        plan = self.plan(mover=f"move:{self.other}")
+        for r in plan["roles"]:
+            if r["slug"] in ("lane", "far"):
+                self.assertEqual((r["hook"], r["outcome"]), ("unread", "archive"))
+                self.assertIn("cannot read who works on host-c", r["note"])
+        out = self.apply(expect=1)
+        for slug in ("lane", "far"):
+            self.assertIn(f"{slug} cannot be archived: cannot read who works on host-c", out)
+        self.assertIn("run this again once it answers, or set its outcome to drop", out)
+        self.assertTrue((self.repo / "far").exists() and (self.repo / "lane").exists())
+        # dropping them needs to know nothing of it: the folders stay
+        self.plan(mover=f"move:{self.other}", lane="drop", far="drop")
+        self.apply("--step", "settle")
+
     def test_plan_outcomes_are_checked(self):
         self.world()
         plan = self.plan()

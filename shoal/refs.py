@@ -109,17 +109,18 @@ def _entry_docs(e: dict) -> list[str]:
 
 
 def roots(all_hosts: bool = False, refresh: bool = False) -> dict:
-    """{v, hosts, unreachable, specs_from, specs_live, notes, roots: {abs path: [who, ...]}}. `who` is a dict: kind
+    """{v, hosts, unreachable, named, specs_from, specs_live, notes, roots: {abs path: [who, ...]}}. `who` is a dict: kind
     `role` (shoal, slug, parked) or kind `standalone` (label, host). The registry is per host, so without `all_hosts`
     other hosts' standalone seats are not seen; `hosts` says which were. With it, each routed host answers for itself
-    (`_remote_roots`), and one that cannot is in `unreachable` with the reason."""
+    (`_remote_roots`), and one that cannot is in `unreachable` with the reason. `named`: the hosts the live specs name, read
+    or not, routed from here or not."""
     if refresh:
         from ledger import Ledger
         led = Ledger("roots", root=config.ledger_dir())
         if os.path.exists(os.path.join(led.root, ".git")) and not led.pull():
             raise RuntimeError("cannot refresh the ledger's live roots")
     here = config.server()
-    out: dict = {"v": ROOTS_V, "hosts": [here], "unreachable": [], "specs_from": "", "specs_live": 0, "notes": [],
+    out: dict = {"v": ROOTS_V, "hosts": [here], "unreachable": [], "named": [], "specs_from": "", "specs_live": 0, "notes": [],
                  "roots": {}}
 
     def add(path: str, base: str, who: dict) -> None:
@@ -145,6 +146,7 @@ def roots(all_hosts: bool = False, refresh: bool = False) -> dict:
             continue
         out["specs_live"] += 1
         sid = d.get("shoal") or os.path.basename(os.path.dirname(f))
+        out["named"] = sorted(set(out["named"]) | {str(x) for x in [d.get("home")] + [r.get("server") for r in d.get("roles", [])] if x})
         for r in d.get("roles", []):
             if (r.get("parked") or {}).get("ended"):
                 continue  # a role its shoal's retirement has ended: its folder is the archive hook's to move
@@ -165,6 +167,7 @@ def roots(all_hosts: bool = False, refresh: bool = False) -> dict:
                 out["unreachable"].append({"host": server, "reason": why})
                 continue
             out["hosts"] += [h for h in got.get("hosts") or [server] if h not in out["hosts"]]
+            out["named"] = sorted(set(out["named"]) | set(got.get("named") or []))
             for p, whos in (got.get("roots") or {}).items():
                 for w in whos:
                     if w not in out["roots"].setdefault(p, []):

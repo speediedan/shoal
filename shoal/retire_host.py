@@ -349,9 +349,12 @@ def config_entries(sid: str, slugs: list[str]) -> list[dict]:
     return [dict(e, file=config.config_path()) for e in out]
 
 
-def hook_state(spec, role) -> dict:
-    """Whether this host can archive the role's folder: state trusted, untrusted (with the exact config line), none or
-    shared (a folder another live start doc sits in)."""
+def hook_state(spec, role, known: dict | None = None) -> dict:
+    """Whether this host can archive the role's folder: state trusted, untrusted (with the exact config line), none, shared
+    (a folder another live start doc sits in, on any host) or unread (a host that may hold one could not be read). `known`:
+    `retire_hooks.live_roots`, what the operator's host read included. Who else uses the folder is asked first: a plan that
+    said only "untrusted" for a folder a live seat on another host works in would have had the operator add the trust line
+    for it (2026-12-07)."""
     import lifecycle
     import refs
     import retire_hooks as rh
@@ -362,19 +365,21 @@ def hook_state(spec, role) -> dict:
     lc = lifecycle.load(t.directory if os.path.isdir(t.directory) else t.doc)
     if lc["trusted"] and not lc["values"]["hooks"]["on_retire"] or lc["repo"] is None:
         return dict(out, state="none", why=f"{lc['repo'] or t.directory} has no on_retire hook")
+    if not lc["trusted"] and not any(n.startswith("hooks.on_retire ignored") for n in lc["notes"]):
+        return dict(out, state="none", why=f"{lc['repo']} has no on_retire hook")
+    known = rh.live_roots() if known is None else known
+    other = rh.other_user(t, lc["repo"], known)
+    if other:
+        return dict(out, state="shared", why=f"its folder also holds {os.path.basename(other[0])} of {refs.who_text(other[1])}")
+    unread = rh.unread_text(known)
     if not lc["trusted"]:
-        if not any(n.startswith("hooks.on_retire ignored") for n in lc["notes"]):
-            return dict(out, state="none", why=f"{lc['repo']} has no on_retire hook")
         line = "trusted_repos = " + json.dumps(list((config.file_values().get("lifecycle") or {}).get("trusted_repos") or [])
                                                + [lc["repo"]])
         return dict(out, state="untrusted", why=f"{config.server()} does not trust {lc['repo']}'s hook: in "
-                    f"{config.config_path()} on {config.server()}, under [lifecycle], set\n      {line}")
-    for path, owners in refs.roots()["roots"].items():
-        for o in owners:
-            if o.get("kind") == "role" and o.get("shoal") == spec.sid and o.get("slug") == role.slug:
-                continue
-            if rh._within(path, t.directory):
-                return dict(out, state="shared", why=f"its folder also holds {os.path.basename(path)} of {refs.who_text(o)}")
+                    f"{config.config_path()} on {config.server()}, under [lifecycle], set\n      {line}"
+                    + (f"\n      and first: {unread}, so somebody there may use the folder" if unread else ""))
+    if unread:
+        return dict(out, state="unread", why=f"{unread}, so somebody there may use its folder")
     return dict(out, state="trusted", why="")
 
 
@@ -469,8 +474,13 @@ def survey(sid: str, payload: dict) -> dict:
            "rewritten": rewritten(sid, float(since)) if since else []}
     if not payload.get("light"):
         out["data"] = data_entries(sid)
-        out["hooks"] = {r.slug: hook_state(spec, r) for r in spec.roles
-                        if is_local(r, spec) and not (r.parked or {}).get("ended")}
+        mine = [r for r in spec.roles if is_local(r, spec) and not (r.parked or {}).get("ended")]
+        if mine:
+            import retire_hooks
+            known = retire_hooks.live_roots(payload.get("owners"))
+            out["hooks"] = {r.slug: hook_state(spec, r, known) for r in mine}
+        else:
+            out["hooks"] = {}
     return out
 
 
@@ -497,16 +507,17 @@ def end_role(sid: str, payload: dict) -> dict:
     hook = [e for e in rh.latest(led) if e["target_key"] == target.key]
     if ended and (outcome == "drop" or (hook and hook[-1]["status"] == "ok")):
         return {"role": slug, "state": "already ended"}
+    given = payload.get("owners")  # what the operator's host read of who works where
     if outcome == "archive" and not ended:
-        st = hook_state(spec, role)
+        st = hook_state(spec, role, rh.live_roots(given, refresh=True))
         if st["state"] != "trusted":
             raise Refused(f"{slug} cannot be archived: {st['why']}")
     released, withdrawn = [], []
     with contextlib.ExitStack() as stack:
         if ended:  # stopped between the spec edit and the hook's outcome: only the hook is left
-            op = rh.Operation(rh.Target(**hook[-1]["retire_target"]) if hook else target, led, stack, retry=True)
+            op = rh.Operation(rh.Target(**hook[-1]["retire_target"]) if hook else target, led, stack, retry=True, given=given)
         else:
-            op = rh.Operation(target, led, stack, no_archive=outcome == "drop")
+            op = rh.Operation(target, led, stack, no_archive=outcome == "drop", given=given)
             op.prepare()
             old = role.session or str((role.parked or {}).get("session") or "")
             was = copy.copy(role)
