@@ -147,6 +147,9 @@ def survey(spec, view, plan: dict | None = None, **payload) -> tuple[dict, dict,
         named.setdefault(w["host"], []).append(w["path"])
     payload["worktrees"] = named
     payload.setdefault("roles", sorted({r.slug for r in spec.roles} | {r["slug"] for r in (plan or {}).get("roles") or []}))
+    if not payload.get("light"):  # who works in which folder, on every host this one reaches: a role's host may reach fewer
+        import retire_hooks
+        payload["owners"] = retire_hooks.live_roots()
     need, more = hosts_of(spec, view, plan)
     got, failed, skipped = {}, {}, {}
     for h in need + more:
@@ -450,8 +453,9 @@ def blockers(run: Run) -> list[str]:
         from roles import host_of
         hook = ((got.get(host_of(role, spec) or config.server()) or {}).get("hooks") or {}).get(slug)
         if p["outcome"] == "archive" and hook and hook["state"] != "trusted":
-            out.append(f"{slug} cannot be archived: {hook['why']}" + ("" if hook["state"] == "untrusted" else
-                                                                      " (set its outcome to drop: its folder stays)"))
+            out.append(f"{slug} cannot be archived: {hook['why']}" + {
+                "untrusted": "", "unread": " (run this again once it answers, or set its outcome to drop: its folder stays)"}.get(
+                    hook["state"], " (set its outcome to drop: its folder stays)"))
         if p.get("distill") and not role.session:
             out.append(f"{slug} is asked to distill but has no session: unpark it, or set distill to false")
     kept = {(w["host"], w["path"]) for w in plan["worktrees"] if w["outcome"] == "keep"}
@@ -553,6 +557,7 @@ def distill(run: Run, r: dict) -> bool:
 
 
 def step_archive(run: Run) -> bool:
+    import retire_hooks
     ok = True
     for r in [r for r in run.plan["roles"] if not moving(r) and not run.done("role:" + r["slug"])]:
         slug = r["slug"]
@@ -566,9 +571,10 @@ def step_archive(run: Run) -> bool:
             ok = False
             continue
         try:
+            given = {"owners": retire_hooks.live_roots(refresh=True)} if r["outcome"] == "archive" else {}
             got = call_host(r["host"], run.sid, "end-role", {"role": slug, "outcome": r["outcome"],
-                                                             "why": f"{run.sid} retired: {run.plan['why']}"[:300]})
-        except Refused as exc:
+                                                             "why": f"{run.sid} retired: {run.plan['why']}"[:300], **given})
+        except (Refused, RuntimeError) as exc:  # the ledger's: who works where is read from a fresh clone
             print(f"archive: {slug}: {exc}")
             ok = False
             continue

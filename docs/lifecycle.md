@@ -235,6 +235,11 @@ The role's context-restart lock and the seat's handoff lock cover preflight, rem
 hook, a worker holds the locks on the document host while the caller updates metadata, and releases them when the
 caller completes or disconnects. Immediately before the hook, cleanliness, live roots and symlinks are checked again.
 Root snapshots are refreshed from the ledger and routed caches are bypassed (`refs --roots --all-hosts --refresh`).
+Who else works in the folder is asked of every host: the document host's own view and, for a routed hook, the caller's,
+which goes along with the request, as the document host may have no route to the host a seat is on
+(`retire_hooks.live_roots`). A seat in the same folder of another clone of the repository counts. A host neither could
+read, and one a live shoal names that neither has a route to, blocks teardown with the reason; `--no-archive` leaves the
+folder and asks nothing.
 There is no dependency on a context advisory timestamp or a restart-ready declaration.
 
 A shoal of more than a few roles retires by a plan, and its archive step runs these hooks on each role's own host

@@ -17,8 +17,10 @@ you, per-shoal throughput and per-host load.
   so you stand apart from every globe and host color; a count badge when asks or grants are open). Each shoal is a translucent disc in a pastel tint (olive
   `#b0b070`, mint `#50d090`, teal `#70b090`, ...), its name above, `N need you` in
   magenta. Roles sit on a ring inside; hovering the middle of the disc shows the shoal's status. External writers (dashed circles) sit
-  outside, an aliased one beside its home role with no label of its own (the alias tether says
-  it). Hosts show as the dot before each label and in the rail; a role whose CI job runs on
+  outside. A role's other names (`alias_of`: the one it left in its old shoal when it moved, the `ext:` one it writes to
+  another shoal with) are the role: no node, their traffic on the role's own edges, each message counted once (`model.js`
+  `foldedNames`, `vm.foldOf`; its old shoal's own view still shows them). Only a saved standalone session of a role's name
+  keeps a node, beside the role with no label of its own (the alias tether says it). Hosts show as the dot before each label and in the rail; a role whose CI job runs on
   another host gets a small chip (`remote-ci -> host-b`) in that host's color.
 - **Per-shoal view** (flat; in depth it is the cutout sphere, below): the shoal's roles on one ring split into host sectors: translucent annular
   bands in the host color, labeled with the host name (`⌂` marks the shoal's home). The hub in the
@@ -120,16 +122,19 @@ you, per-shoal throughput and per-host load.
   from you down the axis to a small ring at the bottom. An edge from you
   is a tapered ribbon (five commands), wide and bright at you and thinner and dimmer at the far wall by the two ends'
   perspective, and an arrowhead is sized with the node it is at, so the edge reads as running away, into the bowl. A
-  role keeps its place on the surface as the camera orbits (where the preset puts it), at least `LUNE_MARGIN` (a fifth
-  of its lune's width) in azimuth from either edge of its lune when there are two hosts or more (`depth.js`
-  `luneInner`), so the lune under it plainly is its host's, moved along its meridian only to
-  stay in view, clear of you, or clear of a role placed before it (at the preset's view, if no place on its meridian is
-  clear, to the nearest clear place on its lune, inside those margins). The cut is a slanted
+  role keeps its place on the surface as the camera orbits (where the preset puts it). With two hosts or more its edge
+  stays `LUNE_MARGIN` (0.06 of the sphere's radius) from the line between two hosts, measured along the surface and as
+  drawn (`depth.js` `meridianGap`, `place`), so the lune under it plainly is its host's: a margin in azimuth comes to
+  nothing at the bottom, where the lines meet. A role whose place is not clear of the lines, of you, of every other
+  role or of what is in view moves to the nearest place on its lune that is. A lune on the camera's side shows only a
+  strip between the bottom and the near rim: with two hosts or more the bottom is held 0.78 of the way out to the rim
+  (`LUNES_POLE_SEEN`), and roles still short of room there share it evenly, drawn down to 0.7 of their size. The search
+  costs a script-only engine about 5 ms (`node --jitless`), so its last results are kept (`PLACED`). The cut is a slanted
   plane: the far wall rises 29 degrees past a hemisphere's rim (so more of the back shows; seen within about 13 degrees
   of its axis, where no lean is needed, the cut is square to the axis at that same height, so the cut and the shade
   move on smoothly through that angle), the near wall is cut lower, but
   short of where the camera would see over it by up to 26 degrees seen from the side (17 from in front, held where the
-  bottom would come within 0.84 of the rim: about 25 at the opening view), so the sphere's outer wall shows as a shell
+  bottom would come within 0.84 of the rim, 0.78 with two hosts or more: about 25 and 20 at the opening view), so the sphere's outer wall shows as a shell
   beside the opening, from its top round to its bottom. The wall has a thickness, so the
   opening has a lip: a lit band between the rim (a turned ellipse) and its outer edge. Everything inside the rim is
   the inner surface, opaque (it hides its own floor behind it) and lit as a hollow is: the light pools where it falls
@@ -199,13 +204,25 @@ you, per-shoal throughput and per-host load.
   carry the rate), and a data poll redraws only when what is shown changed. Every role that needs you
   or asks you pulses at `full` and `balanced` in flat and depth alike: only a hover's fading stops a
   pulse, a far node's depth fog makes it fainter (gated on both, almost none pulsed in depth).
+- In the global depth view you and each shoal can be dragged (a shoal by its globe, a role on it or its name): along the
+  floor at its height, the point under the pointer following it, or with shift up and down; `y` puts you and every shoal
+  back. A globe takes its roles, their items and edges, its name, its stem and its shadow with it and does not turn; the
+  camera, the light, the floor and everything else stay (`depth.js` `projectLayout`, `globeAt`, `dragged`). It stays over
+  the floor and within reach, and a drag goes on from that bound. The offsets, in world units from the layout's places,
+  are in the app's shared state by shoal id (`lattice.you`, `lattice.shoals`), so every copy shows them and they outlive a
+  restart; one for a shoal that is gone moves nothing. A press that moves 4 px or less is a click, as before.
+- Hover a shoal in the global view (anywhere on its globe, its middle or its name): every edge with an end in it, to
+  other shoals, to you and to outside seats, is drawn wider and brighter (`model.js` `STRONG`), every other fades to a
+  trace (`scene.js` `shoalFocus`, `shoalEdges`); nodes and labels stay. A pinned shoal card does the same. Where globes
+  overlap, the pointer is on the front one. Leaving for empty canvas lets go 140 ms later, so crossing to the name does
+  not flash every edge.
 - Hover a node: everything not connected fades, a card shows its state and age, ecosystem, model,
   host, CI job host, grants, done and messages, context size, asks, items with blockers (stale in
   red) and the `shoal view` command. Click pins the card; item lines become links; the command
   copies. Every card line is one line: a long item or blocker is cut with an ellipsis and its
   full text is on the line's tooltip. The card stays inside the canvas (right of the node, else
   left; flipped above it near the bottom; capped at the canvas height, dropping item lines with a
-  `+N more` note). Drag pans, wheel up zooms in at the pointer and wheel down zooms out, click a
+  `+N more` note). Drag from the empty canvas pans, wheel up zooms in at the pointer and wheel down zooms out, click a
   cluster drills in, Escape backs out (to the home view), `g` toggles the global view, `l`
   toggles a legend of every encoding, `f` lays the view out afresh and fits it.
 - Right-click a role node: the `shoal-actions` dialog opens on that role

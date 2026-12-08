@@ -323,12 +323,12 @@ export function projectedCircle(d, c, f1, f2, rho) {
 
 /** The bowl's frame for a pitch `alpha`, a camera `d` radii away and a yaw `beta`: its pole (the bottom), the two axes
  * across it, the cut plane {u . n = h} with its circle (middle h n, radius rho, axes f1 and f2), and the rim's ellipse
- * on screen (in radii from the middle). */
+ * on screen (in radii from the middle). `poleSeen`: how far out toward the rim, as drawn, the cut may leave the bottom. */
 function bowlAxes(alpha, beta) {
   const sa = Math.sin(alpha), ca = Math.cos(alpha), sb = Math.sin(beta), cb = Math.cos(beta);
   return { pole: { x: -ca * sb, y: sa, z: -ca * cb }, e1: { x: cb, y: 0, z: -sb }, e2: { x: sa * sb, y: ca, z: sa * cb } };
 }
-export function bowlFrame(alpha, d = BOWL_DIST, beta = BOWL_TURN) {
+export function bowlFrame(alpha, d = BOWL_DIST, beta = BOWL_TURN, poleSeen = BOWL_POLE_SEEN) {
   const { pole, e1, e2 } = bowlAxes(alpha, beta);
   // The cut. A point of the unit sphere faces the camera when u.z > 1 / d, and a cut whose normal is `toward` off the
   // line of sight keeps none when acos(h) >= toward + acos(1 / d) (kappa, less the margin). Its normal leans
@@ -351,17 +351,17 @@ export function bowlFrame(alpha, d = BOWL_DIST, beta = BOWL_TURN) {
     const rho = Math.sqrt(1 - h * h), c = comb(h, n);
     return { n, h, c, rho, f1, f2, rim: projectedCircle(d, c, f1, f2, rho) };
   };
-  // the most outer wall that keeps the bottom BOWL_POLE_SEEN of the way out to the rim, or less (bisection: the bottom
+  // the most outer wall that keeps the bottom `poleSeen` of the way out to the rim, or less (bisection: the bottom
   // comes nearer the rim as the cut rises)
-  const pf = d / (d - pole.z), poleSeen = (k) => {
+  const pf = d / (d - pole.z), poleAt = (k) => {
     const { cx, cy, m } = k.rim, x = pole.x * pf - cx, y = pole.y * pf - cy;
     return Math.sqrt(Math.max(0, m[0] * x * x + 2 * m[1] * x * y + m[2] * y * y));
   };
   const most = CUT_MARGIN_FRONT + (CUT_MARGIN_MAX - CUT_MARGIN_FRONT) * sideOf(tilt);
   let margin = most, k = cutAt(margin);
-  if (poleSeen(k) > BOWL_POLE_SEEN) {
+  if (poleAt(k) > poleSeen) {
     let lo = CUT_MARGIN_MIN, hi = most;
-    for (let i = 0; i < 24; i++) { const mid = (lo + hi) / 2; if (poleSeen(cutAt(mid)) <= BOWL_POLE_SEEN) lo = mid; else hi = mid; }
+    for (let i = 0; i < 24; i++) { const mid = (lo + hi) / 2; if (poleAt(cutAt(mid)) <= poleSeen) lo = mid; else hi = mid; }
     margin = lo;
     k = cutAt(margin);
   }

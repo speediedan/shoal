@@ -46,10 +46,10 @@ import {
 import { freshSignature } from "./fresh.js";
 import { Layout } from "./layout.js";
 import { motionPolicy, resolveTier, rendererFromProcess, shouldRender, MOTION_CYCLE } from "./motion.js";
-import { buildScene, fitScene, fitText, headerText, GLOBE } from "./scene.js";
+import { buildScene, fitScene, fitText, headerText, shoalFocus, GLOBE } from "./scene.js";
 import { hitNode, hitEdge, hitDisc, hitHole, hitTitle, hitGlobe, panBy, zoomAt, wheelFactor, placeCard, clamp, withAlpha } from "./geom.js";
 import { replayModel, replayStep, replayAdvance, replayOfDoc, binStart, binOf, clock, REPLAY_BINS, REPLAY_TICK_MS, REPLAY_SPEEDS, REPLAY_DAY_S } from "./replay.js";
-import { camera, projectLayout, nextDepth, depthFor, orbitBy, planePointAt, heightPx, YAW_STEP, ORBIT_STEP, DEFAULT_DEPTH, DEPTH_CYCLE, GLOBAL_FRAME } from "./depth.js";
+import { camera, projectLayout, nextDepth, depthFor, orbitBy, planePointAt, heightPx, offsetsOf, YAW_STEP, ORBIT_STEP, DEFAULT_DEPTH, DEPTH_CYCLE, GLOBAL_FRAME } from "./depth.js";
 
 const MOD = "lattice-view";
 const RAIL_W = 272;
@@ -58,6 +58,8 @@ const TIER_MS = 2000;
 const LITE_MS = 40; // two renders in a row at least this long turn the lite scene on (the native deadline is about 50 ms)
 const LITE_WARMUP = 3; // the first renders build every cache, so they are slower, and are not counted
 const YOU_KEY = "lattice.you"; // where you were dragged in the global view (world units), shared by every copy
+const SHOALS_KEY = "lattice.shoals"; // and each shoal's globe: {shoal id: {x, y, z}}
+const HOVER_LEAVE_MS = 140; // how long a shoal stays in focus once the pointer is on nothing
 const P = PALETTE;
 const MONO = "Geist Mono";
 const ARROWS = ["left", "right", "up", "down"];
@@ -469,40 +471,60 @@ export default class Lattice extends View {
   /** Where you were dragged in the global view: {x, y, z} world units from your place (shared by every copy). */
   youOffset() {
     try {
-      const v = shared(YOU_KEY);
-      if (v && typeof v === "object" && [v.x, v.y, v.z].every((n) => typeof n === "number" && Number.isFinite(n))) return v;
+      return offsetsOf({ you: shared(YOU_KEY) }).get("you") ?? { x: 0, y: 0, z: 0 };
     } catch (_e) { /* no shared state: where you are by default */ }
     return { x: 0, y: 0, z: 0 };
   }
 
-  setYouOffset(v, cx) {
-    setShared(YOU_KEY, v);
+  /** Where each shoal's globe was dragged, as youOffset: Map id -> {x, y, z}. One for a shoal that is gone is kept and
+   * moves nothing. */
+  shoalOffsets() {
+    try { return offsetsOf(shared(SHOALS_KEY)); } catch (_e) { return new Map(); }
+  }
+
+  /** The view as it is seen after a drag. */
+  dragged(cx) {
     const lay = this.layouts.get(this.view);
     if (lay) this.lay = this.seen(lay.result());
     cx?.notify();
   }
 
-  /** A press on you in the depth global view starts dragging you, not the canvas. */
-  youPress(lp) {
-    const uid = this.vm?.global ? this.vm.nodes.find((n) => n.kind === "user")?.id : null;
-    if (!uid || !this.lay?.cam || !this.lay.world?.has(uid) || hitNode(this.hits, lp, 4) !== uid) return null;
-    return { uid, last: lp };
+  /** What a press in the depth global view drags, not the canvas: you; or a shoal, by its globe, a role on it or its
+   * name. Null: the canvas (an outside seat too). */
+  grip(lp) {
+    if (!this.vm?.global || !this.lay?.cam || !this.lay.globeAt) return null;
+    const n = this.vm.byId.get(hitNode(this.hits, lp, 4));
+    if (n?.kind === "user") return this.lay.world.has(n.id) ? { you: n.id, last: lp } : null;
+    const sid = n ? (n.kind === "role" ? n.shoal : null) : hitTitle(this.discs, lp) ?? hitGlobe(this.discs, lp);
+    return sid && this.lay.globeAt.has(sid) ? { shoal: sid, last: lp } : null;
   }
 
-  /** Drag you: along the floor at your height (the world point under the pointer follows it), or with shift up and down. */
-  youDrag(you, p, shift, cx) {
+  /** Drag what is gripped: along the floor at its height (the world point under the pointer follows it), or with shift up
+   * and down. */
+  dragGrip(g, p, shift, cx) {
     const tf = this.tf, toLay = (q) => ({ x: (q.x - tf.tx) / tf.k, y: (q.y - tf.ty) / tf.k });
-    const w = this.lay.world.get(you.uid), d = { ...this.youOffset() };
+    const w = g.you ? this.lay.world.get(g.you) : this.lay.globeAt.get(g.shoal);
+    if (!w) return;
+    const d = { ...(g.you ? this.youOffset() : this.lay.dragged.get(g.shoal) ?? { x: 0, y: 0, z: 0 }) };
     if (shift) {
       const per = heightPx(this.lay, w) * tf.k;
-      if (per > 1e-6) d.z -= (p.y - you.last.y) / per;
+      if (per > 1e-6) d.z -= (p.y - g.last.y) / per;
     } else {
-      const a = planePointAt(this.lay, toLay(you.last), w.z), b = planePointAt(this.lay, toLay(p), w.z);
+      const a = planePointAt(this.lay, toLay(g.last), w.z), b = planePointAt(this.lay, toLay(p), w.z);
       if (a && b) { d.x += b.x - a.x; d.y += b.y - a.y; }
     }
-    you.last = p;
-    this.autoFit = false; // your move does not refit the view under the pointer
-    this.setYouOffset(d, cx);
+    g.last = p;
+    this.autoFit = false; // a move does not refit the view under the pointer
+    if (g.you) setShared(YOU_KEY, d);
+    else setShared(SHOALS_KEY, Object.fromEntries([...this.shoalOffsets(), [g.shoal, d]]));
+    this.dragged(cx);
+  }
+
+  /** `y`: you and every shoal back to your places. */
+  putBack(cx) {
+    setShared(YOU_KEY, { x: 0, y: 0, z: 0 });
+    setShared(SHOALS_KEY, {});
+    this.dragged(cx);
   }
 
   /** The layout as the depth camera sees it (flat: as it is). Low and off motion on a CPU renderer stay flat. */
@@ -510,7 +532,7 @@ export default class Lattice extends View {
     this.depthNow = depthFor(this.depth, this.tier?.tier, this.renderer);
     // the orbit kept to what this view allows (the bowl's range is not the global view's)
     if (this.depthNow !== "flat") this.orbit = orbitBy(this.depthNow, this.orbit, 0, 0, !this.vm?.global);
-    return projectLayout(this.vm, lay, camera(this.depthNow, this.yawTurn, this.orbit, !!this.vm?.global), { youOffset: this.youOffset() });
+    return projectLayout(this.vm, lay, camera(this.depthNow, this.yawTurn, this.orbit, !!this.vm?.global), { youOffset: this.youOffset(), shoalOffsets: this.shoalOffsets() });
   }
 
   setDepth(name, cx) {
@@ -583,13 +605,14 @@ export default class Lattice extends View {
     const batch = ++this.batch;
     let added = 0;
     for (const e of fresh) {
-      const dst = typeof e.dst === "string" ? e.dst : null;
+      // a role's other name is drawn as the role in the global view
+      const src = this.vm.foldOf.get(e.src) ?? e.src, dst = typeof e.dst === "string" ? this.vm.foldOf.get(e.dst) ?? e.dst : null;
       const broadcast = e.class === "broadcast" || (dst && dst.endsWith(":*"));
       const kind = broadcast ? "broadcast" : !dst || e.type === "done" ? "done" : "packet";
-      if (!this.vm.byId.has(e.src)) continue;
-      if (kind === "packet" && !this.vm.byId.has(dst)) continue;
+      if (!this.vm.byId.has(src)) continue;
+      if (kind === "packet" && (src === dst || !this.vm.byId.has(dst))) continue;
       const color = kind === "done" ? P.mint : kind === "broadcast" ? P.cyan : EDGE_COLOR[e.class] ?? EDGE_COLOR.msg;
-      this.packets.push({ seq: e.seq, kind, src: e.src, dst, color, phase: "start", ms: kind === "packet" ? 1100 : 900, batch });
+      this.packets.push({ seq: e.seq, kind, src, dst, color, phase: "start", ms: kind === "packet" ? 1100 : 900, batch });
       added++;
     }
     if (!added) return false;
@@ -644,7 +667,7 @@ export default class Lattice extends View {
     else if (k === "l") this.legend = !this.legend;
     else if (k === "m") this.motionReq = MOTION_CYCLE[(MOTION_CYCLE.indexOf(this.motionReq) + 1) % MOTION_CYCLE.length];
     else if (k === "f" || k === "0") this.relayout(cx);
-    else if (k === "y") this.setYouOffset({ x: 0, y: 0, z: 0 }, cx); // you back to your place between the globes
+    else if (k === "y") this.putBack(cx);
     else if (k === "i") { this.items = !this.items; this.needFit = this.autoFit; this.rebuild(cx); }
     else if (k === "r") this.startReplay(cx);
     else if (k === "d") this.setDepth(nextDepth(this.depth), cx);
@@ -669,10 +692,11 @@ export default class Lattice extends View {
 
   move(e, cx) {
     const p = e.local_position;
-    if (this.press?.you && p) {
+    if (this.press?.grip && p) {
       const dx = e.position.x - this.press.x, dy = e.position.y - this.press.y;
-      if (!this.drag && Math.abs(dx) + Math.abs(dy) > 2) this.drag = true;
-      if (this.drag) this.youDrag(this.press.you, p, !!e.modifiers?.shift, cx);
+      // a shoal is clicked to drill in, so a click that shakes a little is still one
+      if (!this.drag && Math.abs(dx) + Math.abs(dy) > (this.press.grip.you ? 2 : 4)) this.drag = true;
+      if (this.drag) this.dragGrip(this.press.grip, p, !!e.modifiers?.shift, cx);
       return;
     }
     if (this.press) {
@@ -695,10 +719,27 @@ export default class Lattice extends View {
     const globe = hitGlobe(this.discs, p);
     const id = hitNode(this.hits, p, 4) ?? hitNode(this.satHits, p, 5) ?? (named ? BOARD_CARD + named : null) ?? hitEdge(this.edgeHits, p)
       ?? (hole ? SHOAL_CARD + hole : null) ?? (globe ? GLOBE + globe : null);
-    if (id !== this.hover) {
-      this.hover = id;
-      cx.notify();
+    this.setHover(id, cx);
+  }
+
+  /** The hover's target. Off a shoal, onto nothing, it is let go a moment later: the way from a globe to its name crosses
+   * empty canvas, and every edge would flash back and away again. */
+  setHover(id, cx) {
+    if (id === null && shoalFocus(this.vm, this.hover)) {
+      if (this.leaving) return; // the first move off it started the wait: the next ones do not put it off
+      const leaving = this.leaving = {};
+      cx.timer.after(HOVER_LEAVE_MS, (cx) => {
+        if (this.leaving !== leaving) return; // back on something
+        this.leaving = null;
+        this.hover = null;
+        cx.notify();
+      });
+      return;
     }
+    this.leaving = null;
+    if (id === this.hover) return;
+    this.hover = id;
+    cx.notify();
   }
 
   release(e, cx) {
@@ -838,7 +879,7 @@ export default class Lattice extends View {
       .on_mouse_down("left", (e, _cx) => {
         this.handle.focus();
         const lp = e.local_position ?? { x: 0, y: 0 };
-        this.press = { x: e.position.x, y: e.position.y, lx: lp.x, ly: lp.y, tf: { ...this.tf }, you: this.youPress(lp) };
+        this.press = { x: e.position.x, y: e.position.y, lx: lp.x, ly: lp.y, tf: { ...this.tf }, grip: this.grip(lp) };
         this.drag = false;
       })
       .on_mouse_move((e, cx) => this.move(e, cx))
@@ -1173,7 +1214,7 @@ export default class Lattice extends View {
       rail.child(div().id("show-hidden").px(6).cursor_pointer().text_color(P.dim).hover((st) => st.text_color(P.ink))
         .on_click((_e, cx) => this.setHidden([], cx)).child(`${vm.hiddenN} hidden: show them`));
     }
-    rail.child(div().text_size(9).text_color(P.faint).child("drag: pan · drag you: move you (shift: up and down) · y: you back · wheel: zoom · click: pin · right-click: actions · esc: back · f: fit · l: legend"));
+    rail.child(div().text_size(9).text_color(P.faint).child("drag: pan · drag you or a shoal: move it (shift: up and down) · y: all back · wheel: zoom · click: pin · right-click: actions · esc: back · f: fit · l: legend"));
     return rail;
   }
 

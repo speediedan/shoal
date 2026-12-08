@@ -211,6 +211,15 @@ def moved_homes(events: list[dict], roles: dict[str, set[str]]) -> dict[str, str
     return out
 
 
+def seat_home(slug: str, roles: dict[str, set[str]], wrote: set[str], mailed: set[str]) -> str | None:
+    """The role an outside seat `ext:<slug>` is, as a node id: the one of that slug in a shoal it did not write to (a role
+    writes to its own shoal as itself), first one that did not write to it either (a role mails its own shoal's role by its
+    slug, so `ext:<slug>` there means another shoal's). 2026-12-07: a role's own shoal had mailed it as `ext:<slug>` by
+    mistake, no other shoal had a role of that slug, and the seat was drawn as a stranger beside the role."""
+    homes = sorted((s in mailed, s) for s, slugs in roles.items() if slug in slugs and s not in wrote)
+    return f"{homes[0][1]}:{slug}" if homes else None
+
+
 def repo_map(spec) -> dict[str, str]:
     """{repo name (lower): `owner/repo`} from the spec's repos (else the host's default repos)."""
     out = {}
@@ -619,7 +628,8 @@ class GraphBuilder:
                 "work": {"asks_open": 0, "grants_pending": 0}, "metrics": {"msgs_out_1h": 0, "msgs_in_1h": 0}}
         nodes["user"] = user
         read_at: list[float] = []  # per shoal, when its rows' live state was read
-        ext_seen: dict[str, set[str]] = {}
+        ext_seen: dict[str, dict[str, set[str]]] = {}  # an outside seat -> the shoals it wrote in, and those that wrote to it
+        seen = lambda name: ext_seen.setdefault("ext:" + EXT_ALIAS.get(name, name), {"wrote": set(), "mailed": set()})
         ext_metrics: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
 
         def edge(src, dst, cls, sid, structural=False) -> Edge:
@@ -694,15 +704,15 @@ class GraphBuilder:
                         if cls != "broadcast":
                             per[dst]["msgs_in_1h"] += 1
                 for name in (by, str(e.get("to") or "")):
-                    if (name.startswith("ext:") or name.startswith("ext-")) and name not in slugs:
-                        ext_seen.setdefault("ext:" + EXT_ALIAS.get(name[4:], name[4:]), set()).add(sid)
+                    if name.startswith(("ext:", "ext-")) and name not in slugs:
+                        seen(name[4:])["wrote" if name == by else "mailed"].add(sid)
                 if dst is not None and cls in EDGE_CLASSES:
                     edge(src, dst, cls, sid).add(t, now, self.rate_s, e)
             # an outside seat's own writer file counts only while it wrote in the window: a seat that mailed this
             # shoal weeks ago is not on the picture (measured 2026-11-12: seven October cross-shoal writers drawn)
             for w in self.tail.writers(sid, since=now - DAY_S):
                 if w.startswith("ext-") and w not in slugs:
-                    ext_seen.setdefault("ext:" + EXT_ALIAS.get(w[4:], w[4:]), set()).add(sid)
+                    seen(w[4:])["wrote"].add(sid)
 
             # -- the system writer (the retired wake relay's writer folds into it: node_id)
             nodes[f"{sid}:shoal"] = {"id": f"{sid}:shoal", "kind": "system", "shoal": sid, "label": "shoal", "host": home,
@@ -822,16 +832,15 @@ class GraphBuilder:
         user["state"]["needs_you"] = user["work"]["asks_open"] > 0 or any(
             n["state"].get("needs_you") for n in nodes.values() if n["kind"] == "role")
 
-        # -- outside seats, aliased to a role of the same slug in another shoal
+        # -- outside seats, aliased to a role of the same slug
         import ui_herdr
         saved = {str(e.get("label") or str(e.get("session"))[:12]): e for e in ui_herdr.load_standalone(raw=True) if not e.get("host")}
         for label in saved:  # a saved session is on the picture whether or not it ever wrote to a ledger
-            ext_seen.setdefault("ext:" + label, set())
+            ext_seen.setdefault("ext:" + label, {"wrote": set(), "mailed": set()})
         renamed = {label: name for name, label in EXT_ALIAS.items()}
         for eid in sorted(ext_seen):
             slug = eid[4:]
-            home_of = sorted(s for s, sl in role_slugs.items() if slug in sl and s not in ext_seen[eid])
-            alias = f"{home_of[0]}:{slug}" if home_of else None
+            alias = seat_home(slug, role_slugs, **ext_seen[eid])
             st = nodes.get(alias, {}).get("state") if alias else None
             em = ext_metrics.get(eid, {})
             nodes[eid] = {"id": eid, "kind": "external", "shoal": None, "label": slug, "alias_of": alias, "saved": slug in saved,

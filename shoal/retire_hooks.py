@@ -107,7 +107,57 @@ def _within(path, directory):
     return bool(directory) and os.path.commonpath([os.path.abspath(path), os.path.abspath(directory)]) == os.path.abspath(directory)
 
 
-def preflight(target, after=False):
+def live_roots(given=None, refresh=False):
+    """`refs.roots` of every host, as this host reaches them, with what the caller on another host read (`given`, its own
+    `live_roots`) added. The document host may have no route to a host the operator's reaches, so each alone can miss a
+    seat. `unreachable`: the hosts neither could read, and those a live spec names that neither has a route to: nobody can
+    say who works there, so nothing may be archived from under them."""
+    known = refs.roots(all_hosts=True, refresh=refresh)
+    known["unreachable"] = list(known["unreachable"])
+    if given:
+        known["hosts"] = sorted(set(known["hosts"]) | set(given.get("hosts") or []))
+        known["unreachable"] += given.get("unreachable") or []
+        known["named"] = sorted(set(known["named"]) | set(given.get("named") or []))
+        for path, owners in (given.get("roots") or {}).items():
+            # the caller saw the specs too, perhaps before this removal: a role is this host's own clone's to say
+            for o in owners:
+                if o.get("kind") == "standalone" and o.get("host") != config.server() and o not in known["roots"].setdefault(path, []):
+                    known["roots"][path].append(o)
+    seen = {u["host"] for u in known["unreachable"]}
+    known["unreachable"] += [{"host": h, "reason": "a live shoal names it and there is no route to it"} for h in known["named"]
+                             if h not in seen]
+    unread = {u["host"]: u for u in known["unreachable"] if u["host"] not in known["hosts"]}
+    known["unreachable"] = [unread[h] for h in sorted(unread)]
+    return known
+
+
+def unread_text(known):
+    """Why nobody can say who else uses a folder, or ""."""
+    return "" if not known["unreachable"] else "cannot read who works on " + ", ".join(
+        f"{u['host']} ({u['reason']})" for u in known["unreachable"])
+
+
+def other_user(target, repo, known, after=False):
+    """(path, owner) of another live start doc in the target's folder, or None. The same folder in another clone of the
+    repository, on any host, is the same folder: archiving it moves it there too. `after`: the target itself is removed, so
+    a start doc of its name is another's."""
+    rel = os.path.relpath(os.path.realpath(target.directory), os.path.realpath(repo)) if repo else ""
+    inside = "" if not rel or rel == "." or rel.startswith("..") else f"/{os.path.basename(repo)}/{rel}/"
+    for path, owners in sorted(known["roots"].items()):
+        for owner in owners:
+            own = ((owner.get("kind") == "role" and target.kind == "role" and owner.get("shoal") == target.sid
+                    and owner.get("slug") == target.role) or
+                   (owner.get("kind") == "standalone" and target.kind == "standalone"
+                    and owner.get("label") == target.role and owner.get("host") == target.host))
+            if own and not after:
+                continue
+            if _within(path, target.directory) or _within(os.path.realpath(path), os.path.realpath(target.directory)) or \
+                    (inside and inside in path):
+                return path, owner
+    return None
+
+
+def preflight(target, after=False, given=None):
     if not target.doc:
         return {"repo": "", "argv": [], "env": {}, "skip": "no start doc: nothing to archive"}
     lc = lifecycle.load(target.repo or target.doc or target.directory)
@@ -135,27 +185,20 @@ def preflight(target, after=False):
                             target.directory], capture_output=True, text=True, timeout=30)
     if dirty.returncode or dirty.stdout:
         raise Refused(f"role directory is dirty or unreadable: {dirty.stdout.strip()[:500] or dirty.stderr.strip()[:500]}")
-    known = refs.roots(all_hosts=True, refresh=True)
+    known = live_roots(given, refresh=True)
     if known["unreachable"]:
-        raise Refused("cannot verify live roots on " + ", ".join(u["host"] for u in known["unreachable"]))
-    for path, owners in known["roots"].items():
-        for owner in owners:
-            own = ((owner.get("kind") == "role" and target.kind == "role" and owner.get("shoal") == target.sid
-                    and owner.get("slug") == target.role) or
-                   (owner.get("kind") == "standalone" and target.kind == "standalone"
-                    and owner.get("label") == target.role and owner.get("host") == target.host))
-            if own and not after:
-                continue
-            if _within(path, target.directory) or _within(os.path.realpath(path), os.path.realpath(target.directory)):
-                raise Refused(f"live root {path} ({refs.who_text(owner)}) still uses the role directory")
+        raise Refused(f"{unread_text(known)}: somebody there may use {target.directory}")
+    other = other_user(target, lc["repo"], known, after)
+    if other:
+        raise Refused(f"live root {other[0]} ({refs.who_text(other[1])}) still uses the role directory")
     out.update(argv=argv, env={"SHOAL_ID": target.sid, "SHOAL_ROLE": target.role, "SHOAL_DOC": target.doc,
                               "SHOAL_ROLE_DIR": target.directory, "SHOAL_HOST": target.host})
     return out
 
 
-def execute(target):
+def execute(target, given=None):
     """Recheck immediately before execution; a hook must tolerate a previous partial run."""
-    plan = preflight(target, after=True)
+    plan = preflight(target, after=True, given=given)
     if plan["skip"]:
         raise Refused("on_retire was disabled or is no longer trusted; hook not run")
     try:
@@ -170,14 +213,16 @@ def execute(target):
 
 class Remote:
     """A routed worker holds the document-host lock across the caller's removal."""
-    def __init__(self, target, retry=False):
+    def __init__(self, target, retry=False, given=None):
         import routes
         route = routes.route(target.host)
         if route is None or not routes.reachable(target.host, force=True):
             raise Refused(f"document host {target.host} has no reachable route "
                           "(pass --no-archive to remove it without the hook)")
         self.err = tempfile.TemporaryFile()
-        args = ["lifecycle", "_retire-worker", "--target", json.dumps(dataclasses.asdict(target))]
+        # what this host can read goes along: the document host may reach fewer (an older one refuses the argument)
+        args = ["lifecycle", "_retire-worker", "--target", json.dumps(dataclasses.asdict(target)),
+                "--owners", json.dumps(live_roots(given, refresh=True))]
         if retry:
             args.append("--removed")
         self.proc = subprocess.Popen(routes.ssh_argv(route) + [routes.remote_cmd(route, *args)],
@@ -233,8 +278,9 @@ class Remote:
 
 
 class Operation:
-    def __init__(self, target, ledger, stack, no_archive=False, retry=False):
-        self.target, self.ledger = target, ledger
+    def __init__(self, target, ledger, stack, no_archive=False, retry=False, given=None):
+        """`given`: the `live_roots` of a caller on another host."""
+        self.target, self.ledger, self.given = target, ledger, given
         self.remote = None
         self.prepared = False
         if no_archive:
@@ -251,12 +297,12 @@ class Operation:
                 stack.enter_context(lock(target))
                 self.plan = {"skip": "no on_retire hook configured", "argv": [], "env": {}, "repo": lc["repo"]}
             else:
-                self.remote = Remote(target, retry)
+                self.remote = Remote(target, retry, given)
                 stack.callback(self.remote.close)
                 self.plan = self.remote.plan
         else:
             stack.enter_context(lock(target))
-            self.plan = preflight(target, after=retry)
+            self.plan = preflight(target, after=retry, given=given)
         target.repo = self.plan["repo"] or target.repo
         if retry and self.plan["skip"]:
             raise Refused("cannot retry: the hook is disabled or untrusted")
@@ -312,7 +358,7 @@ class Operation:
             if self.remote:
                 self.remote.finish()
             else:
-                execute(t)
+                execute(t, self.given)
             self.record("ok")
             print(f"retire hook {t.role}: ok")
             return 0
@@ -402,14 +448,15 @@ def cmd_worker(a):
         target = Target(**json.loads(a.target))
         if target.host != config.server():
             raise Refused("retirement worker reached the wrong document host")
+        given = json.loads(a.owners) if a.owners else None
         with lock(target):
-            answer(preflight(target, after=a.removed))
+            answer(preflight(target, after=a.removed, given=given))
             with selectors.DefaultSelector() as selector:
                 selector.register(sys.stdin, selectors.EVENT_READ)
                 if not selector.select(1800):
                     raise Refused("retirement caller did not finish its metadata edit")
                 if sys.stdin.readline().strip() == "run":
-                    answer(execute(target))
+                    answer(execute(target, given))
         return 0
     except Exception as exc:
         answer({"error": str(exc)[-600:]})
@@ -428,5 +475,6 @@ def add_parser(sub):
     p.set_defaults(func=cmd_retry)
     p = sub.add_parser("_retire-worker", help=argparse.SUPPRESS)
     p.add_argument("--target", required=True)
+    p.add_argument("--owners", default="")
     p.add_argument("--removed", action="store_true")
     p.set_defaults(func=cmd_worker)

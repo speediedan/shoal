@@ -9,7 +9,7 @@
 // and edge (all cast by the one light, a point above the scene that also shades the globes; `shade.ball` is the one
 // caster of a ball's shadow, `shade.cast` the same ray for a point of an edge), and fog on what is far.
 
-import { BOWL_DIST, BOWL_LIFT_CLEAR, bowlFrame, bowlPoint, bowlProject, bowlReach, bowlRing, bowlCast, bowlKept, bowlSeen, bowlLit, bowlFloor, bowlLightDir, bowlLightAt, bowlLift, wallShadow, wallShadowTone, projectedCircle, sideOf } from "./sphere.js";
+import { BOWL_DIST, BOWL_LIFT_CLEAR, BOWL_POLE_SEEN, rimNorm, rimTheta, seenTheta, bowlFrame, bowlPoint, bowlProject, bowlReach, bowlRing, bowlCast, bowlKept, bowlSeen, bowlLit, bowlFloor, bowlLightDir, bowlLightAt, bowlLift, wallShadow, wallShadowTone, projectedCircle, sideOf } from "./sphere.js";
 
 const DEG = Math.PI / 180;
 
@@ -301,11 +301,22 @@ export function planesOf(vm, lay) {
   return { zOf, planes };
 }
 
+/** Where things were dragged, as the mod keeps it ({id: {x, y, z}}, world units): its whole entries, the rest left out. */
+export const offsetsOf = (v) => new Map(Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})
+  .filter(([, d]) => d && typeof d === "object" && [d.x, d.y, d.z].every((n) => typeof n === "number" && Number.isFinite(n))).map(([id, d]) => [id, { x: d.x, y: d.y, z: d.z }]));
+/** A globe dragged keeps its middle within this many scene radii of the scene's middle along the floor, its bottom this far
+ * over the floor and its middle at most this far over the highest globe's place (both in plane gaps). */
+const GLOBE_FAR = 2, GLOBE_LOW = 0.15, GLOBE_HIGH = 1.5;
+
 /**
  * The layout as the camera sees it: every position projected in perspective about the layout's middle; clusters and
  * bands with their projected centers, their perspective scale `s` and vertical squash `ry`, drawn far to near; and for
  * the scene `scaleOf` (a node's size), `fogOf` (how much of it shows: far fades), `order` (vm.nodes far to near),
  * `grid` (floor lines), `stems` (plane centers and lifted nodes down to the floor, with a shadow). Flat: the layout as is.
+ * `opts`: where you and the shoals were dragged in the global view, in world units from their places: `youOffset` {x, y,
+ * z} and `shoalOffsets` (Map id -> {x, y, z}; one for a shoal not in view is left alone). The camera, the light, the floor
+ * and your own place go by the places, not the drags, so dragging one globe moves nothing else. `globeAt`: each globe's
+ * middle in the world; `dragged`: the offset each has, kept in bounds (a drag goes on from it).
  * Per shoal: the cutout sphere, with the same fields plus `bowl` {frame, R} and `surfaceOf` giving each role's host and
  * place on it.
  */
@@ -326,6 +337,24 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
   const mid = top / 2;
   const P = (p, zz) => project(cam, p, zz - mid);
   const Lp = lightPoint(o, Math.max(radius, top), mid);
+  // each globe where it was dragged: everything of its shoal (its roles, name, grid, stem and shadow, and the outside
+  // names beside it) is placed from here on, so it all goes with it
+  const highest = Math.max(0, ...(lay.clusters ?? []).map((c) => planeZ.get(c.id) ?? 0));
+  const dragged = new Map(), globeAt = new Map();
+  const globes = (lay.clusters ?? []).map((c) => {
+    const d = opts.shoalOffsets?.get(c.id), z0 = planeZ.get(c.id) ?? 0;
+    const at = { x: c.x + (d?.x ?? 0), y: c.y + (d?.y ?? 0), z: z0 };
+    if (d) {
+      const far = Math.hypot(at.x - o.x, at.y - o.y), most = Math.max(GLOBE_FAR * radius, Math.hypot(c.x - o.x, c.y - o.y));
+      if (far > most) { at.x = o.x + ((at.x - o.x) * most) / far; at.y = o.y + ((at.y - o.y) * most) / far; }
+      at.z = clampTo(z0 + d.z, floorZ + c.r * SPHERE_R + GLOBE_LOW * PLANE_GAP, highest + GLOBE_HIGH * PLANE_GAP);
+      dragged.set(c.id, { x: at.x - c.x, y: at.y - c.y, z: at.z - z0 });
+    }
+    globeAt.set(c.id, at);
+    return { ...c, x: at.x, y: at.y };
+  });
+  // the shoal a node goes with: its own, or its role's for a saved session of a role's name
+  const offsetOf = (n) => dragged.get(n?.shoal ?? vm.byId.get(n?.alias_of)?.shoal) ?? { x: 0, y: 0, z: 0 };
   // global view: each shoal's roles on its sphere, by rank; a role keeps its satellites' offsets. Every node has one
   // point in the world (`world`), and is drawn where that point projects (2026-11-13: a role was drawn at an
   // orthographic offset from its globe's projected middle, up to 70 layout px from where its world point projects, so
@@ -336,15 +365,15 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
   const home = camera(cam.name); // the preset: a role keeps its place on the globe as the camera orbits
   const homeCam = { ...home, o, d: cam.d };
   if (vm.global) {
-    const planeZ0 = new Map(planes.map((p) => [p.id, p.z]));
     for (const c of lay.clusters ?? []) {
       const roles = vm.nodes.filter((n) => n.kind === "role" && n.shoal === c.id && lay.pos.has(n.id)).sort(byRank);
-      const R = c.r * SPHERE_R, zc = planeZ0.get(c.id) ?? 0;
-      // rank 0 faces the preset's eye from the globe's middle, so it is drawn at the middle of its globe there
+      const R = c.r * SPHERE_R, zc = planeZ.get(c.id) ?? 0, m = globeAt.get(c.id);
+      // rank 0 faces the preset's eye from the globe's middle, so it is drawn at the middle of its globe there (from its
+      // own place: a globe dragged does not turn)
       const toward = towardEye(homeCam, mid, { x: c.x, y: c.y, z: zc });
       roles.forEach((n, i) => {
         const u = spherePoint(home, i, roles.length, toward);
-        const w = { x: c.x + R * u.x, y: c.y + R * u.y, z: zc + R * u.z };
+        const w = { x: m.x + R * u.x, y: m.y + R * u.y, z: m.z + R * u.z };
         world.set(n.id, w);
         // how squarely this camera's eye sees the role's point of the sphere: 1 at the middle of the globe as drawn,
         // 0 at its limb, under 0 round the back
@@ -354,7 +383,7 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
       });
     }
   }
-  for (const [id, p] of lay.pos) if (!world.has(id)) world.set(id, { x: p.x, y: p.y, z: z(id) });
+  for (const [id, p] of lay.pos) if (!world.has(id)) { const d = offsetOf(vm.byId.get(id)); world.set(id, { x: p.x + d.x, y: p.y + d.y, z: z(id) + d.z }); }
   // You float at the height halfway between the globes' middles, over the hub (your place in the layout, between the
   // shoals), moved a little toward the opening camera along the floor (YOU_FORWARD globe radii), so you sit just in front
   // of the line between them rather than on it: one point in the world that draws you, your stem and your shadow at
@@ -401,8 +430,8 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
     const a = at(s.x, s.y), b = at(s.ax, s.ay);
     return { ...s, x: a.x, y: a.y, ax: b.x, ay: b.y };
   });
-  const clusters = (lay.clusters ?? []).map((c) => {
-    const zc = vm.global ? planeZ.get(c.id) ?? 0 : 0;
+  const clusters = globes.map((c) => {
+    const zc = vm.global ? globeAt.get(c.id).z : 0;
     const q = P(c, zc);
     // global: a sphere, drawn as the circle its silhouette makes for this camera (globeOutline: in perspective, a
     // little larger than its middle's scale gives and shifted out from the middle's image, so every role, drawn where
@@ -458,7 +487,7 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
     const a = P(p, zz), b = P(p, floorZ), w = { x: p.x, y: p.y, z: zz };
     stems.push({ id, x0: a.x, y0: a.y, x1: b.x, y1: b.y, r: r * b.f, ry: r * b.f * cam.c, w, ...(node ? { r0: r } : {}), shadow: ball(w, r) });
   };
-  if (vm.global) for (const c of lay.clusters ?? []) stem(`c-${c.id}`, c, planeZ.get(c.id) ?? 0, c.r * SPHERE_R);
+  if (vm.global) for (const c of globes) stem(`c-${c.id}`, c, globeAt.get(c.id).z, c.r * SPHERE_R);
   else if ((lay.bands ?? []).length) for (const b of lay.bands) stem(`b-${b.host}`, { x: 0, y: 0 }, planeZ.get(b.host) ?? 0, 26);
   for (const n of vm.nodes) if (n.kind !== "role" && world.has(n.id)) {
     const w = world.get(n.id);
@@ -492,7 +521,7 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
     screen: (W) => { const q = P(W, W.z); return { x: q.x, y: q.y }; },
   };
   const order = [...vm.nodes].sort((a, b) => (depth.get(a.id) ?? 0) - (depth.get(b.id) ?? 0));
-  return { ...lay, pos, sats, clusters, bands, anchors, tethers, cam, scaleOf, fogOf, surfaceOf, order, planes, grid, stems, casts, floorZ, light: Lp, world, fOf, shadowOf, shade, mid };
+  return { ...lay, pos, sats, clusters, bands, anchors, tethers, cam, scaleOf, fogOf, surfaceOf, order, planes, grid, stems, casts, floorZ, light: Lp, world, fOf, shadowOf, shade, mid, globeAt, dragged };
 }
 
 /**
@@ -554,19 +583,44 @@ function floorGrid(P, o, R, z) {
 export const YOU_LIFT = 0.5;
 /** Your size in the bowl over a role's at the same depth: perspective alone undersold how near you are. */
 export const YOU_GAIN = 1.2;
-const YOU_CLEAR = 0.06; // a role is moved down the wall until it is this far clear of you on screen, in sphere radii
-const ROLE_CLEAR = 0.07; // and this far clear of every role placed before it
-const MERIDIAN_SEARCH = 20; // and if moving it down does not clear it, this many places up and down its meridian
-const LUNE_SEARCH = 24; // and if none of those does, in the preset's view, this many meridians of its lune
-/** How far from its lune's edges a role sits at least, in azimuth, as a fraction of the lune's width (so a narrow lune
- * keeps its roles off its edges too): with two or more hosts, which lune a role is on, and so which host it runs on,
- * reads at a glance (2026-11-18: roles spread across their flat sector, and moved to the clear place nearest where they
- * were wanted, came within 6 percent of a lune's width of the line between two hosts). One host has no edges. */
-export const LUNE_MARGIN = 0.2;
-/** The azimuths a role on lune b may take: its lune less LUNE_MARGIN of its width at each edge. {lo, hi}. */
-export const luneInner = (b, hosts) => {
-  const m = hosts > 1 ? LUNE_MARGIN * (b.a1 - b.a0) : 0;
+const YOU_CLEAR = 0.06; // a role is kept this far clear of you on screen, in sphere radii
+const ROLE_CLEAR = 0.07; // and this far clear of every other role
+/** How far a role's drawn edge is kept from the line between two hosts' lunes, in sphere radii, both along the surface
+ * (from the line to the ball that sits on it) and as drawn. The lines meet at the bowl's bottom, so a margin in azimuth
+ * (a fifth of the lune's width, until 2026-12-07) came to nothing there: a role near the bottom passed it lying on the
+ * line. Where the part of a lune in view is too small for it (a lune on the camera's side, seen over the near wall), its
+ * roles sit where the least of their margins is largest. One host has no lines. */
+export const LUNE_MARGIN = 0.06;
+/** A role's starting place leaves this much of its lune's width free at each edge, in azimuth. */
+const LUNE_INNER = 0.2;
+const luneInner = (b, hosts) => {
+  const m = hosts > 1 ? LUNE_INNER * (b.a1 - b.a0) : 0;
   return { lo: b.a0 + m, hi: b.a1 - m };
+};
+/** How far out toward the rim, as drawn, a role may be moved to keep its margins (it starts inside 0.86). */
+export const BOWL_VIEW = 0.93;
+/** With two hosts or more the bowl's bottom, where their lunes meet, stays this far from the rim as drawn (of the way
+ * out to it; BOWL_POLE_SEEN with one): at 0.84, a lune on the camera's side showed a strip a role's width across, with
+ * no room for a role beside the lines. */
+export const LUNES_POLE_SEEN = 0.78;
+/** Where even that leaves a role more than ROLE_SHORT short of its clearances, it is drawn down to this much smaller. */
+export const ROLE_SMALLEST = 0.7;
+const ROLE_SHORT = 0.02;
+const SEARCH_AZIMUTH = 12 * DEG, SEARCH_POLAR = 7, LINE_STEPS = 10; // the places of a lune tried for a role; a line's steps
+// Placing a bowl's roles takes a native script some milliseconds, and a poll or an orbit asks for the same ones again
+// (the preset's, on every press), so the last few are kept by everything they follow from.
+const PLACED = new Map(), PLACED_MAX = 12;
+const placedOnce = (key, make) => {
+  const had = PLACED.get(key), got = had ?? make();
+  PLACED.delete(key);
+  PLACED.set(key, got);
+  if (PLACED.size > PLACED_MAX) PLACED.delete(PLACED.keys().next().value);
+  return got;
+};
+/** The distance along the unit sphere from the point (theta, phi) to the half meridian at azimuth a. */
+export const meridianGap = (theta, phi, a) => {
+  const d = Math.abs(Math.atan2(Math.sin(phi - a), Math.cos(phi - a)));
+  return d < Math.PI / 2 ? Math.asin(Math.min(1, Math.sin(theta) * Math.sin(d))) : theta;
 };
 const BOWL_EXT = 1.32; // where outside seats ring the rim, in sphere radii
 const BOWL_GAIN = 1.25; // sizes in the bowl: this much larger than flat, times the perspective scale where they are
@@ -605,6 +659,9 @@ export const bowlYou = (fr) => {
  * pressed onto the bottom, and two of them met. */
 const BOWL_BEHIND_SIDE = 0.05;
 export const bowlBehind = (fr) => -BOWL_BEHIND + (BOWL_BEHIND + BOWL_BEHIND_SIDE) * bowlSide(fr);
+/** How near the camera a role may be moved to keep its margins: from the side a little nearer than where it starts, and
+ * still well behind you. */
+export const bowlNearest = (fr) => bowlBehind(fr) + 0.12 * bowlSide(fr);
 export function bowlTheta(fr, phi, j, m, home = fr) {
   const t = bowlReach(home, phi, 0.86, bowlBehind(home)) * (m >= 4 ? (j % 2 ? 0.6 : 0.9) : 0.8);
   return home === fr ? t : Math.min(t, bowlReach(fr, phi, 0.86, bowlBehind(fr)));
@@ -626,10 +683,22 @@ export function bowlLunes(bands, yaw = 0) {
   });
 }
 
+/** How far a point is from a polyline. */
+const polylineGap = (l, p) => {
+  let best = Infinity;
+  for (let i = 1; i < l.length; i++) {
+    const a = l[i - 1], dx = l[i].x - a.x, dy = l[i].y - a.y;
+    const t = clampTo(((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1), 0, 1);
+    best = Math.min(best, (a.x + t * dx - p.x) ** 2 + (a.y + t * dy - p.y) ** 2);
+  }
+  return Math.sqrt(best);
+};
+
 function projectBowl(vm, lay, cam0) {
   const c0 = lay.clusters?.[0];
   const Rs = (c0?.r ?? 230) * SPHERE_R;
-  const fr = bowlFrame(bowlTilt(cam0), BOWL_DIST, bowlTurn(cam0));
+  const poleSeen = (lay.bands ?? []).length > 1 ? LUNES_POLE_SEEN : BOWL_POLE_SEEN;
+  const fr = bowlFrame(bowlTilt(cam0), BOWL_DIST, bowlTurn(cam0), poleSeen);
   const pts = [...lay.pos.values()];
   const radius = Math.max(200, Rs * BOWL_EXT, ...pts.map((p) => Math.hypot(p.x, p.y)));
   const cam = { ...cam0, o: { x: 0, y: 0 }, d: DIST * radius };
@@ -678,88 +747,149 @@ function projectBowl(vm, lay, cam0) {
   const TAU = 2 * Math.PI;
   const flatAngle = (id) => { const p = lay.pos.get(id); return p && Math.hypot(p.x, p.y) > 1e-6 ? Math.atan2(p.y, p.x) : -Math.PI / 2; };
   const roles = vm.nodes.filter((n) => n.kind === "role" && lay.pos.has(n.id));
-  const home = cam.orbit && (cam.orbit.x || cam.orbit.y) ? bowlFrame(bowlTilt({ name: cam.name }), BOWL_DIST, bowlTurn({ name: cam.name })) : fr;
-  // Each role's place, seen from frame f: from the preset's frame (`from` null) across its sector, or where it was
-  // wanted there (`from`: id -> {phi, wanted}), as far up as f sees; moved down its meridian until it is clear of you
-  // and of every role placed before it; if that does not clear it, the clear place nearest where it was wanted, up its
-  // meridian too; and in the preset's frame, if none there is clear, the clear place on its lune, seen inside the rim,
-  // nearest where it was wanted (2026-11-13: with more of the outside shown, the near wall hides most of a lune on the
-  // camera's side, so its roles all came down to the little of it seen near the bottom, and met there). Placed in the
-  // preset's frame first, so a role keeps its place on the surface as the camera orbits (its azimuth kept: only the
-  // preset's frame searches the lune), and moves only along its meridian to stay clear and in view.
+  const home = cam.orbit && (cam.orbit.x || cam.orbit.y) ? bowlFrame(bowlTilt({ name: cam.name }), BOWL_DIST, bowlTurn({ name: cam.name }), poleSeen) : fr;
+  // A role is a ball sitting on the wall at its place: its middle is its radius (as drawn at zoom 1, in sphere radii,
+  // and at least clear of the wall as bowlLift holds a point) in from the surface point u. {uc: its middle, rw: its
+  // radius, x, y, r: the disc it is drawn as, in sphere radii}; `small`: its size, of its usual one (ROLE_SMALLEST)
+  const ballAt = (f, n, u, small = 1) => {
+    const drawn = (w) => ((n.visual?.r ?? 8) * small * BOWL_GAIN * sizeAt(w)) / Rs;
+    const radiusAt = (w) => Math.max(1.5 * BOWL_LIFT_CLEAR, drawn(w) / bowlProject(f, w).f);
+    const inward = (rw) => ({ x: (1 - rw) * u.x, y: (1 - rw) * u.y, z: (1 - rw) * u.z });
+    const rw = radiusAt(inward(radiusAt(u))), uc = inward(rw), q = bowlProject(f, uc);
+    return { uc, rw, x: q.x, y: q.y, r: drawn(uc) };
+  };
+  // Each role's place, seen from frame f: from the preset's frame (`from` null) across its sector, or where that frame
+  // put it, as far up as f sees. A place must be clear of you, of every other role and of its lune's edges
+  // (LUNE_MARGIN): a role whose place is not goes to the nearest place on its lune that is, or, with none, to the one
+  // where the least of those clearances is largest. Placed in the preset's frame first, so a role keeps its place on the
+  // surface as the camera orbits, and moves only to stay clear and in view.
   const place = (f, from) => {
     const fYou = bowlYou(f), fYouS = bowlProject(f, fYou), fYouR = user ? ((user.visual?.r ?? 0) * YOU_GAIN * BOWL_GAIN * f.d / (f.d - fYou.z)) / Rs : 0;
-    const rolesAt = [], out = new Map(); // the roles placed so far, on screen: {x, y, r} in sphere radii
+    const nearest = bowlNearest(f), balls = new Map(), out = new Map();
+    const rOf = (n) => n.visual?.r ?? 8, rMid = roles.reduce((t, n) => t + rOf(n), 0) / (roles.length || 1);
+    // a lune's edges as drawn, from the bottom to where the near wall or the rim ends them
+    const lineAt = new Map();
+    const line = (phi) => { const top = seenTheta(f, phi); return Array.from({ length: LINE_STEPS + 1 }, (_, i) => bowlProject(f, bowlPoint(f, (top * i) / LINE_STEPS, phi))); };
+    if (bands.length > 1) for (const b of bands) lineAt.set(b.host, line(b.a0));
     for (const b of bands) {
       const rel = (id) => ((flatAngle(id) + spin - b.s0) % TAU + TAU) % TAU;
       const mine = roles.filter((n) => (n.host ?? "?") === b.host).sort((x, y) => rel(x.id) - rel(y.id) || (x.id < y.id ? -1 : 1));
-      // spread across its sector of the flat view, kept LUNE_MARGIN inside its lune's edges (in the same order)
+      if (!mine.length) continue;
+      // its two edges: its own start and the next lune's
+      const edges = bands.length > 1 ? [b.a0, b.a1] : [];
+      const lines = edges.length ? [lineAt.get(b.host), lineAt.get(bands.find((x) => Math.abs(Math.sin((x.a0 - b.a1) / 2)) < 1e-6)?.host) ?? line(b.a1)] : [];
       const inner = luneInner(b, bands.length), lo = Math.max(b.s0, inner.lo), hi = Math.min(b.s1, inner.hi);
       const s0 = lo <= hi ? lo : (inner.lo + inner.hi) / 2, s1 = lo <= hi ? hi : s0;
-      mine.forEach((n, j) => {
-        let phi = from?.get(n.id)?.phi ?? s0 + ((s1 - s0) * (j + 0.5)) / mine.length;
-        let theta = from ? Math.min(from.get(n.id).wanted, bowlReach(f, phi, 0.86, bowlBehind(f))) : bowlTheta(f, phi, j, mine.length);
-        let u = bowlPoint(f, theta, phi), wanted = theta;
-        const want = bowlProject(f, u);
-        // its radius on screen there, in sphere radii; clear of you, and of every role placed before it (orbited far round
-        // the side, the far wall's reach narrows and two roles near a lune's edge would meet there)
-        const rAt = (w) => ((n.visual?.r ?? 0) * BOWL_GAIN * f.d / (f.d - SIZE_DEPTH * w.z)) / Rs;
-        // how far clear of you and of every role placed before it a point is, in sphere radii (under 0: they meet)
-        const slack = (w) => {
-          const s = bowlProject(f, w), r = rAt(w);
-          let m = Math.hypot(s.x - fYouS.x, s.y - fYouS.y) - (fYouR + r + YOU_CLEAR);
-          for (const q of rolesAt) m = Math.min(m, Math.hypot(s.x - q.x, s.y - q.y) - (q.r + r + ROLE_CLEAR));
-          return m;
-        };
-        for (let i = 0; i < 14 && theta > 0.05 && slack(u) < 0; i++) {
-          theta *= 0.85;
-          u = bowlPoint(f, theta, phi);
-        }
-        if (slack(u) < 0) {
-          // not clear lower down: the clear place on its meridian nearest where it was wanted, up it too, as far as f sees
-          let best = null;
-          const top = bowlReach(f, phi, 0.86, bowlBehind(f));
-          for (let k = 1; k <= MERIDIAN_SEARCH; k++) {
-            const th = (top * k) / MERIDIAN_SEARCH, w = bowlPoint(f, th, phi), sl = slack(w);
-            if (sl >= 0 ? !best?.ok || Math.abs(th - wanted) < best.key : !best?.ok && (!best || sl > best.sl)) best = { ok: sl >= 0, key: Math.abs(th - wanted), sl, th, w };
+      // a ball's clearances from what does not move: {surface, drawn}, how far it is from the lines before its own size;
+      // `far`: how far past what is in view it is (under 0: out of view; the wall it touches being in view counts most)
+      const fixedAt = (theta, phi, u, k) => {
+        let surface = Infinity, drawn = Infinity;
+        for (const a of edges) surface = Math.min(surface, meridianGap(theta, phi, a));
+        for (const l of lines) drawn = Math.min(drawn, polylineGap(l, k));
+        return { surface, drawn, far: Math.min(0, 10 * (nearest - u.z), 10 * (1 - bowlSeen(f, u)), BOWL_VIEW - rimNorm(f, k)) };
+      };
+      // how far past the clearances asked of it the ball k is (under 0: too near something); r and rw: its size
+      const slackOf = (id, k, r, rw, c) => {
+        let m = Math.min(c.surface - (rw + LUNE_MARGIN), c.drawn - (r + LUNE_MARGIN), Math.sqrt((k.x - fYouS.x) ** 2 + (k.y - fYouS.y) ** 2) - (fYouR + r + YOU_CLEAR));
+        if (c.far < 0) m = Math.min(m, c.far);
+        for (const [other, q] of balls) if (other !== id) m = Math.min(m, Math.sqrt((k.x - q.x) ** 2 + (k.y - q.y) ** 2) - (q.r + r + ROLE_CLEAR));
+        return m;
+      };
+      const spot = (n, theta, phi, small) => {
+        const u = bowlPoint(f, theta, phi), k = ballAt(f, n, u, small);
+        return { theta, phi, u, k, small, slack: slackOf(n.id, k, k.r, k.rw, fixedAt(theta, phi, u, k)) };
+      };
+      // the places of the lune tried, each with a ball of the middle size's clearances, scaled to a role's own
+      let grid = null;
+      const places = () => {
+        if (grid) return grid;
+        grid = [];
+        const m = Math.max(5, Math.ceil((b.a1 - b.a0) / SEARCH_AZIMUTH)), mid = { visual: { r: rMid } };
+        for (let i = 0; i < m; i++) {
+          const phi = b.a0 + ((b.a1 - b.a0) * (i + 0.5)) / m;
+          const at = (theta) => { const u = bowlPoint(f, theta, phi), k = ballAt(f, mid, u); return { theta, phi, u, k, ok: u.z <= nearest && bowlSeen(f, u) <= 1 && rimNorm(f, k) <= BOWL_VIEW }; };
+          // up to the furthest place in view there (the bottom is)
+          let lo = 0, hi = rimTheta(f, phi), top = at(hi);
+          for (let j = 0; j < 7 && (!top.ok || lo > 0); j++) { const g = at((lo + hi) / 2); if (g.ok) { top = g; lo = g.theta; } else hi = g.theta; }
+          if (!top.ok) continue;
+          for (let j = 1; j <= SEARCH_POLAR; j++) {
+            const g = j < SEARCH_POLAR ? at((top.theta * j) / SEARCH_POLAR) : top;
+            if (g.ok) grid.push({ ...g, c: fixedAt(g.theta, phi, g.u, g.k) });
           }
-          // and in the preset's frame, if none there is clear, the clear place on its lune nearest where it was wanted
-          if (!best.ok && !from) {
-            for (let a = 0; a < LUNE_SEARCH; a++) {
-              // (inside the lune, LUNE_MARGIN clear of its edges, so the lune under the role plainly is its host's)
-              const ph = inner.lo + ((inner.hi - inner.lo) * (a + 0.5)) / LUNE_SEARCH, reach = bowlReach(f, ph, 0.86, bowlBehind(f));
-              for (let k = 1; k <= 8; k++) {
-                const th = (reach * k) / 8, w = bowlPoint(f, th, ph), q = bowlProject(f, w), dist = Math.hypot(q.x - want.x, q.y - want.y);
-                if (slack(w) >= 0 && (!best.ok || dist < best.dist)) best = { ok: true, dist, th, ph, w };
-              }
+        }
+        return grid;
+      };
+      const settle = (n, want, small) => {
+        const first = spot(n, want.theta, want.phi, small);
+        if (first.slack >= 0) return first;
+        const scale = (rOf(n) * small) / rMid;
+        let pick = null, near = Infinity, most = -Infinity;
+        for (const g of places()) {
+          const d = (g.u.x - first.u.x) ** 2 + (g.u.y - first.u.y) ** 2 + (g.u.z - first.u.z) ** 2;
+          if (d >= near) continue;
+          const slack = slackOf(n.id, g.k, g.k.r * scale, g.k.rw * scale, g.c);
+          if (slack >= 0) { pick = g; near = d; } else if (near === Infinity && slack > most) { pick = g; most = slack; }
+        }
+        if (!pick) return first;
+        let best = spot(n, pick.theta, pick.phi, small);
+        if (best.slack < 0) {
+          // no place tried is clear: up from the best of them by smaller and smaller steps
+          if (best.slack < first.slack) best = first;
+          for (let step = 0.5; step > 0.1; step /= 2) {
+            const dp = step * SEARCH_AZIMUTH, dt = (step * rimTheta(f, best.phi)) / SEARCH_POLAR, at = best;
+            for (const [i, j] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+              const phi = at.phi + i * dp, theta = at.theta + j * dt;
+              if (phi <= b.a0 || phi >= b.a1 || theta <= 0) continue;
+              const c = spot(n, theta, phi, small);
+              if (c.slack > best.slack) best = c;
             }
-            if (best.ok) phi = best.ph;
           }
-          ({ th: theta, w: u } = best);
-          if (best.ph !== undefined) wanted = theta;
+          if (best.slack < 0) return best;
         }
-        rolesAt.push({ ...bowlProject(f, u), r: rAt(u) });
-        out.set(n.id, { phi, theta, u, host: b.host, wanted });
-      });
+        // the places tried are coarse: back from this one toward the one wanted, as far as stays clear, so that an orbit
+        // moves the role evenly
+        let t0 = 0, t1 = 1;
+        const turn = Math.atan2(Math.sin(want.phi - best.phi), Math.cos(want.phi - best.phi)), { theta, phi } = best;
+        for (let i = 0; i < 5; i++) {
+          const t = (t0 + t1) / 2, c = spot(n, theta + t * (want.theta - theta), phi + t * turn, small);
+          if (c.slack >= 0) { best = c; t0 = t; } else t1 = t;
+        }
+        return best;
+      };
+      const wants = new Map(mine.map((n, j) => {
+        const was = from?.get(n.id), phi = was?.phi ?? s0 + ((s1 - s0) * (j + 0.5)) / mine.length;
+        return [n.id, { phi, theta: was?.theta ?? bowlTheta(f, phi, j, mine.length) }];
+      }));
+      // in order, each clear of those before it; with one left short, again with that one placed first, then with all of
+      // them smaller, and the try that leaves the least short is kept
+      let order = mine, best = null;
+      for (const small of [1, 1, (1 + ROLE_SMALLEST) / 2, ROLE_SMALLEST, ROLE_SMALLEST]) {
+        if (best && small === 1 && mine.length < 2) continue; // one role: no other order
+        for (const n of mine) balls.delete(n.id);
+        const got = new Map();
+        for (const n of order) { const c = settle(n, wants.get(n.id), small); balls.set(n.id, c.k); got.set(n.id, c); }
+        const least = Math.min(...[...got.values()].map((c) => c.slack));
+        if (!best || least > best.least + 1e-9) best = { least, got };
+        if (best.least >= -ROLE_SHORT) break;
+        order = [...order].sort((x, y) => got.get(x.id).slack - got.get(y.id).slack);
+      }
+      for (const n of mine) { const c = best.got.get(n.id); balls.set(n.id, c.k); out.set(n.id, { ...c, host: b.host }); }
     }
     return out;
   };
-  const at = place(fr, home === fr ? null : place(home, null));
-  // A role is a ball sitting on the wall at its place: its middle is its radius (as drawn at zoom 1, in sphere radii,
-  // and at least clear of the wall as bowlLift holds a point) in from the surface point. That middle is its one point
-  // in the world: it is drawn where that projects, its edges are lifted to it, and its shadow is cast from it (2026-11-13:
-  // its edges were lifted to the line of sight through its drawn point at a depth off the wall, a point its own cast
-  // was not made from, and its shadow was a contact mark at the role, not a cast at all)
+  const given = JSON.stringify([Rs, spin, user?.visual?.r ?? null, bands.map((b) => [b.host, b.a0, b.a1, b.s0, b.s1]), roles.map((n) => [n.id, n.host, n.visual?.r, flatAngle(n.id)])]);
+  const placed = (f, from) => placedOnce(`${f.alpha}|${f.beta}|${from ? `${home.alpha}|${home.beta}` : ""}|${given}`, () => place(f, from?.() ?? null));
+  const at = placed(fr, home === fr ? null : () => placed(home, null));
+  // Each role's ball (ballAt): its middle is its one point in the world. It is drawn where that projects, its edges are
+  // lifted to it, and its shadow is cast from it (2026-11-13: its edges were lifted to the line of sight through its drawn
+  // point at a depth off the wall, a point its own cast was not made from, and its shadow was a contact mark at the role,
+  // not a cast at all)
   const casts = [];
   for (const n of roles) {
     if (!at.has(n.id)) continue;
-    const { u, theta, phi, host } = at.get(n.id);
-    const radiusAt = (w) => Math.max(1.5 * BOWL_LIFT_CLEAR, ((n.visual?.r ?? 8) * BOWL_GAIN * sizeAt(w)) / (Rs * bowlProject(fr, w).f));
-    let rw = radiusAt(u);
-    rw = radiusAt({ x: (1 - rw) * u.x, y: (1 - rw) * u.y, z: (1 - rw) * u.z });
-    const uc = { x: (1 - rw) * u.x, y: (1 - rw) * u.y, z: (1 - rw) * u.z };
+    const { u, theta, phi, host, small } = at.get(n.id), { uc, rw } = ballAt(fr, n, u, small);
     castAt(n.id, uc);
-    scaleOf.set(n.id, BOWL_GAIN * put(n.id, uc));
+    scaleOf.set(n.id, small * BOWL_GAIN * put(n.id, uc));
     fogOf.set(n.id, 0.82 + 0.18 * (1 + u.z));
     surfaceOf.set(n.id, { shoal: vm.view, host, facing: -u.z, theta, phi });
     casts.push({ id: `r-${n.id}`, w: uc, r0: rw * Rs, shadow: ball(uc, rw * Rs) });

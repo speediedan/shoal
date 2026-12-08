@@ -576,7 +576,14 @@ class View:
         self.retirements: list[dict] = []         # shoal-retired and shoal-unretired events, oldest first
         self._transfers: list[dict] = []          # `shoal transfer` records, each with its status (transfers())
         self.moves: list[dict] = []               # `role-moved` events (move_role.py): a role that left or came
+        self._left: set[str] = set()              # roles that left: `role-moved` to another shoal, `role-removed`
         self._fold()
+        # a role that left the spec has no state here any more: its last one (waiting on you, on a peer, on CI) is where it
+        # is now, or nowhere. Every list of roles by their state reads `states` (the daily "roles waiting on you" page,
+        # `blocked_by`, the CI sweep's targets), and one that moved on 2026-12-07 stayed on its old shoal's page
+        for slug in self._left:
+            if spec is not None and spec.role(slug) is None:
+                self.states.pop(slug, None)
 
     def _viol(self, e: dict, why: str) -> None:
         self.violations.append((e, why))
@@ -712,6 +719,10 @@ class View:
                     self._viol(e, f"{by} may not move a role")
                     continue
                 self.moves.append(e)
+                if e.get("to_shoal"):
+                    self._left.add(str(e.get("role") or ""))
+            elif typ == "system" and e.get("event") == "role-removed" and by in OFFER_WRITERS:
+                self._left.add(str(e.get("role") or ""))
             elif typ == "system" and e.get("event") == "transfer":
                 if by not in OFFER_WRITERS:
                     self._viol(e, f"{by} may not transfer an item")

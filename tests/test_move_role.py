@@ -288,6 +288,34 @@ class Moves(Fixture):
         self.assertEqual((rc, "already moved" in out), (0, True), out)
         self.assertEqual({k: v[0] for k, v in self.files().items()}, {k: v[0] for k, v in snap.items()})
 
+    def test_its_last_state_is_no_longer_the_old_shoals(self):
+        """The old shoal's "roles waiting on you" page still listed a role after it moved (2026-12-07)."""
+        import watchers
+        self.led(self.old).append("tune", "state", state="waiting", sub="user-auth", holder="the merge", blocked_on="core:app#6")
+        self.led(self.old).append("docs", "state", state="waiting", sub="user-auth", holder="a name")
+        waits = lambda sid: [w.split(" ")[0] for w in health.user_waits(self.spec(sid), self.view(sid))]
+        self.assertEqual(len(waits(self.old)), 2)
+        self.assertIn("tune", [b["role"] for b in self.view(self.old).blocked_by("core")])
+        rc, out = self.move()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([w for w in waits(self.old) if "tune" in w], [])
+        self.assertEqual(len(waits(self.old)), 1, "the roles that stay are listed")
+        self.assertEqual(len([w for w in waits(self.new) if "tune" in w]), 1, "and it is, where it is now")
+        v = self.view(self.old)
+        self.assertNotIn("tune", v.states)
+        self.assertNotIn("tune", [b["role"] for b in v.blocked_by("core")], "no peer is woken for it")
+        self.assertIsNotNone(next((e for e in v.ledger.events() if e["by"] == "tune" and e["type"] == "state"), None), "history stays")
+        # a role waiting on remote CI when it left is no target of the old shoal's CI sweep; one removed for good neither
+        for slug in ("tune", "docs"):
+            self.led(self.old).append(slug, "state", state="waiting", sub="remote-ci", holder="ci")
+        with patch("roles.find_spec", lambda sid: os.path.join(self.root, "shoals", sid, "shoal.json")):
+            self.assertEqual(watchers.starved_targets(self.old), ["docs"])
+            spec = self.spec(self.old)
+            spec.roles = [r for r in spec.roles if r.slug != "docs"]
+            spec.save(spec.path)
+            self.led(self.old).append("shoal", "system", event="role-removed", role="docs")
+            self.assertEqual(watchers.starved_targets(self.old), ["user"])
+
     def test_an_item_done_there_is_left_and_said(self):
         self.led(self.new).append("lead", "done", item="app#3:fix")
         rc, out = self.move()
@@ -640,6 +668,16 @@ class Answered(Fixture):
         self.assertEqual(ui_graph.moved_homes([moved(1, "a", "x", "z"), moved(2, "a", "y", "b")], roles), {})
         self.assertEqual(ui_graph.moved_homes([moved(1, "a", "core", "b"), moved(2, "b", "core", "a")], roles), {"b:core": "a:core"})
         self.assertEqual(ui_graph.moved_homes([moved(1, "a", "q", "b"), moved(2, "b", "q", "a")], roles), {})
+
+    def test_an_outside_seat_is_the_role_of_its_name_even_when_its_own_shoal_mailed_it(self):
+        import ui_graph
+        roles = {"a": {"core", "lens"}, "b": {"lens"}, "c": {"rows"}}
+        home = lambda slug, wrote=(), mailed=(): ui_graph.seat_home(slug, roles, set(wrote), set(mailed))
+        self.assertEqual(home("lens", wrote=["a"]), "b:lens")     # it wrote to a from outside: not a's own
+        self.assertEqual(home("lens", mailed=["a"]), "b:lens")    # a mailed it from a shoal that has its own: the other's
+        self.assertEqual(home("rows", wrote=["a"], mailed=["c"]), "c:rows")  # the only one of its name, mailed at home
+        self.assertIsNone(home("rows", wrote=["c"]))              # a session outside c that took a name c has
+        self.assertIsNone(home("someone"))
 
 
 if __name__ == "__main__":

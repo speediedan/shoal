@@ -99,7 +99,7 @@ to match against), so a group can work from other trackers or a plain file.
 | live upgrade | `shoal/upgrade.py` (`upgrade`) | always | roll new code and feature edits into a running group |
 | telemetry and reports | `shoal/telemetry/` (`transition`, `report`, reconcile) | always | events, ground truth, the review artifact |
 | host instruments | `shoal/psi_watch.py`, `shoal/kill_audit.py` (`kill-audit`) | run by the operator | memory-pressure fires and harness reaps, joined |
-| timers | `shoal/systemd.py` (`install-systemd`, `uninstall-systemd`) | per spec | systemd `--user` units named `shoal-<id>-<job>` |
+| timers | `shoal/systemd.py` (`install-systemd`, `uninstall-systemd`) | per spec | systemd `--user` units named `shoal-<id>-<job>`; a run that reads a service (digest, pipeline, reconcile) within 15 minutes of a boot first waits, up to 4 minutes, until that service answers (`shoal/netwait.py`: a user unit cannot order after `network-online.target`) |
 | Claude daemon service | `shoal/claude_daemon.py` (`claude-daemon`, `install-systemd --claude-daemon`) | per host, by hand | one durable `claude daemon` per Claude account as a systemd `--user` service (section 7) |
 | preflight | `shoal/doctor.py` (`doctor`) | always | host checks, and group checks with `--spec` |
 | state primitive | `shoal/state.py` (`transition`) | always | heartbeat, wait proof and telemetry in one command |
@@ -1258,6 +1258,9 @@ What does not move:
   is signed.
 - **History.** It stays in the old ledger. Both ledgers get a `role-moved` system event {role, `to_shoal` or `from_shoal`, other_role,
   other_event, tag, session}, which `show`, the digest (`moved`) and role-time (the end of its membership) read.
+  A role that left the spec, moved or removed, has no last state in the old shoal's `View.states`, so nothing that lists
+  roles by it names one that is gone: the daily "roles waiting on you" page (`health.user_waits`), the peers it waited on
+  (`View.blocked_by`), the CI sweep's targets.
 - **The session.** It must be parked or at a boundary (idle, or waiting with no turn, no open question, no attached client and no
   background work but its own waiters). A live role is stopped and a fresh session starts in the new shoal from its
   start doc; a parked one arrives parked (`--launch` starts it). The archive hook does not run: the folder is in use.
@@ -2099,7 +2102,7 @@ operator edits these:
 
 | entry | outcomes | proposed |
 | --- | --- | --- |
-| role | `move:<shoal>`, `archive` (its repository's `on_retire` hook moves its folder), `drop` (end it, leave its folder) | `archive`, or `drop` when there is no hook or the folder also holds another live start doc |
+| role | `move:<shoal>`, `archive` (its repository's `on_retire` hook moves its folder), `drop` (end it, leave its folder) | `archive`, or `drop` when there is no hook or the folder also holds another live start doc, on any host |
 | role `distill` | `true`: ask for one final checkpoint before it ends, and wait up to `distill_wait_min` | `false` |
 | board | `keep`, `close` (GitHub projects only) | `keep` |
 | bulk data | `keep`, `delete` | `keep` (reports, telemetry and records are always kept, job logs are compressed) |
@@ -2112,7 +2115,12 @@ It also needs a `why`, the first line of `RETIRED.md`. Applying the plan is the 
 
 1. **Settle** goes on only when nothing is in the way, and lists everything that is: a running job, an active item, an open
    or held ask of a role that ends, a worktree with unpushed work, a host that does not answer, or an archive hook the role's
-   host does not trust (with the exact `[lifecycle] trusted_repos` line to add there). A moving role takes its worktrees and
+   host does not trust (with the exact `[lifecycle] trusted_repos` line to add there), a folder to archive that another role
+   or a standalone seat on any host uses, or a host that could not be read, so that nobody can say whether one does. The
+   operator's host reads every host's start docs and passes them to each role's host, which adds its own view
+   (`retire_hooks.live_roots`, `retire_host.hook_state`); sharing is checked before trust, so a plan never asks for the trust
+   line of a folder in use (2026-12-07: a role's folder on one host was a live seat's on another, and the plan said only that
+   the hook was not trusted). The archive step reads them again for each role. A moving role takes its worktrees and
    asks along (the plan notes unpushed work in them), and a parked one its active item. It is checked again before close, and before any step run alone.
 2. **Move** runs `shoal move-role` for the `move:<shoal>` roles, all that go to one shoal together. A move that was interrupted
    is finished by this step, or by the command settle prints when the plan says something else. Until then the role is
@@ -2406,10 +2414,43 @@ needs-you color, the rail's), not the ink grey with nothing open, so the glass y
 glass bowl, and the glass ball's body is colored glass (`YOU_BODY`: 62 to 95 percent of your color, deepened at the far
 limb) with its shading, highlight and shadow as before; the count badge says how much is open. Magenta is at least 33
 apart in Lab from every host color and pastel (the rose host the nearest); a green you would be 22 from the mint pastel.
-And a role in the bowl sits at least `LUNE_MARGIN` (0.2) of its lune's width in azimuth from either edge (`depth.js`
-`luneInner`, with two or more hosts): its sector of the flat view is clamped into that, and the clear-place search
-across a lune keeps to it, so the lune under a role plainly is its host's (before, roles came within 6 percent of a
-lune's width of the line between two hosts). Their order across the lune is the flat view's, as before.
+A role in the bowl kept a fifth of its lune's width in azimuth from either edge.
+
+**A shoal can be dragged, like you (2026-12-07).** In the global depth view a press on a globe, a role on it or its name
+grips the shoal (`main.js` `grip`, `dragGrip`, the one drag for you and the shoals): along the floor, with shift up and
+down, `y` puts everything back. `projectLayout` takes the offsets (`shoalOffsets`, world units, kept by shoal id in the
+shared state `lattice.shoals`) and moves the globe and everything placed from it; the camera, the light, the floor and
+your place go by the layout's own places, so nothing else moves. A press on the empty canvas or an outside seat pans.
+
+**The pointer on a shoal brings out its edges (2026-12-07).** With three shoals the global view's edges were too hard to
+follow. `scene.js` `shoalFocus` reads the hover (or the pinned card) on a globe, its middle or its name as that shoal, and
+`edgeBuckets` draws every edge with an end in it stronger and every other at the faded tier a role's hover uses. A role's
+and an edge's own hover are as they were.
+
+**A role's other names are the role, in the global view (2026-12-07).** A role that moved to another shoal left its old
+name in the old ledger, and a role that writes to another shoal signs there as `ext:<slug>`. Each was a dashed node with
+edges of its own, so three moved roles added seven nodes and ten edges to a picture of fourteen roles. The feed marks
+them with `alias_of` (`ui_graph.moved_homes` for a move, `seat_home` for an outside seat) and `model.js` folds them: the
+node is not drawn, its edges and broadcasts join the role's (`mergePairs`, each event once), what it wrote to its own
+role is left out, and a packet to it flies to the role (`vm.foldOf`). A saved standalone session of a role's name keeps
+its node, as its card has actions of its own, and a shoal's own view keeps the names in its ledger. `seat_home` takes the
+role of the seat's slug in a shoal the seat did not write to, first one that did not mail it: a seat that the role's own
+shoal had mailed as `ext:<slug>` had no alias at all before.
+
+**A role is clear of the line between two hosts (2026-12-07).** That margin was an angle about the bowl's axis, and the
+lines between the hosts' lunes meet at the bowl's bottom, where an angle is no distance: a role near the bottom passed it
+lying on the line. A role's ball also stands in from the wall, so it is drawn nearer the bottom than where it touches. Over
+the orbits and spins of one to nine roles on two and three hosts, 13 to 42 percent of the roles were drawn over a line, at
+the opening view of a two-host shoal too. The margin is now a distance, `LUNE_MARGIN` (0.06 of the sphere's radius), from
+the line to the role's edge, both along the surface (`depth.js` `meridianGap`) and as drawn. `projectBowl`'s `place` asks
+for it together with the clearances from you, from every other role and from what is in view; a role whose place fails
+one goes to the nearest place on its lune that meets them all (azimuth too, where an orbit moved it only along its
+meridian before). A lune on the camera's side is seen only between the bottom and the near rim, a strip a role's width
+across with the bottom 0.84 of the way out, so with two hosts or more the cut holds the bottom at 0.78
+(`LUNES_POLE_SEEN`: the outer wall shows about 20 degrees at the opening view, from 25; one host is as before). Where the
+strip is still too small for its roles, they go where the least of their clearances is largest, drawn down to 0.7 of their
+size (`ROLE_SMALLEST`). Over the same views every role is now clear of every line, 19 in 20 of them by 0.05 or more. The
+places found are kept (`PLACED`), as polls and orbits ask for the same ones again.
 
 The global view floats you among the globes: `projectLayout` puts your world point at the height halfway between the
 globes' middles, over the hub (your place in the layout, between the shoals), moved `YOU_FORWARD` (0.7) globe radii
@@ -2492,12 +2533,10 @@ of the surface's own color there (`under-`, a box: no path commands), so a faint
 no longer shows its contact shadow through it as if the shadow lay over it. The bowl shows more of its outside from the
 side: the cut is made up to 26 degrees past the last that keeps no camera-facing point (`CUT_MARGIN_MAX`), 17 seen from
 in front (`CUT_MARGIN_FRONT`), easing up with how far round the side the view is (`sideOf`, the 55 to 72 degree ease of
-`bowlSide`), and held at each view so the bottom stays at most 0.84 of the way out to the rim (`BOWL_POLE_SEEN`, the
+`bowlSide`), and held at each view so the bottom stays at most 0.84 of the way out to the rim (`BOWL_POLE_SEEN`; 0.78 with two hosts or more; the
 frame's `cutMargin`: 24.8 degrees at the opening view, 18.4 at the furthest orbit); the far wall rises 29 degrees past
 the equator (from 22). The taller near wall hides most of a lune on the camera's side, so a role not clear of you or of
-the roles placed before it is moved along its meridian, down or up, to the nearest clear place, and at the preset's
-view, if none is, to the clear place on its lune nearest where it was wanted (`LUNE_SEARCH`); orbiting keeps its
-azimuth. In the fixture the global depth scene's worst case at the canvas fit and 1.6x zoom is 2,284 path commands
+another role is moved to the nearest clear place on its lune. In the fixture the global depth scene's worst case at the canvas fit and 1.6x zoom is 2,284 path commands
 (2,278 before) and the bowls 1,428 and 1,005 (1,365 and 969).
 
 Subscription meters are account observations, not per-role token estimates.
@@ -2905,6 +2944,13 @@ shoal says so, with the command that opens them (`ui_app.hidden_roles`): in the 
 JSON) and `status`, read on the home host from its own herdr-core and on the app's computer from the sync's record
 (`_hidden`); and in the app's status bar, which counts them over every machine (`ui app-sync --json`), a closed space's
 roles included, and opens their cards on a click.
+
+A whole shoal no one has seen is not one a person closed. The quiet sync opened no space at all, so a shoal made on
+2026-12-07 was nowhere in the app until `app-open` was run by hand. The record now holds every shoal that has had a space
+here, on any machine (`_shoals`; `_built` and `_cards` say so for one opened before it), and the sync opens a live shoal
+that is not in it, once. One with no live role yet waits for its first; one hidden, on its home host or on the app's
+computer, and a retired one are not opened. The app shows every space and tab at once as it makes them, so
+`_in_background` shows the person's own space again after each, unless they went elsewhere meanwhile.
 
 A role card in a herdr-core terminal (`HC_TERMINAL_ID` set) prints its
 own OSC 7501 status each refresh, so the app's agents list, dots, sounds and toasts follow the role without a

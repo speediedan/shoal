@@ -169,7 +169,7 @@ test("an open ask reads as an ask over a CI wait, and a seat's card names its ho
   assert.ok(M.cardLines(vm, "ext:seat").rows.some(([k, v]) => k === "host" && v === "host-z"));
 });
 
-test("writers that are no roles and wrote to each other lay out, and a moved one sits beside its role", () => {
+test("writers that are no roles and wrote to each other lay out, and a moved one is its role in the global view", () => {
   // 2026-12-07: three roles moved to a new shoal; their old shoal's messages between them broke the global view
   const d = structuredClone(doc);
   const gone = [`${A}:gone-a`, `${A}:gone-b`];
@@ -183,8 +183,49 @@ test("writers that are no roles and wrote to each other lay out, and a moved one
     assert.ok(finiteDeep([...lay.pos.values()]), view);
     assert.ok(finiteDeep(S.buildScene(vm, lay, { width: 1000, height: 700, tf: G.identity() }).items), view);
   }
-  const lay = L.layoutGraph(M.buildModel(d, "global")), at = (id) => lay.pos.get(id), c = (s) => lay.clusters.find((x) => x.id === s);
-  assert.ok(G.dist(at(`${A}:moved`), c(B)) < G.dist(at(`${A}:moved`), c(A)), "a moved role's old name is drawn at its new shoal");
+  const vm = M.buildModel(d, "global");
+  assert.ok(!vm.byId.has(`${A}:moved`) && vm.foldOf.get(`${A}:moved`) === home, "the moved role's old name has no node of its own");
+  assert.ok(vm.edges.some((e) => [e.src, e.dst].sort().join() === [home, gone[0]].sort().join()), "its traffic is the role's");
+  assert.ok(M.buildModel(d, A).byId.has(`${A}:moved`), "its old shoal's own view still shows the name it wrote under");
+});
+
+test("2026-12-07: a role's other names fold into it in the global view: its traffic merged, nothing counted twice", () => {
+  const d = structuredClone(doc), [r1, r2] = d.nodes.filter((n) => n.kind === "role" && n.shoal === B), core = `${A}:core`;
+  const old1 = `${A}:old-1`, old2 = `${A}:old-2`, ext = "ext:old-1";
+  for (const [id, kind, of] of [[old1, "writer", r1.id], [old2, "writer", r2.id], [ext, "external", r1.id]]) d.nodes.push({ id, kind, shoal: kind === "writer" ? A : null, label: id.split(":")[1], alias_of: of, saved: false, state: { class: "unknown" }, metrics: {} });
+  d.edges = []; // only these
+  const edge = (src, dst, cls, n, age, extra = {}) => d.edges.push({ id: `${src}|${dst}|${cls}`, src, dst, class: cls, n_rate: 0, n_1h: n, n_24h: 2 * n, rate_per_h: n, last_ts: null, last_age_s: age, shoal: A, cross_host: false, recent: [{ ts: "", age_s: age, kind: "info", summary: `${src} ${age}` }], ...extra });
+  edge(r1.id, core, "msg", 1, 900);
+  edge(old1, core, "msg", 2, 300);
+  edge(ext, core, "msg", 4, 600);
+  edge(core, old1, "msg", 8, 1200);
+  edge(old1, old2, "msg", 16, 60);
+  edge(r1.id, r2.id, "msg", 32, 30);
+  edge(old1, r1.id, "msg", 64, 10); // to its own new name (a move's hand-over): no line
+  edge(ext, r1.id, "alias", 0, null, { structural: true });
+  edge(old1, `${A}:*`, "broadcast", 1, 4000);
+  edge(r1.id, `${B}:*`, "broadcast", 2, 100);
+  const vm = M.buildModel(d, "global"), pair = (a, b) => vm.edges.filter((e) => [e.src, e.dst].sort().join() === [a, b].sort().join());
+  for (const id of [old1, old2, ext]) assert.ok(!vm.byId.has(id) && !vm.edges.some((e) => e.src === id || e.dst === id), `${id} is not drawn`);
+  const [e] = pair(r1.id, core), dir = (x, src) => (x.src === src ? x.dirs.fwd : x.dirs.back);
+  assert.equal(pair(r1.id, core).length, 1, "one line to a role, whichever names the traffic went by");
+  assert.deepEqual([e.n_1h, e.n_24h, dir(e, r1.id).n_1h, dir(e, core).n_1h], [15, 30, 7, 8], "each message once, in its direction");
+  assert.deepEqual([e.last_age_s, e.recent.map((x) => x.age_s)], [300, [300, 600, 900]], "its newest events, of all three names");
+  assert.equal(pair(r1.id, r2.id)[0].n_1h, 48, "two moved roles' old traffic is theirs");
+  assert.equal(vm.edges.length, 2, "nothing to itself, no tether to itself");
+  assert.equal(e.cross, Boolean(r1.host && vm.byId.get(core).host && r1.host !== vm.byId.get(core).host), "the hosts are the role's");
+  assert.deepEqual(vm.broadcasts.map((b) => [b.src, b.rate]), [[r1.id, 3]], "one ripple");
+  assert.deepEqual([...vm.neighbors.get(r1.id)].sort(), [core, r2.id].sort());
+  // a saved standalone session of a role's name keeps its node (its own card and actions) and its tether
+  d.nodes.find((n) => n.id === ext).saved = true;
+  const kept = M.buildModel(d, "global");
+  assert.ok(kept.byId.has(ext) && kept.edges.some((x) => [x.src, x.dst].includes(ext) && x.dirs));
+  // a role not in view (hidden) folds nothing away: its other name is all there is of it
+  assert.ok(M.buildModel(d, "global", { hidden: [r2.id] }).byId.has(old2));
+  // a packet to or from an old name flies from the role
+  const src = readFileSync(join(MOD, "main.js"), "utf8");
+  assert.match(src, /const src = this\.vm\.foldOf\.get\(e\.src\) \?\? e\.src/);
+  for (const view of ["global", A]) { const v = M.buildModel(d, view), lay = L.layoutGraph(v); assert.ok(finiteDeep(S.buildScene(v, lay, { width: 1000, height: 700, tf: G.identity() }).items), view); }
 });
 
 test("blocked-on edges present; alias edge in global view only", () => {
@@ -192,7 +233,10 @@ test("blocked-on edges present; alias edge in global view only", () => {
   // the multi-shoal view merges each pair into one edge, drawn as its most important class (a blocker)
   assert.deepEqual(bo(global), [`${A}:core|${A}:dist-ci|pair`, `${B}:analysis|${B}:research|pair`]);
   assert.deepEqual(bo(alpha), [`${A}:core|${A}:dist-ci|blocked-on`]);
-  assert.ok(global.edges.some((e) => e.cls === "alias"));
+  const saved = structuredClone(doc);
+  saved.nodes.find((n) => n.id === "ext:research").saved = true;
+  assert.ok(M.buildModel(saved, "global").edges.some((e) => e.cls === "alias"), "a saved seat of a role's name is tethered to it");
+  assert.ok(!global.edges.some((e) => e.cls === "alias") && global.foldOf.has("ext:research"), "any other is the role itself");
   assert.ok(!alpha.edges.some((e) => e.cls === "alias"));
   assert.ok(!M.buildModel(doc, B).edges.some((e) => e.cls === "alias"));
   assert.ok(alpha.byId.has("ext:research") && alpha.byId.has("user"), "per-shoal keeps its externals and the hub");
@@ -478,6 +522,7 @@ test("labels: no overlaps, right ellipsis, alias labels hidden beside their role
   assert.ok(long.endsWith("…") && "a-very-long-role-name-indeed".startsWith(long.slice(0, -1)), "ellipsis from the right");
   const d = structuredClone(doc);
   d.nodes.find((x) => x.id === `${A}:addressing`).label = "addressing-with-a-much-longer-name";
+  d.nodes.find((x) => x.id === "ext:research").saved = true; // not folded: drawn beside its role
   for (const view of ["global", A]) {
     const vm = M.buildModel(d, view);
     const lay = L.layoutGraph(vm);
@@ -1367,6 +1412,70 @@ test("2026-11-10: a globe in focus: the pointer on it, its middle or name, its r
   assert.equal(G.hitGlobe([{ id: "flat", x: 0, y: 0, r: 50 }], { x: 0, y: 0 }), null, "a flat disc is not a globe");
 });
 
+test("2026-12-07: the pointer on a shoal's globe, middle or name: its edges stand out, every other recedes", () => {
+  // three shoals: the fixture's two, and a third with a role that writes to one of each, to you and to an outside seat
+  const C = "gamma-20261101-000000", d = structuredClone(doc), r = (slug) => ({ ...structuredClone(d.nodes.find((n) => n.id === `${A}:core`)), id: `${C}:${slug}`, slug, label: slug, shoal: C });
+  d.shoals.push({ ...structuredClone(d.shoals[0]), id: C });
+  d.nodes.push(r("one"), r("two"));
+  const msg = (src, dst, n = 1, age = 4000) => d.edges.push({ id: `${src}|${dst}|msg`, src, dst, class: "msg", n_rate: 0, n_1h: 0, n_24h: n, rate_per_h: 0, last_ts: null, last_age_s: age, shoal: C });
+  const other = d.nodes.find((n) => n.kind === "external" && !n.alias_of).id, b = d.nodes.find((n) => n.kind === "role" && n.shoal === B).id;
+  msg(`${C}:one`, `${C}:two`); msg(`${C}:one`, b); msg(`${A}:core`, `${C}:two`); msg(`${C}:two`, "user"); msg("user", `${C}:one`); msg(other, `${C}:one`);
+  const vm = M.buildModel(d, "global"), la = L.layoutGraph(vm), size = { width: 1400, height: 860 };
+  const mine = vm.edges.filter((e) => e.src.startsWith(C) || e.dst.startsWith(C));
+  assert.equal(S.shoalEdges(vm, C).size, mine.length);
+  assert.ok(mine.length >= 6 && mine.some((e) => e.src === "user" || e.dst === "user") && mine.some((e) => [e.src, e.dst].includes(other)), "both ways, to you and to outside seats");
+  for (const [name, pl] of [["iso", D.projectLayout(vm, la, D.camera("iso", 0, null, true))], ["flat", la]]) {
+    const tf = S.fitScene(vm, pl, size, { pad: 24, top: 48, kMax: 1.6 }), draw = (hover, selected = null) => S.buildScene(vm, pl, { ...size, tf, hover, selected, motion: "full" });
+    const idle = draw(null), of = (sc) => sc.items.filter((it) => /^(ec|eg|ek|ea|eak)-/.test(it.id));
+    const on = draw(S.GLOBE + C);
+    // the same picture for its middle and its name, and for its pinned card with the pointer elsewhere
+    for (const id of [M.SHOAL_CARD + C, M.BOARD_CARD + C]) assert.deepEqual(of(draw(id)), of(on), `${name}: ${id}`);
+    assert.deepEqual(of(draw(null, M.SHOAL_CARD + C)), of(on));
+    // per edge, its core stroke in each scene: found by the curve it draws
+    const core = (sc, e) => {
+      const c = sc.edgeHits.find((x) => x.id === e.id).c, at = (cmds) => cmds.some((q, i) => q[0] === "M" && q[1] === c.p0.x && q[2] === c.p0.y && cmds[i + 1][5] === c.p3.x);
+      const it = sc.items.find((x) => x.id.startsWith("ec-") && at(x.cmds));
+      return { width: it.width, alpha: alphaOf(it.bg.color) };
+    };
+    for (const e of vm.edges) {
+      const was = core(idle, e), now = core(on, e);
+      if (S.shoalEdges(vm, C).has(e.id)) assert.ok(now.width >= was.width + 0.6 && now.alpha >= Math.min(0.99, was.alpha + 0.2), `${name}: ${e.id} stands out: ${JSON.stringify([was, now])}`);
+      else assert.ok(now.alpha <= 0.13 && now.width <= was.width, `${name}: ${e.id} recedes: ${JSON.stringify([was, now])}`);
+    }
+    // no dots march on a faded edge; nodes and their labels are as they were
+    assert.ok(on.items.filter((it) => it.id.startsWith("dot-")).every((it) => [...S.shoalEdges(vm, C)].some((id) => it.id.startsWith(`dot-${id}-`))));
+    assert.deepEqual(on.items.filter((it) => it.id.startsWith("body-")), idle.items.filter((it) => it.id.startsWith("body-")));
+    // a role's hover and an edge's are as before: theirs alone, at their own weight
+    const role = `${C}:two`, hovered = draw(role), e0 = mine.find((e) => e.src === role || e.dst === role), e1 = mine.find((e) => e.src !== role && e.dst !== role);
+    assert.deepEqual(core(hovered, e0), core(idle, e0));
+    assert.ok(core(hovered, e1).alpha <= 0.13);
+    assert.deepEqual(core(draw(e1.id), e1), core(idle, e1));
+    const cmds = (sc) => cmdCount(sc.items.filter((it) => it.t === "path"));
+    assert.ok(cmds(on) <= cmds(idle) + 2 * vm.edges.length, `${name}: ${cmds(on)} path commands, ${cmds(idle)} idle`);
+  }
+  // a shoal's own view has one shoal: no edge of it fades
+  assert.equal(S.shoalFocus(alpha, M.SHOAL_CARD + A), null);
+  // globes drawn one over the other: the front one is what the pointer is on, its middle and the rest of it
+  const discs = [{ id: "far", x: 0, y: 0, r: 50, hole: 25, sphere: true }, { id: "near", x: 45, y: 0, r: 50, hole: 25, sphere: true }];
+  const p = { x: 5, y: 0 };
+  assert.deepEqual([G.hitGlobe(discs, p), G.hitHole(discs, p), G.hitDisc(discs, p)], ["near", null, "near"]);
+  assert.equal(G.hitHole(discs, { x: -10, y: 0 }), "far");
+  // leaving for empty canvas waits a moment, so the way from a globe to its name does not flash every edge
+  const body = readFileSync(join(MOD, "main.js"), "utf8").match(/\n  setHover\(id, cx\) \{\n([\s\S]*?)\n  \}\n/)[1];
+  const setHover = new Function("id", "cx", "shoalFocus", "HOVER_LEAVE_MS", body);
+  const timers = [], notes = [], view = { vm, hover: S.GLOBE + C }, cx = { notify: () => notes.push(1), timer: { after: (ms, f) => timers.push([ms, f]) } };
+  const on = (id) => setHover.call(view, id, cx, S.shoalFocus, 140);
+  on(null); on(null);
+  assert.deepEqual([view.hover, timers.length, notes.length], [S.GLOBE + C, 1, 0], "still in focus, one wait however far the pointer goes");
+  on(M.BOARD_CARD + C);
+  timers[0][1](cx);
+  assert.deepEqual([view.hover, notes.length], [M.BOARD_CARD + C, 1], "on its name in time: one change");
+  on(null); timers[1][1](cx);
+  assert.deepEqual([view.hover, notes.length], [null, 2], "then let go, once");
+  view.hover = `${C}:one`; on(null);
+  assert.deepEqual([view.hover, timers.length], [null, 2], "a role's hover ends at once, as before");
+});
+
 test("2026-11-10: a label on a globe or in the bowl gets the ink that reads there, idle or in focus", () => {
   assert.equal(G.readableInk("#ffffff"), G.INK_DARK);
   assert.equal(G.readableInk("#0a0f18"), G.INK_LIGHT);
@@ -1425,14 +1534,13 @@ test("2026-11-10: per shoal in depth, the cutout sphere: you at its middle, a lu
       assert.ok(Math.hypot(w.x - (1 - rw) * u.x, w.y - (1 - rw) * u.y, w.z - (1 - rw) * u.z) < 1e-9 && rw > 0.02 && rw < 0.12, "a ball on the inner surface");
       // (below the rim: the far wall rises past the equator, BOWL_FAR_EXTRA, and a role may sit up it)
       assert.ok(Math.hypot(p.x - Rs * q.x, p.y - Rs * q.y) < 1e-9 && s.theta < SP.rimTheta(fr, s.phi), "on the inner surface, in perspective");
-      assert.ok(SP.bowlSeen(fr, u) <= 0.86 + 1e-6 && SP.bowlKept(fr, u), "on the inside, seen through the rim");
+      assert.ok(SP.bowlSeen(fr, u) <= 1.005 && SP.bowlKept(fr, u) && SP.rimNorm(fr, q) <= D.BOWL_VIEW + 0.03, "on the inside, seen through the rim");
       // behind the middle by BOWL_BEHIND, or seen far round the side (the opening view since 2026-11-13) no further forward
-      // than bowlBehind lets it, and well behind you
-      assert.ok(u.z <= D.bowlBehind(fr) + 1e-9 && u.z <= pa.bowl.you.z - 0.2, `${n.label} sits behind you`);
-      // the lune it sits on is its host's: the one under the point of the wall its ball touches (near the bottom, where
-      // the lunes meet, a ball drawn at its middle can be seen over the neighbouring lune by part of its radius)
-      const qu = SP.bowlProject(fr, u), seen = SP.bowlSurfaceAt(fr, p.x / Rs, p.y / Rs);
-      assert.equal(S.bowlHostAt(fr, pa.bands, qu.x, qu.y)?.host, n.host, "the lune under it is its host's");
+      // than bowlNearest lets it, and well behind you
+      assert.ok(u.z <= D.bowlNearest(fr) + 5e-3 && u.z <= pa.bowl.you.z - 0.2, `${n.label} sits behind you`);
+      // the lune seen under its middle is its host's (its edge's margin from the lines: the 2026-12-07 test below)
+      const seen = SP.bowlSurfaceAt(fr, p.x / Rs, p.y / Rs);
+      assert.equal(S.bowlHostAt(fr, pa.bands, p.x / Rs, p.y / Rs)?.host, n.host, "the lune under it is its host's");
       assert.ok(seen && Math.acos(Math.min(1, u.x * seen.x + u.y * seen.y + u.z * seen.z)) < 3 * rw, "and the wall seen under its middle is within its ball of where it sits");
       assert.ok(pa.order.indexOf(n) < pa.order.indexOf(user), "you are drawn nearer than every role");
     }
@@ -1994,7 +2102,6 @@ test("2026-11-12: the arrows orbit the camera, kept in range; the bowl never fli
 
 test("2026-11-12: you float in front of the inside: nearer than the surface behind you at every orbit", () => {
   const la = L.layoutGraph(alpha), user = alpha.nodes.find((n) => n.kind === "user"), roles = alpha.nodes.filter((n) => n.kind === "role");
-  const home = D.projectLayout(alpha, la, D.camera("tilt"));
   for (const name of ["tilt", "iso"]) for (const [ox, oy] of [[0, 0], [-24, 24], [24, -16], [40, 30], [-40, -30], [0, 30], [-30, -10], [90, 0], [90, 40],
     // 2026-11-12, the wider range: each limit, the corners and past them (held at the combined limit)
     [-40, 0], [120, 0], [0, 60], [0, -30], [120, 60], [-120, 60], [-120, -60], [120, -60], [60, 54], [-16, 54]]) {
@@ -2010,14 +2117,11 @@ test("2026-11-12: you float in front of the inside: nearer than the surface behi
     for (const n of roles) {
       const s = pa.surfaceOf.get(n.id), u = SP.bowlPoint(fr, s.theta, s.phi), p = pa.pos.get(n.id);
       assert.ok(u.z < you.z - 0.3, `${at}: ${n.label} behind you`);
-      assert.ok(SP.bowlSeen(fr, u) <= 0.86 + 1e-6 && SP.bowlKept(fr, u), `${at}: ${n.label} still seen through the rim`);
+      assert.ok(SP.bowlSeen(fr, u) <= 1.005 && SP.rimNorm(fr, { x: p.x / Rs, y: p.y / Rs }) <= D.BOWL_VIEW + 0.03 && SP.bowlKept(fr, u), `${at}: ${n.label} still seen through the rim`);
       assert.ok(pa.order.indexOf(n) < pa.order.indexOf(user) && pa.scaleOf.get(user.id) > pa.scaleOf.get(n.id) * 1.12, `${at}: you drawn over ${n.label}, larger`);
       // you never hide a role: it is clear of your disc on screen
       const gap = Math.hypot(p.x - yp.x, p.y - yp.y) - user.visual.r * pa.scaleOf.get(user.id) - n.visual.r * pa.scaleOf.get(n.id);
       assert.ok(gap > 0, `${at}: ${n.label} clear of you by ${gap.toFixed(1)}`);
-      // and a role keeps its azimuth on the surface as the camera orbits; how far down the wall it sits follows the view
-      // and you (it moves down until it is clear of you, and you move on screen as the camera does)
-      if (name === "tilt") assert.ok(Math.abs(s.phi - home.surfaceOf.get(n.id).phi) < 1e-9, `${at}: ${n.label} kept its azimuth`);
     }
     // the scene: a plumb line from you down to the bottom, your shadow where the light's line through you meets the
     // wall, every ring of latitude drawn whole
@@ -2044,7 +2148,7 @@ test("2026-11-12: you float in front of the inside: nearer than the surface behi
   }
   // at the middle (no lift) the shadow is the point opposite its light
   // at the middle (no lift) the shadow is the far end of the light's ray through the middle
-  const fr = home.bowl.frame, L0 = SP.bowlLightDir(fr), s0 = SP.bowlShadowAt(fr);
+  const fr = D.projectLayout(alpha, la, D.camera("tilt")).bowl.frame, L0 = SP.bowlLightDir(fr), s0 = SP.bowlShadowAt(fr);
   assert.ok(Math.hypot(s0.x + L0.x, s0.y + L0.y, s0.z + L0.z) < 1e-12);
 });
 
@@ -2482,7 +2586,7 @@ test("2026-11-13: more of the bowl's outside from the side: the near wall cut up
     const ns = vm.nodes.filter((n) => n.kind === "role" || n.kind === "user").map((n) => [n, sc.nodeScreen.get(n.id)]);
     for (const [n] of ns.filter(([x]) => x.kind === "role")) {
       const s = pa.surfaceOf.get(n.id), u = SP.bowlPoint(f, s.theta, s.phi);
-      assert.ok(SP.bowlSeen(f, u) <= 0.86 + 1e-6 && SP.bowlKept(f, u), `${vm.view}: ${n.label} seen through the opening`);
+      assert.ok(SP.bowlSeen(f, u) <= 1.005 && SP.bowlKept(f, u), `${vm.view}: ${n.label} seen through the opening`);
     }
     for (let i = 0; i < ns.length; i++) for (let j = i + 1; j < ns.length; j++) {
       const [a, p] = ns[i], [b, q] = ns[j];
@@ -2691,9 +2795,114 @@ test("2026-11-15: you can be dragged: along the floor under the pointer, and up 
   // the shadow follows: cast from where you now are
   const sh = moved.stems.find((st) => st.id === `n-${user.id}`).shadow;
   assert.ok(Math.hypot(sh.at.x - w2.x, sh.at.y - w2.y) > 0 && sh.h > 0, "your shadow is cast from your new place");
+});
+
+// the mod's own input methods, run on a bare view: main.js imports the app's modules, so its class cannot be loaded here
+const mainMethods = (names, scope) => {
+  const src = readFileSync(join(MOD, "main.js"), "utf8"), out = {};
+  for (const name of names) {
+    const [, params, body] = src.match(new RegExp(`\\n  ${name}\\(([^)]*)\\) \\{\\n([\\s\\S]*?)\\n  \\}\\n`)) ?? assert.fail(`main.js has no ${name}`);
+    out[name] = new Function(...Object.keys(scope), `return function ${name}(${params}) {\n${body}\n}`)(...Object.values(scope));
+  }
+  return out;
+};
+
+test("2026-12-07: a shoal can be dragged like you: its globe, roles, edges, name and shadow, and nothing else", () => {
+  const base = L.layoutGraph(global), cam = D.camera("iso", 0, null, true), see = (off) => D.projectLayout(global, base, cam, { shoalOffsets: off && D.offsetsOf(off) });
+  const at0 = see(null), d = { x: 120, y: -70, z: 60 }, at1 = see({ [B]: d }), near = (a, b, t = 1e-6) => Math.hypot(a.x - b.x, a.y - b.y, (a.z ?? 0) - (b.z ?? 0)) < t;
+  const plus = (w) => ({ x: w.x + d.x, y: w.y + d.y, z: w.z + d.z }), glob = (pl, id) => pl.clusters.find((c) => c.id === id);
+  // the world: the globe and its roles by the offset, every other node not at all; the camera and the floor stay
+  assert.ok(near(at1.globeAt.get(B), plus(at0.globeAt.get(B))) && near(at1.globeAt.get(A), at0.globeAt.get(A)));
+  for (const n of global.nodes) assert.ok(near(at1.world.get(n.id), n.shoal === B ? plus(at0.world.get(n.id)) : at0.world.get(n.id)), `${n.id}`);
+  assert.deepEqual([at1.cam, at1.mid, at1.floorZ, at1.light], [at0.cam, at0.mid, at0.floorZ, at0.light]);
+  // drawn where they now are: every role inside its globe's outline, its satellites by it, the globe's shadow cast from it
+  for (const n of global.nodes.filter((x) => x.kind === "role")) {
+    const p = at1.pos.get(n.id), c = glob(at1, n.shoal), q = D.project(at1.cam, at1.world.get(n.id), at1.world.get(n.id).z - at1.mid);
+    assert.ok(near(p, q) && Math.hypot(p.x - c.x, p.y - c.y) <= c.r * 1.02, `${n.id} on its globe`);
+    for (const s of at1.sats.filter((x) => x.owner === n.id)) assert.ok(Math.hypot(s.x - p.x, s.y - p.y) < 90, `${s.id} by its role`);
+  }
+  const stem = (pl, id) => pl.stems.find((s) => s.id === `c-${id}`), cast = D.floorCast(at1.light, at1.globeAt.get(B), at1.floorZ);
+  assert.ok(near(stem(at1, B).shadow.at, cast) && !near(stem(at1, B).shadow, stem(at0, B).shadow, 5) && near(stem(at1, A).shadow, stem(at0, A).shadow));
+  const size = { width: 1400, height: 860 }, tf = S.fitScene(global, at0, size, { pad: 24, top: 48, kMax: 1.6 });
+  const [sc0, sc1] = [at0, at1].map((pl) => S.buildScene(global, pl, { ...size, tf, motion: "full" }));
+  const name = (sc, id) => sc.items.find((it) => it.id === `disc-label-${id}`), c1 = glob(at1, B);
+  assert.ok(Math.abs(name(sc1, B).x + 180 - (c1.x * tf.k + tf.tx)) < 1e-6 && name(sc1, A).x === name(sc0, A).x, "its name over it");
+  for (const e of global.edges) for (const [id, end] of [[e.src, "p0"], [e.dst, "p3"]]) {
+    const q = sc1.edgeHits.find((x) => x.id === e.id).c[end], n = sc1.nodeScreen.get(id);
+    assert.ok(Math.abs(Math.hypot(q.x - n.x, q.y - n.y) - n.r) < 4, `${e.id} ends at ${id}`);
+  }
+  // bounds: over the floor, not far over the top, not off behind the camera; and a drag goes on from the bound
+  for (const off of [{ x: 0, y: 0, z: -1e6 }, { x: 0, y: 0, z: 1e6 }, { x: 1e6, y: 1e6, z: 0 }]) {
+    const pl = see({ [B]: off }), g = pl.globeAt.get(B), c = base.clusters.find((x) => x.id === B);
+    assert.ok(g.z - c.r * 0.92 > pl.floorZ && g.z < at0.globeAt.get(B).z + 800 && Math.hypot(g.x, g.y) < 4000, JSON.stringify(g));
+    const back = pl.dragged.get(B);
+    assert.ok(near(see({ [B]: back }).globeAt.get(B), g), "the offset it has is the one in bounds");
+    assert.ok(finiteDeep(S.buildScene(global, pl, { ...size, tf, motion: "off" }).items));
+  }
+  // an entry for a shoal that is gone, or a broken one, does no harm
+  for (const off of [{ "gone-20260101-000000": d }, { [B]: { x: "1", y: 0, z: 0 } }, { [B]: null }]) {
+    const { pos, globeAt, dragged, clusters } = see(off);
+    assert.deepEqual({ pos, globeAt, clusters, n: dragged.size }, { pos: at0.pos, globeAt: at0.globeAt, clusters: at0.clusters, n: 0 });
+  }
+  for (const v of [null, undefined, 3, "x", [d]]) assert.equal(D.offsetsOf(v).size, 0);
+
+  // the pointer: what a press grips, a drag under it, shift up and down, a click still a click, y all back
+  const store = {}, setShared = (k, v) => { store[k] = structuredClone(v); }, shared = (k) => store[k];
+  const names = ["youOffset", "shoalOffsets", "dragged", "grip", "dragGrip", "putBack", "move", "release"];
+  const m = mainMethods(names, { shared, setShared, YOU_KEY: "lattice.you", SHOALS_KEY: "lattice.shoals", offsetsOf: D.offsetsOf, planePointAt: D.planePointAt, heightPx: D.heightPx,
+    panBy: G.panBy, hitNode: G.hitNode, hitTitle: G.hitTitle, hitGlobe: G.hitGlobe, hitDisc: G.hitDisc, hitHole: G.hitHole, hitEdge: G.hitEdge, itemOf: M.itemOf, SHOAL_CARD: M.SHOAL_CARD, BOARD_CARD: M.BOARD_CARD, GLOBE: S.GLOBE });
+  const drilled = [], view = { ...m, vm: global, view: "global", tf, drag: false, press: null, hover: null, pinned: null, layouts: new Map([["global", { result: () => base }]]),
+    seen(lay) { return D.projectLayout(this.vm, lay, cam, { youOffset: this.youOffset(), shoalOffsets: this.shoalOffsets() }); }, setHover() {}, boardUrl: () => null, drill: (id) => drilled.push(id) };
+  const draw = () => { const sc = S.buildScene(global, view.lay, { ...size, tf: view.tf, motion: "off" }); Object.assign(view, { hits: sc.hits, satHits: sc.satHits, edgeHits: sc.edgeHits, discs: sc.discs }); return sc; };
+  view.lay = view.seen(base);
+  let sc = draw();
+  const cx = { notify() {}, open_url() {} }, ev = (p, shift = false) => ({ position: p, local_position: p, modifiers: { shift } });
+  const press = (p) => { view.press = { x: p.x, y: p.y, lx: p.x, ly: p.y, tf: { ...view.tf }, grip: view.grip(p) }; view.drag = false; };
+  const disc = (id) => sc.discs.find((x) => x.id === id);
+  // a point of B's globe with no node, on the front globe there
+  const free = (id) => { const c = disc(id); for (let i = 0; i < 400; i++) { const a = i * 2.4, q = { x: c.x + c.r * 0.9 * Math.sqrt(i / 400) * Math.cos(a), y: c.y + c.r * 0.9 * Math.sqrt(i / 400) * Math.sin(a) }; if (G.hitGlobe(view.discs, q) === id && !G.hitNode(view.hits, q, 6) && !G.hitNode(view.satHits, q, 6) && !G.hitTitle(view.discs, q)) return q; } return assert.fail(id); };
+  const p = free(B), g0 = view.lay.globeAt.get(B), before = { ...disc(B) };
+  press(p);
+  assert.equal(view.press.grip.shoal, B);
+  view.move(ev({ x: p.x + 2, y: p.y + 1 }), cx);
+  view.release(ev({ x: p.x + 2, y: p.y + 1 }), cx);
+  assert.deepEqual([drilled, store], [[B], {}], "a click that shakes a little still drills in, and moves nothing");
+  press(p);
+  for (let i = 1; i <= 8; i++) view.move(ev({ x: p.x + 10 * i, y: p.y + 4 * i }), cx);
+  sc = draw();
+  assert.ok(Math.abs(view.lay.globeAt.get(B).z - g0.z) < 1e-9 && !near(view.lay.globeAt.get(B), g0, 20), "along the floor, at its height");
+  assert.ok(Math.hypot(disc(B).x - before.x - 80, disc(B).y - before.y - 32) < 20, `the globe follows the pointer: ${(disc(B).x - before.x).toFixed(0)}, ${(disc(B).y - before.y).toFixed(0)}`);
+  assert.deepEqual([view.tf, view.autoFit], [tf, false], "the canvas stays");
+  view.release(ev({ x: p.x + 80, y: p.y + 32 }), cx);
+  assert.deepEqual(drilled, [B], "a drag's end is no click");
+  assert.deepEqual(Object.keys(store["lattice.shoals"]), [B], "kept in the shared state, by shoal");
+  const g1 = view.lay.globeAt.get(B), p1 = free(B);
+  press(p1);
+  for (let i = 1; i <= 5; i++) view.move(ev({ x: p1.x, y: p1.y - 8 * i }, true), cx);
+  const g2 = view.lay.globeAt.get(B), y1 = disc(B).y;
+  sc = draw();
+  assert.ok(g2.z > g1.z + 10 && near({ ...g2, z: 0 }, { ...g1, z: 0 }) && Math.abs(disc(B).y - y1 + 40) < 8, "shift: straight up, under the pointer");
+  view.release(ev(p1), cx);
+  // by a role on it and by its name too; an outside seat and the empty canvas pan, you drag you
+  const role = sc.hits.find((h) => global.byId.get(h.id).shoal === B && global.byId.get(h.id).kind === "role" && G.hitNode(sc.hits, h, 4) === h.id), title = disc(B).title;
+  assert.deepEqual([view.grip(role).shoal, view.grip({ x: title.x + title.w / 2, y: title.y + 4 }).shoal], [B, B]);
+  const user = global.nodes.find((n) => n.kind === "user");
+  assert.equal(view.grip(sc.nodeScreen.get(user.id)).you, user.id);
+  const corner = { x: 4, y: 4 };
+  assert.equal(view.grip(corner), null);
+  press(corner);
+  view.move(ev({ x: 34, y: 24 }), cx);
+  assert.deepEqual([view.tf.tx - tf.tx, view.tf.ty - tf.ty], [30, 20], "a press on the empty canvas pans");
+  view.release(ev({ x: 34, y: 24 }), cx);
+  // y: everything back, you and every shoal; and flat, a press on a disc grips nothing
+  view.putBack(cx);
+  assert.deepEqual([view.lay.globeAt, view.lay.pos], [at0.globeAt, at0.pos]);
+  view.lay = base;
+  assert.equal(view.grip(p), null);
   const src = readFileSync(join(MOD, "main.js"), "utf8");
-  assert.match(src, /you: this\.youPress\(lp\)/, "a press on you starts dragging you");
-  assert.match(src, /k === "y"\) this\.setYouOffset\(\{ x: 0, y: 0, z: 0 \}/, "y puts you back");
+  assert.match(src, /grip: this\.grip\(lp\)/);
+  assert.match(src, /k === "y"\) this\.putBack\(cx\)/);
+  assert.match(src, /drag you or a shoal: move it \(shift: up and down\) · y: all back/, "the help line says so");
 });
 
 test("2026-11-20: the global view opens at the maintainer's view, framed as asked; a turn by key keeps the zoom", () => {
@@ -2860,8 +3069,12 @@ test("2026-11-18: you are magenta, the needs-you color, in every view, and stand
   }
 });
 
-test("2026-11-18: in the bowl every role sits well inside its own host's lune, LUNE_MARGIN of its width from either edge", () => {
-  const DEG = Math.PI / 180, TAU = 2 * Math.PI;
+// 2026-12-07 (maintainer: "a buffer/margin between the dividing line between the server surfaces"): a role's margin from
+// the line between two hosts was a fifth of its lune's AZIMUTH, and the lines meet at the bowl's bottom, so a role near the
+// bottom passed it lying on the line: 13 to 42 percent of the places below had a role's disc over a line, the opening view
+// of every two-host shoal among them.
+test("2026-12-07: in the bowl every role's edge is clear of the lines between the hosts, on the surface and as drawn, at every orbit", () => {
+  const DEG = Math.PI / 180;
   // the fixture's roles as templates, their CI job hosts dropped (a host that only runs jobs gets a lune of its own)
   const tmpl = doc.nodes.filter((n) => n.kind === "role" && n.shoal === A).map((n) => {
     const { job_host: _h, job: _j, ...state } = n.state ?? {};
@@ -2877,28 +3090,57 @@ test("2026-11-18: in the bowl every role sits well inside its own host's lune, L
     d.edges = d.edges.filter((e) => ids.has(e.src) && ids.has(e.dst));
     return d;
   };
-  assert.ok(D.LUNE_MARGIN >= 0.15 && D.LUNE_MARGIN < 0.5);
-  let checked = 0, least = Infinity;
+  // how far a point is from a line between two hosts as it is drawn (its part in view, finely sampled)
+  const lineOf = (fr, phi) => { const top = SP.seenTheta(fr, phi); return Array.from({ length: 61 }, (_, i) => SP.bowlProject(fr, SP.bowlPoint(fr, (top * i) / 60, phi))); };
+  const gapTo = (l, p) => Math.min(...l.slice(1).map((b, i) => {
+    const a = l[i], dx = b.x - a.x, dy = b.y - a.y, t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(a.x + t * dx - p.x, a.y + t * dy - p.y);
+  }));
+  // the surface's own measure, against a straight search along the meridian
+  for (const [th, phi, a] of [[0.3, 1, 0.2], [1.4, 2, 1.9], [0.8, 0, 2.5], [0.05, 3, 1.5]]) {
+    const v = (t, p) => [Math.sin(t) * Math.cos(p), Math.sin(t) * Math.sin(p), Math.cos(t)], q = v(th, phi);
+    const least = Math.min(...Array.from({ length: 4001 }, (_, i) => { const w = v((i * Math.PI) / 4000, a); return Math.acos(Math.min(1, w[0] * q[0] + w[1] * q[1] + w[2] * q[2])); }));
+    assert.ok(Math.abs(D.meridianGap(th, phi, a) - least) < 2e-3, `the distance to a meridian: ${D.meridianGap(th, phi, a)} and ${least}`);
+  }
+  assert.ok(D.LUNE_MARGIN >= 0.05 && D.ROLE_SMALLEST >= 0.7);
+  const gaps = [], aparts = [];
+  let moved = [];
   for (const counts of [[1], [5], [1, 1], [2, 1], [6, 1], [3, 3], [1, 6], [1, 1, 1], [4, 2, 1], [2, 2, 2], [5, 1, 1], [1, 6, 2]]) {
-    const vm = M.buildModel(shoalWith(counts), A), la = L.layoutGraph(vm);
-    for (const [ox, oy] of [[0, 0], [-8, 0], [40, 0], [80, 40], [120, 0], [0, 60], [-40, -30], [148, 0]]) for (const name of ["tilt", "iso"]) for (const yaw of [0, 1.1]) {
-      const pa = D.projectLayout(vm, la, D.camera(name, yaw, D.orbitBy(name, null, ox * DEG, oy * DEG, true))), fr = pa.bowl.frame;
+    const vm = M.buildModel(shoalWith(counts), A), la = L.layoutGraph(vm), user = vm.nodes.find((n) => n.kind === "user");
+    // the opening view, each limit of the orbit and its corners, between them, and the bowl spun round its axis
+    for (const [ox, oy] of [[0, 0], [-8, 0], [-8, 24], [-8, -16], [40, 0], [80, 40], [120, 0], [0, 60], [-40, -30], [148, 0], [148, 78], [-8, 78]]) for (const yaw of [0, 1.1, 2.2, 3.3, 4.4, 5.5]) {
+      const pa = D.projectLayout(vm, la, D.camera("iso", yaw, D.orbitBy("iso", null, ox * DEG, oy * DEG, true))), fr = pa.bowl.frame, Rs = pa.bowl.R;
       assert.equal(pa.bands.length, counts.length);
-      for (const [id, s] of pa.surfaceOf) {
-        const b = pa.bands.find((x) => x.host === s.host), w = b.a1 - b.a0;
-        assert.equal(s.host, vm.byId.get(id).host, `${id}: on its own host's lune`);
-        if (counts.length < 2) continue;
-        const off = ((s.phi - b.a0) % TAU + TAU) % TAU, edge = Math.min(off, w - off);
-        least = Math.min(least, edge / w);
-        assert.ok(off <= w + 1e-9 && edge >= D.LUNE_MARGIN * w - 1e-9, `${counts} ${name} ${ox},${oy} yaw ${yaw}: ${id} ${(edge / DEG).toFixed(1)} degrees from its lune's edge (${(w / DEG).toFixed(0)} wide)`);
-        // and the lune seen under it on screen is its host's
-        const q = SP.bowlProject(fr, SP.bowlPoint(fr, s.theta, s.phi));
-        assert.equal(S.bowlHostAt(fr, pa.bands, q.x, q.y)?.host, s.host, `${id}: its host's lune under it`);
-        checked++;
-      }
+      const where = `${counts} ${ox},${oy} yaw ${yaw}`, lines = counts.length > 1 ? pa.bands.map((b) => lineOf(fr, b.a0)) : [];
+      const discs = [...pa.surfaceOf].map(([id, s]) => { const p = pa.pos.get(id); return { id, s, x: p.x / Rs, y: p.y / Rs, r: (vm.byId.get(id).visual.r * pa.scaleOf.get(id)) / Rs, rw: pa.casts.find((c) => c.id === `r-${id}`).r0 / Rs }; });
+      const yp = pa.pos.get(user.id), you = { x: yp.x / Rs, y: yp.y / Rs, r: (user.visual.r * pa.scaleOf.get(user.id)) / Rs };
+      discs.forEach((d, i) => {
+        assert.equal(d.s.host, vm.byId.get(d.id).host, `${d.id}: on its own host's lune`);
+        // in view, behind you, clear of you and of every other role
+        assert.ok(SP.rimNorm(fr, d) <= D.BOWL_VIEW + 0.03 && SP.bowlPoint(fr, d.s.theta, d.s.phi).z <= D.bowlNearest(fr) + 5e-3, `${where}: ${d.id} in view`);
+        assert.ok(Math.hypot(d.x - you.x, d.y - you.y) - d.r - you.r > 0.03, `${where}: ${d.id} clear of you`);
+        for (const e of discs.slice(i + 1)) aparts.push(Math.hypot(d.x - e.x, d.y - e.y) - d.r - e.r);
+        assert.ok(!aparts.length || aparts.at(-1) > 0.02, `${where}: ${d.id} apart from the others`);
+        if (!lines.length) return;
+        assert.equal(S.bowlHostAt(fr, pa.bands, d.x, d.y)?.host, d.s.host, `${where}: ${d.id}'s own host's lune under its middle`);
+        const drawn = Math.min(...lines.map((l) => gapTo(l, d))) - d.r, surface = Math.min(...pa.bands.map((b) => D.meridianGap(d.s.theta, d.s.phi, b.a0))) - d.rw;
+        assert.ok(drawn > 0.015 && surface > 0.015, `${where}: ${d.id}'s edge ${drawn.toFixed(3)} from a line as drawn, ${surface.toFixed(3)} on the surface`);
+        if (!ox && !oy && !yaw) assert.ok(drawn > 0.6 * D.LUNE_MARGIN, `${where}: ${d.id} ${drawn.toFixed(3)} from a line at the opening view`);
+        gaps.push(drawn);
+      });
+    }
+    // a role keeps its place on the surface as the camera orbits, moving only to stay clear and in view
+    let prev = null;
+    for (let ox = -8; ox <= 148; ox += 8) {
+      const pa = D.projectLayout(vm, la, D.camera("iso", 0, D.orbitBy("iso", null, ox * DEG, 0, true)));
+      const now = new Map([...pa.surfaceOf].map(([id, s]) => [id, { x: Math.sin(s.theta) * Math.cos(s.phi), y: Math.sin(s.theta) * Math.sin(s.phi), z: Math.cos(s.theta) }]));
+      if (prev) for (const [id, p] of now) { const q = prev.get(id); moved.push(Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z)); }
+      prev = now;
     }
   }
-  assert.ok(checked > 1000 && least >= D.LUNE_MARGIN - 1e-9, `${checked} placements, the least ${least.toFixed(3)} of a lune's width from its edge`);
+  const at = (xs, f) => xs.sort((a, b) => a - b)[Math.floor(f * (xs.length - 1))];
+  assert.ok(gaps.length > 2000 && at(gaps, 0.05) > 0.75 * D.LUNE_MARGIN, `${gaps.length} places, 19 in 20 of them at least ${at(gaps, 0.05).toFixed(3)} from a line`);
+  assert.ok(at(moved, 0.5) < 0.02 && at(moved, 0.9) < 0.2, `a press moves a role ${at(moved, 0.5).toFixed(3)} on the surface, one in ten over ${at(moved, 0.9).toFixed(3)}`);
 });
 
 // ---- freshness (maintainer, 2026-11-22: at startup the lattice and rail showed status not live yet, with nothing to say so)

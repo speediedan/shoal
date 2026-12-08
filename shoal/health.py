@@ -2441,6 +2441,21 @@ def emit_conditions(sid: str, opened: dict[str, str], closed: dict[str, str]) ->
                        condition=condition, key=key, since=since, **extra)
 
 
+def user_waits(spec: ShoalSpec, view) -> list[str]:
+    """The roles whose last state waits on the maintainer, as the daily digest lists them with their asks. One that moved to
+    another shoal, or was removed, is in no `states` (View)."""
+    waits = []
+    for s, st in view.states.items():
+        role = spec.role(s)
+        if role is not None and not role.session:
+            continue  # parked: its ask left with its session
+        if st.get("state") == "waiting" and st.get("sub") in USER_WAITS:
+            asks = (view.current_queue(s) or {}).get("asks") or []
+            waits.append(f"{role.label if role else s}: {st.get('sub')} ({str(st.get('holder', ''))[:80]})"
+                         + (f" ASKS: {' | '.join(a[:120] for a in asks)}" if asks else " NO ASK RECORDED"))
+    return waits
+
+
 def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = "") -> int:
     from ledger import Ledger, View
     sdir = state_dir(spec.sid)
@@ -2884,15 +2899,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         emit_conditions(spec.sid, {k: ladders[k].get("since", "") for k in live_keys - prev_keys}, closed)
     # daily digest of maintainer waits; deferred pages once the maintainer is back
     today = iso()[:10]
-    waits = []
-    for s_, st in view.states.items():
-        if spec.role(s_) is not None and not spec.role(s_).session:
-            continue  # parked: its ask left with its session
-        if st.get("state") == "waiting" and st.get("sub") in USER_WAITS:
-            asks = (view.current_queue(s_) or {}).get("asks") or []
-            role_ = spec.role(s_)
-            waits.append(f"{role_.label if role_ else s_}: {st.get('sub')} ({str(st.get('holder', ''))[:80]})"
-                         + (f" ASKS: {' | '.join(a[:120] for a in asks)}" if asks else " NO ASK RECORDED"))
+    waits = user_waits(spec, view)
     if waits and state.get("digest_day") != today and view.user_offline() is None and is_home(spec):
         # a group duty: every host's quorum sees the same ledger, so only home sends it
         acts.append(("user", "user-waits digest", page_user(spec, "roles waiting on you: " + "; ".join(waits), state, dry_run)))
