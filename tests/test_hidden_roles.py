@@ -36,7 +36,7 @@ class App:
 
     def __init__(self, machine=None):
         self.machine, self.n, self.terms, self.tabs, self.fail_new = machine, 0, {}, [], False
-        self.open = True
+        self.open, self.view, self.did = True, "other", []  # `view`: the space in view (`other` is the person's)
         self.tab("overview", f"{SID}/overview")
 
     def tab(self, name, *labels):
@@ -55,10 +55,16 @@ class App:
         return t
 
     def ls(self):
-        return {"spaces": [{"id": "sp", "name": "alpha", "machine": self.machine, "tabs": json.loads(json.dumps(self.tabs))}]
-                if self.open else []}
+        return {"spaces": [{"id": "other", "name": "mine", "machine": None, "tabs": [], "active": self.view == "other"}] +
+                ([{"id": "sp", "name": "alpha", "machine": self.machine, "active": self.view == "sp",
+                   "tabs": json.loads(json.dumps(self.tabs))}] if self.open else [])}
 
     def do(self, cmd, a):
+        self.did.append(cmd)
+        if cmd in ("space.new", "tab.new"):  # the app shows what it makes at once
+            self.view = "sp"
+        if cmd == "space.select":
+            self.view = a["id"]
         if cmd == "space.new":
             self.open, self.tabs = True, []
             tb = self.tab(a["tab"])
@@ -212,12 +218,65 @@ class Closed(Fixture):
         self.app.open = False
         self.sync("core", "tune")
         self.assertEqual(self.hidden(), [["core", "tune"]], "the whole space closed")
-        self.assertFalse(self.app.open, "a sync opens no space")
+        self.assertFalse(self.app.open, "a sync reopens no space")
         ui_app.Reconciler(self.machine).apply({"spaces": []}, focus=False, sync=True)
         self.assertEqual(self.hidden(), [], "a shoal the plan no longer has (retired, hidden) leaves the record")
 
+    def test_a_new_live_shoal_is_opened_once_and_takes_no_focus(self):
+        self.app.open = False
+        self.assertIsNone(next(iter(self.hidden()), None))
+        self.sync()  # made, no role live yet: nothing to show
+        self.assertFalse(self.app.open)
+        self.sync("core", "tune")
+        self.assertTrue(self.app.open, "a live shoal the app has never shown")
+        self.assertEqual((self.app.cards(), self.hidden()), (["core", "tune"], []))
+        self.assertEqual(self.app.view, "other", "the space the person is in stays in view")
+        self.assertGreaterEqual(self.app.did.count("space.select"), 2, "shown again after the space and after each tab")
+        # closed by the person: closed at every later sync, with other roles too; an `app-open` still opens it
+        self.app.open = False
+        for slugs in (("core", "tune"), ("core", "tune", "new")):
+            self.sync(*slugs)
+            self.assertFalse(self.app.open)
+            self.assertEqual(self.hidden(), [list(slugs)], "and said")
+        self.sync("core", sync=False)
+        self.assertTrue(self.app.open)
+
+    def test_a_person_who_goes_elsewhere_while_it_opens_is_not_brought_back(self):
+        self.app.open = False
+        do = self.app.do
+
+        def leave(cmd, a):
+            out = do(cmd, a)
+            if cmd == "pane.split":
+                self.app.view = "third"
+            return out
+        with patch.object(ui_app, "app_do", leave), \
+                patch.object(ui_app, "app_ls", lambda: {"spaces": self.app.ls()["spaces"] + [
+                    {"id": "third", "name": "third", "machine": None, "tabs": [], "active": self.app.view == "third"}]}):
+            self.sync("core", "tune")
+        self.assertEqual((self.app.open, self.app.view), (True, "third"))
+
+    def test_a_shoal_opened_before_there_was_a_record_or_hidden_here_is_not_opened(self):
+        self.app.open = False
+        for rec in ({"_built": {f"{self.machine}/alpha": ui_app.TABS_V}}, {"_cards": {"local/alpha": {"shown": {}, "closed": {}}}},
+                    {"_shoals": [SID]}):
+            ui_app.save_opened(rec)
+            self.sync("core")
+            self.assertFalse(self.app.open, rec)
+        ui_app.save_opened({})
+        with patch.object(ui_status, "hidden_shoals", lambda: {SID}):
+            self.sync("core")
+        self.assertFalse(self.app.open, "hidden")
+        self.sync("core")
+        self.assertTrue(self.app.open, "and shown once it is not")
+
+    def test_a_space_seen_open_is_one_the_app_has_shown(self):
+        self.sync("core")  # an `app-open` from before the record made it
+        self.assertEqual(ui_app.load_opened()["_shoals"], [SID])
+
     def test_a_machine_taken_out_of_the_app_hides_nothing_any_more(self):
         self.app.open = False
+        ui_app.save_opened({"_shoals": [SID]})  # shown before, and closed
         self.sync("core")
         with patch.object(ui_app, "_machines", side_effect=ui_app.AppError("no core")):
             ui_app.forget_machines()

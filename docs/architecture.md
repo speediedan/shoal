@@ -2937,6 +2937,13 @@ JSON) and `status`, read on the home host from its own herdr-core and on the app
 (`_hidden`); and in the app's status bar, which counts them over every machine (`ui app-sync --json`), a closed space's
 roles included, and opens their cards on a click.
 
+A whole shoal no one has seen is not one a person closed. The quiet sync opened no space at all, so a shoal made on
+2026-12-07 was nowhere in the app until `app-open` was run by hand. The record now holds every shoal that has had a space
+here, on any machine (`_shoals`; `_built` and `_cards` say so for one opened before it), and the sync opens a live shoal
+that is not in it, once. One with no live role yet waits for its first; one hidden, on its home host or on the app's
+computer, and a retired one are not opened. The app shows every space and tab at once as it makes them, so
+`_in_background` shows the person's own space again after each, unless they went elsewhere meanwhile.
+
 A role card in a herdr-core terminal (`HC_TERMINAL_ID` set) prints its
 own OSC 7501 status each refresh, so the app's agents list, dots, sounds and toasts follow the role without a
 feeder push; through an attach it writes a changed report (a Claude card) and, whatever the harness, writes its report

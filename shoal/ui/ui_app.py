@@ -874,6 +874,7 @@ class Reconciler:
         # screen, and the ones a person closed (`_relayout`). `save` writes the record; only `apply` has one to write
         self.cards: dict[str, dict] = {}
         self.save = lambda: None
+        self.made = lambda: None  # called after each space or tab made (`_in_background`)
         self.unread = False  # a roles tab could not be read in this pass: which cards it shows is not known
         self.closed: set[str] = set()  # of the space in hand: the planned role cards a person closed, or left with `q`
         self.out: list[str] = []
@@ -945,6 +946,27 @@ class Reconciler:
         if pane:
             self._fill(pane, tab.get("layout", "stack"), tab["panes"][1:])
 
+    def _in_background(self, s: dict) -> str | None:
+        """`_new_space` without taking the view: the app shows every space and tab it makes at once, so after each one the
+        space that was in view is shown again, unless the person went elsewhere meanwhile."""
+        spaces = app_ls().get("spaces", [])
+        was, seen = {x.get("id") for x in spaces}, next((x.get("id") for x in spaces if x.get("active")), None)
+
+        def back() -> None:
+            now = next((x.get("id") for x in app_ls().get("spaces", []) if x.get("active")), None)
+            if seen and now != seen and now not in was:
+                app_do("space.select", {"id": seen})
+
+        self.made = back
+        try:
+            return self._new_space(s)
+        finally:
+            self.made = lambda: None
+            try:
+                back()
+            except AppError as exc:  # the one failure here must not hide another
+                self.say(f"space {s['name']}: {exc}")
+
     def _new_space(self, s: dict) -> str | None:
         first_tab = next((t for t in s["tabs"] if not t.get("mod")), None)
         self.say(f"space {s['name']}" + (f" on {self.machine}" if self.machine else ""))
@@ -959,6 +981,7 @@ class Reconciler:
                 "tab": first_tab["name"] if first_tab else None,
                 "argv": first_tab["panes"][0]["argv"] if first_tab else None}
         r = app_do("space.new", args)
+        self.made()
         space_id = r.get("space") or ""
         if first_tab is not None:
             if r.get("terminal"):
@@ -969,6 +992,7 @@ class Reconciler:
         for t in s["tabs"]:
             if t is not first_tab:
                 self._new_tab(space_id, t)
+                self.made()
         self.select_tab(space_id, s.get("select") or s["tabs"][0]["name"])
         return space_id
 
@@ -1210,7 +1234,11 @@ class Reconciler:
             last = self._split(last, "down", p) or last
 
     def apply(self, doc: dict, focus: bool = True, show: set[str] | None = None, sync: bool = False) -> list[str]:
-        """`sync`: the status bar's quiet pass: only roles tabs follow the roles, and what a person closed stays closed."""
+        """`sync`: the status bar's quiet pass: only roles tabs follow the roles, and what a person closed stays closed. A live
+        shoal this app has never shown is opened, once (`_shoals`): nobody closed it, and nobody has seen it (2026-12-07: a
+        shoal made that day was nowhere in the app until `app-open` was run by hand). It stays closed once closed, as does
+        one hidden here; a retired one, or one its home host hides, is in no plan."""
+        import ui_status
         ls = app_ls()
         self.boot_ms = doc.get("boot_ms") if isinstance(doc.get("boot_ms"), int) else None
         mine = [s for s in ls.get("spaces", []) if (s.get("machine") or None) == self.machine]
@@ -1219,13 +1247,15 @@ class Reconciler:
         seen = set(opened.get(key, []))
         built = dict(opened.get("_built") or {})
         self.cards = dict(opened.get("_cards") or {})
+        shown = set(opened.get("_shoals") or [])  # the shoals this app has had a space for, on any machine
         names = {f"{key}/{s['name']}" for s in doc.get("spaces", [])}
         # the roles this app shows no card for, by space (`hidden_roles`); a sync's plan is whole, so a space it lacks is gone
         hidden = {k: v for k, v in (opened.get("_hidden") or {}).items()
                   if not (sync and v.get("machine") == self.machine and k not in names)}
 
         def save() -> None:
-            now = dict(opened, _built=built, _cards=self.cards, _hidden=hidden)
+            now = dict(opened, _built=built, _cards=self.cards, _hidden=hidden,
+                       _shoals=sorted(shown | set(load_opened().get("_shoals") or [])))
             if seen != set(opened.get(key, [])):
                 now[key] = sorted(seen)
             if not self.dry_run and now != load_opened():
@@ -1238,6 +1268,12 @@ class Reconciler:
             if slugs:
                 hidden[f"{key}/{s['name']}"] = {"shoal": s.get("shoal"), "machine": self.machine, "space": s["name"],
                                                 "roles": slugs}
+
+        def never_shown(s: dict, cards: dict) -> bool:
+            """A live shoal with no space here, now or before (`_built` and `_cards` hold one opened before `_shoals` was)."""
+            before = {k.split("/")[1] for rec in (built, self.cards) for k in rec if "/" in k}
+            return bool(cards) and s.get("shoal") not in shown and s["name"] not in before and \
+                s.get("shoal") not in ui_status.hidden_shoals()
 
         self.save = save
         first = None
@@ -1253,11 +1289,15 @@ class Reconciler:
                 continue
             if lab:
                 seen.add(lab)
+            if got is not None and s.get("kind") == "shoal":
+                shown.add(s.get("shoal"))
             if got is None:
-                if sync:
+                if sync and not never_shown(s, cards):
                     note_hidden(s, cards)
                     continue
-                sid = self._new_space(s)
+                if s.get("kind") == "shoal":
+                    shown.add(s.get("shoal"))
+                sid = self._new_space(s) if focus else self._in_background(s)
                 first = first or sid
                 if not self.dry_run:
                     note_hidden(s, ())
@@ -1389,7 +1429,8 @@ def load_opened() -> dict:
     """{machine: [standalone labels opened in the app]}: the app's own record (the 0.9.3 registry flags stay the
     0.9.3 viewer's), so a standalone space closed in the app is not reopened. Beside the machines, by `<machine>/<space>`:
     `_built` (what a tab was built from, TABS_V), `_cards` (the role cards on screen and the ones a person closed,
-    `_relayout`) and `_hidden` (the live roles shown no card, `hidden_roles`)."""
+    `_relayout`) and `_hidden` (the live roles shown no card, `hidden_roles`); and `_shoals`, every shoal that has had a
+    space here, so the quiet sync opens a new one once and leaves a closed one closed."""
     try:
         with open(_state_path()) as fh:
             d = json.load(fh)
@@ -1499,8 +1540,8 @@ def cmd_app_sync(a) -> int:
 
 
 def app_sync(say) -> int:
-    """One quiet pass over this computer and every machine (the shoal-status mod runs it on a slow timer): roles tabs
-    follow added and removed roles, a card whose pane came back as a bare shell after a reboot (or whose card died) is
+    """One quiet pass over this computer and every machine (the shoal-status mod runs it on a slow timer): a live shoal
+    this app has never shown gets its space, once, roles tabs follow added and removed roles, a card whose pane came back as a bare shell after a reboot (or whose card died) is
     replaced, a taken-over card pane gets a fresh card beside it, nothing takes the focus, and a machine out of reach is
     only noted."""
     if not app_running():
