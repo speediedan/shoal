@@ -1258,6 +1258,9 @@ What does not move:
   is signed.
 - **History.** It stays in the old ledger. Both ledgers get a `role-moved` system event {role, `to_shoal` or `from_shoal`, other_role,
   other_event, tag, session}, which `show`, the digest (`moved`) and role-time (the end of its membership) read.
+  A role that left the spec, moved or removed, has no last state in the old shoal's `View.states`, so nothing that lists
+  roles by it names one that is gone: the daily "roles waiting on you" page (`health.user_waits`), the peers it waited on
+  (`View.blocked_by`), the CI sweep's targets.
 - **The session.** It must be parked or at a boundary (idle, or waiting with no turn, no open question, no attached client and no
   background work but its own waiters). A live role is stopped and a fresh session starts in the new shoal from its
   start doc; a parked one arrives parked (`--launch` starts it). The archive hook does not run: the folder is in use.
