@@ -301,11 +301,22 @@ export function planesOf(vm, lay) {
   return { zOf, planes };
 }
 
+/** Where things were dragged, as the mod keeps it ({id: {x, y, z}}, world units): its whole entries, the rest left out. */
+export const offsetsOf = (v) => new Map(Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})
+  .filter(([, d]) => d && typeof d === "object" && [d.x, d.y, d.z].every((n) => typeof n === "number" && Number.isFinite(n))).map(([id, d]) => [id, { x: d.x, y: d.y, z: d.z }]));
+/** A globe dragged keeps its middle within this many scene radii of the scene's middle along the floor, its bottom this far
+ * over the floor and its middle at most this far over the highest globe's place (both in plane gaps). */
+const GLOBE_FAR = 2, GLOBE_LOW = 0.15, GLOBE_HIGH = 1.5;
+
 /**
  * The layout as the camera sees it: every position projected in perspective about the layout's middle; clusters and
  * bands with their projected centers, their perspective scale `s` and vertical squash `ry`, drawn far to near; and for
  * the scene `scaleOf` (a node's size), `fogOf` (how much of it shows: far fades), `order` (vm.nodes far to near),
  * `grid` (floor lines), `stems` (plane centers and lifted nodes down to the floor, with a shadow). Flat: the layout as is.
+ * `opts`: where you and the shoals were dragged in the global view, in world units from their places: `youOffset` {x, y,
+ * z} and `shoalOffsets` (Map id -> {x, y, z}; one for a shoal not in view is left alone). The camera, the light, the floor
+ * and your own place go by the places, not the drags, so dragging one globe moves nothing else. `globeAt`: each globe's
+ * middle in the world; `dragged`: the offset each has, kept in bounds (a drag goes on from it).
  * Per shoal: the cutout sphere, with the same fields plus `bowl` {frame, R} and `surfaceOf` giving each role's host and
  * place on it.
  */
@@ -326,6 +337,24 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
   const mid = top / 2;
   const P = (p, zz) => project(cam, p, zz - mid);
   const Lp = lightPoint(o, Math.max(radius, top), mid);
+  // each globe where it was dragged: everything of its shoal (its roles, name, grid, stem and shadow, and the outside
+  // names beside it) is placed from here on, so it all goes with it
+  const highest = Math.max(0, ...(lay.clusters ?? []).map((c) => planeZ.get(c.id) ?? 0));
+  const dragged = new Map(), globeAt = new Map();
+  const globes = (lay.clusters ?? []).map((c) => {
+    const d = opts.shoalOffsets?.get(c.id), z0 = planeZ.get(c.id) ?? 0;
+    const at = { x: c.x + (d?.x ?? 0), y: c.y + (d?.y ?? 0), z: z0 };
+    if (d) {
+      const far = Math.hypot(at.x - o.x, at.y - o.y), most = Math.max(GLOBE_FAR * radius, Math.hypot(c.x - o.x, c.y - o.y));
+      if (far > most) { at.x = o.x + ((at.x - o.x) * most) / far; at.y = o.y + ((at.y - o.y) * most) / far; }
+      at.z = clampTo(z0 + d.z, floorZ + c.r * SPHERE_R + GLOBE_LOW * PLANE_GAP, highest + GLOBE_HIGH * PLANE_GAP);
+      dragged.set(c.id, { x: at.x - c.x, y: at.y - c.y, z: at.z - z0 });
+    }
+    globeAt.set(c.id, at);
+    return { ...c, x: at.x, y: at.y };
+  });
+  // the shoal a node goes with: its own, or its role's for a saved session of a role's name
+  const offsetOf = (n) => dragged.get(n?.shoal ?? vm.byId.get(n?.alias_of)?.shoal) ?? { x: 0, y: 0, z: 0 };
   // global view: each shoal's roles on its sphere, by rank; a role keeps its satellites' offsets. Every node has one
   // point in the world (`world`), and is drawn where that point projects (2026-11-13: a role was drawn at an
   // orthographic offset from its globe's projected middle, up to 70 layout px from where its world point projects, so
@@ -336,15 +365,15 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
   const home = camera(cam.name); // the preset: a role keeps its place on the globe as the camera orbits
   const homeCam = { ...home, o, d: cam.d };
   if (vm.global) {
-    const planeZ0 = new Map(planes.map((p) => [p.id, p.z]));
     for (const c of lay.clusters ?? []) {
       const roles = vm.nodes.filter((n) => n.kind === "role" && n.shoal === c.id && lay.pos.has(n.id)).sort(byRank);
-      const R = c.r * SPHERE_R, zc = planeZ0.get(c.id) ?? 0;
-      // rank 0 faces the preset's eye from the globe's middle, so it is drawn at the middle of its globe there
+      const R = c.r * SPHERE_R, zc = planeZ.get(c.id) ?? 0, m = globeAt.get(c.id);
+      // rank 0 faces the preset's eye from the globe's middle, so it is drawn at the middle of its globe there (from its
+      // own place: a globe dragged does not turn)
       const toward = towardEye(homeCam, mid, { x: c.x, y: c.y, z: zc });
       roles.forEach((n, i) => {
         const u = spherePoint(home, i, roles.length, toward);
-        const w = { x: c.x + R * u.x, y: c.y + R * u.y, z: zc + R * u.z };
+        const w = { x: m.x + R * u.x, y: m.y + R * u.y, z: m.z + R * u.z };
         world.set(n.id, w);
         // how squarely this camera's eye sees the role's point of the sphere: 1 at the middle of the globe as drawn,
         // 0 at its limb, under 0 round the back
@@ -354,7 +383,7 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
       });
     }
   }
-  for (const [id, p] of lay.pos) if (!world.has(id)) world.set(id, { x: p.x, y: p.y, z: z(id) });
+  for (const [id, p] of lay.pos) if (!world.has(id)) { const d = offsetOf(vm.byId.get(id)); world.set(id, { x: p.x + d.x, y: p.y + d.y, z: z(id) + d.z }); }
   // You float at the height halfway between the globes' middles, over the hub (your place in the layout, between the
   // shoals), moved a little toward the opening camera along the floor (YOU_FORWARD globe radii), so you sit just in front
   // of the line between them rather than on it: one point in the world that draws you, your stem and your shadow at
@@ -401,8 +430,8 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
     const a = at(s.x, s.y), b = at(s.ax, s.ay);
     return { ...s, x: a.x, y: a.y, ax: b.x, ay: b.y };
   });
-  const clusters = (lay.clusters ?? []).map((c) => {
-    const zc = vm.global ? planeZ.get(c.id) ?? 0 : 0;
+  const clusters = globes.map((c) => {
+    const zc = vm.global ? globeAt.get(c.id).z : 0;
     const q = P(c, zc);
     // global: a sphere, drawn as the circle its silhouette makes for this camera (globeOutline: in perspective, a
     // little larger than its middle's scale gives and shifted out from the middle's image, so every role, drawn where
@@ -458,7 +487,7 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
     const a = P(p, zz), b = P(p, floorZ), w = { x: p.x, y: p.y, z: zz };
     stems.push({ id, x0: a.x, y0: a.y, x1: b.x, y1: b.y, r: r * b.f, ry: r * b.f * cam.c, w, ...(node ? { r0: r } : {}), shadow: ball(w, r) });
   };
-  if (vm.global) for (const c of lay.clusters ?? []) stem(`c-${c.id}`, c, planeZ.get(c.id) ?? 0, c.r * SPHERE_R);
+  if (vm.global) for (const c of globes) stem(`c-${c.id}`, c, globeAt.get(c.id).z, c.r * SPHERE_R);
   else if ((lay.bands ?? []).length) for (const b of lay.bands) stem(`b-${b.host}`, { x: 0, y: 0 }, planeZ.get(b.host) ?? 0, 26);
   for (const n of vm.nodes) if (n.kind !== "role" && world.has(n.id)) {
     const w = world.get(n.id);
@@ -492,7 +521,7 @@ export function projectLayout(vm, lay, cam0, opts = {}) {
     screen: (W) => { const q = P(W, W.z); return { x: q.x, y: q.y }; },
   };
   const order = [...vm.nodes].sort((a, b) => (depth.get(a.id) ?? 0) - (depth.get(b.id) ?? 0));
-  return { ...lay, pos, sats, clusters, bands, anchors, tethers, cam, scaleOf, fogOf, surfaceOf, order, planes, grid, stems, casts, floorZ, light: Lp, world, fOf, shadowOf, shade, mid };
+  return { ...lay, pos, sats, clusters, bands, anchors, tethers, cam, scaleOf, fogOf, surfaceOf, order, planes, grid, stems, casts, floorZ, light: Lp, world, fOf, shadowOf, shade, mid, globeAt, dragged };
 }
 
 /**

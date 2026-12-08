@@ -204,6 +204,13 @@ you, per-shoal throughput and per-host load.
   carry the rate), and a data poll redraws only when what is shown changed. Every role that needs you
   or asks you pulses at `full` and `balanced` in flat and depth alike: only a hover's fading stops a
   pulse, a far node's depth fog makes it fainter (gated on both, almost none pulsed in depth).
+- In the global depth view you and each shoal can be dragged (a shoal by its globe, a role on it or its name): along the
+  floor at its height, the point under the pointer following it, or with shift up and down; `y` puts you and every shoal
+  back. A globe takes its roles, their items and edges, its name, its stem and its shadow with it and does not turn; the
+  camera, the light, the floor and everything else stay (`depth.js` `projectLayout`, `globeAt`, `dragged`). It stays over
+  the floor and within reach, and a drag goes on from that bound. The offsets, in world units from the layout's places,
+  are in the app's shared state by shoal id (`lattice.you`, `lattice.shoals`), so every copy shows them and they outlive a
+  restart; one for a shoal that is gone moves nothing. A press that moves 4 px or less is a click, as before.
 - Hover a shoal in the global view (anywhere on its globe, its middle or its name): every edge with an end in it, to
   other shoals, to you and to outside seats, is drawn wider and brighter (`model.js` `STRONG`), every other fades to a
   trace (`scene.js` `shoalFocus`, `shoalEdges`); nodes and labels stay. A pinned shoal card does the same. Where globes
@@ -215,7 +222,7 @@ you, per-shoal throughput and per-host load.
   copies. Every card line is one line: a long item or blocker is cut with an ellipsis and its
   full text is on the line's tooltip. The card stays inside the canvas (right of the node, else
   left; flipped above it near the bottom; capped at the canvas height, dropping item lines with a
-  `+N more` note). Drag pans, wheel up zooms in at the pointer and wheel down zooms out, click a
+  `+N more` note). Drag from the empty canvas pans, wheel up zooms in at the pointer and wheel down zooms out, click a
   cluster drills in, Escape backs out (to the home view), `g` toggles the global view, `l`
   toggles a legend of every encoding, `f` lays the view out afresh and fits it.
 - Right-click a role node: the `shoal-actions` dialog opens on that role

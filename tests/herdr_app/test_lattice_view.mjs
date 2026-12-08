@@ -2795,9 +2795,114 @@ test("2026-11-15: you can be dragged: along the floor under the pointer, and up 
   // the shadow follows: cast from where you now are
   const sh = moved.stems.find((st) => st.id === `n-${user.id}`).shadow;
   assert.ok(Math.hypot(sh.at.x - w2.x, sh.at.y - w2.y) > 0 && sh.h > 0, "your shadow is cast from your new place");
+});
+
+// the mod's own input methods, run on a bare view: main.js imports the app's modules, so its class cannot be loaded here
+const mainMethods = (names, scope) => {
+  const src = readFileSync(join(MOD, "main.js"), "utf8"), out = {};
+  for (const name of names) {
+    const [, params, body] = src.match(new RegExp(`\\n  ${name}\\(([^)]*)\\) \\{\\n([\\s\\S]*?)\\n  \\}\\n`)) ?? assert.fail(`main.js has no ${name}`);
+    out[name] = new Function(...Object.keys(scope), `return function ${name}(${params}) {\n${body}\n}`)(...Object.values(scope));
+  }
+  return out;
+};
+
+test("2026-12-07: a shoal can be dragged like you: its globe, roles, edges, name and shadow, and nothing else", () => {
+  const base = L.layoutGraph(global), cam = D.camera("iso", 0, null, true), see = (off) => D.projectLayout(global, base, cam, { shoalOffsets: off && D.offsetsOf(off) });
+  const at0 = see(null), d = { x: 120, y: -70, z: 60 }, at1 = see({ [B]: d }), near = (a, b, t = 1e-6) => Math.hypot(a.x - b.x, a.y - b.y, (a.z ?? 0) - (b.z ?? 0)) < t;
+  const plus = (w) => ({ x: w.x + d.x, y: w.y + d.y, z: w.z + d.z }), glob = (pl, id) => pl.clusters.find((c) => c.id === id);
+  // the world: the globe and its roles by the offset, every other node not at all; the camera and the floor stay
+  assert.ok(near(at1.globeAt.get(B), plus(at0.globeAt.get(B))) && near(at1.globeAt.get(A), at0.globeAt.get(A)));
+  for (const n of global.nodes) assert.ok(near(at1.world.get(n.id), n.shoal === B ? plus(at0.world.get(n.id)) : at0.world.get(n.id)), `${n.id}`);
+  assert.deepEqual([at1.cam, at1.mid, at1.floorZ, at1.light], [at0.cam, at0.mid, at0.floorZ, at0.light]);
+  // drawn where they now are: every role inside its globe's outline, its satellites by it, the globe's shadow cast from it
+  for (const n of global.nodes.filter((x) => x.kind === "role")) {
+    const p = at1.pos.get(n.id), c = glob(at1, n.shoal), q = D.project(at1.cam, at1.world.get(n.id), at1.world.get(n.id).z - at1.mid);
+    assert.ok(near(p, q) && Math.hypot(p.x - c.x, p.y - c.y) <= c.r * 1.02, `${n.id} on its globe`);
+    for (const s of at1.sats.filter((x) => x.owner === n.id)) assert.ok(Math.hypot(s.x - p.x, s.y - p.y) < 90, `${s.id} by its role`);
+  }
+  const stem = (pl, id) => pl.stems.find((s) => s.id === `c-${id}`), cast = D.floorCast(at1.light, at1.globeAt.get(B), at1.floorZ);
+  assert.ok(near(stem(at1, B).shadow.at, cast) && !near(stem(at1, B).shadow, stem(at0, B).shadow, 5) && near(stem(at1, A).shadow, stem(at0, A).shadow));
+  const size = { width: 1400, height: 860 }, tf = S.fitScene(global, at0, size, { pad: 24, top: 48, kMax: 1.6 });
+  const [sc0, sc1] = [at0, at1].map((pl) => S.buildScene(global, pl, { ...size, tf, motion: "full" }));
+  const name = (sc, id) => sc.items.find((it) => it.id === `disc-label-${id}`), c1 = glob(at1, B);
+  assert.ok(Math.abs(name(sc1, B).x + 180 - (c1.x * tf.k + tf.tx)) < 1e-6 && name(sc1, A).x === name(sc0, A).x, "its name over it");
+  for (const e of global.edges) for (const [id, end] of [[e.src, "p0"], [e.dst, "p3"]]) {
+    const q = sc1.edgeHits.find((x) => x.id === e.id).c[end], n = sc1.nodeScreen.get(id);
+    assert.ok(Math.abs(Math.hypot(q.x - n.x, q.y - n.y) - n.r) < 4, `${e.id} ends at ${id}`);
+  }
+  // bounds: over the floor, not far over the top, not off behind the camera; and a drag goes on from the bound
+  for (const off of [{ x: 0, y: 0, z: -1e6 }, { x: 0, y: 0, z: 1e6 }, { x: 1e6, y: 1e6, z: 0 }]) {
+    const pl = see({ [B]: off }), g = pl.globeAt.get(B), c = base.clusters.find((x) => x.id === B);
+    assert.ok(g.z - c.r * 0.92 > pl.floorZ && g.z < at0.globeAt.get(B).z + 800 && Math.hypot(g.x, g.y) < 4000, JSON.stringify(g));
+    const back = pl.dragged.get(B);
+    assert.ok(near(see({ [B]: back }).globeAt.get(B), g), "the offset it has is the one in bounds");
+    assert.ok(finiteDeep(S.buildScene(global, pl, { ...size, tf, motion: "off" }).items));
+  }
+  // an entry for a shoal that is gone, or a broken one, does no harm
+  for (const off of [{ "gone-20260101-000000": d }, { [B]: { x: "1", y: 0, z: 0 } }, { [B]: null }]) {
+    const { pos, globeAt, dragged, clusters } = see(off);
+    assert.deepEqual({ pos, globeAt, clusters, n: dragged.size }, { pos: at0.pos, globeAt: at0.globeAt, clusters: at0.clusters, n: 0 });
+  }
+  for (const v of [null, undefined, 3, "x", [d]]) assert.equal(D.offsetsOf(v).size, 0);
+
+  // the pointer: what a press grips, a drag under it, shift up and down, a click still a click, y all back
+  const store = {}, setShared = (k, v) => { store[k] = structuredClone(v); }, shared = (k) => store[k];
+  const names = ["youOffset", "shoalOffsets", "dragged", "grip", "dragGrip", "putBack", "move", "release"];
+  const m = mainMethods(names, { shared, setShared, YOU_KEY: "lattice.you", SHOALS_KEY: "lattice.shoals", offsetsOf: D.offsetsOf, planePointAt: D.planePointAt, heightPx: D.heightPx,
+    panBy: G.panBy, hitNode: G.hitNode, hitTitle: G.hitTitle, hitGlobe: G.hitGlobe, hitDisc: G.hitDisc, hitHole: G.hitHole, hitEdge: G.hitEdge, itemOf: M.itemOf, SHOAL_CARD: M.SHOAL_CARD, BOARD_CARD: M.BOARD_CARD, GLOBE: S.GLOBE });
+  const drilled = [], view = { ...m, vm: global, view: "global", tf, drag: false, press: null, hover: null, pinned: null, layouts: new Map([["global", { result: () => base }]]),
+    seen(lay) { return D.projectLayout(this.vm, lay, cam, { youOffset: this.youOffset(), shoalOffsets: this.shoalOffsets() }); }, setHover() {}, boardUrl: () => null, drill: (id) => drilled.push(id) };
+  const draw = () => { const sc = S.buildScene(global, view.lay, { ...size, tf: view.tf, motion: "off" }); Object.assign(view, { hits: sc.hits, satHits: sc.satHits, edgeHits: sc.edgeHits, discs: sc.discs }); return sc; };
+  view.lay = view.seen(base);
+  let sc = draw();
+  const cx = { notify() {}, open_url() {} }, ev = (p, shift = false) => ({ position: p, local_position: p, modifiers: { shift } });
+  const press = (p) => { view.press = { x: p.x, y: p.y, lx: p.x, ly: p.y, tf: { ...view.tf }, grip: view.grip(p) }; view.drag = false; };
+  const disc = (id) => sc.discs.find((x) => x.id === id);
+  // a point of B's globe with no node, on the front globe there
+  const free = (id) => { const c = disc(id); for (let i = 0; i < 400; i++) { const a = i * 2.4, q = { x: c.x + c.r * 0.9 * Math.sqrt(i / 400) * Math.cos(a), y: c.y + c.r * 0.9 * Math.sqrt(i / 400) * Math.sin(a) }; if (G.hitGlobe(view.discs, q) === id && !G.hitNode(view.hits, q, 6) && !G.hitNode(view.satHits, q, 6) && !G.hitTitle(view.discs, q)) return q; } return assert.fail(id); };
+  const p = free(B), g0 = view.lay.globeAt.get(B), before = { ...disc(B) };
+  press(p);
+  assert.equal(view.press.grip.shoal, B);
+  view.move(ev({ x: p.x + 2, y: p.y + 1 }), cx);
+  view.release(ev({ x: p.x + 2, y: p.y + 1 }), cx);
+  assert.deepEqual([drilled, store], [[B], {}], "a click that shakes a little still drills in, and moves nothing");
+  press(p);
+  for (let i = 1; i <= 8; i++) view.move(ev({ x: p.x + 10 * i, y: p.y + 4 * i }), cx);
+  sc = draw();
+  assert.ok(Math.abs(view.lay.globeAt.get(B).z - g0.z) < 1e-9 && !near(view.lay.globeAt.get(B), g0, 20), "along the floor, at its height");
+  assert.ok(Math.hypot(disc(B).x - before.x - 80, disc(B).y - before.y - 32) < 20, `the globe follows the pointer: ${(disc(B).x - before.x).toFixed(0)}, ${(disc(B).y - before.y).toFixed(0)}`);
+  assert.deepEqual([view.tf, view.autoFit], [tf, false], "the canvas stays");
+  view.release(ev({ x: p.x + 80, y: p.y + 32 }), cx);
+  assert.deepEqual(drilled, [B], "a drag's end is no click");
+  assert.deepEqual(Object.keys(store["lattice.shoals"]), [B], "kept in the shared state, by shoal");
+  const g1 = view.lay.globeAt.get(B), p1 = free(B);
+  press(p1);
+  for (let i = 1; i <= 5; i++) view.move(ev({ x: p1.x, y: p1.y - 8 * i }, true), cx);
+  const g2 = view.lay.globeAt.get(B), y1 = disc(B).y;
+  sc = draw();
+  assert.ok(g2.z > g1.z + 10 && near({ ...g2, z: 0 }, { ...g1, z: 0 }) && Math.abs(disc(B).y - y1 + 40) < 8, "shift: straight up, under the pointer");
+  view.release(ev(p1), cx);
+  // by a role on it and by its name too; an outside seat and the empty canvas pan, you drag you
+  const role = sc.hits.find((h) => global.byId.get(h.id).shoal === B && global.byId.get(h.id).kind === "role" && G.hitNode(sc.hits, h, 4) === h.id), title = disc(B).title;
+  assert.deepEqual([view.grip(role).shoal, view.grip({ x: title.x + title.w / 2, y: title.y + 4 }).shoal], [B, B]);
+  const user = global.nodes.find((n) => n.kind === "user");
+  assert.equal(view.grip(sc.nodeScreen.get(user.id)).you, user.id);
+  const corner = { x: 4, y: 4 };
+  assert.equal(view.grip(corner), null);
+  press(corner);
+  view.move(ev({ x: 34, y: 24 }), cx);
+  assert.deepEqual([view.tf.tx - tf.tx, view.tf.ty - tf.ty], [30, 20], "a press on the empty canvas pans");
+  view.release(ev({ x: 34, y: 24 }), cx);
+  // y: everything back, you and every shoal; and flat, a press on a disc grips nothing
+  view.putBack(cx);
+  assert.deepEqual([view.lay.globeAt, view.lay.pos], [at0.globeAt, at0.pos]);
+  view.lay = base;
+  assert.equal(view.grip(p), null);
   const src = readFileSync(join(MOD, "main.js"), "utf8");
-  assert.match(src, /you: this\.youPress\(lp\)/, "a press on you starts dragging you");
-  assert.match(src, /k === "y"\) this\.setYouOffset\(\{ x: 0, y: 0, z: 0 \}/, "y puts you back");
+  assert.match(src, /grip: this\.grip\(lp\)/);
+  assert.match(src, /k === "y"\) this\.putBack\(cx\)/);
+  assert.match(src, /drag you or a shoal: move it \(shift: up and down\) · y: all back/, "the help line says so");
 });
 
 test("2026-11-20: the global view opens at the maintainer's view, framed as asked; a turn by key keeps the zoom", () => {
