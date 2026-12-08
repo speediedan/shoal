@@ -99,7 +99,7 @@ to match against), so a group can work from other trackers or a plain file.
 | live upgrade | `shoal/upgrade.py` (`upgrade`) | always | roll new code and feature edits into a running group |
 | telemetry and reports | `shoal/telemetry/` (`transition`, `report`, reconcile) | always | events, ground truth, the review artifact |
 | host instruments | `shoal/psi_watch.py`, `shoal/kill_audit.py` (`kill-audit`) | run by the operator | memory-pressure fires and harness reaps, joined |
-| timers | `shoal/systemd.py` (`install-systemd`, `uninstall-systemd`) | per spec | systemd `--user` units named `shoal-<id>-<job>` |
+| timers | `shoal/systemd.py` (`install-systemd`, `uninstall-systemd`) | per spec | systemd `--user` units named `shoal-<id>-<job>`; a run that reads a service (digest, pipeline, reconcile) within 15 minutes of a boot first waits, up to 4 minutes, until that service answers (`shoal/netwait.py`: a user unit cannot order after `network-online.target`) |
 | Claude daemon service | `shoal/claude_daemon.py` (`claude-daemon`, `install-systemd --claude-daemon`) | per host, by hand | one durable `claude daemon` per Claude account as a systemd `--user` service (section 7) |
 | preflight | `shoal/doctor.py` (`doctor`) | always | host checks, and group checks with `--spec` |
 | state primitive | `shoal/state.py` (`transition`) | always | heartbeat, wait proof and telemetry in one command |

@@ -285,6 +285,8 @@ def cmd_pipeline(sid: str, target: str, repo_dir: str, org: str,
     if not env.get("AZURE_DEVOPS_EXT_PAT"):
         log(sdir, "ERROR: AZURE_DEVOPS_EXT_PAT unset; refusing to judge.")
         return 2
+    import netwait
+    netwait.after_boot(org)
 
     def builds(status: str) -> str | None:
         # every build in the status, newest first: the list comes back oldest first, so a

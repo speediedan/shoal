@@ -717,6 +717,9 @@ def _spec_view(a, need_view: bool = True):
 
 
 def cmd_digest(a) -> int:
+    if a.refresh:
+        import netwait
+        netwait.after_boot(netwait.GITHUB)
     spec, view = _spec_view(a)
     if getattr(a, "compare", False):
         return cmd_compare(a, spec, view)

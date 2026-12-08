@@ -115,6 +115,8 @@ def main():
     if over:
         print(f"reconcile: skipped: {over}")
         return 0
+    import netwait
+    netwait.after_boot(netwait.GITHUB)
     a.dir = resolve_dir(a.dir, a.sid)
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=a.since_hours)
     # Date-filter at the source: `gh ... list --limit N` returns the newest N
