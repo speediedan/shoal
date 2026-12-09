@@ -164,11 +164,22 @@ def peer_request_wakes(view: View, slug: str, m: dict) -> bool:
     return view.is_idle(slug) or st.get("state") == "waiting"
 
 
+def time_wait_idle(view: View, slug: str) -> bool:
+    """A role waiting on a `time:` target with no job unit of its own running is idle as far as offers go: its next
+    boundary may be hours away and nothing it runs needs it before then (measured 2026-12-08: a role slept 2.5 h on a
+    window with three maintainer offers unread). Job, lease and CI waits still fold an offer in at their boundary."""
+    st = view.role_state(slug) or {}
+    if st.get("state") != "waiting" or not str(st.get("target") or "").startswith("time:"):
+        return False
+    import park
+    return not park._running_jobs(view.ledger.sid, slug)
+
+
 def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str, str]]:
     """[(event id, one-line description)] for everything that needs slug now.
 
     With spec `features.workwake` (architecture doc §3.3) only WORK wakes the role: an
-    offer while it is idle (or a `--now` offer from user), a change to
+    offer while it is idle or in a `time:` wait with no job running (`time_wait_idle`), or a `--now` offer from user, a change to
     its ACTIVE item, board candidates when idle with nothing queued, or a health wake
     request. Msgs are mail (read by `shoal next`), except a `user` msg sent `--wake` and a peer's ack-requested
     request to a role between turns (peer_request_wakes)."""
@@ -178,10 +189,13 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
     q = view.current_queue(slug) or {}
     for w in _wake_requests(view.ledger.sid, slug):
         out.append(w)
+    sleeping = None  # read once, only when an offer would otherwise fold in
     for o in view.queue(slug):
         if workwake and not idle:
             now_ok = o.get("now") and o["by"] in OFFER_WRITERS
-            if not now_ok:
+            if not now_ok and sleeping is None:
+                sleeping = time_wait_idle(view, slug)
+            if not now_ok and not sleeping:
                 continue  # folds in at the role's next boundary
         out.append((o["id"], f"OFFER {fmt_item(o)} to={o['to']} prio={o.get('prio', 50)} by={o['by']}"
                     + (" NOW" if o.get("now") else "")
