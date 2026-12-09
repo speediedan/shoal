@@ -29,6 +29,12 @@ TAIL_BYTES = 1048576
 DEFER_H = 6
 DEFER_K = 750
 DEFER_KINDS = ("job", "time")
+# the sleep handover: a waiting role whose next wake will be cold is handed over at a lower size (`context_sleep_k`,
+# 0 is off; `context_sleep_min`): Claude's prompt cache lasts an hour, so a role that slept that long rewrites its whole
+# context at its next wake, at twice the write price, and a fresh session costs less than half of one such rewrite.
+# Measured on 2026-12-08: 35 cold wakes cost 24M cost-eq, 16% of both hosts' spend, at contexts of 280k to 450k.
+SLEEP_K = 200
+SLEEP_MIN = 60
 
 
 def _cfg(spec) -> dict:
@@ -246,6 +252,37 @@ def over(spec, role) -> tuple[int, int] | None:
     if t is None or t < lim * 1000:
         return None
     return t // 1000, lim
+
+
+def sleep_over(spec, role, st: dict | None, now: float | None = None) -> tuple[int, int, str] | None:
+    """(context k, sleep limit k, why) when a waiting role's next wake will be cold and its context is past
+    `context_sleep_k`: its last write (the end of its last turn) is at least `context_sleep_min` old, or it waits on a
+    `time:` target at least that far ahead. A job or other wait with no known end counts only once the hour has passed,
+    since it may end, and wake the role warm, sooner. None otherwise, or when the rule is off (`context_sleep_k = 0`)."""
+    import datetime as _dt
+    import time as _time
+    k = int(_num_cfg(spec, role.slug, "context_sleep_k", SLEEP_K))
+    if k <= 0 or not st or st.get("state") != "waiting":
+        return None
+    t = tokens(role)
+    if t is None or t < k * 1000:
+        return None
+    mins = _num_cfg(spec, role.slug, "context_sleep_min", SLEEP_MIN)
+    now = _time.time() if now is None else now
+
+    def epoch(ts: str) -> float | None:
+        try:
+            return _dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            return None
+    last = epoch(str(st.get("ts") or ""))
+    if last is not None and now - last >= mins * 60:
+        return t // 1000, k, f"its last turn ended {int((now - last) // 60)} min ago, so its prompt cache has expired"
+    kind, _, ref = str(st.get("target") or "").partition(":")
+    end = epoch(ref.strip()) if kind == "time" else None
+    if end is not None and end - now >= mins * 60:
+        return t // 1000, k, f"it waits on {st.get('target')}, {int((end - now) // 60)} min ahead"
+    return None
 
 
 def advisory(spec, role) -> str:
