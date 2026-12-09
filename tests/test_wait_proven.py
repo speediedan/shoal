@@ -244,6 +244,43 @@ class CapacityFreed(unittest.TestCase):
         self.assertEqual(len(c), 1)
         self.assertIn("1 device(s) of lease holder shoal-other-peer-train ended", c[0]["detail"])
 
+    def test_a_lease_holder_cycling_its_devices_tells_a_wait_once(self):
+        # measured 2026-12-08: one render job's short leases woke a waiting role three times in 65 min
+        import datetime
+        clock = iter(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=i) for i in range(1000))
+        p = patch.object(self.health, "iso", side_effect=lambda: next(clock).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        p.start()
+        self.addCleanup(p.stop)  # one reading a second: each freeing is its own event, as across quorum runs
+        held = [{"key": "gpu@GPU-b1", "held": True, "holder": "shoal-other-peer-render"}]
+        mine = [resv(self.Y, "other/peer", "GPU-b0")]
+        self.run_(self.pool(b_leases=held, b_res=mine))
+        first = self.run_(self.pool(b_res=mine))
+        self.assertEqual(len(first), 1)
+        self.assertEqual([x["key"] for x in self.run_(self.pool(b_res=mine))], [first[0]["key"]],
+                         "the event that told it stays one live condition")
+        self.run_(self.pool(b_leases=held, b_res=mine))  # taken again
+        self.assertEqual(self.run_(self.pool(b_res=mine)), [], "freed again by the same holder: told already")
+        # another holder on that host is news, and a new wait hears of the same holder again
+        other = [{"key": "gpu@GPU-b1", "held": True, "holder": "shoal-other-third-train"}]
+        self.run_(self.pool(b_leases=other, b_res=mine))
+        self.assertEqual(len(self.run_(self.pool(b_res=mine))), 1)
+        self.states["role"]["ts"] = ago(1)
+        self.run_(self.pool(b_leases=held, b_res=mine))
+        self.assertEqual(len(self.run_(self.pool(b_res=mine))), 1, "a new wait")
+
+    def test_a_role_whose_own_reservation_is_granted_waits_on_no_gpu(self):
+        # measured 2026-12-08: a research-proto wait on its job, its holder naming its own granted reservation
+        self.states["role"] = {"state": "waiting", "sub": "research-proto", "target": "job:train",
+                               "holder": f"own run, reservation {self.MINE}", "ts": ago(60)}
+        a = [resv(self.MINE, "example/role", "GPU-a0", "GPU-a1")]
+        self.run_(self.pool(a_res=a, b_res=[resv(self.Y, "other/peer", "GPU-b0", "GPU-b1")]))
+        self.assertEqual(self.run_(self.pool(a_res=a, b_res=[])), [])
+        # while its own request still waits, it is a GPU wait as before
+        self.state.clear()
+        a_wait = [resv(self.MINE, "example/role", state="waiting")]
+        self.run_(self.pool(a_res=a_wait, b_res=[resv(self.Y, "other/peer", "GPU-b0", "GPU-b1")]))
+        self.assertEqual(len(self.run_(self.pool(a_res=a_wait, b_res=[]))), 1)
+
     def test_what_the_wait_already_covers_or_cannot_use_wakes_nobody(self):
         # its own target ending is wait-resolved's news
         self.run_(self.pool())

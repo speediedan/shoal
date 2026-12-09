@@ -1524,7 +1524,9 @@ def capacity_freed(spec: ShoalSpec, view, state: dict, probes: dict | None = Non
     still due later and one taken back is not. A condition instance per role and event, so one event wakes each role
     at most once. Not for: an event older than the role's wait; a host where the role's own request waits (the pool
     grants it there in order); devices the role's own reservation, its `resv:` target or a reservation its holder
-    names freed (`wait-resolved` covers those). The pool is read only while some local role is in a research wait; with
+    names freed (`wait-resolved` covers those); a role whose named reservations are all its own and granted (its job holds
+    its GPUs); a holder on a host this wait was already told of, by a later event (a lease holder cycling its devices
+    tells a wait once, `gpu_free.told`). The pool is read only while some local role is in a research wait; with
     none, the readings are dropped, so a wait that starts later hears only of what frees after it."""
     from state import RESEARCH_SUBS, read_wait
     import pool_reserve
@@ -1570,6 +1572,9 @@ def capacity_freed(spec: ShoalSpec, view, state: dict, probes: dict | None = Non
             if isinstance(r, dict) and r.get("alive", True)]
     vram = {h: {str(g["uuid"]): float(g.get("vram_total_mib") or 0) for g in (p or {}).get("gpus") or []
                 if isinstance(g, dict) and g.get("uuid")} for h, p in probes.items()}
+    told = gf.setdefault("told", {})
+    for gone in [k for k in told if k not in cands]:
+        del told[gone]
     out = []
     for slug, wt in sorted(cands.items()):
         owner = f"{spec.sid}/{slug}"
@@ -1578,6 +1583,18 @@ def capacity_freed(spec: ShoalSpec, view, state: dict, probes: dict | None = Non
         covered = set(pool_reserve.named(wt["holder"])) | ({ref.strip()} if kind == "resv" else set())
         if not (mine or covered):
             continue  # a scheduled window, or a run of its own: no wait on GPUs
+        held_own = {str(r.get("id")) for r in rows if r.get("for") == owner and pool_reserve.state_of(r) != "waiting"}
+        if not mine and covered <= held_own:
+            # every reservation it names is its own and granted: its job holds its GPUs and waits on none (measured
+            # 2026-12-08: a role whose research job held both cards through its own reservation was woken three times
+            # in 65 min for GPUs freeing on another host)
+            continue
+        # what this wait was already told of, by host and holder: a lease holder that takes and frees its devices in
+        # short cycles makes a new event each time, and each woke a waiter that had let the first one pass (measured
+        # 2026-12-08: one render job's leases). The event that told it keeps its own condition alive while it stands.
+        tw = told.get(slug)
+        if not tw or tw.get("since") != wt["since"]:
+            tw = told[slug] = {"since": wt["since"], "who": {}}
         need = _gpu_need(mine)
         skip = {r["host"] for r in mine}
         # a request waiting on a host asks for a card like that host's: a smaller one elsewhere cannot serve it
@@ -1599,11 +1616,15 @@ def capacity_freed(spec: ShoalSpec, view, state: dict, probes: dict | None = Non
                 if x.get("for") == owner or (x.get("resv") and x["resv"] in covered):
                     continue
                 what = f"reservation {x['resv']} ({x.get('for')})" if x.get("resv") else f"lease holder {x.get('who')}"
+                if tw["who"].get(f"{ev['host']}|{what}", ev["id"]) != ev["id"]:
+                    continue  # this wait was told of this holder on this host already
                 ended[what] = ended.get(what, 0) + 1
             nfree = sum(1 for u in v["gpus"] if u not in v["busy"] and fits(ev["host"], u))
             if not ended or nfree < need:
                 continue
             h = ev["host"]
+            for w in ended:
+                tw["who"].setdefault(f"{h}|{w}", ev["id"])
             move = (f"; your waiting request {', '.join(r['id'] for r in mine)} on {', '.join(sorted(skip))} can then "
                     f"be cancelled (`shoal pool release <id> --host <host>`)") if mine else ""
             out.append({"slug": slug, "condition": "capacity-freed", "key": f"free:{ev['id']}", "since": ev["ts"],
