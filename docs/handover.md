@@ -65,17 +65,31 @@ the old one actually did:
 A session saved in the viewer registry (`shoal ui pick --save`) opts in with its start doc:
 
 ```bash
-shoal ui handover <label|job> --doc <plan_state.md> --mode auto   # or advise; --k 500 (default 500)
+shoal ui handover <label|job> --doc <plan_state.md> --mode auto   # or advise; --k N (default below)
+shoal ui handover <label|job> --waiter <command>                  # its own waiters (repeatable; `-` clears)
 shoal ui handover <label|job> --mode off                          # turn it off
 shoal ui handover --list                                          # every saved session: mode, limit, context, step
 ```
+
+- **The limit.** The entry's own `--k`, else 300k, as a shoal role's (maintainer, 2026-12-09; it was 500k). An operator
+  seat (a label in the host's `[offline] operator_seats`) has a setting of its own, also 300k by default: the host config
+  moves each (`[handover] operator_k`, `standalone_k`). An operator seat is woken often and each wake re-reads its whole
+  context: measured 2026-12-09, one ran at 535k on average and spent 13% of both hosts' tokens overnight.
+- **Its waiters.** A seat that keeps a background watcher (a mail watch script of its own) always has a task in flight.
+  Undeclared, that task held every wake to the seat and kept it from its handover for as long as it ran (measured
+  2026-12-09: 634k against a 500k limit, never reset). `--waiter <command>` declares a distinctive part of the command
+  line (`eventwait.sh`): a task whose every command is a declared waiter, a job or CI wait, or a filter beside one does not
+  hold a wake or the reset, as a role's own waiters do not hold its wakes (`backends.only_waiters`). The task stops with
+  the old job; a wake says which waiters were stopped, and the reset's first message asks the new session to arm them
+  again as its start doc says. Anything else in the same command (`watch.sh && <a test suite>`) is still work.
 
 - **Live toggle:** it works on a live session. Opting in while past the limit starts at once: in `auto` a Claude seat whose
   doc meets the contract is reset at its next idle moment (never mid-turn); otherwise it is advised, one turn delivered
   directly (an idle session is stopped and resumed with the message).
 - **Who drives it:** the feeder (`shoal ui feed`) checks every opted-in session about every 5 minutes, with no model calls.
-  In `auto` mode it resets a Claude seat past its limit and idle at its prompt (no turn or background task running) on
-  its doc as it stands; it advises only when the doc fails the contract, and resets once it meets it.
+  In `auto` mode it resets a Claude seat past its limit and idle at its prompt (no turn running, and no background task
+  beyond its waiters or tasks proven over) on its doc as it stands; it advises only when the doc fails the contract, and
+  resets once it meets it.
 - **`advise` mode** stops after the advice, and you reset by hand. So do Muse, Codex and opencode seats in `auto`, whose
   reset is not automatic yet.
 - **A failing doc** three hours after the advice shows as `STALLED` in `--list`.
@@ -87,7 +101,7 @@ doc. Each harness implements it in its own way:
 
 | Harness | Reset |
 |---|---|
-| Claude | a new background job on the prompt, with the old job's saved name, model and effort, in its directory; then `claude stop` on every job holding the old conversation, watched for 20 s and stopped again if a worker comes back (still live ones show in `--list`). The registry follows the new job, and the session's card follows the registry |
+| Claude | a new background job on the prompt, named with the seat's registry label (so a renamed seat's card and the agents list show its current name), with the old job's saved model and effort, in its directory; then `claude stop` on every job holding the old conversation, watched for 20 s and stopped again if a worker comes back (still live ones show in `--list`). The registry follows the new job, and the session's card follows the registry |
 | opencode, Muse, Codex | not yet: the handover stops after the advice, and the reset is done by hand |
 | ACP client | the target form: `session/new` (same cwd and MCP servers), then `session/prompt` with the start doc. Any harness reachable over ACP gets a reset with no harness code |
 

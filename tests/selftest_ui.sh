@@ -1789,7 +1789,7 @@ A = type("A", (), {"target": "seat", "doc": doc, "mode": "auto", "k": 0, "list":
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     assert handover.cmd_handover(A) == 0
-assert "advised (620k past 500k)" in buf.getvalue(), buf.getvalue()
+assert "advised (620k past 300k)" in buf.getvalue() and "limit 300k (default)" in buf.getvalue(), buf.getvalue()
 e = ui_herdr.load_standalone(raw=True)[0]
 assert e["handover_state"]["step"] == "advised" and e["doc"] == doc, e
 # still failing its contract: no reset
@@ -1867,6 +1867,67 @@ assert ui_view.registry_follow("claude", "fe5e7000-0000", "seat", "fe5e7000") ==
 ui_herdr.save_standalone([{"harness": "opencode", "session": "ses_new0001", "label": "seat"},
                           {"harness": "claude", "session": "fe5e7000-0000", "job": "fe5e7000", "label": "seat"}])
 assert ui_view.registry_follow("claude", "x", "seat", "") == ("claude", "fe5e7000-0000", "fe5e7000")
+ui_herdr.save_standalone([{"harness": "claude", "session": "fe5e7000-0000", "job": "fe5e7000", "label": "seat"}])
+# a seat whose only background task is its own mail watcher (2026-12-09: the operator seat kept one running and was never
+# handed over, 634k against 500k): undeclared it holds the reset; declared with --waiter it does not, the reset names it
+# in the new session's first message, and its wakes are not deferred for it either
+os.environ["SHOAL_FAKE_CONTEXT"] = json.dumps({"seat": 620000})
+watch = {"id": "fe5e7000", "sessionId": "fe5e7000-0000", "pid": 8, "tempo": "idle", "name": "seat",
+         "inFlight": {"tasks": 1, "queued": 0, "kinds": ["local_bash"]},
+         "fan": [{"id": "t1", "kind": "shell", "label": "bash /srv/op/eventwait.sh"}]}
+os.environ["SHOAL_FAKE_SESSIONS"] = json.dumps({"claude": [watch], "opencode": {}})
+seat = {"harness": "claude", "session": "fe5e7000-0000", "job": "fe5e7000", "label": "seat", "doc": doc, "handover": "auto"}
+assert handover.idle_row(dict(seat)) is None
+assert handover.idle_row(dict(seat, waiters=["eventwait.sh"])) is not None
+# a waiter's name inside other work is still work: `eventwait.sh && <a test suite>`
+work = dict(watch, fan=[{"id": "t1", "kind": "shell", "label": "bash /srv/op/eventwait.sh && bash tests/selftest_h4.sh"}])
+os.environ["SHOAL_FAKE_SESSIONS"] = json.dumps({"claude": [work], "opencode": {}})
+assert handover.idle_row(dict(seat, waiters=["eventwait.sh"])) is None
+os.environ["SHOAL_FAKE_SESSIONS"] = json.dumps({"claude": [watch], "opencode": {}})
+ui_herdr.save_standalone([dict(seat)])
+A2 = type("A", (), {"target": "seat", "doc": "", "mode": "", "k": 0, "list": False, "dry_run": False,
+                    "waiter": ["eventwait.sh"]})()
+sent = {}
+import backends as _b
+_orig_reset = _b.ClaudeBackend.reset
+def _fake_reset(self, session, prompt, label="", cwd="", dry_run=False):
+    sent.update(prompt=prompt, label=label)
+    return _orig_reset(self, session, prompt, label=label, cwd=cwd, dry_run=dry_run)
+_b.ClaudeBackend.reset = _fake_reset
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert handover.cmd_handover(A2) == 0
+_b.ClaudeBackend.reset = _orig_reset
+assert "waiters eventwait.sh" in buf.getvalue() and "handed over:" in buf.getvalue(), buf.getvalue()
+# the new job carries the seat's label as its name (the viewer showed a renamed seat's launch name, 2026-12-09)
+assert sent["label"] == "seat" and "(seat)" in buf.getvalue(), (sent, buf.getvalue())
+assert "waiters (eventwait.sh) stopped with it" in sent["prompt"], sent
+assert ui_herdr.load_standalone(raw=True)[0]["waiters"] == ["eventwait.sh"]
+A2.waiter = ["-"]
+with contextlib.redirect_stdout(io.StringIO()):
+    handover.cmd_handover(A2)
+assert "waiters" not in ui_herdr.load_standalone(raw=True)[0]
+# a wake to the seat: its declared watcher is stopped with the note that names it; undeclared, the wake waits
+cb = backends.get("claude")
+spec, role = handover._pseudo(dict(seat))
+assert cb.deliver(spec, role, "fe5e7000-0000", "hi").startswith("deferred (background work in flight")
+spec, role = handover._pseudo(dict(seat, waiters=["eventwait.sh"]))
+assert cb.deliver(spec, role, "fe5e7000-0000", "hi") == "stop+resume (fake)"
+assert "Your declared waiters ({waiters})" in backends.SEAT_WAITERS_NOTE
+# limits: 300k for a standalone seat, OPERATOR_K for one of this host's operator seats, each overridable in the host
+# config ([handover] standalone_k, operator_k), and the entry's own handover_k over both
+def host_cfg(n, text):  # a new file each time: the config cache is keyed by mtime, which two quick writes can share
+    os.environ["SHOAL_CONFIG"] = os.path.join(S, f"handover-host{n}.toml")
+    open(os.environ["SHOAL_CONFIG"], "w").write(text)
+host_cfg(1, "")
+assert handover.limit_k({"label": "seat"}) == handover.DEFAULT_K == 300
+host_cfg(2, '[offline]\noperator_seats = ["seat", "other@elsewhere"]\n')
+assert handover.is_operator({"label": "seat"}) and not handover.is_operator({"label": "other"})
+assert handover.limit_k({"label": "seat"}) == handover.OPERATOR_K
+assert handover.limit_k({"label": "seat", "handover_k": 420}) == 420
+host_cfg(3, '[offline]\noperator_seats = ["seat"]\n[handover]\noperator_k = 220\nstandalone_k = 350\n')
+assert handover.limit_k({"label": "seat"}) == 220 and handover.limit_k({"label": "lane"}) == 350
+del os.environ["SHOAL_CONFIG"]
 ui_herdr.save_standalone([{"harness": "claude", "session": "fe5e7000-0000", "job": "fe5e7000", "label": "seat"}])
 print("handover ok")
 PY2

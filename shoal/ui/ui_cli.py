@@ -163,7 +163,12 @@ def add_parsers(sub) -> None:
     q.add_argument("--doc", default="", help="the session's start doc (plan_state)")
     q.add_argument("--mode", default="", choices=("", "off", "advise", "auto"),
                    help="off; advise (ask it to refresh its start doc past the limit); auto (then reset it onto that doc)")
-    q.add_argument("--k", type=int, default=0, help=f"limit in thousands of tokens (default {_handover.DEFAULT_K})")
+    q.add_argument("--k", type=int, default=0, help=f"limit in thousands of tokens (default {_handover.DEFAULT_K}, an "
+                   f"operator seat {_handover.OPERATOR_K}; host [handover] standalone_k, operator_k)")
+    q.add_argument("--waiter", action="append", default=[], metavar="CMD",
+                   help="a distinctive command (such as its mail watcher's script) whose background tasks are the seat's "
+                        "own waiters: they neither hold its wakes nor its handover, and stop with it (repeatable; "
+                        "replaces the list; `-` clears it)")
     q.add_argument("--list", action="store_true", help="every saved local session's handover settings and context")
     q.add_argument("--dry-run", action="store_true")
     q.set_defaults(func=_handover.cmd_handover)

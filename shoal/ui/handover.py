@@ -5,9 +5,12 @@ the viewer registry that is in no shoal.
     shoal ui handover <label|job> [--doc PATH] [--mode off|advise|auto] [--k N]     # set, and show
     shoal ui handover --list                                                       # every saved session
 
-Opt-in per session (registry fields `doc`, `handover`, `handover_k`). The feeder checks each opted-in session about
+Opt-in per session (registry fields `doc`, `handover`, `handover_k`, `waiters`). The limit is the entry's `handover_k`,
+else OPERATOR_K for an operator seat (`[offline] operator_seats`; host `[handover] operator_k`), else DEFAULT_K (host
+`[handover] standalone_k`). The feeder checks each opted-in session about
 every 5 minutes, with no model calls:
-  1. **reset** (`auto`): past its limit and idle at its prompt, a session whose start doc meets the contract
+  1. **reset** (`auto`): past its limit and idle at its prompt (background tasks that are only its waiters, its
+     declared `waiters` included, do not count: they stop with the reset), a session whose start doc meets the contract
      (`shoal doc-check`) is reset at once: `Backend.reset` starts a new conversation in the same seat whose first
      message is the start doc to resume from, retires the old one, and the registry follows the new session. There is
      no advise-then-refresh round trip (maintainer, 2026-11-11): a seat keeps its start doc current at every boundary.
@@ -30,7 +33,11 @@ for _p in (PKG, HERE):
         sys.path.insert(0, _p)
 
 MODES = ("off", "advise", "auto")
-DEFAULT_K = 500
+# a standalone seat's limit, in thousands of tokens: 300k as a shoal role's, an operator seat's too (maintainer,
+# 2026-12-09), each with its own host setting. Before, 500k, and an operator seat that kept a mail watcher was never reset
+# (C74 ran at 535k on average and cost 13% of both hosts' spend overnight on 2026-12-09)
+DEFAULT_K = 300
+OPERATOR_K = 300
 STALL_H = 3
 ADVISE = ("HANDOVER (context {k}k, limit {lim}k): every cold turn re-reads about {k}k tokens. Refresh your start doc "
           "{doc} now so a fresh session can continue from it alone (current state, decisions taken, next steps) and "
@@ -38,6 +45,43 @@ ADVISE = ("HANDOVER (context {k}k, limit {lim}k): every cold turn re-reads about
           "with nothing mid-flight. {after}")
 RESUME = ("Resume from your start doc {doc}: read it first, then continue from its current state and next steps. You "
           "are a fresh session after a context handover; nothing else carried over.")
+RESUME_WAITERS = (" Your previous session's waiters ({waiters}) stopped with it: arm them again as your start doc says.")
+
+
+def _host_k(key: str, default: int) -> int:
+    import config
+    v = (config.file_values().get("handover") or {}).get(key)
+    try:
+        return int(v) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def is_operator(e: dict) -> bool:
+    """The entry is one of this host's operator seats (`[offline] operator_seats`, a bare label or `<label>@<this host>`)."""
+    import socket
+    import config
+    here = socket.gethostname().split(".")[0]
+    label = e.get("label") or ""
+    for x in config.operator_seats():
+        name, _, host = x.partition("@")
+        if label and name.strip() == label and host.strip() in ("", here):
+            return True
+    return False
+
+
+def limit_k(e: dict) -> int:
+    """The entry's handover limit in thousands of tokens: its own `handover_k`, else the operator or standalone default."""
+    if e.get("handover_k"):
+        return int(e["handover_k"])
+    return _host_k("operator_k", OPERATOR_K) if is_operator(e) else _host_k("standalone_k", DEFAULT_K)
+
+
+def waiters(e: dict) -> tuple:
+    """The seat's declared waiters (registry `waiters`): distinctive commands, such as its mail watcher's script, whose
+    background tasks neither hold its wakes nor keep it from its handover."""
+    w = e.get("waiters") or ()
+    return tuple(str(x) for x in ([w] if isinstance(w, str) else w) if str(x).strip())
 
 
 def now_iso() -> str:
@@ -79,17 +123,19 @@ def context_k(e: dict) -> int | None:
 
 
 def idle_row(e: dict) -> dict | None:
-    """The harness row when the session is idle at its prompt with nothing in flight, else None."""
+    """The harness row when the session is idle at its prompt with nothing in flight, else None. Background tasks that
+    are only its waiters (`backends.work_holds`: job and CI waits, its declared `waiters`) or are proven over do not
+    count, as for a role's wake: the reset stops them with the old job. A seat that keeps a mail watcher always has one
+    task in flight, and before this was never reset (measured 2026-12-09: 634k against a 500k limit)."""
     if e.get("harness") != "claude":
         return None
     import health as _h
     import ui_status
-    from backends import in_flight
+    from backends import work_holds
     r = ui_status.claude_session(ui_status.claude_rows(), e["session"], e.get("job", ""))
     if r is None:
         return None
-    fl = in_flight(_h.claude_job_state(r))
-    busy = fl.get("tasks") or fl.get("kinds")
+    busy = work_holds(r, _h.claude_job_state(r), e.get("label") or "", waiters(e))
     if _h.claude_liveness(r) != "idle" or busy or _h.claude_prompt_open(r, str(r.get("sessionId") or e["session"])):
         return None
     return r
@@ -99,7 +145,8 @@ def _pseudo(e: dict):
     """The minimum of a spec and a role the direct-wake delivery reads, for a session in no shoal: deliver directly
     (stop and resume an idle session)."""
     spec = types.SimpleNamespace(features={"health": {"direct_wake": "idle"}}, sid="standalone")
-    role = types.SimpleNamespace(tag=e.get("label") or e["session"][:8], slug=e.get("label") or e["session"][:8])
+    role = types.SimpleNamespace(tag=e.get("label") or e["session"][:8], slug=e.get("label") or e["session"][:8],
+                                 waiters=waiters(e))
     return spec, role
 
 
@@ -125,7 +172,7 @@ def step(e: dict, force: bool = False, dry_run: bool = False) -> str:
     mode = e.get("handover") or "off"
     if mode not in ("advise", "auto") or not e.get("doc"):
         return ""
-    lim = int(e.get("handover_k") or DEFAULT_K)
+    lim = limit_k(e)
     st = e.setdefault("handover_state", {})
     k = context_k(e)
     label = e.get("label") or e["session"][:8]
@@ -192,7 +239,8 @@ def _reset(e: dict, label: str, dry_run: bool) -> str:
     st = e.setdefault("handover_state", {})
     from backends import UnsupportedError, get as get_backend
     try:
-        out = get_backend(e["harness"]).reset(e["session"], RESUME.format(doc=e["doc"]), label=label)
+        prompt = RESUME.format(doc=e["doc"]) + (RESUME_WAITERS.format(waiters=", ".join(waiters(e))) if waiters(e) else "")
+        out = get_backend(e["harness"]).reset(e["session"], prompt, label=label)
     except UnsupportedError as exc:
         st["stalled"] = now_iso()
         return f"{label}: reset unsupported ({exc}); reset it by hand on {e['doc']}"
@@ -238,7 +286,7 @@ def cmd_handover(a) -> int:
             k = context_k(x)
             st = x.get("handover_state") or {}
             print(f"{(x.get('label') or x['session'][:12]):<32} {x.get('harness'):<8} handover {x.get('handover') or 'off':<6} "
-                  f"limit {int(x.get('handover_k') or DEFAULT_K)}k context {k if k is not None else '?'}k "
+                  f"limit {limit_k(x)}k context {k if k is not None else '?'}k "
                   f"step {st.get('step') or '-'}{' STALLED' if st.get('stalled') else ''}"
                   f"{' OLD JOB STILL LIVE: ' + ', '.join(st['still_live']) if st.get('still_live') else ''}  doc {x.get('doc') or '-'}")
         return 0
@@ -254,14 +302,20 @@ def cmd_handover(a) -> int:
             e.pop("handover_state", None)
     if a.k:
         e["handover_k"] = int(a.k)
+    if getattr(a, "waiter", None):
+        e["waiters"] = [] if a.waiter == ["-"] else list(dict.fromkeys(w.strip() for w in a.waiter if w.strip()))
+        if not e["waiters"]:
+            e.pop("waiters")
     if (e.get("handover") or "off") != "off" and not e.get("doc"):
         print("ui handover: a handover needs the session's start doc (--doc PATH)")
         return 2
     ui_herdr.save_standalone(entries)
     k = context_k(e)
-    lim = int(e.get("handover_k") or DEFAULT_K)
-    print(f"{e.get('label')}: handover {e.get('handover') or 'off'}, limit {lim}k, context {k if k is not None else '?'}k, "
-          f"doc {e.get('doc') or '-'}")
+    lim = limit_k(e)
+    print(f"{e.get('label')}: handover {e.get('handover') or 'off'}, limit {lim}k"
+          f"{'' if e.get('handover_k') else ' (operator seat default)' if is_operator(e) else ' (default)'}, "
+          f"context {k if k is not None else '?'}k, doc {e.get('doc') or '-'}"
+          + (f", waiters {', '.join(waiters(e))}" if waiters(e) else ""))
     if e.get("doc"):
         import startdoc as _sd
         r = _sd.check(e["doc"])

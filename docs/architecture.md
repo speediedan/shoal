@@ -1555,6 +1555,7 @@ generic default.
 | `[tool_env]` | an exported variable of the same name wins | none: extra variables for every tool call and generated systemd unit (e.g. `OPENCHAMBER_DATA_DIR` for a server kept apart from a desktop app) |
 | `[accounts.<name>]` | (file only) | none: another account of a provider (`provider`, `env`, optional `badge`); see below |
 | `[offline] operator_seats` | (file only) | none: saved standalone seats (`<label>` here, or `<label>@<host>`) that `offline on` records as acting for the maintainer when it has no `--proxy`, and `offline off` tells of the return (section 4) |
+| `[handover] standalone_k`, `operator_k` | (file only) | 300 each: a saved standalone seat's context handover limit in thousands of tokens, and an operator seat's (a label in `[offline] operator_seats`); a seat's own `ui handover --k` wins ([`handover.md`](handover.md)) |
 
 **Provider accounts** (`shoal/accounts.py`). An account is a way to run one provider's CLI: the same CLI with an
 environment overlay (`[accounts.claude-2] provider = "claude"`, `env = { CLAUDE_CONFIG_DIR = "~/.claude-2" }`). Every
@@ -3221,4 +3222,8 @@ urgent message included). Now, when every task the job's state lists (`fan`) is 
 session as for an idle one, and its prompt says the waiters were stopped and that the recorded waits cover the
 jobs. The job units run on and the detached watcher wakes the role on each recorded `job:` or CI wait. Anything
 else in flight (a test suite run in the session, a subagent, a task the state does not name) still defers, unless it is
-an artifact watch or proven over, and a long deferral is paged (`wakes-deferred`).
+an artifact watch or proven over, and a long deferral is paged (`wakes-deferred`). A saved standalone seat adds its declared waiters (registry
+`waiters`, `shoal ui handover <label> --waiter <command>`, such as an operator seat's own mail watch script): they count
+as waiters for its wakes (`handover._pseudo` passes them to `deliver`, whose note then names them) and for its context
+handover's idle check (`handover.idle_row`, through `work_holds`), so the reset stops them with the old job and asks the
+new session to arm them again (2026-12-09: an operator seat's watcher kept it from a handover at 634k against 500k).

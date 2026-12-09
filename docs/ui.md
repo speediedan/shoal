@@ -687,7 +687,9 @@ A card never stops, kills or resumes a session. `shoal view` without a card give
 
 **Context handover for standalone sessions** (opt-in): `shoal ui handover <label|job> --doc <plan_state> --mode
 advise|auto`, `--list`. The feeder advises a session past its limit to refresh its start doc and, in `auto` mode, resets it
-onto that doc in a new conversation (for Claude, a new job, which the registry follows). See [`handover.md`](handover.md).
+onto that doc in a new conversation (for Claude, a new job named with the seat's label, which the registry follows). The
+limit is 300k (host `[handover] standalone_k`, `operator_k` for an operator seat); `--waiter <command>` declares the seat's own background watcher, which then holds
+neither its wakes nor its reset. See [`handover.md`](handover.md).
 
 **Standalone sessions on other hosts.** On `ui open`, each host with a route is asked for its own saved
 standalone sessions (`shoal ui standalone --json` over the route, cached 30 s), and they are mirrored into this
