@@ -83,6 +83,17 @@ check(pick("", load, 3.0) is None, "a quiet role (3M/day) is never moved for sha
 check(pick("", load, 75.0) is None,
       "nor one whose move would overshoot (75M/day: claude-2 would end 45 over its share, worse than before)")
 check(pick("", {A: 115.0, B: 85.0}, 30.0) is None, "15 over a 100 share is within the margin: nothing moves")
+# measured 2026-12-08: a 10.2M/day role moved for share onto an account at 97% of its week (a share of 7.5M/day), and
+# back 15 h later as near its limit
+low = [week(40, 96, "claude"), week(90, 96, "claude-2")]
+plan = accounts.shares({A: 60.0, B: 0.0}, ["claude"], NOW, low)
+check(7 < plan[B]["target"] < 8, f"the 12-08 shape: a destination share of about 7.4M/day: {plan}")
+check(pick("", {A: 60.0, B: 0.0}, 10.2, snap=low, over_for_min=60) is None,
+      "a 10.2M/day role that alone would overrun the destination's whole share is not moved there")
+_keep, accounts.SHARE_OVERRUN = accounts.SHARE_OVERRUN, 1e9
+check(pick("", {A: 60.0, B: 0.0}, 10.2, snap=low, over_for_min=60), "(without that rule it was: the 12-08 move)")
+accounts.SHARE_OVERRUN = _keep
+check(pick("", {A: 130.0, B: 70.0}, 35.0), "a move that lands a little over the destination's share still happens")
 check(pick("claude-2", load, 30.0) is None, "a role on the account under its share stays")
 check(pick("", load, 30.0, over_for_min=10) is None and pick("", load, 30.0, over_for_min=30),
       "the account must have been over by the margin for share_hold_min (30) first")

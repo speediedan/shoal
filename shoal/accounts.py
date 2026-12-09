@@ -888,6 +888,7 @@ SHARE_MARGIN_PCT = 10  # a share move needs its account over by this share of th
 SHARE_HOLD_MIN = 30  # ... with its account over by that margin for this long (several quorum runs)
 RETURN_FACTOR = 2  # a move back to the account the role left within RETURN_H needs this many margins
 RETURN_H = 24
+SHARE_OVERRUN = 0.25  # a share move never leaves its destination more than this fraction over its own share
 SPEND_WINDOW_H = 24  # a role's spend is its cost-equivalent per day over this many hours (role_spend)
 SETTLE_MIN = 15  # after a share move on this host, no other share move here sooner: the specs and readings catch up
 
@@ -981,8 +982,10 @@ def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, 
       (`over_for_min`, from the quorum; None skips that check), and the move cuts the imbalance by the margin too:
       |over here| + |over there|, less both after the move. So the role's own spend (`weight`), its account's excess
       and the destination's shortfall must each be at least half the margin: a quiet, cheap role is never moved for
-      share, and no move overshoots so far that a move back would pay. A move back to the account the role left within
-      RETURN_H (`left`, that account's key) needs RETURN_FACTOR margins.
+      share, and no move overshoots so far that a move back would pay. Nor does a move leave the destination more than
+      SHARE_OVERRUN over its own share: an account with little of its week left has a small share, and a busy role
+      would spend it out. A move back to the account the role left within RETURN_H (`left`, that account's key) needs
+      RETURN_FACTOR margins.
 
     The shares are over the whole pool; `pinned`: only the role's own provider's accounts are destinations; `slug`: a
     provider with `[accounts.prefer]` takes only the roles it names. None when this account has no fresh reading."""
@@ -1009,6 +1012,11 @@ def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, 
     best = None
     for k, v in room:
         under = v["load"] - v["target"]
+        if under + weight > SHARE_OVERRUN * v["target"]:
+            # the role alone would overrun the destination's own share (measured 2026-12-08: a 10.2M/day role moved for
+            # share onto an account at 97% of its week, whose whole share was 7.5M/day; it was moved back 15 h later as
+            # near its limit: two restarts, and the account's last headroom spent)
+            continue
         gain = abs(over) + abs(under) - abs(over - weight) - abs(under + weight)
         need = m * (RETURN_FACTOR if left is not None and tuple(left) == k else 1)
         if over >= need and gain >= need - 1e-9 and (best is None or (gain, v["weighted"]) > (best[0], best[2]["weighted"])):

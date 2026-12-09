@@ -775,7 +775,10 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   (its waiting request's GPU count, else one), counting only cards with at least the memory of the smallest card on
   the host its request waits on (a request waiting for a 32 GB card is not woken by a 24 GB one freeing elsewhere;
   with no memory reported, count alone), and for devices neither its own reservation nor its `resv:` target
-  or named reservations held (`wait-resolved` covers those). The condition is keyed by role and event, wakes once
+  or named reservations held (`wait-resolved` covers those). A role whose named reservations are all its own and
+  granted is in no GPU wait (its job holds its GPUs). A wait is told of each holder on each host once (`gpu_free.told`,
+  by role and wait start): a lease holder that takes and frees its devices in short cycles makes a new event each
+  time, and a later one of these wakes nobody it already told. The condition is keyed by role and event, wakes once
   and is not held by `wake_gap_min`, so one freeing event wakes each waiting role at most once, through the usual
   delivery (a Claude role's watcher, never mid-turn). The wake names the host, how many devices of which
   reservation or lease holder ended, and how many stand free; the watcher delivers it with room past the offline
@@ -954,7 +957,7 @@ run takes at most one step per instance, and a cleared condition resets its ladd
 | --- | --- | --- |
 | `unacked-work` | an unacknowledged operational request in any status, an offer to an idle role, a `--now` offer, or an outstanding wake request | wake 10, wake 30, page 60 |
 | `wait-resolved` | a checkable wait target is no longer pending, or every reservation a research wait on a `time:` target names in its holder has ended (`state.named_ended`); a `job:` wait whose job ended while the role's other jobs run here names them (`jobs.running_siblings`), so the role re-points its wait | wake 15, restart 60 |
-| `capacity-freed` | a role in a GPU wait, and a device another role's reservation, a lease holder or a queued ticket held at the last run is free now on a pool host where enough stand free for its need, counting only cards as large as those on the host its own request waits on (§6, "GPU capacity freed elsewhere"); keyed by role and freeing event, live while a freed device stays free; not held by `wake_gap_min` | wake at sighting, once |
+| `capacity-freed` | a role in a GPU wait, and a device another role's reservation, a lease holder or a queued ticket held at the last run is free now on a pool host where enough stand free for its need, counting only cards as large as those on the host its own request waits on (§6, "GPU capacity freed elsewhere"); not for a role whose named reservations are all its own and granted, nor for a holder this wait was already told of on that host; keyed by role and freeing event, live while a freed device stays free; not held by `wake_gap_min` | wake at sighting, once |
 | `wait-validity` | any CI, lease or job wait (not `upstream`, and under wait discipline not one whose target is confirmed pending), every `validity_wake_min` (default 90); the ladder is keyed by the target, so re-declaring the same wait keeps escalating | wake, wake, restart, one interval apart |
 | `lease-orphan` (when `watch_leases` is on) | a lease its provider marks `orphan` (the holder's owner is gone, such as an abandoned CI build whose container still holds the lock), one per holder, counted from when the owner ended; the provider's reaper had its window | page 30 |
 
@@ -1664,8 +1667,10 @@ default `~/.codex`).
     (30 min, recorded by each run in the health state, `balance_over`), and the move must cut the imbalance (|over
     here| + |over there|, less both after the move) by the margin too. So the role's own spend, its account's excess and
     the destination's shortfall must each be at least half the margin: a quiet role is never moved for share, and no
-    move overshoots so far that a move back would pay. A move back to the account the role left within 24 h needs twice
-    the margin. The shares are over the whole pool; a pinned role (below) takes destinations on its own provider only,
+    move overshoots so far that a move back would pay. Nor does a share move leave its destination more than 25% over
+    that account's own share (`accounts.SHARE_OVERRUN`): an account with little of its week left has a small share, and
+    a busy role moved there would spend it out and be moved back as near its limit. A move back to the account the role
+    left within 24 h needs twice the margin. The shares are over the whole pool; a pinned role (below) takes destinations on its own provider only,
     and rebalance takes them on the role's provider only.
   - **Holds** (`health.balance_hold`). At most one quota move per quorum run. A share move also waits out the role's
     `quota_cooldown_min` (360, was 60) since its last move of any kind, and this host's settle: 15 min since any
