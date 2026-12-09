@@ -238,7 +238,8 @@ blockers that were all stale, beside 2 and 8 eligible candidates. With
 woken to continue after `after_min` (default 5).
 
 **Wakes are work-only.** A role's `ledger-watch` wakes it for: an offer to it or to `*` while it is
-idle, or a `--now` offer at any time; strong board candidates when it is idle with nothing queued; a lost
+idle or waiting on a `time:` target with no job unit of its own running (`ledger_watch.time_wait_idle`: its next
+boundary may be hours away; measured 2026-12-08, a role slept 2.5 h on three offers), or a `--now` offer at any time; strong board candidates when it is idle with nothing queued; a lost
 claim on, or withdrawal of, its active item; a health wake request. **Msgs are mail**: `next`
 prints them, and they wake nobody unless `user` sends one with `--wake`, or a peer role sends a `request` with
 `--ack` to a role between turns (idle, or waiting): that one wakes it at once rather than at the health ladder's

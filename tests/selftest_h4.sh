@@ -605,6 +605,17 @@ s=ShoalSpec.load(sys.argv[2]); v=View(Ledger(s.sid,root=sys.argv[3],sync=False),
 acts=[d for _,d in actionable(v,"tl",s.role("tl"),s,board=True)]
 assert not any(d.startswith(("OFFER","MSG","BOARD")) for d in acts), acts
 PY
+# a time: wait with no job of its own running: an offer wakes it (measured 2026-12-08: 2.5 h asleep on three offers)
+$H queue --shoal $SID --spec "$SPEC" --slug tl --active $I4:fix --next "" --wait research-window --holder "the overnight window" --target time:2099-01-01T00:00:00Z --no-sync >/dev/null
+python3 - "$SHOALD" "$SPEC" "$A" <<'PY' || fail "a time: wait with no job running was not woken by an offer"
+import sys; sys.path.insert(0,sys.argv[1])
+from roles import ShoalSpec; from ledger import Ledger, View; from ledger_watch import actionable
+s=ShoalSpec.load(sys.argv[2]); v=View(Ledger(s.sid,root=sys.argv[3],sync=False),s)
+acts=[d for _,d in actionable(v,"tl",s.role("tl"),s,board=True)]
+assert any("9201" in d for d in acts), acts
+assert not any("peer chatter" in d for d in acts), acts
+PY
+$H queue --shoal $SID --spec "$SPEC" --slug tl --active $I4:fix --next "" --no-sync >/dev/null
 $H offer --shoal $SID --spec "$SPEC" --to tl --item app#9202:fix --now --no-sync >/dev/null
 $H msg --shoal $SID --spec "$SPEC" --by user --to tl --text "maintainer ping" --wake --no-sync >/dev/null
 python3 - "$SHOALD" "$SPEC" "$A" <<'PY' || fail "--now offer / user --wake msg did not wake the busy role"
