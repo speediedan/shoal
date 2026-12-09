@@ -503,6 +503,8 @@ RESTORED_DIR_NOTE = ("Your session's directory {path} was gone, and Claude resum
 WAITERS_STOPPED_NOTE = ("Your in-session job or CI waiters were stopped to deliver this wake (they held every wake "
                         "back for as long as they ran). The jobs run on, and your watcher wakes you on each `job:` or "
                         "CI wait you recorded, so re-arm a waiter only if no recorded wait covers it. Act on this wake: ")
+SEAT_WAITERS_NOTE = ("Your declared waiters ({waiters}) were stopped to deliver this wake (they held every wake back "
+                     "for as long as they ran). Act on this wake, then arm them again as your start doc says: ")
 WORK_OVER_NOTE = ("Your session was stopped and resumed to deliver this wake: Claude Code still listed background tasks in "
                   "flight, but none was alive (no process held a shell's output, every subagent's record said finished). "
                   "You may never have been told that they ended, so read their output before you rely on them. Act on this "
@@ -595,13 +597,23 @@ def live_task_commands(pid) -> list[str] | None:
     return out if shells else None
 
 
-def only_waiters(state: dict, slug: str = "", pid=None) -> bool:
+def _is_waiter(text: str, extra: tuple = ()) -> bool:
+    """`text` (a task label's command, or a command a task's shell runs) is a waiter: `WAITER_RE`, or it names one of a
+    seat's declared waiters (`extra`: distinctive commands, such as its mail watcher's script, from its registry entry's
+    `waiters`)."""
+    return bool(WAITER_RE.search(text + " ")) or any(x and x in text for x in extra)
+
+
+def only_waiters(state: dict, slug: str = "", pid=None, extra: tuple = ()) -> bool:
     """True when every background task a Claude job has in flight is one of its waiters (`WAITER_RE`; a `job wait` names
     this role's `--slug`), so a wake may stop and resume it (2026-11-18: four roles' in-session `job wait`s held every
     wake, an operator's urgent message included, for hours). Failing that, what the worker's shells run now (`pid`,
     `live_task_commands`): every command a waiter or a waiter's helper. False when anything else runs, or nothing says
-    what runs."""
-    if _labels_only_waiters(state, slug):
+    what runs. `extra` adds a standalone seat's declared waiters (`_is_waiter`): an operator seat's mail watcher is a
+    shell script of its own, and it held the seat's every wake and its context handover for as long as it ran (measured
+    2026-12-08 and 12-09: check-ins deferred 16 min, and no handover at 634k against a 500k limit)."""
+    extra = tuple(x for x in extra or () if x)
+    if _labels_only_waiters(state, slug, extra):
         return True
     fan = state.get("fan") if isinstance(state, dict) else None
     fl = in_flight(state)
@@ -614,12 +626,12 @@ def only_waiters(state: dict, slug: str = "", pid=None) -> bool:
         name = os.path.basename(cmd.split(" ", 1)[0])
         if name in WAITER_HELPERS:
             continue
-        if not WAITER_RE.search(cmd + " ") or ("job wait" in cmd and slug and f"--slug {slug}" not in cmd):
+        if not _is_waiter(cmd, extra) or ("job wait" in cmd and slug and f"--slug {slug}" not in cmd):
             return False
     return True
 
 
-def _labels_only_waiters(state: dict, slug: str = "") -> bool:
+def _labels_only_waiters(state: dict, slug: str = "", extra: tuple = ()) -> bool:
     """The task labels' half of `only_waiters`: every in-flight task is a shell whose every command is a waiter."""
     fan = state.get("fan") if isinstance(state, dict) else None
     fl = in_flight(state)
@@ -627,14 +639,14 @@ def _labels_only_waiters(state: dict, slug: str = "") -> bool:
         return False
     for t in fan:
         label = str((t or {}).get("label") or "")
-        if (t or {}).get("kind") != "shell" or not WAITER_RE.search(label):
+        if (t or {}).get("kind") != "shell" or not _is_waiter(label, extra):
             return False
         if "job wait" in label and slug and f"--slug {slug}" not in label:
             return False
         # every command in it is a waiter, a loop keyword or a harmless helper: `job wait .. && <a test suite>` is work
         for seg in re.split(r"&&|\|\||[;|\n]", label):
             seg = re.sub(r"^\s*(?:do|then|else)\s+", "", seg).strip()
-            if seg and not seg.startswith(WAITER_SHELL) and not WAITER_RE.search(seg + " "):
+            if seg and not seg.startswith(WAITER_SHELL) and not _is_waiter(seg, extra):
                 return False
     return True
 
@@ -764,10 +776,12 @@ def work_is_over(row: dict, state: dict) -> bool:
     return all(task_evidence(t, dirs, writers) is False for t in listed)
 
 
-def work_holds(row: dict, state: dict, slug: str = "") -> bool:
+def work_holds(row: dict, state: dict, slug: str = "", extra: tuple = ()) -> bool:
     """True when background work keeps a wake from a live Claude session: something in flight (`work_in_flight`) that is
-    not only the role's own waiters (`only_waiters`) and is not proven over (`work_is_over`)."""
-    return work_in_flight(state) and not only_waiters(state, slug, row.get("pid")) and not work_is_over(row, state)
+    not only the role's own waiters (`only_waiters`, with a seat's declared ones in `extra`) and is not proven over
+    (`work_is_over`)."""
+    return work_in_flight(state) and not only_waiters(state, slug, row.get("pid"), extra) \
+        and not work_is_over(row, state)
 
 
 def in_flight_text(row: dict, state: dict, most: int = 2) -> str:
@@ -1304,13 +1318,14 @@ class ClaudeBackend(Backend):
         else:
             live = claude_liveness(row)
             state, slug = claude_job_state(row), getattr(role, "slug", "")
+            extra = tuple(getattr(role, "waiters", ()) or ())  # a standalone seat's declared waiters (handover._pseudo)
             busy_fl = work_in_flight(state)
             open_q = live != "busy" and claude_prompt_open(row, full)
             if live == "busy":
                 why = "mid-turn"
             elif open_q and not through_question:
                 why = "at a question"
-            elif work_holds(row, state, slug):
+            elif work_holds(row, state, slug, extra):
                 why = WORK_HOLD
             elif mode != "idle" and not through_question:
                 why = "live worker (direct_wake dead)"
@@ -1321,7 +1336,11 @@ class ClaudeBackend(Backend):
                     return "stop+resume" + (" (dry-run)" if dry_run else " (fake)")
                 if busy_fl:  # its own job or CI waiters (they stop with the worker, the jobs and the watcher go on), or tasks
                     # proven over
-                    text = (WAITERS_STOPPED_NOTE if only_waiters(state, slug, row.get("pid")) else WORK_OVER_NOTE) + text
+                    pid = row.get("pid")
+                    if extra and not only_waiters(state, slug, pid) and only_waiters(state, slug, pid, extra):
+                        text = SEAT_WAITERS_NOTE.format(waiters=", ".join(extra)) + text
+                    else:
+                        text = (WAITERS_STOPPED_NOTE if only_waiters(state, slug, pid) else WORK_OVER_NOTE) + text
                 if open_q:
                     text = QUESTION_CLOSED_NOTE + text
                 self.stop(str(row.get("id") or full[:8]))

@@ -1264,7 +1264,7 @@ def _pick(a) -> int:
             elif (x.get("label") or x["session"][:12]) == label:
                 # a new session in the same seat keeps the seat's settings; model and effort only within one
                 # harness (a seat moved from Codex to Claude must not carry a Codex model)
-                for k in ("doc", "handover", "handover_k") + (("model", "effort") if x["harness"] == e["harness"] else ()):
+                for k in ("doc", "handover", "handover_k", "waiters") + (("model", "effort") if x["harness"] == e["harness"] else ()):
                     if k not in e and x.get(k):
                         e[k] = x[k]
         # when the seat was saved: a `/bg` successor of a session never yet seen by its card must start after it
