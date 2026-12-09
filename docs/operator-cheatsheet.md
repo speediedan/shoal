@@ -262,9 +262,11 @@ export S=<id> SPEC=<path to the group's spec>
 
     ```bash
     shoal move-role --from <shoal> --to <shoal> --only <role>[,<role>] --dry-run   # the whole plan; writes nothing
-    shoal move-role --from <shoal> --to <shoal> --only <role>[,<role>] [--as <new name>] [--launch] [--yes]
+    shoal move-role --from <shoal> --to <shoal> --only <role>[,<role>] [--as <new name>] [--doc <start doc>] [--launch] [--yes]
                                                   # name roles that wait on each other in one command; --as <role>=<new>
-                                                  # with several; --launch starts a parked one
+                                                  # with several; --launch starts a parked one; --doc: a new start doc
+    shoal move-role --from <shoal> --to <shoal> --only <role> --as <new name> [--doc <start doc>] --dry-run
+                                                  # the same shoal twice: a rename, with its open work and one role left
     ```
 
 - A role past its context limit may defer its own handover once at a time, for an active critical path only (a

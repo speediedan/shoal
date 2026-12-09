@@ -275,6 +275,9 @@ class Moves(Fixture):
         self.assertEqual((came["from_shoal"], came["other_event"], came["tag"]), (self.old, gone["id"], "tune-r4"))
         self.assertFalse([e for e in evs if e.get("event") == "role-removed"])
         ov = self.view(self.old)
+        # the role wrote here as a role until it left: its claims are no violations, and its queue names no peer now
+        self.assertEqual(ov.violations, [])
+        self.assertNotIn("tune", ov.queues)
         self.assertIn(f"tune moved to shoal {self.new}", ledger.render_all(ov, self.spec(self.old)))
         self.assertIn(f"tune moved here from shoal {self.old}", ledger.render_role(v, "tune"))
         import digest
@@ -594,6 +597,124 @@ class Interrupted(Fixture):
         self.make(self.new, [Role(slug="x", ecosystem="claude", title="x", doc=self.doc, fill="assigned")], [], {})
         rc, out = self.move()
         self.assertEqual((rc, f"already being moved to {third}" in out), (1, True), out)
+
+
+class Renamed(Fixture):
+    """A move within one shoal is a rename (2026-12-09: a research role's mission changed, and the maintainer wanted it
+    renamed at its handover with one role left, not two)."""
+
+    def rename(self, *argv, new="tuner", yes=True):
+        out = io.StringIO()
+        unit = {"ActiveState": "active" if self.unit_active else "inactive", "LoadState": "loaded" if self.unit_active else "not-found"}
+        with contextlib.redirect_stdout(out), patch.object(jobs, "unit_state", lambda u: dict(unit)):
+            rc = cli.main(["move-role", "--from", self.old, "--to", self.old, "--only", "tune"]
+                          + (["--as", new] if new else []) + (["--yes"] if yes else []) + list(argv))
+        return rc, out.getvalue()
+
+    def check_renamed(self):
+        sp = self.spec(self.old)
+        self.assertIsNone(sp.role("tune"))
+        r = sp.role("tuner")
+        self.assertEqual((r.session, r.parked, r.seq, r.fill, r.context["brief"]), ("new-tuner", {}, 5, "assigned", "tuning"))
+        v = self.view(self.old)
+        self.maxDiff = None
+        self.assertEqual((v.violations, v.contested), ([], {}))
+        self.assertEqual(sorted(c["item"] for c in v.active("tuner")), ["app#1", "app#3", "far#9"])
+        self.assertEqual(v.active("tune"), [])
+        self.assertEqual([x["item"] for x in v.queue("tuner")], ["app#2"])
+        self.assertEqual([o for o in v.offers.values() if o["to"] == "tune" and o["status"] in ("open", "claimed")], [])
+        return v
+
+    def test_everything_comes_under_the_new_name_in_the_same_ledger(self):
+        rc, out = self.rename()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"tune: renamed tuner in {self.old}", out)
+        v = self.check_renamed()
+        self.assertEqual((self.stops, self.launches), (["aaaa0001"], [["tuner"]]))
+        q = v.current_queue("tuner")
+        # nothing is left behind (app#5 is offered to lead in another shoal, not this one), and a peer's reference stays
+        # plain: it is in the same shoal
+        self.assertEqual((q["active"], q["next"]), ("app#1:fix", ["app#3:fix", "far#9:fix", "app#5:fix"]))
+        self.assertEqual(q["next_blocked"], {"app#3": "core:app#6", "far#9": f"job:{self.unit}", "app#5": "data:app#8"})
+        self.assertEqual((q["asks"], q["asks_held"]), ([ASK], [{"ask": HELD, "until": "maintainer"}]))
+        self.assertEqual(state.read_wait(self.old, "tuner")["target"], f"job:{self.unit}")
+        mail = v.msgs_to("tuner", move_role.mail_read_since(self.old, "tuner"))
+        self.assertEqual([(m["by"], m.get("wake")) for m in mail if m["text"] == "keep the seed"], [("user", True)])
+        self.assertTrue(any("review my note" in m["text"] and "answer core here" in m["text"] for m in mail), mail)
+        self.assertTrue(any("You were renamed in this shoal" in m["text"] for m in mail), mail)
+        # the old name's own settings go with it
+        self.assertEqual(self.spec(self.old).features["health"]["context_restart_k"], {"*": 300, "tuner": 800})
+        # the peer that waited on it is told the new name
+        bye = [m["text"] for m in v.msgs if m["by"] == "tune" and m["to"] == "*"]
+        self.assertIn("tune is renamed tuner", bye[0])
+        self.assertIn("data (on app#1)", bye[0])
+        self.assertIn("`tuner:<item>`", bye[0])
+        moves = [e for e in self.led(self.old).events() if e.get("event") == "role-moved"]
+        self.assertEqual(sorted((e["role"], e.get("to_shoal"), e.get("from_shoal"), e.get("renamed")) for e in moves),
+                         [("tune", self.old, None, True), ("tuner", None, self.old, True)])
+        self.assertIn("tune renamed tuner", ledger.render_all(v, self.spec(self.old)))
+        self.assertIn("tuner renamed from tune", ledger.render_role(v, "tuner"))
+        self.assertNotIn("tune", v.states)
+        import ui_graph
+        self.assertEqual(ui_graph.moved_homes([dict(e, _sid=self.old) for e in moves], {self.old: {"tuner", "data"}}),
+                         {f"{self.old}:tune": f"{self.old}:tuner"})
+        # again: nothing to do, and nothing written
+        snap = self.files()
+        rc, out = self.rename()
+        self.assertEqual((rc, "already moved" in out), (0, True), out)
+        self.assertEqual({k: v[0] for k, v in self.files().items()}, {k: v[0] for k, v in snap.items()})
+        # the old name writes here no more: an event under it after the rename is a violation
+        self.tick()
+        self.led(self.old).append("tune", "claim", item="app#2")
+        self.assertEqual([w for _, w in self.view(self.old).violations], ["tune may not claim app#2 (offer to tuner)"])
+
+    def test_a_new_start_doc(self):
+        doc = os.path.join(SCRATCH, f"renamed-{Fixture.n}.md")
+        rc, out = self.rename("--doc", doc + ".missing", "--dry-run")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no such file on this host", out)
+        with open(doc, "w") as fh:
+            fh.write(DOC.format(now=ledger.iso(), sid=self.old))
+        rc, out = self.rename("--doc", doc)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"(was {self.doc})", out)
+        self.assertEqual(self.spec(self.old).role("tuner").doc, doc)
+
+    def test_refusals(self):
+        rc, out = self.rename(new="")
+        self.assertEqual(rc, 1)
+        self.assertIn("a move within one shoal is a rename", out)
+        rc, out = self.rename(new="data")
+        self.assertEqual(rc, 1)
+        self.assertIn("already has a role data", out)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(["move-role", "--from", self.old, "--to", self.old, "--only", "tune,docs", "--as", "tune=t2",
+                           "--as", "docs=d2", "--doc", self.doc, "--yes"])
+        self.assertEqual(rc, 1)
+        self.assertIn("--doc names one role's start doc", out.getvalue())
+
+    def test_before_every_step(self):
+        self.assertEqual(self.rename()[0], 0)
+        want = self.outcome()
+        for name in STEPS:
+            self.fresh()
+
+            def cut(s, slug, name=name):
+                if s == name:
+                    raise Cut(name)
+            with patch.object(move_role, "step", cut), self.assertRaises(Cut):
+                self.rename()
+            sp = self.spec(self.old)
+            o, t = sp.role("tune"), sp.role("tuner")
+            self.assertTrue(o or t, name)
+            self.assertFalse(o and t and (o.session or t.session), f"{name}: a live copy beside another")
+            self.assertLessEqual(len(self.live), 1, name)
+            rc, out = self.rename()
+            self.assertEqual(rc, 0, f"{name}: {out}")
+            self.check_renamed()
+            self.assertEqual(self.outcome(), want, name)
+            self.assertEqual(self.launches, [["tuner"]], name)
 
 
 class FakeOp:

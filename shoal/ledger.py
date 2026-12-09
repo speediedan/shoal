@@ -584,14 +584,36 @@ class View:
         for slug in self._left:
             if spec is not None and spec.role(slug) is None:
                 self.states.pop(slug, None)
+                self.queues.pop(slug, None)  # its queue's blockers name peers it no longer waits on here (_departed)
 
     def _viol(self, e: dict, why: str) -> None:
         self.violations.append((e, why))
 
+    def _departed(self) -> dict[str, str]:
+        """{slug: fill} for roles this ledger saw leave (`role-moved` out, renamed, or `role-removed`) that the spec does not
+        have now. Each wrote as a role until it left: its own claims before that are no violations (after a rename on
+        2026-12-09 the shoal's view listed every claim the role ever made under its old name as one)."""
+        out: dict[str, str] = {}
+        if self.spec is None:
+            return out
+        for e in self.ledger.events():
+            if e.get("type") == "system" and e.get("by") in OFFER_WRITERS and (
+                    e.get("event") == "role-removed" or (e.get("event") == "role-moved" and e.get("to_shoal"))):
+                slug = str(e.get("role") or "")
+                if slug and not self.perms.is_role(slug):
+                    out[slug] = str(e.get("fill") or "assigned")
+        return out
+
     def _fold(self) -> None:
+        departed = self._departed()
+        for slug, fill in departed.items():
+            self.perms.roles[slug] = {"fill": fill}
         for e in self.ledger.events():
             by, typ = e.get("by", "?"), e.get("type")
             self.last_by[by] = max(self.last_by.get(by, ""), e["ts"])
+            if typ == "system" and e.get("by") in OFFER_WRITERS and str(e.get("role") or "") in departed and (
+                    e.get("event") == "role-removed" or (e.get("event") == "role-moved" and e.get("to_shoal"))):
+                self.perms.roles.pop(str(e.get("role")), None)  # from here on it writes here no more
             if typ == "offer":
                 to = e.get("to", "")
                 if not to or not e.get("item"):
@@ -1190,6 +1212,9 @@ def move_line(e: dict) -> str:
     there and the matching event in the other shoal's ledger."""
     out = bool(e.get("to_shoal"))
     other, name = str(e.get("to_shoal") if out else e.get("from_shoal") or "?"), str(e.get("other_role") or e.get("role"))
+    if e.get("renamed"):  # a move within one shoal (move-role --as): both events are in this ledger
+        return (f"{e.get('role')} {'renamed' if out else 'renamed from'} {name}; last incarnation as {e.get('role') if out else name} "
+                f"{e.get('tag') or '?'}" + (f", session {str(e['session'])[:12]}" if e.get("session") else ""))
     return (f"{e.get('role')} moved {'to' if out else 'here from'} shoal {other}"
             + (f" ({'as' if out else 'was'} {name})" if name != e.get("role") else "")
             + f"; last incarnation {'here' if out else 'there'} {e.get('tag') or '?'}"
