@@ -223,7 +223,9 @@ The overview and `shoal ui status` say when live roles have no card in the Herdr
 Run it with `--dry-run` first and show the maintainer the plan: `LEFT` items cannot come, `outside` items are not covered by
 the new shoal's board, and each `GRANT` line is one only the maintainer can sign there. Name roles that wait on each other in
 one command. The role must be parked or at a boundary; wait for that rather than cut a turn off. If the command stops
-halfway, run it again: it finishes the move, and until then both copies refuse to start.
+halfway, run it again: it finishes the move, and until then both copies refuse to start. **To rename a role** (its mission changed),
+run the same command with `--to` the same shoal and `--as <new name>`, `--doc <start doc>` if it gets a new one: it keeps its
+open work, its history stays under the old name, and one role is left. Grants signed to the old name are listed to sign again.
 
 With `features.autopark`, an idle role holding nothing is parked after a grace (`parked until
 offer:<role>` in `show`). Offer it work and the quorum relaunches it from its start doc within a

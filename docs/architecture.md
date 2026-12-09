@@ -72,7 +72,7 @@ to match against), so a group can work from other trackers or a plain file.
 | RUNNING block | `shoal/runblock.py` (`doc-check --refresh-running`) | on demand (the role's checkpoint) | rewrites only the lines between a start doc's `shoal:running` markers from the role's job records (unit state here, or the cached remote read with a 5 s timeout, in parallel), its ledger watcher sidecar and liveness, and its pool reservations (here and each pool host's probe, same timeout); `--create-running` adds the block under the doc's Running heading or as a new `## Running` section; doc-trim never moves it ([`start-doc.md`](start-doc.md)) |
 | lifecycle settings | `shoal/lifecycle.py` (`lifecycle show`), `<repository>/.shoal/lifecycle.toml` | always | a repository's role-document layout, tiers, header cap, cadences and hooks; hooks only for repositories in the host's `[lifecycle] trusted_repos` ([`lifecycle.md`](lifecycle.md)) |
 | checkpoint advice | `shoal/checkpoint.py` (`lifecycle checkpoint`, `queue --restart-ready`) | restart-ready (unless checkpoint mode is `off`) | read-only doc and refs checks in a bounded child (15 s); the reference scan reads for at most 9 s, the directory's own files first, and past that reports `partial: N of M files` with candidates withheld instead of timing out; counts and samples in the queue event, always advisory; for a role whose `[checkpoint] archive` mode is `auto` (one mode, or per role), the `shoal archive --strict` command, with absolute paths, the role runs itself, never for a directory another role's start doc shares (scoped where a symlinked start doc's target lives); model distillation is the role's own work ([`lifecycle.md`](lifecycle.md)) |
-| role moves | `shoal/move_role.py` (`move-role`) | on demand | takes a role to another shoal with its queue, claims, offers, asks, wait and mail, references rewritten; `role-moved` in both ledgers; a re-run finishes an interrupted move ("Moving a role to another shoal", below) |
+| role moves | `shoal/move_role.py` (`move-role`) | on demand | takes a role to another shoal, or renames it in its own (`--to` the same shoal, `--as`), with its queue, claims, offers, asks, wait and mail, references rewritten, and optionally a new start doc (`--doc`); `role-moved` in both ledgers; a re-run finishes an interrupted move ("Moving a role to another shoal", below) |
 | retirement hooks | `shoal/retire_hooks.py`, `retire`, `remove-role`, `remove-session`, `lifecycle retire-hook` | trusted `[hooks] on_retire` (opt-out: `--no-archive`) | lock and preflight before teardown, hook after root removal, fresh safety recheck, durable operator-visible outcomes and idempotent retry; routed workers retain the document-host lock ([`lifecycle.md`](lifecycle.md)) |
 | archive | `shoal/archive.py` (`archive`, `--restore`, `--cold`) | always | reference-aware warm archival of role documents: refuses roots and live-referenced files (a directory the run empties counts as a file), one commit of exactly its paths, an append-only manifest per directory, undone when the commit does not land, a refusing hook's output kept whole under the git directory ([`archive.md`](archive.md)) |
 | references | `shoal/refs.py` (`refs`) | always | read-only: the start-doc roots live specs and standalone sessions name, what names each file of a role directory (classes, archive candidates, untracked and dangling), and `--resolve`: where a path a document names is now (live, warm, cold, restored, gone), from the manifests checked against the tree; text files include data tables (`.csv`, `.tsv`) and any `[refs] text_ext`; owners are per start doc, a symlinked start doc's target is a root, and `--age-floor-all` holds back fresh history-only files ([`refs.md`](refs.md)) |
@@ -1261,10 +1261,13 @@ What does not move:
 - **Grants.** They are signed per shoal. The plan prints the `shoal grant` command for each that the new shoal lacks, and nothing
   is signed.
 - **History.** It stays in the old ledger. Both ledgers get a `role-moved` system event {role, `to_shoal` or `from_shoal`, other_role,
-  other_event, tag, session}, which `show`, the digest (`moved`) and role-time (the end of its membership) read.
-  A role that left the spec, moved or removed, has no last state in the old shoal's `View.states`, so nothing that lists
-  roles by it names one that is gone: the daily "roles waiting on you" page (`health.user_waits`), the peers it waited on
-  (`View.blocked_by`), the CI sweep's targets.
+  other_event, tag, session}, which `show`, the digest (`moved`) and role-time (the end of its membership) read; the outgoing
+  one also records the role's `fill`.
+  A role that left the spec, moved or removed, has no last state or queue in the old shoal's `View.states` and `View.queues`,
+  so nothing that lists roles by it names one that is gone: the daily "roles waiting on you" page (`health.user_waits`), the
+  peers it waited on (`View.blocked_by`), the CI sweep's targets. It wrote there as a role until it left, so its earlier
+  events are no permission violations (`View._departed`, with the recorded fill); one written under its name after the
+  `role-moved` or `role-removed` event is.
 - **The session.** It must be parked or at a boundary (idle, or waiting with no turn, no open question, no attached client and no
   background work but its own waiters). A live role is stopped and a fresh session starts in the new shoal from its
   start doc; a parked one arrives parked (`--launch` starts it). The archive hook does not run: the folder is in use.
@@ -1287,6 +1290,16 @@ no session, and `restart`, `unpark`, `park` and `remove-role` refuse both copies
 ones. The move holds the context restarter's lock for both names. `--dry-run` prints the whole plan from the local clone and
 writes nothing: no pull, no lock. A source left with no roles takes no restart until it gets one or is retired. Claims are
 per ledger: an item that moved is free in the old shoal, whose roles are told not to take it.
+
+**A rename is a move within one shoal** (`--from` and `--to` the same shoal, `--as <new name>`; asked for on 2026-12-09, when a
+research role's mission changed and the maintainer wanted it renamed at its handover with one role left, not two). The same
+steps run on one spec and one ledger: the role arrives under its new name with its claims, offers, queue, asks, wait and
+unread mail, the old name releases and is withdrawn from what it held, and its history stays under the old name. A peer's
+`<role>:<item>` stays plain (it is in the same shoal), the goodbye asks peers that wait on it to name the new one, and a
+peer's unanswered request comes with "answer <peer> here". Both `role-moved` events carry `renamed`, and `show` prints
+"<old> renamed <new>". The old name's per-role entries under `features` go with it. `--doc <path>` (one role, a move or a
+rename) points the role at another start doc, which must exist on its host; grants signed to the old name are listed to
+sign again, as in a move.
 
 **Timers in `doctor`.** Each `shoal-<id>-*.timer` is judged by its own `ActiveState`: `active`
 (sub-state `waiting`, `running` or `elapsed`) is good, so a timer whose service is activating or

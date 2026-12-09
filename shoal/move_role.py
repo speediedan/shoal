@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Move a role from one shoal to another, with its open work, and leave its history where it happened.
 
-    shoal move-role --from SHOAL --to SHOAL --only ROLE[,ROLE] [--as NEWSLUG] [--launch] [--dry-run] [--yes]
+    shoal move-role --from SHOAL --to SHOAL --only ROLE[,ROLE] [--as NEWSLUG] [--doc PATH] [--launch] [--dry-run] [--yes]
+
+**A rename** is a move within one shoal: `--from` and `--to` name the same shoal and `--as` gives each role its new
+name. Everything below holds, in one ledger: the role arrives under its new name with its open work, the old name keeps
+its history, and peers' references to it are rewritten to the new name. `--doc` points the role at another start doc
+(asked for on 2026-12-09, when a research role's mission changed and the maintainer wanted it renamed at its handover
+with one role left, not two).
 
 What moves: the role's definition (harness, account, model, host, start doc, fill, working context, per-role context
 limits, its tag numbering), its latest queue (active, next, blockers, asks with their ids and held state), its open
@@ -138,16 +144,17 @@ def covers(tgt: Shoal, item: str) -> str:
     return ""
 
 
-def taken_there(tgt: Shoal, new: str, item: str) -> str:
-    """Why `new` cannot hold `item` in the new shoal, '' when it can."""
+def taken_there(tgt: Shoal, new: str, item: str, old: str = "") -> str:
+    """Why `new` cannot hold `item` in the new shoal, '' when it can. In a rename, `old` (the role's own old name in the
+    same shoal) holding or being offered it is no other holder."""
     key, v = item_key(item), tgt.view
     if key in v.done:
         return (f"done there by {v.done[key]['by']} {v.done[key]['ts']}; if work is left, the maintainer opens it again with "
                 f"`shoal offer --shoal {tgt.sid} --to {new} --item {key}`")
     w = v.winner(key)
-    if w is not None and w["by"] != new:
+    if w is not None and w["by"] not in (new, old):
         return f"held there by {w['by']} since {w['ts']}"
-    other = [o["to"] for o in v.by_item.get(key, []) if o["status"] == "open" and o["to"] not in (new, "*")]
+    other = [o["to"] for o in v.by_item.get(key, []) if o["status"] == "open" and o["to"] not in (new, old, "*")]
     return f"offered there to {', '.join(sorted(set(other)))}" if other else ""
 
 
@@ -218,6 +225,8 @@ class Rewriter:
         who, sep, item = str(b or "").partition(":")
         if who in self.names:
             return self._note(b, self.names[who] + sep + item)
+        if self.src is self.tgt:  # a rename: a peer is in the same shoal, and its reference stays as it is
+            return b
         if who and (self.src.spec.role(who) is not None or self.tgt.spec.role(who) is not None):
             return self._note(b, f"{stays}{self.src.sid}/{b}")
         return b
@@ -228,10 +237,12 @@ class Rewriter:
         return self.role_ref(b, "hold:") if k == "role" else self.target(b) if k == "run" else b
 
 
-def plan_one(src: Shoal, tgt: Shoal, slug: str, new: str, names: dict[str, str], launch: bool, cmd: str) -> Plan:
+def plan_one(src: Shoal, tgt: Shoal, slug: str, new: str, names: dict[str, str], launch: bool, cmd: str, doc: str = "") -> Plan:
     """Everything the move of one role would do, read from both sides. Writes nothing."""
     sv, role = src.view, src.spec.role(slug)
-    arrived = next((r for r in tgt.spec.roles if marker(r).get("from") == src.sid and marker(r).get("role") == slug), None)
+    same = src is tgt  # a rename within one shoal
+    arrived = next((r for r in tgt.spec.roles if marker(r).get("from") == src.sid and marker(r).get("role") == slug
+                    and not (same and r.slug == slug)), None)
     if role is None:
         if arrived is not None:
             m = marker(arrived)
@@ -263,6 +274,8 @@ def plan_one(src: Shoal, tgt: Shoal, slug: str, new: str, names: dict[str, str],
         p.refused.append(f"{slug} is {src.sid}'s residual lane, which belongs to its shoal (`aux-init` makes one in another)")
     if not SLUG_RE.fullmatch(new):
         p.refused.append(f"--as {new!r} is not a role slug")
+    if same and new == slug:
+        p.refused.append(f"a move within {src.sid} is a rename: pass --as NEWSLUG")
     if tgt.spec.role(new) is not None and tgt.spec.role(new) is not arrived:
         p.refused.append(f"{tgt.sid} already has a role {new}: pass --as NEWSLUG")
     p.refused += not_at_rest(src, role)
@@ -288,6 +301,10 @@ def plan_one(src: Shoal, tgt: Shoal, slug: str, new: str, names: dict[str, str],
         v = os.path.expanduser(getattr(r, f) or "")
         if v and not os.path.isabs(v):
             setattr(r, f, os.path.join(src.spec.dir, v))
+    if doc:
+        r.doc = os.path.abspath(os.path.expanduser(doc))
+        if not os.path.isfile(r.doc):
+            p.refused.append(f"--doc {r.doc}: no such file on this host")
     p.role = r
     trial = copy.deepcopy(tgt.spec)
     trial.roles = [x for x in trial.roles if x.slug != new] + [r]
@@ -296,7 +313,8 @@ def plan_one(src: Shoal, tgt: Shoal, slug: str, new: str, names: dict[str, str],
         p.refused += _cannot_launch(tgt, r)
     at = f" on {host}" if host else ""
     p.say("role", f"{r.ecosystem}" + (f" ({r.account})" if r.account else "") + f"{at}, fill={r.fill}, {role.tag}"
-          + (f" -> {r.tag}" if r.tag != role.tag else "") + f", start doc {r.doc}")
+          + (f" -> {r.tag}" if r.tag != role.tag else "") + f", start doc {r.doc}"
+          + (f" (was {role.doc})" if doc and r.doc != role.doc else ""))
     p.say("arrives", ("live: a fresh session from its start doc" if launch else "parked, as it is now"
                       + (f" (until {rw.target(str(parked['until']))})" if parked.get("until") else ""))
           + (f"; works in {tgt.spec.dir}, not {src.spec.dir}" if tgt.spec.dir != src.spec.dir else ""))
@@ -318,7 +336,7 @@ def plan_one(src: Shoal, tgt: Shoal, slug: str, new: str, names: dict[str, str],
     uncovered: dict[str, str] = {}
 
     def stays(item: str, what: str) -> bool:
-        why = taken_there(tgt, new, item)
+        why = taken_there(tgt, new, item, slug if same else "")
         if why:
             if not any(item_key(x[0]) == item_key(item) for x in p.left):
                 p.left.append((item_key(item), what, why))
@@ -423,11 +441,16 @@ def plan_one(src: Shoal, tgt: Shoal, slug: str, new: str, names: dict[str, str],
             named = fh.read().count(src.sid)
     except OSError:
         named = 0
-    if named:
+    if named and not same:
         p.say("note", f"its start doc names {src.sid} {named} time(s): the role brings it up to date")
 
-    text = [f"You moved here from shoal {src.sid}, where you were {slug} (last incarnation {p.mark['tag']}). Your queue, claims, offers, "
-            f"asks, wait and unread mail came with you; your history stays in that shoal's ledger (`shoal show --shoal {src.sid} --slug {slug}`)."]
+    if same:
+        text = [f"You were renamed in this shoal: you were {slug} (last incarnation {p.mark['tag']}), and you are {new} now. Your "
+                f"queue, claims, offers, asks, wait and unread mail came with you; your history stays under your old name "
+                f"(`shoal show --shoal {src.sid} --slug {slug}`). Write and answer as {new} from now on."]
+    else:
+        text = [f"You moved here from shoal {src.sid}, where you were {slug} (last incarnation {p.mark['tag']}). Your queue, claims, offers, "
+                f"asks, wait and unread mail came with you; your history stays in that shoal's ledger (`shoal show --shoal {src.sid} --slug {slug}`)."]
     if rw.changed:
         text.append("Rewritten for this shoal: " + "; ".join(rw.changed) + ".")
     if p.left:
@@ -435,8 +458,11 @@ def plan_one(src: Shoal, tgt: Shoal, slug: str, new: str, names: dict[str, str],
     if p.grants:
         text.append("Your grants did not move (they are signed per shoal): " + "; ".join(short(g, 80) for g in p.grants)
                     + ". Act on none of them until `next` lists it here.")
-    if named:
+    if named and not same:
         text.append(f"Your start doc still names {src.sid}: bring it up to date, with this shoal's id in its commands.")
+    if same:
+        text.append(f"Your start doc ({r.doc}) and anything that writes as you (scripts, timers, issue templates) should say "
+                    f"{new}, not {slug}: bring them up to date.")
     ev(mail, SYSTEM_WRITER, "msg", "arrival", 0, to=new, kind="info", text=" ".join(text))
     p.carry = offers + by_role + mail
     return p
@@ -489,7 +515,8 @@ def _plan_mail(src: Shoal, slug: str, new: str, names: dict, parked: dict, ev, p
             continue
         reply = ""
         if m.get("kind") == "request" and m.get("ack") and not m["by"] == SYSTEM_WRITER:
-            reply = (f" (it asked for an ack: answer {names[m['by']]} here)" if m["by"] in names else
+            here = names.get(m["by"]) or (m["by"] if p.mark.get("to") == src.sid else "")
+            reply = (f" (it asked for an ack: answer {here} here, `--re {m['id']}`)" if here else
                      f" (it asked for an ack: `shoal msg --shoal {src.sid} --by ext:{new} --to {m['by']} --re {m['id']} --text ..`)")
         ev(SYSTEM_WRITER, "msg", m["id"], 0, to=new, kind="info", moved=origin,
            text=f"[from {m['by']} in shoal {src.sid}, {m['ts']}] {text}{reply}")
@@ -516,16 +543,21 @@ def _plan_grants(src: Shoal, tgt: Shoal, slug: str, new: str, p: Plan) -> None:
 def _plan_leave(src: Shoal, tgt: Shoal, slug: str, names: dict, claims: list, took: list[str], open_offers: list,
                 held_offers: dict, p: Plan, mid: str) -> None:
     """The old ledger's last events about the role, and what its peers there must know."""
-    new, why = p.new, f"moved to {tgt.sid}"
+    new = p.new
+    why = f"moved to {tgt.sid}" if src is not tgt else f"renamed {new}"
     waiters = sorted({f"{b['role']} (on {b['item'] or b['own'] or 'it'})" for b in src.view.blocked_by(slug) if b["role"] not in names})
     for w in waiters:
         p.say("stays", f"{w} waits on {slug} in {src.sid}: it is told to record that wait anew")
-    if took and any(r.fill == "self" for r in src.spec.roles if r.slug not in names):
-        p.say("note", f"{', '.join(took)}: free in {src.sid} after this, where self-filling roles stay; they are told these are taken")
-    text = (f"{slug} has moved to shoal {tgt.sid}" + (f" as {new}" if new != slug else "") + ". It works and answers there, not here."
-            + (f" It took {', '.join(took)} along: do not take these here." if took else "")
-            + (f" Waiting on it: {', '.join(waiters)}: record that wait again as `hold:{tgt.sid}/{new}:<item>`, or on the item itself "
-               "(`upstream:gh-issue:<owner/repo>#<n>`)." if waiters else ""))
+    if src is tgt:
+        text = (f"{slug} is renamed {new} in this shoal: write to {new} from now on; mail to {slug} is not read."
+                + (f" Waiting on it: {', '.join(waiters)}: record that wait again as `{new}:<item>`." if waiters else ""))
+    else:
+        if took and any(r.fill == "self" for r in src.spec.roles if r.slug not in names):
+            p.say("note", f"{', '.join(took)}: free in {src.sid} after this, where self-filling roles stay; they are told these are taken")
+        text = (f"{slug} has moved to shoal {tgt.sid}" + (f" as {new}" if new != slug else "") + ". It works and answers there, not here."
+                + (f" It took {', '.join(took)} along: do not take these here." if took else "")
+                + (f" Waiting on it: {', '.join(waiters)}: record that wait again as `hold:{tgt.sid}/{new}:<item>`, or on the item itself "
+                   "(`upstream:gh-issue:<owner/repo>#<n>`)." if waiters else ""))
 
     def row(by: str, typ: str, origin: str, **f) -> None:
         p.leave.append((by, typ, new_event_id(mid, "leave", typ, origin), 0, f))
@@ -588,14 +620,19 @@ def move_one(src: Shoal, tgt: Shoal, p: Plan) -> None:
         m = p.mark
         step("link", slug)
         about = {"event": "role-moved", "tag": m["tag"], "session": m.get("session"), "move": m["id"]}
-        put(src.led, [(SYSTEM_WRITER, "system", m["out"], 0, dict(about, role=slug, to_shoal=tgt.sid, other_role=new, other_event=m["in"]))],
+        if src is tgt:
+            about["renamed"] = True
+        put(src.led, [(SYSTEM_WRITER, "system", m["out"], 0, dict(about, role=slug, to_shoal=tgt.sid, other_role=new, other_event=m["in"],
+                                                                 fill=getattr(p.role, "fill", None) or "assigned"))],
             f"role-moved {slug}")
         put(tgt.led, [(SYSTEM_WRITER, "system", m["in"], 0, dict(about, role=new, from_shoal=src.sid, other_role=slug, other_event=m["out"]))],
             f"role-moved {new}")
         step("drop", slug)
         if src.spec.role(slug) is not None:
             src.spec.roles = [r for r in src.spec.roles if r.slug != slug]
-            src.save(f"{slug} moved to {tgt.sid}")
+            if src is tgt:
+                _drop_settings(src, slug)
+            src.save(f"{slug} moved to {tgt.sid}" if src is not tgt else f"{slug} renamed {new}")
         step("settle", slug)
         r = tgt.spec.role(new)
         if marker(r):
@@ -605,7 +642,8 @@ def move_one(src: Shoal, tgt: Shoal, p: Plan) -> None:
             else:
                 r.parked = dict(was, **({"until": m["until"]} if m.get("until") else {}))
             tgt.save(f"{new} moved from {src.sid}")
-    print(f"{slug}: in {tgt.sid} as {new}; {src.sid} keeps its history")
+    print(f"{slug}: in {tgt.sid} as {new}; " + (f"{src.sid} keeps its history" if src is not tgt
+                                                 else f"its history stays under {slug}"))
 
 
 def _stop_and_mark(src: Shoal, p: Plan) -> None:
@@ -648,6 +686,20 @@ def _carry_settings(tgt: Shoal, p: Plan) -> None:
     tgt.spec.features = feats
 
 
+def _drop_settings(shoal: Shoal, slug: str) -> None:
+    """A rename: the old name's own entries under `features` (health keys, autopark exemption) go with it."""
+    feats = copy.deepcopy(shoal.spec.features or {})
+    h = feats.get("health")
+    if isinstance(h, dict):
+        for k in HEALTH_KEYS:
+            if isinstance(h.get(k), dict):
+                h[k].pop(slug, None)
+    ap = feats.get("autopark")
+    if isinstance(ap, dict) and slug in (ap.get("exempt") or []):
+        ap["exempt"] = [x for x in ap["exempt"] if x != slug]
+    shoal.spec.features = feats
+
+
 def _carry_files(src: Shoal, tgt: Shoal, p: Plan) -> None:
     """This host's files about the role: its wait, its mail cursor, its working context file, and its jobs' records."""
     import jobs
@@ -679,7 +731,7 @@ def command(a, slugs: list[str], *extra: str) -> list[str]:
     for s in slugs:
         if a.names[s] != s:
             out += ["--as", f"{s}={a.names[s]}"]
-    return out + (["--launch"] if a.launch else []) + list(extra)
+    return out + (["--doc", a.doc] if getattr(a, "doc", "") else []) + (["--launch"] if a.launch else []) + list(extra)
 
 
 def parse_names(a, slugs: list[str]) -> dict[str, str]:
@@ -706,13 +758,14 @@ def plans(a, src: Shoal, tgt: Shoal, slugs: list[str]) -> list[Plan]:
         known[old] = new or old
     names = {**known, **a.names}
     cmd = shlex.join(["shoal"] + command(a, slugs, "--yes"))
-    return [plan_one(src, tgt, s, a.names[s], names, a.launch, cmd) for s in slugs]
+    return [plan_one(src, tgt, s, a.names[s], names, a.launch, cmd, getattr(a, "doc", "")) for s in slugs]
 
 
 def show(a, ps: list[Plan], dry: bool) -> bool:
     """Print the plans; True when any is refused."""
     for p in ps:
-        print(("[dry-run] " if dry else "") + f"{p.slug}: {a.src} -> {a.dst}" + (f" as {p.new}" if p.new != p.slug else ""))
+        print(("[dry-run] " if dry else "") + (f"{p.slug}: renamed {p.new} in {a.src}" if a.src == a.dst else
+                                               f"{p.slug}: {a.src} -> {a.dst}" + (f" as {p.new}" if p.new != p.slug else "")))
         for line in p.lines:
             print(line)
         for why in p.refused:
@@ -744,10 +797,15 @@ def on_host(a, host: str, slugs: list[str], dry: bool) -> int:
 
 def run(a) -> int:
     slugs = list(dict.fromkeys(s.strip() for s in a.only.split(",") if s.strip()))
-    if not slugs or a.src == a.dst:
-        raise Refused("move-role needs --only ROLE[,ROLE] and two different shoals")
+    if not slugs:
+        raise Refused("move-role needs --only ROLE[,ROLE]")
     a.names = parse_names(a, slugs)
-    src, tgt = Shoal(a.src, a.dry_run), Shoal(a.dst, a.dry_run)
+    if a.src == a.dst and any(a.names[s] == s for s in slugs):
+        raise Refused("a move within one shoal is a rename: pass --as NEWSLUG (ROLE=NEWSLUG for each of several roles)")
+    if getattr(a, "doc", "") and len(slugs) != 1:
+        raise Refused("--doc names one role's start doc: move one role with it")
+    src = Shoal(a.src, a.dry_run)
+    tgt = src if a.dst == a.src else Shoal(a.dst, a.dry_run)
     here, away = [], {}
     for s in slugs:
         role, spec = src.spec.role(s), src.spec
@@ -790,7 +848,8 @@ def move_here(a, slugs: list[str]) -> int:
         # the context restarter's, handoff's and retirement's lock, on both names of each role
         for sid, slug in sorted([(a.src, s) for s in slugs] + [(a.dst, a.names[s]) for s in slugs]):
             stack.enter_context(rh.lock(rh.Target(sid, slug, "", "", "")))
-        src, tgt = Shoal(a.src, False), Shoal(a.dst, False)  # again under the locks, from the latest ledgers
+        src = Shoal(a.src, False)  # again under the locks, from the latest ledgers
+        tgt = src if a.dst == a.src else Shoal(a.dst, False)
         ps = plans(a, src, tgt, slugs)
         if any(p.refused for p in ps):
             show(a, [p for p in ps if p.refused], False)
@@ -831,11 +890,14 @@ def cmd_move_role(a) -> int:
 
 def add_parser(sub) -> None:
     import argparse
-    p = sub.add_parser("move-role", help="move a role to another shoal with its queue, claims, offers, asks and mail; the old ledger keeps its history")
+    p = sub.add_parser("move-role", help="move a role to another shoal, or rename it in its own (--to the same shoal, --as), with "
+                       "its queue, claims, offers, asks and mail; the old name keeps its history")
     p.add_argument("--from", dest="src", required=True, metavar="SHOAL", help="the shoal the role is in now")
     p.add_argument("--to", dest="dst", required=True, metavar="SHOAL", help="the shoal it goes to")
     p.add_argument("--only", required=True, metavar="ROLE[,ROLE]", help="roles that move together keep their waits on each other")
-    p.add_argument("--as", dest="rename", action="append", default=[], metavar="NEWSLUG", help="its name there (ROLE=NEWSLUG with several roles)")
+    p.add_argument("--as", dest="rename", action="append", default=[], metavar="NEWSLUG",
+                   help="its name there (ROLE=NEWSLUG with several roles); with --to the same shoal as --from, a rename")
+    p.add_argument("--doc", default="", metavar="PATH", help="its start doc from now on (one role)")
     p.add_argument("--launch", action="store_true", help="start it there even if it is parked now (a live role is started anyway)")
     p.add_argument("--dry-run", action="store_true", help="print the whole plan: no write, no pull, no lock")
     p.add_argument("--yes", action="store_true", help="move without asking")
