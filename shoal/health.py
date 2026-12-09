@@ -1435,11 +1435,26 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
         if role_status in ("idle", "waiting") and between:
             auto = _ctx.mode(spec, slug) == "auto"
             o = _ctx.over(spec, role) if (q.get("restart_ready") or auto) and dfr is None else None
+            # the sleep handover (context.py `sleep_over`): a waiting role whose next wake will be cold is handed over
+            # at the lower sleep limit, auto mode only, under its own key so its cost can be read apart
+            slept = None
+            if o is None and auto and dfr is None and role_status == "waiting":
+                slept = _ctx.sleep_over(spec, role, view.role_state(slug))
+                if slept is not None:
+                    o = slept[:2]
             doc = None
             if o is not None and auto and not q.get("restart_ready"):
                 import startdoc as _sd
                 doc = _sd.check(role.doc) if role.doc else {"ok": False, "problems": ["no start doc in the spec"]}
-            if o is not None and doc is not None and not doc["ok"]:
+            if slept is not None and doc is not None and not doc["ok"]:
+                pass  # waking a sleeping role to fix its doc would cost the very cold wake the handover saves
+            elif slept is not None:
+                out.append({"slug": slug, "condition": "context-restart", "key": f"sleep:{role.session}",
+                            "since": q.get("ts") or iso(), "first_seen": True, "over": list(o),
+                            "detail": f"sleep handover: context {o[0]}k past its {o[1]}k sleep limit while waiting: "
+                                      f"{slept[2]}; its next wake would rewrite the whole context, so it is handed to "
+                                      f"a fresh session now"})
+            elif o is not None and doc is not None and not doc["ok"]:
                 out.append({"slug": slug, "condition": "context-doc", "key": f"session:{role.session}",
                             "since": q.get("ts") or iso(), "first_seen": True,
                             "detail": f"context {o[0]}k past its {o[1]}k limit, but the start doc fails its contract "

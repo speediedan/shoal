@@ -329,6 +329,52 @@ class Persisted(Fixture):
         self.assertIn("last handover deferral: until job:fit", context.deferral_line(spec2, succ))
 
 
+class SleepHandover(Fixture):
+    """A waiting role whose next wake will be cold is handed over at the lower sleep limit (measured 2026-12-08: 35 cold
+    wakes cost 16% of both hosts' spend)."""
+
+    def test_the_rule(self):
+        self.ctx = 250000  # under its 300k limit, past the 200k sleep limit
+        t0 = now()
+        st = {"state": "waiting", "target": "job:fit", "ts": iso(t0)}
+        at = lambda minutes: (t0 + datetime.timedelta(minutes=minutes)).timestamp()  # noqa: E731
+        self.assertIsNone(context.sleep_over(self.spec, self.role, st, at(30)), "a job may end and wake it warm")
+        got = context.sleep_over(self.spec, self.role, st, at(61))
+        self.assertEqual(got[:2], (250, 200))
+        self.assertIn("ended 61 min ago", got[2])
+        timed = dict(st, target="time:" + iso(t0 + datetime.timedelta(hours=2)))
+        self.assertIn("min ahead", context.sleep_over(self.spec, self.role, timed, at(1))[2], "a known long sleep")
+        soon = dict(st, target="time:" + iso(t0 + datetime.timedelta(minutes=20)))
+        self.assertIsNone(context.sleep_over(self.spec, self.role, soon, at(1)), "a short sleep wakes it warm")
+        self.ctx = 150000
+        self.assertIsNone(context.sleep_over(self.spec, self.role, st, at(90)), "a small context is cheap to wake")
+        self.ctx = 250000
+        self.assertIsNone(context.sleep_over(self.spec, self.role, dict(st, state="active"), at(90)), "only a wait")
+        self.spec.features["health"]["context_sleep_k"] = 0
+        self.assertIsNone(context.sleep_over(self.spec, self.role, st, at(90)), "0 turns the rule off")
+
+    def test_the_quorum_hands_a_long_sleeper_over_under_its_own_key(self):
+        self.ctx = 250000
+        self.assertNotIn("context-restart", self.conds(), "a job wait that just began: left alone")
+        self.led.append("r", "state", state="waiting", sub="research-window", holder="the overnight window",
+                        target="time:" + iso(now() + datetime.timedelta(hours=3)), session=self.role.session)
+        c = self.conds()
+        self.assertIn("context-restart", c)
+        self.assertEqual(c["context-restart"]["key"], f"sleep:{self.role.session}")
+        self.assertIn("sleep handover: context 250k past its 200k sleep limit", c["context-restart"]["detail"])
+        # a start doc that fails its contract: no wake to fix it (that would be the cold wake), and no handover
+        with open(self.doc, "w") as fh:
+            fh.write("# r\n")
+        c = self.conds()
+        self.assertNotIn("context-restart", c)
+        self.assertNotIn("context-doc", c)
+        # page mode leaves restarts to the operator: no sleep handover
+        with open(self.doc, "w") as fh:
+            fh.write(DOC.format(ts=iso(now())))
+        self.spec.features["health"]["context_restart"] = "page"
+        self.assertNotIn("context-restart", self.conds())
+
+
 def tearDownModule():
     shutil.rmtree(_SCRATCH, ignore_errors=True)
 
