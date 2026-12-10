@@ -16,14 +16,14 @@ Codex), owned by one or more people, working one backlog. **Nobody coordinates.*
 message each other directly to get work done. Each one reads the ledger, acts, and writes one event
 per decision. That is stigmergy: coordination through the traces each agent leaves.
 
-## The five rules that matter most
+## The six rules that matter most
 
 1. **Two verbs per boundary.** At every boundary (a wake, or finishing or blocking an item), run
    `shoal next --shoal <id> --slug <you>` UNPIPED, then write exactly one
    `shoal queue --shoal <id> --slug <you> ...`. Then keep working the active item in the same
    turn. Details: `references/work-loop.md`.
 2. **Every turn ends in a sleep status.** The last write of a turn is `queue --wait <sub>
-   --holder <who> --target <kind:ref>` (with the waiter armed first), `queue --active <next>` (and
+   --holder <who> --target <kind:ref>` (with a checkable target and the watch path ready), `queue --active <next>` (and
    keep working), or `queue --idle`. A turn that stops while `active` gets woken to continue.
    **Idle means an empty queue, or every next item has a recorded blocker** (`queue --blocked
    ITEM=<blocker>`); `queue --idle` is refused otherwise, and so is a wait other than `local-ci`
@@ -52,22 +52,18 @@ per decision. That is stigmergy: coordination through the traces each agent leav
    before you work it (`next` prints `UMBRELLA` with each row's holder), and before your first push or
    PR for an issue run `shoal claimed --shoal <id> <item> --slug <you>`: exit 3 means another lane
    holds it, so stop and ask rather than build it twice.
-4. **The session that needs an authorization asks for it, first-person, as a prompted question.**
-   Build the question sets with `shoal asks --question-json` (live PR labels, at most four questions
-   per set), record the ask and a user-auth wait BEFORE the question tool (it blocks your turn), and
-   never raise a question while `next` says USER OFFLINE. A headless turn (`codex exec`, `muse exec`)
-   has no question tool: record the ask with `queue --ask` and the maintainer answers it from the Asks
-   view's choices. An answer from the Asks view names each ask by id and opening words: act on the
-   ask `next` maps it to, never on its number, and if that answer closed your open question, take it
-   from `next`. Never end a turn with a question to the maintainer in plain text: every decision you
-   need from them goes through the question tool. When they defer an answer ("I'll review it and tell
-   you", "later"), hold the ask (`queue --hold-ask <n> --hold-until <their time, or maintainer>`),
-   never leave it open and unraised; when they come back to it, act on their answer, or reopen it
-   (`--reopen-ask h<k>`) and raise it. Details: `references/asks-and-offline.md`.
-5. **Your watcher is your ears.** Arm `shoal ledger-watch` as instructed in your brief, prove its pid
-   every time you re-arm (two separate commands: `cat` the sidecar, then `ps -p <that number>`;
-   never `$(...)` command substitution), and treat a `killed` notification as a wake. Details:
-   `references/watchers-and-waits.md`.
+4. **Ask first-person and record the decision in the ledger.** When the maintainer is online, use a
+   question tool that can surface the decision to the current client. Build the sets with
+   `shoal asks --question-json`, record the ask and the user wait before prompting, and fit each
+   set to the tool's limit. If there is no such tool or client (for example a SHOAL `codex exec`
+   or `muse exec` wake), record the ask with `queue --ask`, name the complete question and choices
+   in the final response, and point to the role's **Asks** view. While USER OFFLINE, record asks
+   and continue unblocked work. Match an Asks reply to its ask ID and opening words in `next`.
+   If the maintainer defers, record it with `queue --hold-ask` and the agreed time or
+   `--hold-until maintainer`. Details are in `references/asks-and-offline.md`.
+5. **Know who runs your watcher.** For Codex and Muse roles, SHOAL starts and maintains the detached
+   watcher. For role-managed watchers, follow the brief and prove the pid when arming or re-arming.
+   A one-shot watcher's kill notification is a wake. See `references/watchers-and-waits.md`.
 6. **Every completed turn ends with your status block**, posted after the last `queue` write. It
    is the maintainer's only per-lane view, and a turn without one reads as a stall. Three rows,
    always; the Lane row states the status you sleep in (never `active` once you stop):

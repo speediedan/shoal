@@ -43,11 +43,11 @@ on raw text instead of judgment.
 
 Check each role against its status's checklist in `references/checks.md`. In short:
 
-- **active:** the session is mid-turn (Claude `state: working`, opencode busy) AND making
-  progress (recent tool calls, a ledger write, or a running job). A session `done` while its status
-  says `active` ended its turn without a sleep status.
-- **waiting:** the target is checkable and still pending, AND a watcher owned by the session (or
-  the ledger watcher's backstop) will fire when it ends. A detached watcher that is dead is re-armed by
+- **active:** the harness shows a live turn and the lane is making progress (recent tools, a ledger
+  write or a running job). Use the harness-specific signals in the checklist. A completed turn with
+  the lane still marked `active` missed its sleep status.
+- **waiting:** the target is checkable and still pending, and a harness waiter or SHOAL ledger
+  watcher can deliver the result when it ends. A detached watcher that is dead is re-armed by
   the quorum (no turn) even when the role has nothing to do; one still dead after a run is a finding. A long job is not a faulty monitor: compare
   each job's end time with the role's next ledger write before concluding anything.
 - **idle:** every next-item blocker is true NOW, against live state. A blocker shaped like the

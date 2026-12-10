@@ -19,22 +19,21 @@ are in `docs/architecture.md`. Every write verb takes `--dry-run`: run it first.
 2. Each role has a start doc (`plan_state.md`) with a `## grants-needed` section.
 3. `shoal start ... --dry-run`, then without `--dry-run`, then
    `shoal install-systemd --spec <spec> --enable` for the timers.
-4. Each new session asks you, in one question, for every grant its start doc lists. Answer it:
-   that ask is the only interactive step of a start.
+4. Each new role asks for any grants still needed from its start doc. Answer through the current
+   client's question tool if the role surfaced a prompt, or from the role's **Asks** view for a
+   headless wake such as `codex exec` or `muse exec`.
 
 ## Restart
 
 `shoal restart --spec <spec> [--only <role>,...] --dry-run`, then for real. Grants do not carry
 over: each restarted session asks again. The residual lane restarts alone with `aux-launch`, without
-a new incarnation. (The Claude wake relay is retired: Claude roles are woken directly, and a spec that
-still lists a `wake-relay` role ignores it.)
+a new incarnation. Each role uses the wake path configured for its harness.
 
 Old incarnations stay in each harness's session list until pruned. With `features.prune` on, a
 restart or handover prunes the role's earlier incarnations once the new one is proven.
 For a one-off cleanup: `shoal prune-incarnations --all-specs [--standalone] [--matcher] --dry-run`,
 read the keep/prune table, then run it without `--dry-run`. It never removes a current, parked or
-registered session, a live one, or one whose worktree still exists. A saved standalone seat's
-handoff prunes that seat's older Claude jobs by itself, keeping the session it left and the new one
+registered session, a live one, or one whose worktree still exists. For a Claude seat, handoff prunes its older jobs automatically, keeping the session it left and the new one
 (host `prune_standalone`, default on; `SHOAL_PRUNE_STANDALONE=0` keeps them for a hand prune).
 
 ## Retire
@@ -104,9 +103,12 @@ offline banner says so: read it with `shoal show --shoal <id> --slug ext:<label>
 watch). On the return message, report to the maintainer what you did and what is left, and treat
 any overnight latitude as ended unless they renew it.
 
-**A client left at an open question.** A view left open on a Claude role's session (`claude
-attach`, often from its card, on any host) holds every answer to the role's open question: the
-watcher closes a question only while nobody is attached. `offline on` lists each such role
+**A Claude client left at an open question.** An attached `claude attach` client holds an Asks
+answer until the client exits or answers the question. For a headless Codex or Muse role, the
+Asks reply is a wake that waits for the native client (`codex resume` or `muse resume`) to exit.
+Use the read-only role card to follow a role without holding its wakes.
+
+For a Claude question hold, `offline on` lists each such role
 ("QUESTION HELD: <role> ... (pid N, ..., on <host>)") and detaches nothing, since the maintainer may
 be typing in it. While they are offline, a hold past `features.health.question_attached_min` (10 min)
 is mailed to each registered seat once ("<role>: held: client attached (pid N on <host>) with an
@@ -115,7 +117,7 @@ open question; user offline ..."). Then run the remedy it names, `shoal detach -
 session, its watcher or a view elsewhere, and prints what it killed. The watcher delivers at its next
 tick; confirm with `shoal next --shoal <id> --slug <role> --peek` (no `holding` on its WATCH line).
 
-**A question with nobody attached.** With no client there, only an answer moves the hold. While the
+**A Claude question with nobody attached.** With no client there, only an answer moves the hold. While the
 maintainer is offline, a hold past `features.health.question_held_min` (30 min) is mailed to each
 registered seat once ("<role>: held: its session has sat at an open question for N min with no
 client attached; user offline ..."), saying whether an answer is already pending. A pending answer
@@ -147,8 +149,10 @@ page: read `shoal show --shoal <id>` and the named role's `shoal next --shoal <i
 --peek`, then act (offer, withdraw, `msg --wake`, restart the role) or record why not. A page that
 repeats means the ladder ran out: the role could not recover by itself. A `wakes-held` page ("an
 interactive client (pid N, ...) has held N wake(s)") means a native client you or someone opened on
-the role's session (often from its card) is still attached: exit it (`/exit`), and the watcher
-delivers what it held at its next tick. While you are offline the quorum does this for you: a card's
+the role's session is still attached. Exit that client (for example, `/exit` in Claude Code or
+Codex) and return to the read-only role card. The watcher delivers pending events at its next
+tick. If authorized to detach for someone else, preview `shoal detach --shoal <id> --slug <role>
+--dry-run` and confirm the named client first. While you are offline the quorum does this for you: a card's
 client left attached for an hour (15 min for a Claude context restart at 1.3x its limit) gets a
 SIGTERM, to that client only, and a msg to you says so ("<role>: detached the card's interactive
 client (pid N, ...) after M min while you were offline"). Online, a context restart held at 1.3x its
@@ -157,26 +161,24 @@ for it then. The card is back on its read-only view; reopen
 the client from it if you still need it. A client you started by hand in a terminal is never ended.
 `features.health.detach_cards: false` turns this off for a spec.
 
-A `wakes-deferred` page ("<role>: its watcher has held N event(s) for M min, undelivered: its session
-has background work in flight. Claude lists ...") means every wake to that role, yours included, waits
-for its own background tasks to end. It comes once an episode, past `features.health.deferred_work_min`
-(60 min), to the maintainer, or while they are offline to each registered seat. Read the tasks it names:
-`running` is verified live, `not verified` is only Claude's word. Leave real work (a suite, a build) to
-finish. For a hung shell or a monitor nobody needs, attach to the session and stop that task (`/tasks`);
-the watcher delivers at its next tick. Do not restart the role while it has live work you have not
-checked. Another `msg --wake` does not help: it waits with the others.
+A `wakes-deferred` page covers Claude's own background work. It comes once per episode,
+past `features.health.deferred_work_min` (60 min). Verify the task list and leave productive
+work running. If a stale task is holding wakes, stop that task through Claude's `/tasks`
+after verifying it. Another wake queues behind the same hold. For Codex and Muse, inspect the
+exec turn lock and the native client separately. For a live turn, check the transcript and
+job state before intervening. For an attached client, use the `wakes-held` path above. Run
+durable work in SHOAL job units and wait on the recorded target so a headless turn can end.
 
 A failed restart stays due: the quorum retries it after 5, 10, 20, then every 30 minutes, and pages once
 after three failures in a row ("<role>: its restart has failed 3 times in a row since ...; last error: ...").
-Read the error and its restart log. A missing harness CLI (`no claude executable on PATH, the tool path or
-its install locations`, often with a dangling link mid-update) is usually an update in progress: each launch
+Read the error and its restart log. A missing harness CLI (for example a dangling executable link during an update) can be transient: each launch
 looks the CLI up afresh and waits up to a minute for it. `shoal doctor` says where it looked; a
 `harness-missing` page (30 min) means the install is broken: reinstall it, and the next retry relaunches the
 role from its start doc. A handoff whose restart failed prints `FAILED: the restart of <role> FAILED ...`:
 the old session was stopped, and the quorum relaunches the role within minutes, or run `shoal restart --spec
 <spec> --only <role>`.
 
-A `claude-daemon` page says closing a Herdr terminal would end a Claude account's daemon, or some of its sessions
+For Claude seats and roles, a `claude-daemon` page says closing a Herdr terminal would end a Claude account's daemon, or some of its sessions
 (they carry the terminal's `HC_SCOPE`): keep that terminal open, run `shoal claude-daemon takeover --account <account>`
 (`install` first if `status` says it is not installed), then stop and resume each named session at a quiet moment.
 
@@ -234,11 +236,19 @@ attached never auto-parks.
 
 ## A standalone seat's own status
 
-A standalone seat (an operator seat, or a lane in no shoal) has no ledger status, so the agents list reads it from its
-session and from what it declares in its registry entry:
+A standalone seat has no role queue. Check its session and registry state with
+`shoal ui standalone`. Keep its start doc current and verify its mail and check-in wake path at
+handoff. A Claude seat can use a harness task that re-invokes it on completion. For a headless
+Codex or Muse seat, use an external event watcher, such as a user systemd timer that delivers
+through SHOAL's saved-seat wake path between turns. Keep pending events until delivery succeeds.
+Standalone wait declarations below describe status. A separate watcher or peer delivery
+must provide the wake. Automatic context reset of a saved seat currently uses Claude's
+context gauge and idle state. In another harness, checkpoint the start doc and use a
+manual `shoal handoff --session <label>` at a quiet boundary (see `docs/handover.md`).
 
-- **working** while a turn runs, and (**working: background**) between turns while its own background tasks run (a
-  suite, a CI watch, subagents), since they re-invoke it.
+The agents list shows:
+
+- **working** while a turn runs, and (**working: background**) for a Claude seat with verified live harness tasks between turns.
 - **blocked: session-blocked** or **waiting** when it declares a wait. End a turn that waits on another session (a
   review, a lock) or on a target with `shoal ui wait <your label> --on <session or role> [--target gh-pr:<owner/repo>#<n>]
   [--why "<a few words>"]`, or `--target` alone for a PR or run. It covers the turn that declares it: declare it again at
@@ -247,3 +257,8 @@ session and from what it declares in its registry entry:
 - **needs you: question** at an open prompt, and **needs you: your-turn** after a reply, until the maintainer dismisses
   it (`shoal dismiss --session <label>`); the dismissal lapses at the next reply.
 - **held** when idle with nothing declared, or stopped.
+
+A standalone seat raises its own decisions through a supported question tool in the attached
+client. In a headless turn, put the full question and choices in the final response and keep
+the pending decision in the start doc. The maintainer replies on the saved seat's card. Hold
+the dependent action until they answer.

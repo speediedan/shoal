@@ -6,17 +6,16 @@ Each role row carries exactly one state:
 - **active:** executing toward the named item right now. A posted block means execution just
   stopped, so a block posted at the end of a turn is never `active` (except from a foreground
   waiter that never sleeps).
-  - **Your own subagents running on the item is `active`, not a wait.** The work is yours and
-    proceeds without anyone else, and each agent's report re-enters your session, so no waiter or
-    target is needed. Record `queue --active <item>` before dispatching them; health reads a turn that
-    ends with your agents in flight as still working (a background shell does not count). Work with
-    no item yet (proposals the maintainer asked for) still needs one: claim the issue it serves, or
-    ask for an offer.
+  - Subagent work on your item is `active` while your turn is running. Record
+    `queue --active <item>` before dispatching. Only end the turn with subagents in flight if
+    the harness reports their completion back to the session and health recognizes that work.
+    Claim the item that covers the work or ask for an offer.
 - **waiting (<reason>):** not working, for a named reason: `local CI`, `remote CI`, `shared
   resources: <lease>`, `blocked on <role>: <what>`, `user feedback`, `user auth`. A bare `waiting`
   is not a state.
-  - `waiting (user auth)` is valid only while the ask is actually raised (or recorded while the
-    maintainer is offline) and no other item is actionable without it.
+  - `waiting (user auth)` requires a recorded ask surfaced through a question tool or the role's
+    Asks view, with no other actionable item. While the maintainer is offline, record the ask and
+    continue unblocked work.
   - A lane with actionable items is not waiting: it takes the next one.
 - **idle:** alive, unblocked, nothing actionable. Idle with a non-empty `next` is a contradiction:
   start the item or record its blocker (`queue --blocked ITEM=<blocker>`); the queue refuses
@@ -53,5 +52,5 @@ activity, which goes in your prose and the ledger:
   session only from that directory, so every wake would fail. To replace that worktree, make the new
   one beside it, work there by absolute path, and leave the old path in place until your next restart.
   (If it does go missing, shoal restores it at the next wake as a detached placeholder worktree.)
-- **Decisions and authorizations never go in the block.** They are prompted asks
-  (`asks-and-offline.md`).
+- Surface decisions and authorizations through the question tool or the role's Asks view
+  (`asks-and-offline.md`). Use the status block to report the wait.
