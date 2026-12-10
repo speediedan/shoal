@@ -82,6 +82,15 @@ per decision. That is stigmergy: coordination through the traces each agent leav
 
    Rules and examples: `references/status-and-states.md`.
 
+## Looking at pages you build
+
+To check a page you serve or build (an explorer, a dashboard, a rendered notebook): its layout, what it shows, its
+console, use the Playwright MCP tools (`mcp__playwright__*`: navigate, snapshot, screenshot, evaluate). They run a headless
+browser on your own host, so they reach its `localhost` ports, need no sign-in, and close with `browser_close`. Do not use
+Claude in Chrome (`mcp__claude-in-chrome__*`) for this: it drives a browser on the maintainer's machine, which cannot
+reach your host's `localhost`, shares their tabs, and a server cannot sign one in (claude.ai's bot check stops a headless
+browser). If Playwright is missing on your host, record an ask; do not install a browser yourself.
+
 ## When your shoal retires
 
 The operator ends a shoal by a reviewed plan. Your part, when you hear of it:
