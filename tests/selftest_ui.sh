@@ -953,7 +953,9 @@ busy = next(p for p in h.panes() if p.get("label") == "old-20250101-000000/r1")
 h.call("test.set_fg", {"pane_id": busy["pane_id"], "procs": [{"name": "claude", "argv": ["claude", "attach", "x"]}]})
 assert "relabel" in ui_herdr.release_retired(h, close=True)[0]
 assert ui_herdr.find_ws(h, "old-20250101-000000") and not ui_herdr.find_ws(h, "old")
-h.call("test.set_fg", {"pane_id": busy["pane_id"], "procs": [{"name": "bash", "argv": ["bash"]}]})
+# a pane whose command exited (empty foreground: a dead stub) holds no work and must not keep the workspace
+h.call("test.set_fg", {"pane_id": busy["pane_id"], "procs": []})
+assert ui_herdr.disposable(h, busy["pane_id"]), "an empty foreground holds no work to lose"
 assert "close" in ui_herdr.release_retired(h, close=True)[0]
 assert not ui_herdr.find_ws(h, "old-20250101-000000")
 ui_herdr.retired_ids = real
