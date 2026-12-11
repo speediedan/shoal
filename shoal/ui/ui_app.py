@@ -168,13 +168,18 @@ def standalone_agent(rep: dict | None, dismissed: bool = False, entry: dict | No
     for Muse and Codex) and its registry `entry`. Working for a turn, and while its own background tasks run (they
     re-invoke it); needs you at an open question; blocked or waiting on what it declared (`shoal ui wait`: another session's
     review, a PR); after a reply, needs you (`your-turn`) until you dismiss it (`shoal dismiss --session`), which lapses
-    at its next reply (maintainer, 2026-11-11); held when idle or stopped. `dismissed`: closed in the viewer."""
+    at its next reply (maintainer, 2026-11-11); held when idle or stopped. `dismissed`: closed in the viewer. An alert the
+    seat watchdog raised (a hung turn, a harness that does not answer: seat_watchdog.py) needs you before anything else."""
     if rep is None:
         return "", "", ""
     entry = entry or {}
     msg = str(rep.get("msg") or "")
     w = seat_wait(entry, rep)
-    if rep["state"] == "working":
+    wd = entry.get("watchdog_state")
+    alert = wd.get("alert") if isinstance(wd, dict) else None
+    if isinstance(alert, dict) and alert.get("kind"):
+        group, state, msg = "needs-you", "watchdog", f"watchdog: {alert.get('detail') or alert['kind']}"
+    elif rep["state"] == "working":
         group, state = "working", "working"
     elif rep.get("kind") == "question":
         group, state = "needs-you", "question"

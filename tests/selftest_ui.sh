@@ -2630,6 +2630,58 @@ finally:
         _os.environ["SHOAL_FAKE_SESSIONS"] = _fs
 _loop = _inspect.getsource(_uv._standalone_loop)
 assert 'harness in ("claude", "muse", "codex", "opencode")' in _loop, "an OpenCode seat's card reports its session"
+# 2026-12-11: the seat watchdog, the safety net behind a seat's own wake path. Mail to ext:<label> that came after the
+# seat's last activity and waited past the grace wakes it once; a turn with no activity past the hang limit and a harness
+# that does not answer raise an alert, which puts the seat's row in needs you until it clears
+import seat_watchdog as _wd
+_orig_probe = _wd.probe
+_turn = {"v": "idle"}
+_wd.probe = lambda e, rows=None: _turn["v"]
+_os.environ["SHOAL_FAKE_SEAT_ACTIVITY"] = _json.dumps({"op": 1000.0})
+try:
+    T0 = 1000.0
+    iso = _wd.now_iso
+    box = [{"ts": iso(T0 - 60), "id": "m-old", "by": "r", "text": "before its last activity", "sid": "s"},
+           {"ts": iso(T0 + 60), "id": "m-new", "by": "r", "text": "after it", "sid": "s"}]
+    sent = []
+    wake = lambda label, text: sent.append((label, text)) or "woken: test"
+    e = {"label": "op", "harness": "opencode", "session": "ses_x"}
+    assert _wd.step(e, now=T0 + 60 + 5 * 60, mail=lambda l: box, wake=wake) == [] and not sent, "inside the grace: nothing"
+    n = _wd.step(e, now=T0 + 60 + 16 * 60, mail=lambda l: box, wake=wake)
+    assert len(sent) == 1 and "[m-new]" in sent[0][1] and "m-old" not in sent[0][1] and "ext:op" in sent[0][1], sent
+    assert e["watchdog_state"]["woke"] == ["m-new"] and "woke it with 1" in n[0], (e, n)
+    assert _wd.step(e, now=T0 + 60 + 30 * 60, mail=lambda l: box, wake=wake) == [] and len(sent) == 1, "once per message"
+    e2 = {"label": "op", "harness": "opencode", "session": "ses_x"}
+    _wd.step(e2, now=T0 + 60 + 16 * 60, mail=lambda l: box, wake=lambda l, t: "not woken: the seat is mid-turn")
+    assert not (e2["watchdog_state"].get("woke")), "a wake that did not land is retried, not marked delivered"
+    # hung: busy past the hang limit with no activity, cleared when the turn ends
+    _turn["v"] = "working"
+    e3 = {"label": "op", "harness": "opencode", "session": "ses_x"}
+    _wd.step(e3, now=T0 + 100, mail=lambda l: [], wake=wake)
+    assert "alert" not in e3["watchdog_state"] and e3["watchdog_state"]["busy_since"]
+    n = _wd.step(e3, now=T0 + 100 + 46 * 60, mail=lambda l: [], wake=wake)
+    assert e3["watchdog_state"]["alert"]["kind"] == "hung" and n, (e3, n)
+    assert ui_app.standalone_agent(seat(state="working", turn="working"), entry=e3)[:2] == ("needs-you", "watchdog")
+    assert _wd.step(e3, now=T0 + 100 + 50 * 60, mail=lambda l: [], wake=wake) == [], "one note per episode"
+    _turn["v"] = "idle"
+    _wd.step(e3, now=T0 + 100 + 55 * 60, mail=lambda l: [], wake=wake)
+    assert "alert" not in e3["watchdog_state"] and "busy_since" not in e3["watchdog_state"]
+    assert ui_app.standalone_agent(seat(), entry=e3)[:2] == ("held", "idle")
+    # down: no answer past the limit; mail is not attempted while down; cleared when it answers
+    _turn["v"] = "unknown"
+    e4 = {"label": "op", "harness": "opencode", "session": "ses_x"}
+    _wd.step(e4, now=T0, mail=lambda l: box, wake=wake)
+    assert "alert" not in e4["watchdog_state"]
+    _wd.step(e4, now=T0 + 11 * 60, mail=lambda l: box, wake=wake)
+    assert e4["watchdog_state"]["alert"]["kind"] == "down" and len(sent) == 1, e4
+    _turn["v"] = "idle"
+    n = _wd.step(e4, now=T0 + 12 * 60, mail=lambda l: [], wake=wake)
+    assert "alert" not in e4["watchdog_state"] and any("answering again" in x for x in n), (e4, n)
+    # coverage: auto is on for this host's operator seats only; on and off as set
+    assert _wd.enabled({"label": "op", "watchdog": "on"}) and not _wd.enabled({"label": "op", "watchdog": "off"})
+finally:
+    _wd.probe = _orig_probe
+    _os.environ.pop("SHOAL_FAKE_SEAT_ACTIVITY", None)
 tip = next(n for o, n in ui_app.CLONES["agents"][1] if o.startswith('\n        .on_click(() => run("pane.focus"'))
 assert 'el.tooltip(shoalTip(a))' in tip and 'shoalLabel(a, "shoal.detail")' in helper, tip
 # the clone's sections, run under Node on stand-in terminals: the group decides, Herdr's status where there is none
