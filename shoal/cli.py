@@ -1145,7 +1145,10 @@ def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
                            only=only, created=created,
                            # a relaunched parked role works from its first turn: the record must not call it parked
                            # until every launched role is proved
-                           on_launched=save if unparked and save_to else None) or rc
+                           # (and an added role's first `next` must find itself in the spec: save it before
+                           # the loop test, which waits up to 10 minutes a role)
+                           on_launched=save if (unparked or getattr(args, "adding", False)) and save_to
+                           else None) or rc
     else:
         print(f"DONE (stages: {stages}).")
     # launched ids must never be lost: once a session exists, the spec is saved whatever the rc

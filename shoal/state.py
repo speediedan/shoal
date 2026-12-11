@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "telemetry"))
 import config  # noqa: E402
 
-from roles import ShoalSpec, find_spec, state_dir  # noqa: E402
+from roles import ShoalSpec, find_spec, not_a_role_text, state_dir  # noqa: E402
 from heartbeat import touch as hb_touch  # noqa: E402
 
 try:
@@ -379,8 +379,8 @@ def cmd_transition(a: argparse.Namespace) -> int:
         return 2
     role = spec.role(a.slug)
     if role is None:
-        print(f"WARNING: slug {a.slug!r} is not a role in {spec_path}; the event "
-              "will be reported as unresolved", file=sys.stderr)
+        print(f"WARNING: {not_a_role_text(spec, a.slug)}. The event will be reported as unresolved",
+              file=sys.stderr)
     else:
         rs = role.session or ""
         # a prefix-compatible override (8-char short id vs full UUID) is the

@@ -40,7 +40,7 @@ import offline_return  # noqa: E402
 
 from ledger import (DEFAULT_PRIO, QUEUE_NEXT_MAX, queue_next_max, Ledger, LedgerError, View, fmt_item,  # noqa: E402
                     item_key, short, split_item, sync_push, SYSTEM_WRITER)
-from roles import ShoalSpec, find_spec, mail_read_since, state_dir  # noqa: E402
+from roles import ShoalSpec, find_spec, mail_read_since, not_a_role_text, state_dir  # noqa: E402
 
 PASS_CLASSES = ("out-of-lane", "blocked", "needs-maintainer", "needs-hardware", "duplicate-or-stale")
 # the item's own run as a next-item blocker (blockers.RUN_KINDS): the board reads it in progress, not blocked
@@ -424,7 +424,7 @@ def cmd_next(a) -> int:
         return 1
     slug = a.slug
     if spec.role(slug) is None:
-        print(f"ERROR: {slug} is not a role in {spec.sid}")
+        print(f"ERROR: {not_a_role_text(spec, slug)}")
         return 1
     me = spec.role(slug)
     out = [f"# next for {me.label} in shoal {spec.sid} (incarnation {spec.incarnation}) at {now_iso()}",
@@ -681,7 +681,7 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
     slug = a.slug
     role = spec.role(slug)
     if role is None:
-        print(f"ERROR: {slug} is not a role in {spec.sid}")
+        print(f"ERROR: {not_a_role_text(spec, slug)}")
         return 1
     if a.idle and a.active:
         print("ERROR: --idle and --active are exclusive")
