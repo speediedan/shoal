@@ -225,7 +225,10 @@ def disposable(h: "Herdr", pane_id: str) -> bool:
     info = h.call("pane.process_info", {"pane_id": pane_id}).get("process_info", {})
     procs = info.get("foreground_processes") or []
     if not procs:
-        return False
+        # nothing runs in the pane (its command exited: a stub for a removed or parked role): there is
+        # no work to lose, and treating it as in use immortalizes its workspace (measured 2026-12-10:
+        # a retired shoal's space stayed open behind such a pane)
+        return True
     cli = os.path.join(PKG, "cli.py")
     for p in procs:
         name = os.path.basename(p.get("name", ""))
