@@ -536,6 +536,43 @@ w = health.request_wake(mh, "beta", "test", "test", dry_run=True)
 assert w.startswith("remote (skipped"), w
 print("locality ok")
 PY3
+# add-role saves the spec naming the new role as soon as its session exists, before the loop test (up to 10 min a
+# role): lens-wsl and lens-scout (2026-12-11) ran their first `next` against a spec without them and offered to add
+# themselves. Control: a plain restart with no park to settle passes no hook.
+ARS="$S/addrole_spec"; mkdir -p "$ARS"; cp "$SPEC" "$ARS/shoal.json"
+python3 - "$SHOALD" "$ARS/shoal.json" "$DOC_A" <<'PY3' || fail "add-role saves the spec before the loop test"
+import sys, argparse
+sys.path.insert(0, sys.argv[1])
+import cli
+from roles import ShoalSpec, not_a_role_text
+path, doc = sys.argv[2], sys.argv[3]
+seen = {}
+def fake_restart(spec, old, launched, defer, probe, dry, verify_consumers=True, only=None, created=None, on_launched=None):
+    for s in only or []:
+        spec.role(s).session = "ses_TESTNEW" + s
+        created.append(s)
+    seen["hook"] = on_launched is not None
+    if on_launched is not None:
+        on_launched()
+    seen["saved"] = [r.slug for r in ShoalSpec.load(path).roles]
+    return 0
+cli.stage_restart = fake_restart
+cli.stage_handoffs = lambda *a, **k: 0
+cli.stage_sync_plans = lambda *a, **k: 0
+a = argparse.Namespace(spec=path, role=[f"newbie,opencode,newbie,{doc},fill=self"], aux="", dry_run=False, stages="",
+                       set_model=[], set_ecosystem=[], set_account=[], set_effort=[], set_provider_pin=[], note=[], by="user")
+assert cli.cmd_add_role(a) == 0
+assert seen["hook"] and "newbie" in seen["saved"], seen
+assert ShoalSpec.load(path).role("newbie").session == "ses_TESTNEWnewbie"
+seen.clear()
+r = argparse.Namespace(spec=path, only="newbie", stages="restart", dry_run=False, old_session=[], consumer_launched=[],
+                       keep=[], seq=[], defer_consumers=False, probe_claude=False, no_verify=False, set_model=[],
+                       set_ecosystem=[], set_account=[], set_effort=[], set_provider_pin=[], note=[], by="user")
+assert cli.run_restart(ShoalSpec.load(path), r) == 0 and seen["hook"] is False, seen
+t = not_a_role_text(ShoalSpec.load(path), "ghost")
+assert "wait a minute" in t and "Never run add-role" in t and "newbie" in t, t
+print("add-role spec-first ok")
+PY3
 # a peek from the home host names the remote role's host instead of reading this host's sidecar (control: local alpha)
 SHOAL_SERVER=hostA check "WATCH ledger-watch runs on hostB: check it there" $H next --shoal t1shoal --spec "$MH/shoals/t1shoal/shoal.json" --slug beta --peek --no-sync
 SHOAL_SERVER=hostA check "WATCH ledger-watch pid=" $H next --shoal t1shoal --spec "$MH/shoals/t1shoal/shoal.json" --slug alpha --peek --no-sync
