@@ -178,6 +178,25 @@ assert board() == [], "only weak candidates: no wake"
 PY
 
 echo "== 6 job units: success, failure exit code, external kill, idempotent waiter"
+# a changed ceiling reaches the RUNNING slice: daemon-reload alone left its cgroup at the old limits (2026-12-11).
+# Control: an unchanged file is neither rewritten nor re-applied.
+python3 - "$SHOALD" "$S/slice_live" <<'PY3' || fail "ensure_slice applies changed limits to the live slice"
+import sys, os, subprocess
+sys.path.insert(0, sys.argv[1])
+import jobs
+calls = []
+jobs._systemctl = lambda *a: calls.append(a) or subprocess.CompletedProcess(a, 0, "", "")
+d = sys.argv[2]; os.makedirs(d, exist_ok=True)
+jobs.ensure_slice("32G", "38G", unit_dir=d, reload=True)
+jobs.ensure_slice("38G", "44G", unit_dir=d, reload=True)
+sp = [c for c in calls if c[0] == "set-property"]
+assert sp[-1] == ("set-property", "--runtime", "shoal-jobs.slice", "MemoryHigh=38G", "MemoryMax=44G", "MemorySwapMax=0"), calls
+n = len(calls); jobs.ensure_slice("38G", "44G", unit_dir=d, reload=True)
+assert len(calls) == n, ("unchanged file re-applied", calls[n:])
+assert jobs.slice_live_props("", "8G", swap=True) == ["MemoryHigh=infinity", "MemoryMax=8G", "MemorySwapMax=infinity"]
+assert "set-property --runtime shoal-jobs.slice MemoryHigh=38G MemoryMax=44G MemorySwapMax=0" in jobs.ensure_slice_script("38G", "44G")
+print("slice live limits ok")
+PY3
 check "\[dry-run\] systemd-run --user --unit shoal-$SID-tl-ok" $H job run --shoal $SID --slug tl --name ok --dry-run -- true
 if ! have_systemd; then
   echo "SKIP 6 job units (live): $(skip_reason)"
