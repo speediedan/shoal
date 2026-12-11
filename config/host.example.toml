@@ -125,6 +125,12 @@
 # memory_max = "16G"
 # slice_memory_high = "18G"
 # slice_memory_max = "20G"
+# A job's own MemoryHigh is capped at the slice's MemoryHigh, and its MemoryMax at the slice's MemoryMax less this
+# reserve, so no single job can take the whole slice. Default: 4G
+# slice_reserve = "4G"
+# The slice runs with MemorySwapMax=0: at its MemoryHigh the kernel reclaims page cache and throttles instead of
+# swapping lane jobs out. true allows swap for the slice. Default: false
+# slice_swap = false
 # A `--class research` job that asks for GPUs runs with MemorySwapMax=0 (no swap), unless it passes --swap: its
 # MemoryHigh also caps its page cache, so a job mapping a store larger than its cap reclaims continuously and, with
 # swap allowed, swaps its anonymous memory out from under the GPU runtime. false keeps swap allowed. Default: true

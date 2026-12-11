@@ -1,6 +1,8 @@
 """Lane job memory ceilings (shoal/jobs.py, shoal/pool.py): the per-job MemoryMax, the shared shoal-jobs.slice
 written once per host, its shell twin for a job started over ssh, the `result=oom-kill` verdict, and MemorySwapMax=0
-(`--no-swap`, the default for a research GPU job). systemd is never called: systemctl and systemd-run are mocked or stubbed, and every file lands in a scratch dir."""
+(`--no-swap`, the default for a research GPU job), fitting a job inside the slice (its caps, the usage check on a
+declared `--memory-gib`) and the slice's own MemorySwapMax=0 (`[jobs] slice_swap`). systemd is never called:
+systemctl and systemd-run are mocked or stubbed, cgroup reads use a fake tree, and every file lands in a scratch dir."""
 import argparse
 import io
 import json
@@ -10,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shoal"))
@@ -49,7 +51,8 @@ class Sizes(unittest.TestCase):
             cfg.write_text('[jobs]\nmemory_max = "8G"\nslice_memory_max = 0\n')
             with mock.patch.dict(os.environ, {"SHOAL_CONFIG": str(cfg)}):
                 lim = jobs.memory_limits(Spec({"job_memory_max": "12G", "jobs_slice_memory_high": "30G"}))
-        self.assertEqual(lim, {"job_memory_max": "8G", "jobs_slice_memory_high": "30G", "jobs_slice_memory_max": ""})
+        self.assertEqual(lim, {"job_memory_max": "8G", "jobs_slice_memory_high": "30G", "jobs_slice_memory_max": "",
+                               "jobs_slice_reserve": "4G"})
 
 
 class Slice(unittest.TestCase):
@@ -126,11 +129,20 @@ class RunCase(unittest.TestCase):
                                                      "SHOAL_SYSTEMD_USER_DIR": self.units})]
         for p in self.patches:
             p.start()
+        self.config_writes = 0
 
     def tearDown(self):
         for p in reversed(self.patches):
             p.stop()
         self.tmp.cleanup()
+
+    def host_config(self, text):
+        """Write the host config, each write with its own mtime: config.file_values caches by mtime, and two writes
+        inside one filesystem timestamp tick would read as the first."""
+        path = Path(self.tmp.name, "none.toml")
+        path.write_text(text)
+        self.config_writes += 1
+        os.utime(path, (1_000_000 + self.config_writes, 1_000_000 + self.config_writes))
 
     def start(self, a):
         calls = []
@@ -139,7 +151,8 @@ class RunCase(unittest.TestCase):
             calls.append(argv)
             return ok()
         with mock.patch.object(jobs, "unit_state", return_value={"ActiveState": "inactive"}), \
-                mock.patch.object(jobs.subprocess, "run", side_effect=fake_run), redirect_stdout(io.StringIO()) as out:
+                mock.patch.object(jobs.subprocess, "run", side_effect=fake_run), redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()):
             rc = jobs.cmd_run(a)
         return rc, calls, out.getvalue()
 
@@ -152,7 +165,7 @@ class Run(RunCase):
         self.assertEqual(argv[0], "systemd-run")
         self.assertEqual(argv[argv.index("--slice") + 1], jobs.JOBS_SLICE)
         self.assertIn("MemoryMax=16G", argv)
-        self.assertIn("MemoryHigh=24G", argv)
+        self.assertIn("MemoryHigh=18G", argv)  # the 24G default, capped at the slice's MemoryHigh
         hook = next(x for x in argv if x.startswith("ExecStopPost="))
         self.assertIn('"$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS"', hook)
         self.assertNotIn("$$", hook)  # a reload doubles each `$`: see tests/test_job_result_hook.py
@@ -160,9 +173,12 @@ class Run(RunCase):
         self.assertIn("MemoryMax=20G", Path(self.units, jobs.JOBS_SLICE).read_text())
         meta = json.loads(Path(jobs.paths("memtest", argv[argv.index("--unit") + 1])["meta"]).read_text())
         self.assertEqual((meta["memory_max"], meta["slice"]["max"], meta["slice"]["high"]), ("16G", "20G", "18G"))
+        self.assertEqual((meta["memory_high"], meta["memory_requested"]), ("18G", {"high": "24G", "max": "16G"}))
+        self.assertEqual((meta["slice"]["swap"], meta["slice"]["reserve"]), (False, "4G"))
+        self.assertIn("MemorySwapMax=0\n", Path(self.units, jobs.JOBS_SLICE).read_text())
 
     def test_off(self):
-        Path(self.tmp.name, "none.toml").write_text('[jobs]\nslice_memory_high = ""\nslice_memory_max = 0\n')
+        self.host_config('[jobs]\nslice_memory_high = ""\nslice_memory_max = 0\n')
         rc, calls, out = self.start(run_args(memory_max="0"))
         self.assertEqual(rc, 0, out)
         argv = calls[-1]
@@ -171,8 +187,12 @@ class Run(RunCase):
         self.assertFalse(os.path.exists(os.path.join(self.units, jobs.JOBS_SLICE)))
 
     def test_explicit_and_bad_sizes(self):
+        self.host_config('[jobs]\nslice_memory_max = "64G"\n')
         rc, calls, _ = self.start(run_args(memory_max="40G"))
         self.assertIn("MemoryMax=40G", calls[-1])
+        rc, calls, out = self.start(run_args(name="badh", memory_high="lots"))
+        self.assertEqual(rc, 1)
+        self.assertIn("--memory-high 'lots' is not a size", out)
         rc, calls, out = self.start(run_args(name="bad", memory_max="huge"))
         self.assertEqual(rc, 1)
         self.assertIn("not a size", out)
@@ -219,7 +239,7 @@ class NoSwap(RunCase):
         rc, calls, out = self.start(run_args(job_class="research", needs="gpu:2:amd"))
         self.assertEqual(rc, 0, out)
         self.assertIn("MemorySwapMax=0", calls[-1])
-        self.assertIn("MemoryHigh=24G", calls[-1])
+        self.assertIn("MemoryHigh=18G", calls[-1])
         meta = self.meta_of(calls[-1])
         self.assertEqual((meta["no_swap"], meta["swap_reason"]), (True, "research GPU job default"))
         with mock.patch.object(jobs, "unit_state", return_value={"ActiveState": "inactive", "SubState": "dead"}), \
@@ -236,7 +256,7 @@ class NoSwap(RunCase):
         self.assertEqual(self.meta_of(calls[-1])["swap_reason"], "--no-swap")
 
     def test_host_config_turns_the_default_off(self):
-        Path(self.tmp.name, "none.toml").write_text('[jobs]\nresearch_gpu_no_swap = false\n')
+        self.host_config('[jobs]\nresearch_gpu_no_swap = false\n')
         rc, calls, _ = self.start(run_args(job_class="research", needs="gpu:1"))
         self.assertFalse(any(x.startswith("MemorySwapMax") for x in calls[-1]))
         self.assertEqual(self.meta_of(calls[-1])["swap_reason"], "[jobs] research_gpu_no_swap = false")
@@ -274,6 +294,218 @@ class NoSwap(RunCase):
         with redirect_stdout(io.StringIO()) as out:
             pool_cli.launch(dict(req, no_swap=False), target, unit, jobs.paths("memtest", unit), "home", dry_run=True)
         self.assertNotIn("MemorySwapMax", out.getvalue())
+
+
+GIB = 1 << 30
+
+
+def usage(cur_gib, live_high_gib=None, occupants=(), ok=True):
+    """A slice_usage answer: the slice running with `cur_gib` in use, its live memory.high (None: `max`)."""
+    if not ok:
+        return {"ok": False, "error": "systemctl"}
+    return {"ok": True, "running": True, "cgroup": "/u/shoal.slice/shoal-jobs.slice", "current_bytes": int(cur_gib * GIB),
+            "live_high_bytes": None if live_high_gib is None else int(live_high_gib * GIB), "live_max_bytes": None,
+            "total_bytes": 64 * GIB, "occupants": [{"name": n, "current_bytes": int(g * GIB)} for n, g in occupants]}
+
+
+class Caps(unittest.TestCase):
+    """slice_caps: a job's MemoryHigh at most the slice's, its MemoryMax at most the slice's less the reserve."""
+
+    def test_high_and_max_with_reserve(self):
+        # the measured case: slice High 32G / Max 38G, a job asking High 34G / Max 36G
+        high, mx, notes = jobs.slice_caps("34G", "36G", "32G", "38G", "4G")
+        self.assertEqual((high, mx), ("32G", "34G"))
+        self.assertEqual(notes, ["MemoryHigh 34G -> 32G (the slice's MemoryHigh)",
+                                 "MemoryMax 36G -> 34G (the slice's MemoryMax 38G less the 4G reserve)"])
+
+    def test_within_the_slice_is_untouched(self):
+        self.assertEqual(jobs.slice_caps("12G", "16G", "18G", "20G", "4G"), ("12G", "16G", []))
+        self.assertEqual(jobs.slice_caps("512M", "15360M", "18G", "20G", "4G"), ("512M", "15360M", []))
+
+    def test_none_takes_the_cap_and_off_caps_nothing(self):
+        self.assertEqual(jobs.slice_caps("", "", "18G", "20G", "4G")[:2], ("18G", "16G"))
+        self.assertEqual(jobs.slice_caps("40G", "40G", "", "", "4G"), ("40G", "40G", []))
+        self.assertEqual(jobs.slice_caps("40G", "", "18G", "", "4G")[:2], ("18G", ""))
+
+    def test_reserve_off_too_large_and_odd_sizes(self):
+        self.assertEqual(jobs.slice_caps("8G", "30G", "18G", "20G", "")[:2], ("8G", "20G"))
+        _h, mx, notes = jobs.slice_caps("1G", "30G", "2G", "3G", "4G")
+        self.assertEqual(mx, "3G")
+        self.assertIn("would leave nothing", notes[0])
+        self.assertEqual(jobs.slice_caps("8G", "30G", "18G", "20G", "1536M")[1], "18944M")
+
+    def test_percentages_read_against_the_host(self):
+        self.assertEqual(jobs.slice_caps("50%", "", "25%", "50%", "4G", total=64 * GIB)[:2], ("25%", "28G"))
+        self.assertEqual(jobs.slice_caps("50%", "8G", "25%", "20G", "4G", total=None)[:2], ("50%", "8G"))
+
+    def test_note_and_meta_through_job_run(self):
+        """The default 24G MemoryHigh under an 18G slice: one stderr note, the effective values in the systemd-run
+        argv, and the meta keeps what was asked for (RunCase covers the full run in Run.test_default_ceilings)."""
+        a = run_args(memory_high="34G", memory_max="36G")
+        a.job_slice = {"high": "32G", "max": "38G", "reserve": "4G", "swap": False}
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            jobs.fit_in_slice(a)
+        self.assertEqual((a.memory_high, a.memory_max), ("32G", "34G"))
+        self.assertEqual(a.memory_requested, {"high": "34G", "max": "36G"})
+        self.assertEqual(err.getvalue().count("\n"), 1)
+        self.assertTrue(err.getvalue().startswith("(jobs slice: MemoryHigh 34G -> 32G"))
+
+
+class Usage(unittest.TestCase):
+    """slice_usage_script + parse_slice_usage on a fake cgroup tree (SHOAL_CGROUP_ROOT) and a stub systemctl."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        self.bin = os.path.join(t, "bin")
+        os.makedirs(self.bin)
+        self.root = os.path.join(t, "cg")
+        self.cg = "/user.slice/user@1.service/shoal.slice/shoal-jobs.slice"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def systemctl(self, body):
+        Path(self.bin, "systemctl").write_text(f"#!/bin/sh\n{body}\n")
+        os.chmod(os.path.join(self.bin, "systemctl"), 0o755)
+
+    def read(self):
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SHOAL_CGROUP_ROOT=self.root)
+        r = subprocess.run(["bash", "-c", jobs.slice_usage_script()], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return jobs.parse_slice_usage(r.stdout)
+
+    def test_running_slice_and_occupants(self):
+        self.systemctl(f"echo {self.cg}")
+        d = Path(self.root + self.cg)
+        for unit, cur in (("shoal-a.service", 3 * GIB), ("shoal-b.service", 9 * GIB)):
+            os.makedirs(d / unit)
+            (d / unit / "memory.current").write_text(f"{cur}\n")
+        (d / "memory.current").write_text(f"{12 * GIB}\n")
+        (d / "memory.high").write_text(f"{18 * GIB}\n")
+        (d / "memory.max").write_text("max\n")
+        u = self.read()
+        self.assertTrue(u["ok"] and u["running"])
+        self.assertEqual((u["current_bytes"], u["live_high_bytes"], u["live_max_bytes"]), (12 * GIB, 18 * GIB, None))
+        self.assertEqual([o["name"] for o in u["occupants"]], ["shoal-b.service", "shoal-a.service"])
+        self.assertGreater(u["total_bytes"] or 0, 0)
+
+    def test_not_running_holds_nothing(self):
+        self.systemctl("echo")
+        u = self.read()
+        self.assertEqual((u["ok"], u["running"], u["current_bytes"], u["occupants"]), (True, False, 0, []))
+
+    def test_no_user_manager_is_unreadable(self):
+        self.systemctl("exit 1")
+        self.assertEqual(self.read(), {"ok": False, "error": "systemctl"})
+
+    def test_effective_high(self):
+        self.assertEqual(jobs.slice_high_bytes(usage(1, live_high_gib=16), "18G"), 16 * GIB)  # live is tighter
+        self.assertEqual(jobs.slice_high_bytes(usage(1, live_high_gib=None), "18G"), 18 * GIB)
+        self.assertEqual(jobs.slice_high_bytes(usage(1, live_high_gib=None), "25%"), 16 * GIB)
+        self.assertIsNone(jobs.slice_high_bytes(usage(1, live_high_gib=None), ""))
+
+
+class Admission(RunCase):
+    """The usage check at `job run`: refused (exit 5) only when the slice's current use plus the declared demand would
+    pass its MemoryHigh. The slice reads are faked at slice_usage; systemd-run is never really called."""
+
+    def run_with(self, u, **kw):
+        with mock.patch.object(jobs, "slice_usage", return_value=u) as su:
+            rc, calls, out = self.start(run_args(**kw))
+        return rc, calls, out, su
+
+    def meta(self, name="suite"):
+        return json.loads(Path(jobs.paths("memtest", jobs.unit_name("memtest", "tl", name))["meta"]).read_text())
+
+    def test_refused_when_current_plus_declared_exceeds_high(self):
+        u = usage(13.8, live_high_gib=18, occupants=[("shoal-x-tl-a.service", 9.5), ("shoal-x-tl-b.service", 4.3)])
+        rc, calls, out, su = self.run_with(u, memory_gib=16)
+        self.assertEqual(rc, 5, out)
+        self.assertEqual(calls, [])  # nothing started
+        self.assertIn("JOB-REFUSED: shoal-jobs.slice holds 13.8 GiB of its MemoryHigh 18.0 GiB (4.2 GiB free); this "
+                      "job declares 16.0 GiB (--memory-gib), so 29.8 GiB would exceed it", out)
+        self.assertIn("Occupants: shoal-x-tl-a.service 9.5 GiB, shoal-x-tl-b.service 4.3 GiB", out)
+        su.assert_called_once_with("")
+        self.assertFalse(os.path.exists(jobs.paths("memtest", jobs.unit_name("memtest", "tl", "suite"))["meta"]))
+
+    def test_admitted_when_it_fits(self):
+        rc, calls, out, _ = self.run_with(usage(1.5, live_high_gib=18), memory_gib=12)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(calls[-1][0], "systemd-run")
+        adm = self.meta()["slice_admission"]
+        self.assertEqual((adm["checked"], adm["refuse"], adm["current_bytes"], adm["demand_bytes"]),
+                         (True, False, int(1.5 * GIB), 12 * GIB))
+
+    def test_no_declared_demand_only_caps(self):
+        rc, calls, out, su = self.run_with(usage(17.9, live_high_gib=18))
+        self.assertEqual(rc, 0, out)
+        su.assert_not_called()
+        self.assertIn("MemoryHigh=18G", calls[-1])
+        self.assertNotIn("slice_admission", self.meta())
+
+    def test_unlimited_slice_is_not_checked(self):
+        self.host_config('[jobs]\nslice_memory_high = ""\n')
+        rc, calls, out, su = self.run_with(usage(40, live_high_gib=None), memory_gib=16)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(calls[-1][0], "systemd-run")
+        self.assertEqual(self.meta()["slice_admission"]["checked"], False)
+        # outside the slice entirely (both limits off): nothing is read
+        self.host_config('[jobs]\nslice_memory_high = ""\nslice_memory_max = 0\n')
+        rc, _calls, out, su = self.run_with(usage(40), name="out", memory_gib=16)
+        self.assertEqual(rc, 0, out)
+        su.assert_not_called()
+
+    def test_unreadable_slice_admits(self):
+        rc, calls, out, _ = self.run_with(usage(0, ok=False), memory_gib=16)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.meta()["slice_admission"]["checked"], False)
+
+    def test_dry_run_reports_and_refuses_nothing(self):
+        rc, calls, out, _ = self.run_with(usage(14, live_high_gib=18), memory_gib=16, dry_run=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[dry-run] slice check: would refuse: shoal-jobs.slice holds 14.0 GiB", out)
+        self.assertIn("[dry-run] systemd-run", out)
+        self.assertFalse(os.path.exists(os.path.join(self.units, jobs.JOBS_SLICE)))
+        rc, _calls, out, _ = self.run_with(usage(1, live_high_gib=18), memory_gib=16, dry_run=True)
+        self.assertIn("[dry-run] slice check: shoal-jobs.slice holds 1.0 GiB", out)
+        self.assertIn("it fits", out)
+
+    def test_on_reads_the_remote_slice(self):
+        rc, calls, out, su = self.run_with(usage(14, live_high_gib=18), memory_gib=16, on="fakehost", cwd="/w")
+        self.assertEqual(rc, 5, out)
+        su.assert_called_once_with("fakehost")
+        self.assertIn("JOB-REFUSED: shoal-jobs.slice on fakehost holds 14.0 GiB", out)
+
+
+class SliceSwap(RunCase):
+    """MemorySwapMax=0 on the slice by default; `[jobs] slice_swap = true` restores swap. A unit's own no-swap
+    (`--no-swap`, the research GPU default) is independent of it."""
+
+    def test_unit_text(self):
+        self.assertIn("MemorySwapMax=0\n", jobs.slice_unit_text("18G", "20G"))
+        self.assertNotIn("MemorySwapMax", jobs.slice_unit_text("18G", "20G", swap=True))
+        self.assertEqual(jobs.slice_unit_text("", "", swap=False), "")
+
+    def test_host_key_restores_swap_and_unit_no_swap_still_works(self):
+        self.host_config("[jobs]\nslice_swap = true\n")
+        rc, calls, out = self.start(run_args(job_class="research", needs="gpu:1"))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("MemorySwapMax", Path(self.units, jobs.JOBS_SLICE).read_text())
+        self.assertIn("MemorySwapMax=0", calls[-1])  # the job unit's own no-swap
+        self.assertIs(self.meta_swap(calls[-1]), True)
+        self.host_config("[jobs]\nslice_swap = false\n")
+        rc, calls, out = self.start(run_args(name="ci"))
+        self.assertIn("MemorySwapMax=0\n", Path(self.units, jobs.JOBS_SLICE).read_text())
+        self.assertNotIn("MemorySwapMax=0", calls[-1])  # a CI unit keeps the systemd default for itself
+        self.assertIs(self.meta_swap(calls[-1]), False)
+
+    def meta_swap(self, argv):
+        return json.loads(Path(jobs.paths("memtest", argv[argv.index("--unit") + 1])["meta"]).read_text())["slice"]["swap"]
+
+    def test_remote_script_carries_the_choice(self):
+        self.assertIn("MemorySwapMax=0", jobs.ensure_slice_script("18G", "20G"))
+        self.assertNotIn("MemorySwapMax", jobs.ensure_slice_script("18G", "20G", swap=True))
 
 
 class Verdict(unittest.TestCase):

@@ -195,11 +195,25 @@ def probe(now: float | None = None, expire: bool = False) -> dict:
     except Exception as exc:  # noqa: BLE001 - reservations unreadable: reported, the probe still answers
         reservations = [{"id": "?", "error": str(exc)[:160], "alive": True}]
     return {"v": 1, "type": "pool_probe", "host": host, "ts": now, "ts_utc": utc(now), "cores": cores,
-            "memory": memory, "gpus": gpus, "gpu_source": src,
+            "memory": memory, "jobs_slice": _jobs_slice(), "gpus": gpus, "gpu_source": src,
             "lease": {k: lease.get(k) for k in ("ok", "error", "leases", "queue") if k in lease},
             "lease_cmd": config.lease_cmd(), "ci_envs": config.ci_envs(), "worktree_root": config.worktree_root(),
             "holder_history": holder_history(host, now), "reservations": reservations,
             "agent_rotation": _agent_rotation(), "maintenance": _maintenance_now(now)}
+
+
+def _jobs_slice() -> dict:
+    """This host's `shoal-jobs.slice`: its MemoryHigh (the configured one or the live cgroup's, whichever is smaller),
+    current use and headroom (jobs.slice_report), so the planner can judge a job's declared demand against what the
+    slice can still hold, here and on a peer. Read live: a slice's use moves faster than the resource sample."""
+    try:
+        import jobs
+        r = jobs.slice_report(jobs.memory_limits(None)["jobs_slice_memory_high"])
+    except Exception as exc:  # noqa: BLE001 - unreadable: reported, the probe still answers (no slice check then)
+        return {"ok": False, "error": str(exc)[:160]}
+    if r.get("ok"):  # the planner needs the numbers; the five largest occupants say who holds them
+        r["occupants"] = (r.get("occupants") or [])[:5]
+    return r
 
 
 def _agent_rotation() -> dict:
@@ -590,7 +604,8 @@ def launch(req: dict, target: dict, unit: str, p: dict, home: str, dry_run: bool
                             memory_high=req.get("memory_high", ""), memory_max=req.get("memory_max", ""),
                             job_slice=req.get("job_slice"), dry_run=dry_run, spec="", job_class=req.get("class") or "ci",
                             no_swap=bool(req.get("no_swap")), swap_reason=req.get("swap_reason") or "",
-                            alert=req.get("alert") or {}, placed=True)
+                            alert=req.get("alert") or {}, placed=True,
+                            memory_requested=req.get("memory_requested"))
     rc = jobs._run_remote(ns, wrapped, unit, p) if remote else jobs._run_local(ns, wrapped, unit, p)
     return rc, info
 
@@ -688,6 +703,7 @@ def run_placed(a, cmd: list[str], unit: str, p: dict) -> int:
     target = next(h for h in hosts if h["name"] == res["host"])
     req = {"sid": a.sid, "slug": a.slug, "name": a.name, "cmd": list(cmd), "env": list(a.env or []),
            "memory_high": a.memory_high, "memory_max": a.memory_max, "job_slice": getattr(a, "job_slice", None),
+           "memory_requested": getattr(a, "memory_requested", None),
            "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
            "cwd": os.path.abspath(a.cwd or src["path"] or os.getcwd()), "repo_path": src["path"], "url": src["url"],
            "sha": src["sha"], "repo": src["identity"], "ci_env": a.ci_env, "demand": dem, "class": a.job_class,
@@ -1247,6 +1263,16 @@ def _gib(v) -> str:
     return f"{v:.0f} GiB" if isinstance(v, (int, float)) else "?"
 
 
+def _slice_text(h: dict) -> str:
+    """The host's job slice beside its memory: `jobs slice 4.2 GiB headroom (13.8 of 18.0 GiB)`, `unlimited` or `?`."""
+    if h.get("slice_headroom_gib") is not None:
+        return (f"jobs slice {max(h['slice_headroom_gib'], 0):.1f} GiB headroom ({h['slice_current_gib']:.1f} of "
+                f"{h['slice_high_gib']:.1f} GiB)")
+    if h.get("slice_current_gib") is not None:
+        return f"jobs slice unlimited ({h['slice_current_gib']:.1f} GiB in use)"
+    return "jobs slice ?"
+
+
 def cmd_probe(a) -> int:
     print(json.dumps(probe(expire=bool(getattr(a, "expire", False))), indent=None if a.json else 1))
     return 0
@@ -1294,6 +1320,7 @@ def cmd_status(a) -> int:
         for h in s["hosts"]:
             v = s["plan"]["hosts"].get(h["name"]) or {}
             out["hosts"].append({k: h[k] for k in ("name", "fresh", "reasons", "lease_ok", "cores", "mem_avail_gib",
+                                                   "slice_high_gib", "slice_current_gib", "slice_headroom_gib",
                                                    "gpus", "envs", "worktree_root", "reservations",
                                                    "agent_rotation")}
                                 | {"holders": v.get("holders", []), "queue": v.get("queue", []),
@@ -1310,7 +1337,7 @@ def cmd_status(a) -> int:
             print(f"{h['name']}{tag}: INELIGIBLE ({'; '.join(h['reasons'])})")
             continue
         print(f"{h['name']}{tag}: cores {h['cores']}  memory {_gib(h['mem_avail_gib'])} available  "
-              f"lease {'ok' if h['lease_ok'] else 'unknown'}  predicted drain {_fmt_in((v.get('drain') or s['now']) - s['now'])}")
+              f"{_slice_text(h)}  lease {'ok' if h['lease_ok'] else 'unknown'}  predicted drain {_fmt_in((v.get('drain') or s['now']) - s['now'])}")
         for g in h["gpus"]:
             print(f"  gpu {g['uuid']} {g['vendor']} {_gib(g['vram_gib'])} {g.get('arch') or ''}".rstrip())
         if h["envs"]:
