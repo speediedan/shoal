@@ -617,6 +617,20 @@ def verify_consumer(spec: ShoalSpec, role: Role, cap_s: int = 600, old: list[str
     return False
 
 
+def default_effort(role: Role) -> str:
+    """Give a role named with no effort its provider's `[provider_defaults]` effort; returns a note ('' when unchanged).
+    Without it the role ran at whatever its client last saved as its default (2026-12-11: an operator's `/effort medium`
+    on a seat saved medium for the model every Claude role shares). Recorded with the spec, so every later launch passes
+    it too."""
+    if role.effort:
+        return ""
+    _model, eff = config.provider_default(role.ecosystem)
+    if not eff:
+        return ""
+    role.effort = eff
+    return f"{role.slug}: no effort named: {eff}, its provider's default ([provider_defaults.{role.ecosystem}])"
+
+
 def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, str],
                   defer_consumers: bool, probe_claude: bool,
                   dry_run: bool, verify_consumers: bool = True,
@@ -670,6 +684,9 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
     for role in spec.roles:
         if role not in targets:
             continue
+        note = default_effort(role)
+        if note:
+            print(note)
         be = get_backend(role.ecosystem, role.account) if role.account else get_backend(role.ecosystem)
         brief_path = os.path.join(home_dir(spec.sid), "briefs",
                                   f"{role.tag}.md")
