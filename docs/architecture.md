@@ -2118,7 +2118,13 @@ relaunches; a problem in a kept role's doc prints as info. Once any session has 
 (new ids, seqs, incarnation and generation record) is saved whatever the exit code, so a launched
 id is never lost. Effect-verification ignores a `ledger-watch` sidecar bound to a replaced session
 or armed before the launch, and adopts a sidecar's id only when it is a longer form of the launched
-id (a Claude short id against its full uuid) or the launched id is unknown.
+id (a Claude short id against its full uuid) or the launched id is unknown. A replaced session cannot
+take the watcher back: arming refuses a session the restart record names as replaced while the spec binds
+another, and a running watcher whose bound session the restart record names as replaced exits
+`SUPERSEDED` at its next tick (measured 2026-12-10: an attached client kept the old worker past a context
+restart's stop verify, and it re-armed a watcher bound to itself beside the successor). A bare mismatch
+refuses and exits nothing: a successor arms before the spec catches up, and a Claude session rebinds its
+own id over a foreign `--session`.
 
 ### Retiring a shoal
 

@@ -253,6 +253,10 @@ class WatcherEpisode(Fixture):
         self.assertEqual(lw.current_deferral(sc, False), {}, "a dead watcher holds nothing")
         sc = self.ticks(["deferred (mid-turn)"])[1]
         self.assertEqual(lw.current_deferral(sc, True), {}, "another reason")
+        # a restart replaced the session: the spec binds the new one before it arms its watcher
+        # (a watcher bound to a session the spec no longer binds is refused as superseded)
+        self.role.session = "dead0000-2222-4333-8444-555566667777"
+        self.spec.save(self.spec_path)
         sc = self.ticks([HELD], session="dead0000-2222-4333-8444-555566667777")[1]
         self.assertGreater(sc["deferred_work_since"], since, "a new session starts its own")
         self.assertEqual(sc["deferred_tries"], "1")

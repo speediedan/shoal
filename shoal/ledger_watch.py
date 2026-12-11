@@ -93,6 +93,32 @@ def save_sidecar(path: str, d: dict[str, str]) -> None:
     os.replace(tmp, path)
 
 
+def _same_session(a: str, b: str) -> bool:
+    a, b = (a or "").strip(), (b or "").strip()
+    return bool(a and b and (a == b or a.startswith(b) or b.startswith(a) or a[:8] == b[:8]))
+
+
+def _superseded(session: str, spec_session: str, rec_session: str = "") -> bool:
+    """True when `session` is positively the replaced session: the spec binds another, and this role's
+    restart record names `session` as the one it replaced (measured 2026-12-10: a context restart
+    launched the successor while an attached client kept the old worker; the old session re-armed this
+    watcher bound to itself and worked beside the successor). A mismatch without that record is not
+    refused: a new session arms before the restart persists the spec, and a Claude session rebinds its
+    own id over a foreign `--session` (both measured)."""
+    return bool(session and spec_session and not _same_session(session, spec_session)
+                and rec_session and _same_session(session, rec_session))
+
+
+def _restart_record_session(sid: str, slug: str) -> str:
+    """The session this role's last context restart record names as the one it replaces ('' when none)."""
+    import json as _json
+    try:
+        d = _json.load(open(os.path.join(state_dir(sid), f"context-restart-{slug}.json")))
+        return str(d.get("session") or "") if isinstance(d, dict) else ""
+    except (OSError, ValueError):
+        return ""
+
+
 def _exit_verdict(path: str, sc: dict[str, str], verdict: str) -> None:
     """Record a designed exit for THIS pid, so a later dead pid without one reads as
     killed (the verdict-line control, readme §4; the health quorum and kill-audit consume it)."""
@@ -830,6 +856,11 @@ def cmd_ledger_watch(a) -> int:
     if own and not a.wake.startswith("exec:") and session != own and not own.startswith(session or "\0"):
         print(f"note: --session {session or '(none)'} is not this Claude session; binding {own}")
         session = own
+    if _superseded(session, role.session if role else "", _restart_record_session(sid, slug)):
+        print(f"REFUSED: {slug}@{sid}: session {session} is superseded (the spec binds {role.session}); "
+              f"a restart already replaced it, so this watcher must not arm. If you are the current session, "
+              f"arm with --session {role.session}")
+        return 6
     # `relay`, the retired wake relay's mode, is read as `direct`: a watcher armed before the retirement
     # re-executes in place with its old argv after an upgrade, and must keep delivering with no re-arm
     a.wake = canon_wake(a.wake)
@@ -935,6 +966,16 @@ def cmd_ledger_watch(a) -> int:
             except (OSError, ValueError) as exc:
                 print(f"{now_iso()} spec reload failed: {short(str(exc), 120)}", file=sys.stderr)
             spec_mtime = m
+        if role is not None and role.session and session and not _same_session(session, role.session) \
+                and _superseded(session, role.session, _restart_record_session(sid, slug)):
+            # the spec now binds another session and the restart record names this bound one as the
+            # replaced session: exit so the current session's watcher is the only one delivering
+            # to the role (measured 2026-12-10). A bare mismatch exits nothing: an exec-mode watcher
+            # legitimately arms before the spec records its thread session.
+            _exit_verdict(sc_path, sc, "SUPERSEDED")
+            print(f"{now_iso()} SUPERSEDED {slug}@{sid}: bound session {session} is no longer the spec "
+                  f"session {role.session}; exiting", flush=True)
+            return 0
         if spec is not None and spec.retired_utc:
             end_deferral(sc)
             _exit_verdict(sc_path, sc, "RETIRED")
