@@ -252,7 +252,19 @@ def ensure_slice(high: str, mx: str, unit_dir: str = "", reload: bool | None = N
         r = _systemctl("daemon-reload")
         if r.returncode != 0:
             print(f"(daemon-reload after writing {JOBS_SLICE} failed: {(r.stderr or '').strip()[-200:]})", file=sys.stderr)
+        r = _systemctl("set-property", "--runtime", JOBS_SLICE, *slice_live_props(high, mx, swap))
+        if r.returncode != 0:
+            print(f"(applying the new limits to the running {JOBS_SLICE} failed: {(r.stderr or '').strip()[-200:]}; "
+                  f"they apply when the slice next starts)", file=sys.stderr)
     return JOBS_SLICE
+
+
+def slice_live_props(high: str, mx: str, swap: bool = False) -> list[str]:
+    """The slice's limits as `systemctl set-property` assignments. A daemon-reload reads a rewritten slice file but leaves
+    a running slice's cgroup at its old limits (measured 2026-12-11: the file said MemoryHigh=38G, the cgroup kept 32G
+    until set-property), so a changed ceiling is applied to the live slice too. An off limit is `infinity`."""
+    return [f"MemoryHigh={high or 'infinity'}", f"MemoryMax={mx or 'infinity'}",
+            f"MemorySwapMax={'infinity' if swap else '0'}"]
 
 
 def ensure_slice_script(high: str, mx: str, swap: bool = False) -> str:
@@ -266,7 +278,8 @@ def ensure_slice_script(high: str, mx: str, swap: bool = False) -> str:
             f"c={shlex.quote(text.rstrip(chr(10)))}; "
             f'if [ ! -e "$f" ] || {{ head -1 "$f" | grep -qxF {shlex.quote(SLICE_MARK)} && [ "$(cat "$f")" != "$c" ]; }}; then '
             f'mkdir -p "$d" && printf \'%s\\n\' "$c" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f" && '
-            f'if [ "$rl" = 1 ]; then systemctl --user daemon-reload || true; fi; fi; true; }}')
+            f'if [ "$rl" = 1 ]; then systemctl --user daemon-reload || true; systemctl --user set-property --runtime '
+            f'{JOBS_SLICE} {shlex.join(slice_live_props(high, mx, swap))} || true; fi; fi; true; }}')
 
 
 def unit_limits(a, slice_name: str) -> list[str]:

@@ -67,19 +67,20 @@ class Slice(unittest.TestCase):
     def test_written_once_and_reloaded_only_when_written(self):
         with mock.patch.object(jobs, "_systemctl", return_value=ok()) as sc:
             self.assertEqual(jobs.ensure_slice("18G", "20G", self.d, reload=True), jobs.JOBS_SLICE)
-            self.assertEqual(sc.call_args_list, [mock.call("daemon-reload")])
+            self.assertEqual(sc.call_args_list, [mock.call("daemon-reload"), mock.call(
+                "set-property", "--runtime", jobs.JOBS_SLICE, "MemoryHigh=18G", "MemoryMax=20G", "MemorySwapMax=0")])
             text = Path(self.path).read_text()
             self.assertIn("MemoryHigh=18G\n", text)
             self.assertIn("MemoryMax=20G\n", text)
             self.assertTrue(text.startswith(jobs.SLICE_MARK))
             jobs.ensure_slice("18G", "20G", self.d, reload=True)        # unchanged: no write, no reload
-            self.assertEqual(sc.call_count, 1)
-            jobs.ensure_slice("18G", "24G", self.d, reload=True)        # its own file with new limits: rewritten
             self.assertEqual(sc.call_count, 2)
+            jobs.ensure_slice("18G", "24G", self.d, reload=True)        # its own file with new limits: rewritten
+            self.assertEqual(sc.call_count, 4)                          # reloaded and applied to the live slice
             self.assertIn("MemoryMax=24G\n", Path(self.path).read_text())
             Path(self.path).write_text("[Slice]\nMemoryMax=4G\n")      # the operator's own file: left alone
             jobs.ensure_slice("18G", "20G", self.d, reload=True)
-            self.assertEqual(sc.call_count, 2)
+            self.assertEqual(sc.call_count, 4)                          # nor reloaded, nor changed live
             self.assertEqual(Path(self.path).read_text(), "[Slice]\nMemoryMax=4G\n")
 
     def test_off_means_no_slice(self):
@@ -505,7 +506,9 @@ class SliceSwap(RunCase):
 
     def test_remote_script_carries_the_choice(self):
         self.assertIn("MemorySwapMax=0", jobs.ensure_slice_script("18G", "20G"))
-        self.assertNotIn("MemorySwapMax", jobs.ensure_slice_script("18G", "20G", swap=True))
+        allowed = jobs.ensure_slice_script("18G", "20G", swap=True)
+        self.assertNotIn("MemorySwapMax=0", allowed)  # neither in the file nor in the live change
+        self.assertIn("MemorySwapMax=infinity", allowed)  # a slice that had swap off gets it back live
 
 
 class Verdict(unittest.TestCase):

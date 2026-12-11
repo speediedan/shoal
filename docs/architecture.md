@@ -597,8 +597,9 @@ minutes). The per-job value is `job run --memory-max`, else `[jobs] memory_max` 
 `25%`; a bare number is GiB); 0 or empty turns that ceiling off, and with both slice values off a job runs outside the
 slice. The slice unit file is written under the user's systemd config dir on whichever host runs the job (over the
 same ssh call for `--on` and remote placements) when it is missing, or when it carries shoal's marker line and its
-limits changed, followed by one `daemon-reload`; a file without the marker is the operator's and is left alone
-(`SHOAL_SYSTEMD_USER_DIR` redirects it, without a reload, for the selftests). An `ExecStopPost` records the unit's
+limits changed, followed by one `daemon-reload` and a `set-property --runtime` of the same limits: a reload alone left a
+running slice's cgroup at its old limits (2026-12-11, `jobs.slice_live_props`). A file without the marker is the operator's
+and is left alone (`SHOAL_SYSTEMD_USER_DIR` redirects it, without a reload or a live change, for the selftests). An `ExecStopPost` records the unit's
 `$SERVICE_RESULT` in `<unit>.result` beside its rc file, because a collected transient unit forgets its result and the
 OOM stop kills the exit-code wrapper too: `job wait` then prints `JOB-VERDICT <unit> result=oom-kill exit=<rc|->`
 with the ceilings the job ran under and what to change, instead of `UNIT-GONE-NO-STATUS`. The job meta records the
