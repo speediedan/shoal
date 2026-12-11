@@ -43,7 +43,8 @@ STRIP_PREFIXES = ("HERDR_", "ZELLIJ", "HC_SCOPE")
 CARD_REFRESH_S = 15
 # a standalone card that reports its session: each refresh lists `claude agents` (about 0.4 s of CPU), so half a role card's rate
 SEAT_REFRESH_S = 30
-# a Muse or Codex seat's card reads its harness's status line (no listing): a declared wait or a turn shows within a minute
+# a Muse, Codex or OpenCode seat's card reads its harness's status line (no listing): a declared wait or a turn shows within a
+# minute
 NATIVE_SEAT_REFRESH_S = 60
 # measured 2026-10-12 under a pty: Ctrl+Z ends `claude attach` (exit 0) and Ctrl+C ends the opencode
 # client; the session keeps running either way, and the card comes back
@@ -1163,8 +1164,8 @@ class _SeatReport:
         if harness == "claude":
             rep = self.ui_app.standalone_report(ui_status.claude_rows_cached()[1] if rows is None else rows, session, job,
                                                 self.label)
-        else:  # Muse and Codex: the harness's status line, so a declared wait shows instead of the app's bare idle
-            rep = self.ui_app.native_report(harness, session, self.label)
+        else:  # Muse, Codex and OpenCode: the harness's status line, so a declared wait shows instead of the app's bare idle
+            rep = self.ui_app.native_report(harness, session, self.label, _seat_entry(self.label).get("cwd", ""))
         if rep is None:
             return ""
         if self.prev == "working" and rep["state"] == "idle":
@@ -1258,7 +1259,7 @@ def _standalone_loop(harness: str, session: str, label: str, host: str = "", job
                 f"this card hosts the {harness.capitalize()} client itself: quit {harness} to come back here; the "
                 "session is saved on disk and [enter] resumes it (a name that does not exist yet starts a new session)")
         osc = ""
-        if seat is not None and harness in ("claude", "muse", "codex"):
+        if seat is not None and harness in ("claude", "muse", "codex", "opencode"):
             try:
                 osc = seat.text(session, job, listed[1] if listed else None, harness=harness)
             except Exception:  # noqa: BLE001 - a report never breaks the card
@@ -1270,7 +1271,7 @@ def _standalone_loop(harness: str, session: str, label: str, host: str = "", job
         sys.stdout.flush()
         # a card that reports refreshes far more often: its 5 minutes was too slow for a live state
         k = _getkey(SEAT_REFRESH_S if seat is not None and harness == "claude" else
-                    NATIVE_SEAT_REFRESH_S if seat is not None and harness in ("muse", "codex") else 300)
+                    NATIVE_SEAT_REFRESH_S if seat is not None and harness in ("muse", "codex", "opencode") else 300)
         if k in ("q", "Q"):
             return 0
         if k in ("\r", "\n"):

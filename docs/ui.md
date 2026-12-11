@@ -124,8 +124,10 @@ Standalone seats (`ui_app.standalone_agent`) take the same groups from their ses
 
 A finished reply needs you until you dismiss it (maintainer, 2026-11-11, replacing the 2026-11-08 reading of every
 reply as held). A declared wait covers the turn that declared it: a later turn's end lapses it unless the seat declares it
-again, as a role writes a fresh sleep status each turn. Muse and Codex seats report from their harness's status line
-(`ui_app.native_report`): working while a turn runs, else what they declared, else held. A seat with an attached client
+again, as a role writes a fresh sleep status each turn. Muse, Codex and OpenCode seats report from their harness's
+status line (`ui_app.native_report`): working while a turn runs, else what they declared, else held. OpenCode's line
+comes from its server, which answers whether or not a client is attached: before 2026-12-10 an OpenCode seat's card
+reported nothing, so the seat left the agents list as soon as its client was detached with Ctrl+C. A seat with an attached client
 reads as its session does: its card keeps the labels current through an attach whatever the harness (2026-11-14:
 an attached Muse seat had kept a cleared `session-blocked` for an hour), and a Muse or Codex seat's declared wait
 lapses at a turn end its card saw, since those harnesses report none. A Muse turn waiting on its subagents counts

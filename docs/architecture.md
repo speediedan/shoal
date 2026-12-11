@@ -2947,8 +2947,8 @@ beside Files and Changes) are patched copies of Herdr's mods, redone when the sh
 block on Herdr's mod), and name each role in its shoal's color on its real host, or offer host-wide actions;
 `shoal-agents` also orders its Priority view by the derived agent state each card writes on its terminal
 (`shoal.group`, `shoal.state`: `ui_app.role_agent` from a status row's `agent`, `ui_app.standalone_agent` from a seat's
-report and registry entry: a Claude seat's job state with its background tasks and last turn's end, a Muse or Codex seat's
-status line (`native_report`), the wait it declared with `ui wait`, and a reply dismissed with `dismiss --session`,
+report and registry entry: a Claude seat's job state with its background tasks and last turn's end, a Muse, Codex or
+OpenCode seat's status line (`native_report`; OpenCode's from its server, so a seat detached with Ctrl+C stays listed), the wait it declared with `ui wait`, and a reply dismissed with `dismiss --session`,
 [`ui.md`](ui.md)), with Herdr's status on the same scale for a row that has none. A role card whose terminal reports
 its attached client (`app=claude-code`, kept at a question or permission prompt) keeps the card's own icon, its
 provider's with the account's badge, from the app's `programs.json` (`shoalProgram`, read at most once a minute);

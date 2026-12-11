@@ -2612,6 +2612,24 @@ for line, want in (("ab status:busy", "working"), ("ab status:busy attached acti
         assert ui_app.native_report("muse", "s", "lc")["state"] == want, (line, want)
     finally:
         _muse.status_line = orig_sl
+# 2026-12-10: an OpenCode seat's card reported nothing, so the seat left the agents list once its client was detached
+# (Ctrl+C); its server's status line is there either way. An unknown session or an unreadable server gives no report.
+import inspect as _inspect, json as _json, os as _os
+import ui_view as _uv
+_fs = _os.environ.get("SHOAL_FAKE_SESSIONS")
+_os.environ["SHOAL_FAKE_SESSIONS"] = _json.dumps({"opencode": {"ses_b": "ses_b status:busy directory:/w",
+                                                                "ses_i": "ses_i status:idle directory:/w"}})
+try:
+    assert ui_app.native_report("opencode", "ses_b", "oc")["state"] == "working"
+    assert ui_app.native_report("opencode", "ses_i", "oc", "/w")["state"] == "idle"
+    assert ui_app.native_report("opencode", "ses_gone", "oc") is None, "no line: no report, not a wrong idle"
+finally:
+    if _fs is None:
+        _os.environ.pop("SHOAL_FAKE_SESSIONS", None)
+    else:
+        _os.environ["SHOAL_FAKE_SESSIONS"] = _fs
+_loop = _inspect.getsource(_uv._standalone_loop)
+assert 'harness in ("claude", "muse", "codex", "opencode")' in _loop, "an OpenCode seat's card reports its session"
 tip = next(n for o, n in ui_app.CLONES["agents"][1] if o.startswith('\n        .on_click(() => run("pane.focus"'))
 assert 'el.tooltip(shoalTip(a))' in tip and 'shoalLabel(a, "shoal.detail")' in helper, tip
 # the clone's sections, run under Node on stand-in terminals: the group decides, Herdr's status where there is none
@@ -2908,7 +2926,7 @@ try:
     # 2026-11-14: a Muse or Codex seat reports no turn end, so its declared wait lapses at one its card saw
     import ui_view as uv
     native = iter([{"state": "working"}, {"state": "idle"}])
-    ui_app.native_report = lambda h, s, l: dict({"kind": "", "turn": "idle", "msg": "", "bg": 0, "ended": "", "title": "",
+    ui_app.native_report = lambda h, s, l, cwd="": dict({"kind": "", "turn": "idle", "msg": "", "bg": 0, "ended": "", "title": "",
                                                  "app": l}, **next(native))
     waited = {"wait": {"on": "ext:rev", "since": "2026-01-01T00:00:00Z", "sub": "session-blocked"}}
     uv._seat_entry = lambda label: waited
