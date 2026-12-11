@@ -190,6 +190,19 @@ def peer_request_wakes(view: View, slug: str, m: dict) -> bool:
     return view.is_idle(slug) or st.get("state") == "waiting"
 
 
+def holder_mail_wakes(view: View, slug: str, m: dict) -> bool:
+    """A direct msg from the role this one waits on wakes it (measured 2026-12-10: jlens-research sat in a
+    session-blocked wait on looped-lens while looped-lens's mail handing it the next item never woke it, and
+    the seat had to `msg --wake` as user). The blocker speaks for the wait itself, so kind and ack do not
+    matter; a broadcast does not wake, and neither does the holder's mail to a role waiting on something else."""
+    if m.get("to") != slug or m.get("by") in ("user", "shoal") or m.get("by") == slug:
+        return False
+    st = view.role_state(slug) or {}
+    if st.get("state") != "waiting" or st.get("sub") != "session-blocked":
+        return False
+    return str(st.get("blocked_on") or "").split(":", 1)[0] == m.get("by")
+
+
 def time_wait_idle(view: View, slug: str) -> bool:
     """A role waiting on a `time:` target with no job unit of its own running is idle as far as offers go: its next
     boundary may be hours away and nothing it runs needs it before then (measured 2026-12-08: a role slept 2.5 h on a
@@ -207,8 +220,9 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
     With spec `features.workwake` (architecture doc §3.3) only WORK wakes the role: an
     offer while it is idle or in a `time:` wait with no job running (`time_wait_idle`), or a `--now` offer from user, a change to
     its ACTIVE item, board candidates when idle with nothing queued, or a health wake
-    request. Msgs are mail (read by `shoal next`), except a `user` msg sent `--wake` and a peer's ack-requested
-    request to a role between turns (peer_request_wakes)."""
+    request. Msgs are mail (read by `shoal next`), except a `user` msg sent `--wake`, a peer's ack-requested
+    request to a role between turns (peer_request_wakes), and a direct msg from the role a session-blocked
+    wait names (holder_mail_wakes)."""
     out = []
     workwake = bool((getattr(spec, "features", {}) or {}).get("workwake")) if spec is not None else False
     idle = view.is_idle(slug) if workwake else True
@@ -233,7 +247,8 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
     # mid-turn, or deferred for background work, is older than the turn-end queue write that should release it,
     # and a role that wrote that queue without `next` never saw it (measured 2026-10-26: two held wakes lost)
     for m in view.msgs_to(slug, since_ts=mail_read_since(view.ledger.sid, slug)):
-        if workwake and not (m.get("by") == "user" and m.get("wake")) and not peer_request_wakes(view, slug, m):
+        if workwake and not (m.get("by") == "user" and m.get("wake")) and not peer_request_wakes(view, slug, m) \
+                and not holder_mail_wakes(view, slug, m):
             continue  # mail, not a wake
         out.append((m["id"], f"MSG {m['by']}->{m['to']} [{m.get('kind', 'info')}] {short(m.get('text', ''), 120)}"
                     + (" (ack requested)" if m.get("ack") else "")))

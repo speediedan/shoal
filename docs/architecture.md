@@ -244,6 +244,9 @@ claim on, or withdrawal of, its active item; a health wake request. **Msgs are m
 prints them, and they wake nobody unless `user` sends one with `--wake`, or a peer role sends a `request` with
 `--ack` to a role between turns (idle, or waiting): that one wakes it at once rather than at the health ladder's
 10-minute unacked-work wake (`ledger_watch.peer_request_wakes`). A working role reads it at its boundary.
+A direct msg from the role a `session-blocked` wait names (`blocked_on`) also wakes the waiter, whatever its
+kind (`ledger_watch.holder_mail_wakes`): the blocker speaks for the wait itself (measured 2026-12-10, a
+handoff mail from the blocking role never woke the waiter, and the seat had to wake it as user).
 So a peer's notice that a resource a waiting role needs is free goes as `--kind request --ack`: sent as `info`, it
 waited for the role's next boundary (measured 2026-12-02: a role waiting on one reservation slept about 4 h beside a
 GPU another had freed, its peer's mail saying so unread). `msg` keeps plain mail plain, and prints a one-line hint
