@@ -2,49 +2,41 @@
 
 ## Your ledger watcher
 
-Your brief gives the exact `shoal ledger-watch` command. Arm it in the way your harness supports:
-- Claude Code (the default): a detached watcher (`--wake direct`, started once with
-  `setsid nohup ... &`, not as a background command). It delivers each wake to you directly between
-  your turns: your session is resumed with the wake as its prompt (stopped first when it sits idle at
-  its prompt). The watcher keeps running: no re-arm after a wake, and no time limit. An older brief may
-  say `--wake relay`; it means the same;
-- Claude Code under `direct_wake: dead`: a background command that re-invokes you when it exits (the
-  Bash tool with `run_in_background` and `timeout` 7200000, the 2 h maximum, never the Monitor tool,
-  which expires). Every kill costs you a turn; a kill is a wake: re-arm;
-- a detached process that sends its wake to your session id (opencode). It sends only between your
-  turns and keeps running after each wake, so it needs no re-arm; arming it again while it runs prints
-  `ALREADY ARMED` and changes nothing.
+Your brief names the watcher and who maintains it.
 
-**Rules:**
-- **Armed means proven.** Its pid is alive (`ps -p`) and matches the sidecar. Re-arm after every
-  wake and prove it in the same turn. A lane that acted on a wake and never re-armed is deaf.
-- **Prove a pid with two separate commands.** First read it: `cat /tmp/<id>/ledger-watch-<slug>.state`
-  (the `pid=` line). Then run `ps -p <that number>`. Never use
-  `$(...)` command substitution (`ps -p $(cat ...)`): it always needs a permission prompt in a
-  harness with manual permissions, so the proof stalls on the maintainer.
-- **An exit is not a kill.** `ledger-watch` exits by design on every wake it delivers, and logs a
-  verdict line when it does. Tally kills only from notifications with status `killed`
-  (`shoal kill-audit`).
-- **Re-arm after a tool upgrade.** A running watcher keeps the code it loaded at spawn;
-  `shoal doctor` flags STALE-CODE.
-- **Record it in your plan_state** under `## Running monitors`: target, exact re-arm command,
-  owning session. A successor cannot re-arm what was never written down.
+- **Codex and Muse roles:** SHOAL owns the detached `--wake exec:<session>` watcher and starts one
+  headless turn per wake. Leave arming, re-arming and recovery to SHOAL. The `WATCH` line in
+  `shoal next` reports its health.
+- **Claude Code with direct wake (default) and opencode:** arm the detached watcher from your brief
+  with `setsid nohup ... &` in a foreground shell tool call. Claude uses `--wake direct` and
+  opencode uses `--wake send:<session>`.
+  Both deliver between turns and keep running across wakes. Re-arm when the watcher dies or needs
+  a code refresh. An older Claude brief may say `--wake relay`, which uses direct delivery.
+- **Claude Code with `direct_wake: dead`:** arm the one-shot watcher from the brief using the Bash
+  tool's `run_in_background` and `timeout` 7200000 (two hours). Its exit wakes you. Re-arm after
+  each exit, including a `killed` notification. Use the Bash tool here because the Monitor tool
+  expires.
+
+For a watcher you arm, read `/tmp/<id>/ledger-watch-<slug>.state` with `cat` and then run
+`ps -p <pid>` as a separate command. Splitting the commands avoids command-substitution
+permission prompts. A one-shot watcher exits on delivery and writes a verdict. Count kills only
+from `killed` notifications (`shoal kill-audit`). A watcher keeps the code it loaded at spawn
+(`shoal doctor` flags STALE-CODE). Record its target, owning session and exact re-arm command
+under `## Running monitors` in your start doc. For a SHOAL-managed watcher, record that ownership.
 
 ## Waiting on CI, a lease, a job, or anything slow
 
-Every wait has a watcher of its own that wakes you: a job waiter (`shoal job wait`), a CI waiter,
-or a lease waiter. Each has one of two shapes:
-- **self-wake**, for long waits: it notifies your session and exits;
-- **foreground**, for short waits: a blocking poll inside the turn.
+Write a wait with a checkable target so SHOAL can resolve it. Keep short polls inside the
+turn. For long waits use a durable job, a provider run or a lease and record its target
+(`job:<name>`, `gh-run:<owner/repo>:<id>` or `lease:<key>`, for example).
 
-A detached process that only writes a log is not a watcher, because an idle session never reads
-the log. That includes `setsid nohup shoal job wait ... &` in a harness whose background commands
-do not report back: it finishes, writes its verdict to a file, and wakes nobody.
-
-**A headless turn** (`codex exec`, `muse exec`) runs no waiter at all: a background command it
-starts ends with the turn, unfinished (`exit -1`). Record the wait with its target (`queue --wait
-<sub> --target job:<name>|gh-run:..|lease:..`) and end the turn: the watcher shoal runs for you
-starts your next turn when the target resolves.
+- If your harness reports background command completion back to the session, a job, CI or
+  lease waiter can provide that wake. A detached process that only writes a log needs a separate
+  delivery path.
+- In a headless `codex exec` or `muse exec` turn, use a SHOAL-managed job or lease for work
+  that must outlive the turn. With `waittargets`, the ledger watcher checks job and lease
+  verdicts. The health quorum checks recorded targets such as hosted CI. To check a completed
+  job's result or collect its outputs, run `shoal job wait` when you wake.
 
 **Run CI on the best pool host.** For local CI expected to take more than a few minutes, let the
 pool place it instead of queueing behind your own host's lease:
@@ -58,8 +50,8 @@ It picks the host with the earliest predicted finish (your own host on near-ties
 **pushed** SHA there (commit and push first, or pass `--ref`; a dirty or unpushed tree stays home), wraps
 the command in that host's lease with the right scope, and prints `JOB-PLACED`. Write results to
 `$SHOAL_JOB_OUT`: `job wait` copies them back to your host at the verdict. Pin a host with
-`--place <host>` for exact-hardware comparisons. Follow it with `job wait` and a `job:<name>` target as
-below; the job may move to another host while still queued (`JOB-MOVED`), and its waiter follows it.
+`--place <host>` for exact-hardware comparisons. Record a `job:<name>` target and use the wait
+path above. If the job moves to another host while queued (`JOB-MOVED`), the waiter follows it.
 
 **CI jobs that hold a lease have a runtime budget** (90 min by default, from the lease grant). Past it
 you are told once (`JOB-OVERRUN`) while the job progresses. A job with no progress for 20 min (idle CPU,
@@ -85,8 +77,8 @@ runs as `research-proto` (`--wait research-proto --target job:<name>`). A run th
 exiting (a fault it catches and logs, one card of a pool out of memory, a hang) takes `--alert-re '<regex>'` and
 `--stall-min <N> [--stall-paths <dir>[:<dir>...]]` on its `job run`: a new log line matching the regex, or N minutes
 with nothing written to the log or under those paths, ends your `job wait` with `JOB-ALERT` (exit 7) while the job
-runs on, and your watcher wakes you for one no waiter reported. Act on it (stop the job, fix and re-run, or let it run
-and re-arm the wait, which continues after that alert); do not write your own log-polling watcher for this.
+runs on. The ledger watcher can deliver an alert a waiter did not report. Inspect the alert and decide
+whether to stop and rerun the job or continue waiting. Use the job's existing alert mechanism.
 
 **Write the wait in one `queue` call, with a checkable target** (`--wait local-ci --holder "job
 <name>" --target job:<name>`). Do not follow it with a separate `shoal transition`: re-declaring a
@@ -120,5 +112,5 @@ and page the maintainer when a wake has no effect. You never need a self-check t
 
 `shoal job wait` yields with exit 75 and `RESCAN-DUE` when the role's matching job wait proof
 expires. The job unit keeps running: this is a revalidation boundary, not a failed computation.
-Run `next`, inspect the live target, write a fresh queue/wait and re-arm the monitor if still needed.
+Run `next`, inspect the live target, write a fresh queue/wait and make sure the corresponding wake path is ready.
 Do not mark the job failed or start duplicate work from this observer verdict.

@@ -2,20 +2,23 @@
 
 ## Raising an ask
 
-**Only the session that needs a decision asks for it, first-person, as a prompted question** with
-options that include a decline or hold. A grant relayed by another session is unverifiable from
-where you sit, and a question buried in a status report is not an ask.
+**The session that needs the decision asks first-person**, with options that include a decline
+or hold. Record the ask before surfacing it through the available question tool or the role
+Asks view. A grant relayed by another session is unverifiable from where you sit.
 
 1. **Run `next` first.** If it says USER OFFLINE, do not raise the question: record it with `shoal
    queue --ask "<question>"` and continue with unblocked work. It is raised when the maintainer
    returns.
-2. **Record the ask and a `user-auth` (or `user-design`) wait before calling the question tool.**
-   The tool blocks your turn until it is answered, so without the record your lane looks dead and
-   the health quorum pages about a stale wait.
+2. **Record the ask and a `user-auth` (or `user-design`) wait before prompting.** Keep a running
+   job or CI wait when the decision only affects later work. A blocking prompt holds the turn,
+   and a tool that submits the question asynchronously leaves the decision pending until a reply
+   arrives.
 3. **Build the question sets with `shoal asks --shoal <id> --slug <you> --question-json`.** It
    labels every PR from live data (title, state, head, checks), so a question can never describe a
-   different PR from the one being merged. Raise every set, one question-tool call per set, at most
-   four questions each.
+   different PR from the one being merged. Use the question tool exposed to the current turn that
+   can reach the maintainer. Claude Code uses `AskUserQuestion`. In Codex, use the client question
+   tool when callable and supported for this decision. Split each set to the tool's per-call limit.
+   With no suitable tool or client, follow the headless path below.
 4. **Every merge ask offers grant, defer, delegate and deny,** and names the stacked or parallel
    work you will do meanwhile. Never leave a bare merge-or-nothing choice.
 5. **After the answers,** remove each answered ask with `queue --answered <n>` (or its id, which does
@@ -41,11 +44,7 @@ where you sit, and a question buried in a status report is not an ask.
 8. **When the maintainer comes back to a held ask:** an answer that names it (`next` says
    `your HELD ask h<k>`) is acted on and removed with `queue --answered <id>`; if they ask for it
    ("what did you need from me?"), open it with `queue --reopen-ask h<k>` and raise it with the
-   question tool, built from `shoal asks --question-json` as in steps 2 to 5.
-
-**Never end a turn with a question to the maintainer in plain text.** Every question that needs
-their decision goes through the question tool, built from `shoal asks --question-json`; a question
-in your reply text is not an ask (nothing records it, and nothing shows it to them again).
+   available question path as in steps 2 to 5.
 
 ## Answers from the Asks dialog
 
@@ -61,20 +60,22 @@ question, in any harness:
    an ask you no longer have: do not apply that answer to another ask. Tell the maintainer
    (`msg --to user`), and raise the ask again if it still applies. A line that opens like one of your
    asks whose text has changed (a new head SHA, say) is not a grant for the new text: confirm first.
-3. **An answer can close your open question.** If your question prompt is still open when a dialog
-   answer arrives, shoal stops that turn and resumes you with the answer. Your wake then starts with
+3. **An Asks answer can close a Claude Code question.** If a Claude Code prompt is still open when
+   a dialog answer arrives, SHOAL stops that turn and resumes you with the answer. Your wake then starts with
    YOUR OPEN QUESTION WAS CLOSED. Take the answer from `next`, and raise again only what it leaves
    open. If a client is attached to your session, the answer waits for the person there instead.
 
 ## Headless turns (Codex, Muse)
 
-A turn started by `codex exec` or `muse exec` has no terminal and no question tool, so it never
-prompts. Its asks are still first-person, and the maintainer still answers from a set of choices:
+SHOAL's unattended `codex exec` and `muse exec` wakes have no attached client to answer a prompt.
+Use the same route in any turn without a suitable question tool and client.
 
 1. **Record the ask** with `shoal queue --ask "<question>"`: your role, the item, and for a merge the
    PR and its head SHA. Write the question, not the options: the viewer's Asks view shows every
    recorded ask with its answer set (grant, defer, delegate review and deny for a merge; grant,
-   defer and deny otherwise), the same set `shoal asks` builds for the question tool.
+   defer and deny otherwise), the same set `shoal asks` builds for the question tool. In the final
+   response, give the full pending question, scope, choices and ask ID if known, and point the
+   maintainer to that role's **Asks** view.
 2. **Keep it recorded.** A still-valid ask from an earlier session of your role stays as it is:
    grants never transfer, but the ask is yours to keep, so do not clear it only to record it again.
 3. **The answer arrives as mail**, `re ask <n> [<id>] "<opening words>": <choice>. <detail>`, read
@@ -108,7 +109,7 @@ boundary re-verifies what it deferred while they were away (recording any questi
 1. Re-verify every recorded ask against current state. The LIKELY-STALE hints in `next` (merged
    or closed PRs, finished items) are a start, not a verdict.
 2. Drop the ones that no longer apply, with a reason.
-3. Raise the rest as question sets, following steps 2 to 5 above.
+3. Surface the rest through the available question tool or the role Asks view as above.
 
 ## A question while your job runs
 

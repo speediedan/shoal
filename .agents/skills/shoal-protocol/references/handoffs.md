@@ -46,6 +46,7 @@ any harness can consume them.
 
 ## The successor's first act
 
-Before any work, ask the maintainer first-person for ALL of the `grants-needed` items in ONE
-question, with a grant or deny option on each and your stacked-work option. This is the only
-sanctioned interactive step of a restart.
+At your first boundary, ask first-person for the `grants-needed` items still uncovered.
+Use a supported question tool, or record a first-person ask listing the items for the role's
+Asks view in a headless turn. Include grant and decline choices and state which work can
+proceed while the decision is pending. See `asks-and-offline.md`.

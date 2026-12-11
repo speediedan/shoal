@@ -7,18 +7,16 @@ map.
 ## Active
 
 1. **Is the session mid-turn?**
-   - Claude: `claude agents --json`, the row's `state` field (`working`, `blocked`, `done`). Never
-     read `status`: it reads `busy` while any background task runs, including the role's own
-     watcher.
-   - opencode: the server's session status (`status:idle` or busy).
-   - Muse: a held automated turn lock is work in progress; an interactive attachment alone is
-     not. Compare `attached active|quiet` with the native `session.jsonl` mtime. Unknown activity
-     is not work. Role cards should be in the live observer; native interaction holds wakes until
-     `/exit`, and the WATCH line of `shoal next --peek` says `holding N event(s) for an attached
-     client pid <n>` while it does. Do not stop a productive turn merely to attach (FM-21). While
-     the maintainer is offline the quorum ends a card's client held past an hour itself
-     (`detach_cards`): a hold that outlives that is a client started by hand ("not a card's
-     viewer" in the health log), a failed SIGTERM ("detach FAILED"), or the feature turned off.
+   - Claude Code: use the job's `tempo` turn signal, which SHOAL normalizes. Both `status` and
+     `state` in `claude agents --json` can report activity from background work (FM-1).
+   - opencode: use the server's session status (`status:idle` or busy).
+   - Codex and Muse: use the automated exec turn lock. When the viewer reports an attached
+     native client, check recent writes to the Codex rollout JSONL or Muse `session.jsonl`
+     before counting it as work. A quiet client can still hold wakes. Read the `WATCH` line in
+     `shoal next --peek` and return the client to the read-only role card when it is safe
+     (FM-21). While the maintainer is offline, the quorum can end a card's client after an
+     hour (`detach_cards`). A longer hold warrants checking whether the client was started
+     by hand, the detach failed, or the feature is off.
 2. **Is it making progress?**
    - When it last wrote to the ledger (`shoal show`, last event).
    - The tail of its transcript: a recent tool call, and no long-pending tool call or question.
@@ -38,15 +36,14 @@ map.
    is not. For `job:<name>`, check the unit (`systemctl --user show`), its rc file and its log
    progress. For GPU or host-memory work, check that it runs under the lease.
 3. **A watcher will fire when it ends:**
-   - The waiter process is alive.
-   - Its command waits on the same name as the target.
-   - It has no expired timeout, and it is not piped through something that can block.
-   - Its parent chain reaches the session (a background command the harness reports back on).
-   - A `setsid`/`nohup` waiter in a harness that does not report background exits wakes nobody;
-     with `waittargets`, the ledger watcher's target check is the backstop.
-4. **History, before calling a monitor faulty:** for the role's recent jobs, compare each unit's end
-   time with the session's wake (the task notification in the transcript) and its next ledger
-   write.
+   - For a harness waiter, verify the pid, target, timeout and completion delivery path.
+     A parent chain to the session counts when the harness reports the command's completion.
+   - For a headless Codex or Muse role, verify the SHOAL-managed ledger watcher via `WATCH`
+     and check that it can resolve the recorded target. The same target check backs up
+     harness waiters when `waittargets` is enabled. Check for an attached client holding delivery.
+4. **History, before calling a monitor faulty:** compare each recent job unit's end time with
+   the delivered wake (ledger watcher verdict or harness task notification), the role's next
+   turn and its next ledger write.
    - A wake within seconds, followed by minutes of work, is healthy.
    - A long gap with no wake is the fault.
    - Long jobs (a runner that yields to CI, or lease queueing) are not faults.
@@ -81,8 +78,9 @@ map.
 
 - **Pages and wakes since the last review:** count them by condition. A condition that keeps
   climbing to a page while the role renews the same state is a mechanism gap, not a lane failure.
-- **Orphaned waiters:** waiter processes whose parent is init, or that poll paths that no longer
-  exist. List them with their start times; remove them only with the operator's approval.
+- **Orphaned waiters:** check for a missing owning session, a stale target or a lost delivery
+  path. A detached SHOAL watcher can have init as its parent. List confirmed orphans with
+  their start times and remove them only with the operator's approval.
 - **Instruction drift:** a versioned instruction edit left uncommitted makes the sync hook fail
   every other lane's commit. Run the sync `status` across all harnesses.
 - **Instrument availability:** a harness CLI that fails (for example during a self-update) blinds

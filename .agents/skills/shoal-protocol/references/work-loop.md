@@ -58,12 +58,13 @@
 | `RESCAN EXPIRED` | your wait is unproven: re-verify it, re-raise the ask, or pivot to the next unblocked item |
 | `AUX` | you are the residual lane: stay out of the named lanes' work |
 | `BOARD` | ranked candidates when your queue is short (score, why, excerpt) |
-| `WATCH ... NOT RUNNING` | re-arm your watcher after this boundary |
+| `WATCH ... NOT RUNNING` | re-arm a role-managed watcher. For Codex or Muse, check the quorum recovery path. |
 
 ## Sleep statuses
 
 Sleep only on a real wait or an empty queue:
-- **Waiting:** arm the waiter first, then `queue --wait <sub> --holder <who> --target <kind:ref>`.
+- **Waiting:** set up delivery through your harness waiter or SHOAL, then
+  `queue --wait <sub> --holder <who> --target <kind:ref>`.
   The substates are `local-ci`, `remote-ci`, `research-proto`, `research-window`, `session-blocked`,
   `upstream`, `user-auth`, `user-design` and `queue-empty`. The target lets the health quorum check the wait for you
   (`job:<name>`, `lease:<key>`, `gh-run:<owner/repo>:<id>`, `gh-pr:<owner/repo>#<n>`,
@@ -122,7 +123,8 @@ contract is not handed over; you are woken (`context-doc`) to fix it. In `page` 
 refreshed since the advisory or missing a required section; `shoal doc-check <doc>` says which (the
 contract: shoal `docs/start-doc.md`). It is also refused for a doc naming a job folder still on this host,
 since that folder goes when your incarnation is pruned: keep anything the doc names somewhere durable, such
-as `tools/` beside the doc, not under `$CLAUDE_JOB_DIR`. The operator, or the quorum in `auto` mode, restarts you on that doc. Never restart
+as `tools/` beside the doc so they outlive the harness job directory. The operator, or the quorum
+in `auto` mode, restarts you on that doc. Never restart
 yourself, and never mark `--restart-ready` with an item active.
 
 If a handover now would break an active critical path (a run whose result you must act on the moment it lands, a
@@ -165,15 +167,16 @@ the work by what outlives the role: repository knowledge and the wiki first, you
 
 ## Wakes
 
-You are woken by new work while you are idle, a change to your active item, a wait you armed, or a
-health wake. Every wake text starts with the offline banner when the maintainer is away. Handle a
-watcher notification with status `killed` exactly like a wake: `next`, act, re-arm, and prove the new
-pid in the same turn (two separate commands, `cat` the sidecar then `ps -p <that number>`, never
-`$(...)`; see `watchers-and-waits.md`).
+New work, changes to your active item, resolved waits and health checks can wake you.
+Every wake text starts with the offline banner when the maintainer is away. On a `killed`
+notification from a one-shot watcher, run `next`, act, re-arm, and prove the new pid in the
+same turn. Headless Codex and Muse roles leave their detached watcher to SHOAL. See
+`watchers-and-waits.md`.
 
 ## Work that must survive
 
-Long local work (test suites, renders) never runs as a harness background command, because a
-harness can reap those. Run it as a job unit (`shoal job run --shoal <id> --slug <you> --name <n> --
-<cmd>`) and wait on it with a background `shoal job wait`. Work needing a shared resource runs under
-the lease provider (`providers.md`).
+Run long local work such as test suites and renders in a job unit
+(`shoal job run --shoal <id> --slug <you> --name <n> -- <cmd>`). Record a `job:<n>` wait.
+On a harness with a completion callback, a background `shoal job wait` can deliver the result.
+In a headless turn, leave delivery to SHOAL's watcher and collect the result on wake.
+Work needing a shared resource runs under the lease provider (`providers.md`).

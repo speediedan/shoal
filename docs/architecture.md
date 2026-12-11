@@ -2107,6 +2107,12 @@ those copies, so a merged protocol change otherwise never reaches them. `--pull-
 too, so `--pull` from the home host reaches the skills on every host it pulls (they were left stale there until an
 upgrade ran on that host). `doctor` warns while any copy is stale.
 
+The bundled protocol, operator and health review skills distinguish how each harness delivers wakes. SHOAL owns
+the detached ledger watcher for Codex and Muse roles, whose headless turns wait on recorded targets and surface
+decisions through the role's Asks view. A session with a supported client question tool records the same ask
+before prompting. A standalone seat has no role watcher or role asks. Its saved registry entry supports
+between-turn wake delivery from an external monitor.
+
 `restart --only <slugs>` relaunches a subset. Its start-doc checks fail only on the roles it
 relaunches; a problem in a kept role's doc prints as info. Once any session has launched, the spec
 (new ids, seqs, incarnation and generation record) is saved whatever the exit code, so a launched
