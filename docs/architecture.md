@@ -3067,7 +3067,12 @@ health quorum relaunches it from its start doc within minutes, or run shoal rest
 and its checkpoint stands. Both check every CLI they need before anything stops.
 A standalone seat can explicitly use `--no-prepare` when its checkpoint validates, has no live job-folder
 references and the source is already idle. `OpenChamberBackend.create` sends a supplied resume brief with
-the requested model and effort (`--variant`); role startup creates an empty session and sends separately.
+the requested model and effort (`--variant`); role startup creates an empty session and sends separately,
+with the role's model and effort on that send and on every later wake send (ledger-watch `send:`, backend
+`wake`, heartbeat WAKEUP-READ, seat wakes and checkpoint requests). Measured 2026-12-11: the restart brief
+and the wake sends dropped effort, so OpenCode roles restarted at variant `default` however the spec read,
+and only a manual `/effort` in the TUI set the session's variant (a prompt sent with `--variant` sets it
+persistently; the session update API ignores the field).
 
 Three cases the 2026-11-09 seat moves hit by hand are now part of the flow:
 - **An open question.** A Claude session stopped at a question prompt is never between turns, so a checkpoint

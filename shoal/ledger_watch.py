@@ -753,8 +753,13 @@ def fire(wake: str, text: str, repo_dir: str, ecosystem: str = "muse", model: st
         return True
     if wake.startswith("send:"):
         sid = wake[len("send:"):]
-        r = subprocess.run(["openchamber", "session", "send", "--session", sid, "--dir", repo_dir,
-                            "--prompt", text], capture_output=True, text=True, timeout=60, env=_ENV)
+        argv = ["openchamber", "session", "send", "--session", sid, "--dir", repo_dir,
+                "--prompt", text]
+        if model:
+            argv += ["--model", model]
+        if effort:
+            argv += ["--variant", effort]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=_ENV)
         if r.returncode != 0:
             print(f"ERROR: wake send to {sid} failed rc={r.returncode}: {(r.stdout + r.stderr).strip()[-200:]}")
             return False

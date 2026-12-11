@@ -214,6 +214,15 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--model") + 1], "example/model")
         self.assertEqual(argv[argv.index("--variant") + 1], "high")
 
+    def test_seat_wake_forwards_effort_to_the_opencode_send(self):
+        entry = dict(self.entry, harness="opencode", session="ses-seat", model="opencode-go/muse-ember-1.1-free", effort="max")
+        sent = []
+        backend = types.SimpleNamespace(send=lambda *a, **k: sent.append((a, k)))
+        with patch.object(flow, "standalone_entry", return_value=entry), patch.object(flow, "between", return_value=True), \
+             patch.object(flow, "is_self", return_value=False), patch.object(backends, "get", return_value=backend):
+            self.assertEqual(flow.wake_seat("example-seat", "wake text"), "woken: send")
+        self.assertEqual(sent[0][1], {"model": "opencode-go/muse-ember-1.1-free", "effort": "max"})
+
     def test_opencode_role_creation_without_a_brief_does_not_double_send(self):
         backend = backends.OpenChamberBackend()
         created = subprocess.CompletedProcess([], 0, "created ses_new123", "")
