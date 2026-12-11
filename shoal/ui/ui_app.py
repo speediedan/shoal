@@ -272,16 +272,26 @@ def cmd_seat_dismiss(key: str, undo: bool = False, dry_run: bool = False) -> int
     return 0
 
 
-def native_report(harness: str, session: str, label: str) -> dict | None:
-    """{state, kind, title, msg, turn} for a Muse or Codex standalone seat, from its harness's status line: working while
-    a turn runs (an attached client counts only while its journal moves), else idle. Neither reports a turn's end."""
+def native_report(harness: str, session: str, label: str, cwd: str = "") -> dict | None:
+    """{state, kind, title, msg, turn} for a Muse, Codex or OpenCode standalone seat, from its harness's status line:
+    working while a turn runs (an attached Muse or Codex client counts only while its journal moves), else idle. None
+    reports a turn's end. OpenCode's line comes from its server (`openchamber session status`), which runs whether or
+    not a client is attached: without this, a seat whose client was detached (Ctrl+C) had no report and left the
+    agents list (2026-12-10)."""
     try:
-        import importlib
-        mod = importlib.import_module({"muse": "muse", "codex": "codex_harness"}[harness])
-        line = mod.status_line(session)
+        if harness == "opencode":
+            from backends import get as get_backend
+            line = get_backend("opencode").status(session, cwd or os.path.expanduser("~"))
+        else:
+            import importlib
+            mod = importlib.import_module({"muse": "muse", "codex": "codex_harness"}[harness])
+            line = mod.status_line(session)
     except Exception:  # noqa: BLE001 - no report rather than a wrong one
         return None
-    busy = "status:busy" in line and ("attached" not in line or " active" in line)
+    if harness == "opencode" and "status:" not in (line or ""):
+        return None  # an unreadable server or an unknown session: no report rather than a wrong idle
+    busy = (("status:busy" in line and ("attached" not in line or " active" in line))
+            or "status:running" in line or "status:working" in line)
     return {"state": "working" if busy else "idle", "kind": "", "need": "", "title": f"standalone/{label}",
             "msg": "running a turn" if busy else "between turns", "turn": "working" if busy else "idle", "bg": 0, "ended": ""}
 
