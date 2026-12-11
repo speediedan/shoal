@@ -1235,6 +1235,10 @@ own, so it runs to its end and its result waits too. The code holds this in four
 - A relaunch of a parked role is saved as soon as the session exists, before its loop is proved (up to 10 minutes a role);
   until then the role worked while the spec still called it parked. A launch that fails or is deferred keeps the park
   record, so its `--until` still brings it back. `aux-launch` ends the park of the role it launches.
+- A role new to the spec (`add-role`) is saved the same way, as soon as its session exists: its first `next` must find it.
+  Saved only at the end, two new roles ran `next` against a spec without them, were refused, and offered to run
+  `add-role --keep` on themselves. The refusal (`roles.not_a_role_text`, in `next`, `queue`, `transition` and the
+  digest) tells a just-launched role to wait and run the command again, and never to add, restart or move itself.
 - What the code cannot prevent is found: `parked-live` (above) pages when a role recorded as parked has a running session
   (someone resumed it by hand, or its stop did not take), a turn or client on it, or a `ledger-watch`
   (`park.live_while_parked`). Parking it again stops a Claude session that runs again.

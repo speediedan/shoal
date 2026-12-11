@@ -59,7 +59,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "telemetry"))
 import config  # noqa: E402
 
-from roles import ShoalSpec, contexts_dir, data_dir, find_spec, scope_to_context  # noqa: E402
+from roles import ShoalSpec, contexts_dir, data_dir, find_spec, not_a_role_text, scope_to_context  # noqa: E402
 
 PASS_CLASSES = ("out-of-lane", "blocked", "needs-maintainer", "needs-hardware", "duplicate-or-stale")
 EXCERPT_CHARS = 600
@@ -876,7 +876,7 @@ def cmd_triage(a) -> int:
         print(f"ERROR: no ledger for {spec.sid}")
         return 1
     if spec.role(a.slug) is None:
-        print(f"ERROR: {a.slug} is not a role in {spec.sid}")
+        print(f"ERROR: {not_a_role_text(spec, a.slug)}")
         return 1
     passes = []
     for p in a.pass_ or []:
@@ -931,7 +931,7 @@ def cmd_context(a) -> int:
     spec = ShoalSpec.load(path)
     targets = [spec.role(a.slug)] if a.slug else list(spec.roles)
     if a.slug and targets[0] is None:
-        print(f"ERROR: {a.slug} is not a role in {spec.sid}")
+        print(f"ERROR: {not_a_role_text(spec, a.slug)}")
         return 1
     cdir = contexts_dir(spec.sid)
     if a.action == "show":

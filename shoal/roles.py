@@ -395,6 +395,16 @@ def retired_text(spec) -> str:
             f"work; `shoal unretire --shoal {spec.sid}` brings the spec back")
 
 
+def not_a_role_text(spec, slug: str) -> str:
+    """The refusal for a slug the spec does not list. A role launched by `add-role` can reach its first `next` before the
+    spec that names it is saved (2026-12-11: lens-wsl and lens-scout both did, and each offered to run `add-role --keep`
+    on itself, the path that once made a stray duplicate role): tell it to wait and read again, never to add itself."""
+    return (f"{slug} is not a role in {spec.sid} (roles: {', '.join(r.slug for r in spec.roles)}). If you were just "
+            f"launched as {slug}, the operator's add-role may not have saved the spec yet: wait a minute and run the "
+            f"same command again. Never run add-role, restart or move-role for yourself; if it still refuses after 10 "
+            f"minutes, mail the operator")
+
+
 def host_of(role, spec=None) -> str:
     """The host a role's session runs on: its `server`, else the shoal's `home`; "" = this host."""
     return (getattr(role, "server", "") or (getattr(spec, "home", "") if spec is not None else "") or "")
