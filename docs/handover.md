@@ -94,6 +94,30 @@ shoal ui handover --list                                          # every saved 
   reset is not automatic yet.
 - **A failing doc** three hours after the advice shows as `STALLED` in `--list`.
 
+### Watchdog
+
+A seat's own mail watch (a harness task, or an external timer for a headless seat) is what wakes it. The watchdog is
+the safety net behind that path, run by the same feeder pass with no model calls (`shoal/ui/seat_watchdog.py`). It was
+built after the OpenCode operator seat went silent for an hour on 2026-12-11 and nothing noticed but the maintainer.
+
+```bash
+shoal ui watchdog --list                          # every saved session: setting, alert, last wake
+shoal ui watchdog <label|job> --mode on|off|auto  # auto (default) covers this host's operator seats only
+shoal ui watchdog --once [--dry-run]              # one pass now, as the feeder runs it every 5 minutes
+```
+
+- **Mail its watch missed.** Messages to `ext:<label>` in this host's shoals that arrived after the seat's last
+  recorded activity (its Claude transcript, its OpenCode message store, its Muse or Codex session file) and have waited
+  `mail_grace_min` (15) wake the seat between its turns, once per message, with the messages quoted. A wake that does not
+  land is retried at the next pass.
+- **A hung turn.** A turn that has run `hang_min` (45) with no activity raises an alert: the seat's row in the agents
+  list needs you (state `watchdog`) until the turn ends or moves again. Nothing is stopped for it.
+- **A harness that does not answer.** No answer to a status probe for `down_min` (10) raises the same alert, and keeps
+  the seat's row listed while nothing else reports it. Mail that came meanwhile is delivered once the harness answers.
+
+The limits are host settings in minutes (`[watchdog] mail_grace_min`, `hang_min`, `down_min`); the state is the
+registry entry's `watchdog_state`.
+
 ## The reset, per harness
 
 `Backend.reset(session, prompt)` is ecosystem neutral: a new conversation in the same seat, whose first message names the start

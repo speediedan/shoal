@@ -241,6 +241,9 @@ A standalone seat has no role queue. Check its session and registry state with
 handoff. A Claude seat can use a harness task that re-invokes it on completion. For a headless
 Codex or Muse seat, use an external event watcher, such as a user systemd timer that delivers
 through SHOAL's saved-seat wake path between turns. Keep pending events until delivery succeeds.
+Behind that path, the UI feeder's watchdog (`shoal ui watchdog --list`; on by default for operator
+seats) wakes the seat with `ext:<label>` mail its watch missed for 15 minutes, and raises a needs-you
+alert on its row for a turn with no activity for 45 minutes or a harness that stops answering.
 Standalone wait declarations below describe status. A separate watcher or peer delivery
 must provide the wake. Automatic context reset of a saved seat currently uses Claude's
 context gauge and idle state. In another harness, checkpoint the start doc and use a

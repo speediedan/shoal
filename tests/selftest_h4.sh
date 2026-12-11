@@ -2285,6 +2285,15 @@ assert park.handoff(spec, spec_path, "up", "gpt-y", "codex", True, True, "low") 
 assert "--set-model=up:gpt-y" in got[-1] and "--set-effort=up:low" in got[-1], got[-1]
 assert park.handoff(spec, spec_path, "up", "", "opencode", True, True) == 0
 assert "--set-model=up:" in got[-1] and not any(x.startswith("--set-effort") for x in got[-1]), got[-1]
+# 2026-12-11: a role launched with no effort gets its provider's default effort, recorded on the role, instead of whatever
+# its client last saved (an operator's `/effort medium` had saved medium for every Claude role's model); a named one stays
+import cli as _cli
+_r = __import__("types").SimpleNamespace(slug="up", ecosystem="codex", effort="")
+assert "xhigh" in _cli.default_effort(_r) and _r.effort == "xhigh", _r
+_r.effort = "low"
+assert _cli.default_effort(_r) == "" and _r.effort == "low"
+_r = __import__("types").SimpleNamespace(slug="up", ecosystem="opencode", effort="")
+assert _cli.default_effort(_r) == "" and _r.effort == "", "no default configured: left empty"
 # 2026-11-25: an explicit provider move pins the role there, so automatic balancing does not undo it at the next
 # automatic restart; `--no-pin` moves without one (and clears one); a handoff naming no provider leaves the pin alone
 assert "--set-provider-pin=up:codex" in got[-2] and "--set-provider-pin=up:opencode" in got[-1], got[-2:]

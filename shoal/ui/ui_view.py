@@ -1167,7 +1167,12 @@ class _SeatReport:
         else:  # Muse, Codex and OpenCode: the harness's status line, so a declared wait shows instead of the app's bare idle
             rep = self.ui_app.native_report(harness, session, self.label, _seat_entry(self.label).get("cwd", ""))
         if rep is None:
-            return ""
+            wd = _seat_entry(self.label).get("watchdog_state")
+            if not (isinstance(wd, dict) and wd.get("alert")):
+                return ""
+            # its harness does not answer, so nothing reports the seat: the watchdog's alert keeps its row (needs you)
+            rep = {"state": "idle", "kind": "", "need": "", "title": f"standalone/{self.label}", "msg": "", "turn": "dead",
+                   "bg": 0, "ended": ""}
         if self.prev == "working" and rep["state"] == "idle":
             self.ended = _iso(time.time())
         self.prev = rep["state"]

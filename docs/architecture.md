@@ -3118,7 +3118,9 @@ Three cases the 2026-11-09 seat moves hit by hand are now part of the flow:
 - **Provider defaults (2026-11-14).** A move to another provider with no model or effort named records
   `config.provider_default(eco)` (`[provider_defaults.<eco>]` in the host config) on the role or seat, so the new
   session never inherits the provider client's last saved choice (Codex keeps a model picked in its interactive client
-  as its default) and a later move back gets the configured default again.
+  as its default) and a later move back gets the configured default again. A role launched with no effort at all
+  (`start`, `add-role`, a restart of such a role) gets the same default effort recorded (`cli.default_effort`,
+  2026-12-11: an operator's `/effort medium` on a seat had saved medium for the model every Claude role shares).
 - **Provider removal.** `ui_status.ecosystem_refusal` is checked by every path that starts a session on a provider:
   a role's handoff and `add-role`, a standalone seat's handoff (`handoff_flow.preflight`, from the CLI as well as the
   dialog) and Add session.

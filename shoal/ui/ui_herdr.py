@@ -982,6 +982,12 @@ def _handover_pass(quiet: bool = True) -> None:
             print(f"{datetime.datetime.now():%H:%M:%S} handover: {n}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the feeder never stops on a handover pass
         print(f"handover pass failed: {str(exc)[:160]}", flush=True)
+    try:  # the seats' watchdog (seat_watchdog.py) on the same 5-minute beat
+        import seat_watchdog as _watchdog
+        for n in _watchdog.tick():
+            print(f"{datetime.datetime.now():%H:%M:%S} {n}", flush=True)
+    except Exception as exc:  # noqa: BLE001 - nor on a watchdog pass
+        print(f"watchdog pass failed: {str(exc)[:160]}", flush=True)
 
 
 def feed_once(h: Herdr, interval: float, tick: int, seq: int, quiet: bool = True) -> int:

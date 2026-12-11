@@ -172,6 +172,16 @@ def add_parsers(sub) -> None:
     q.add_argument("--list", action="store_true", help="every saved local session's handover settings and context")
     q.add_argument("--dry-run", action="store_true")
     q.set_defaults(func=_handover.cmd_handover)
+    import seat_watchdog as _watchdog
+    q = u.add_parser("watchdog", help="the safety net behind a saved seat's own wake path: undelivered mail, a hung turn, "
+                                      "a harness that does not answer (docs/handover.md)")
+    q.add_argument("target", nargs="?", default="", metavar="LABEL_OR_JOB")
+    q.add_argument("--mode", default="", choices=("",) + _watchdog.MODES,
+                   help="auto (default: on for this host's operator seats), on, off")
+    q.add_argument("--list", action="store_true", help="every saved local session's watchdog setting and alert")
+    q.add_argument("--once", action="store_true", help="run one pass now, as the UI feeder does every 5 minutes")
+    q.add_argument("--dry-run", action="store_true")
+    q.set_defaults(func=_watchdog.cmd_watchdog)
     import ui_app as _ui_app
     q = u.add_parser("wait", help="a standalone seat records what it waits on (another session's review, a PR), or --clear")
     q.add_argument("target", metavar="LABEL_OR_JOB")
