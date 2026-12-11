@@ -474,9 +474,18 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   lane jobs on the host together). Set them per host under `[jobs]` in the host config, per group in
   `features.placement`, per job with `--memory-max` (0 or '' turns a ceiling off). A job its ceiling killed ends with
   `JOB-VERDICT ... result=oom-kill`; `systemctl --user status shoal-jobs.slice` shows the slice's current use.
+- A job fits inside the slice: its `--memory-high` is capped at the slice's MemoryHigh and its `--memory-max` at the
+  slice's MemoryMax less `[jobs] slice_reserve` (default 4G), with one `(jobs slice: ...)` note on stderr when a cap
+  applies. A job that declares `--memory-gib N` is refused (`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming
+  the occupants) when the slice's current use plus N would pass its MemoryHigh; wait for an occupant to end or use
+  `--place auto`, which skips hosts without that much slice headroom. No `--memory-gib`: caps only. `--dry-run`
+  prints the verdict and refuses nothing. `pool status` shows each host's memory and slice headroom side by side.
+- The slice runs without swap (`MemorySwapMax=0` on `shoal-jobs.slice`); `[jobs] slice_swap = true` in the host
+  config restores it.
 - `--no-swap` runs a job with `MemorySwapMax=0`; a `--class research` job that asks for GPUs gets it by default
   (`--swap` opts back in; `[jobs] research_gpu_no_swap = false` turns the default off on a host). `MemoryHigh` also
-  caps page cache, so give a job that maps a large store a `--memory-high` above it.
+  caps page cache, so give a job that maps a large store a `--memory-high` above it (the slice's MemoryHigh caps it:
+  raise `[jobs] slice_memory_high` on such a host).
 - `job status` shows each running job's memory pressure and its slice's (`some`/`full`, avg10/avg60) and marks a job
   `THROTTLED` when its own `full` avg60 is 50% or more: it reads `active` but stalls on memory. `job wait` prints
   `JOB-THROTTLED` once; health logs a WARN (`job-throttled`) and pages if it lasts 30 min. Stop a job sharing the

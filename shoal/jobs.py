@@ -28,6 +28,11 @@ ceiling was reached) | UNIT-GONE-NO-STATUS | HOST-REBOOTED (another host's boot 
 | TIMEOUT | NOT-FOUND, followed by the log tail. An `ExecStopPost` writes the unit's result
 (`$SERVICE_RESULT`) beside the exit code, so an OOM kill is named even after the unit is collected.
 
+A job fits inside the slice: its MemoryHigh is capped at the slice's, its MemoryMax at the slice's less a reserve
+(`[jobs] slice_reserve`, 4G), and a job that declares `--memory-gib` is refused (`JOB-REFUSED`, exit 5) when the slice's
+current use plus that demand would pass the slice's MemoryHigh (slice_caps, slice_admission). The slice itself runs
+without swap unless `[jobs] slice_swap = true`.
+
 A running job's memory pressure (`memory.pressure` of its own cgroup and of `shoal-jobs.slice`, some and full,
 avg10/avg60) is shown by `status`, and a job whose cgroup's full pressure averages THROTTLE_FULL_PCT or more over
 60 s is `throttled`: its tasks are stalled on memory most of the time and it makes little progress while its unit
@@ -194,12 +199,16 @@ def memory_limits(spec=None) -> dict[str, str]:
     return out
 
 
-def slice_unit_text(high: str, mx: str) -> str:
-    """The `shoal-jobs.slice` unit file for these limits; "" when both are off (no slice then)."""
+def slice_unit_text(high: str, mx: str, swap: bool = False) -> str:
+    """The `shoal-jobs.slice` unit file for these limits; "" when both are off (no slice then). Without `swap` (the
+    default; `[jobs] slice_swap = true` allows it) the slice carries `MemorySwapMax=0`: at its MemoryHigh the kernel
+    then reclaims page cache and throttles instead of swapping lane jobs out (measured 2026-12-11: with swap allowed,
+    the slice sat in reclaim storms under a job whose own MemoryHigh was above the slice's)."""
     if not (high or mx):
         return ""
     return (f"{SLICE_MARK}\n[Unit]\nDescription=SHOAL lane jobs (shared memory ceiling)\n[Slice]\n"
-            + (f"MemoryHigh={high}\n" if high else "") + (f"MemoryMax={mx}\n" if mx else ""))
+            + (f"MemoryHigh={high}\n" if high else "") + (f"MemoryMax={mx}\n" if mx else "")
+            + ("" if swap else "MemorySwapMax=0\n"))
 
 
 def systemd_user_dir() -> tuple[str, bool]:
@@ -212,11 +221,11 @@ def systemd_user_dir() -> tuple[str, bool]:
     return os.path.join(base, "systemd", "user"), True
 
 
-def ensure_slice(high: str, mx: str, unit_dir: str = "", reload: bool | None = None) -> str:
+def ensure_slice(high: str, mx: str, unit_dir: str = "", reload: bool | None = None, swap: bool = False) -> str:
     """Write `shoal-jobs.slice` on this host when it is missing, or when it carries SLICE_MARK and its limits
     differ (a file without the mark is the operator's and is left alone), then daemon-reload once. Returns the
     slice to start job units in ("" when both limits are off)."""
-    text = slice_unit_text(high, mx)
+    text = slice_unit_text(high, mx, swap)
     if not text:
         return ""
     d, rl = systemd_user_dir()
@@ -246,10 +255,10 @@ def ensure_slice(high: str, mx: str, unit_dir: str = "", reload: bool | None = N
     return JOBS_SLICE
 
 
-def ensure_slice_script(high: str, mx: str) -> str:
+def ensure_slice_script(high: str, mx: str, swap: bool = False) -> str:
     """ensure_slice as one shell group, for a job started on another host over ssh ("" when both limits are off).
     A failed write still starts the job (its own MemoryMax holds); only the slice then has no ceiling."""
-    text = slice_unit_text(high, mx)
+    text = slice_unit_text(high, mx, swap)
     if not text:
         return ""
     return (f'{{ if [ -n "${{SHOAL_SYSTEMD_USER_DIR:-}}" ]; then d=$SHOAL_SYSTEMD_USER_DIR; rl=0; '
@@ -327,6 +336,208 @@ def _slice_limits(a) -> tuple[str, str]:
         lim = memory_limits(None)
         lim = {"high": lim["jobs_slice_memory_high"], "max": lim["jobs_slice_memory_max"]}
     return lim.get("high") or "", lim.get("max") or ""
+
+
+def _slice_swap(a) -> bool:
+    """Whether the slice this job starts in may swap: the request's choice (a placed job's request carries it), else
+    the host config's `[jobs] slice_swap` (default false)."""
+    lim = getattr(a, "job_slice", None)
+    if isinstance(lim, dict) and "swap" in lim:
+        return bool(lim["swap"])
+    return config.jobs_slice_swap()
+
+
+# ---- fitting a job inside the slice ------------------------------------------------------------------
+# A job's own MemoryHigh above the slice's never takes effect, but it promises the job a budget the slice cannot give;
+# a job's own MemoryMax at the slice's MemoryMax lets one job take the whole slice, so its neighbours reach the slice
+# ceiling and stall with it (measured 2026-12-11: slice High 32G / Max 38G, a job at High 34G / Max 36G, and the slice
+# sat in reclaim storms). `job run` caps both (slice_caps), and refuses a job that declares a demand (`--memory-gib`)
+# the slice cannot hold beside its current occupants (slice_admission).
+_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+
+
+def size_bytes(size: str, total: int | None = None) -> int | None:
+    """A systemd size as pool.memory_size normalizes it ("16G", "512M", "25%"), in bytes; None when it is off ("")
+    or unreadable, or a percentage and `total` (the host's RAM) is unknown."""
+    s = str(size or "").strip()
+    if not s:
+        return None
+    if s.endswith("%"):
+        try:
+            return int(total * float(s[:-1]) / 100) if total else None
+        except ValueError:
+            return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", s, re.I)
+    return int(float(m.group(1)) * _UNITS[m.group(2).upper()]) if m else None
+
+
+def fmt_size(n: int) -> str:
+    """Bytes as a systemd size: whole GiB as "<n>G", else whole MiB as "<n>M"."""
+    return f"{n >> 30}G" if n % (1 << 30) == 0 else f"{n >> 20}M"
+
+
+def gib(n) -> str:
+    return f"{n / (1 << 30):.1f} GiB" if isinstance(n, (int, float)) else "?"
+
+
+def _mem(n) -> str:
+    """An occupant's memory: GiB from 1 GiB up, MiB below."""
+    return gib(n) if not isinstance(n, (int, float)) or n >= 1 << 30 else f"{int(n) >> 20} MiB"
+
+
+def host_memory_total() -> int | None:
+    import resource_usage
+    return resource_usage.memory_observation().get("total_bytes")
+
+
+def slice_caps(high: str, mx: str, slice_high: str, slice_max: str, reserve: str,
+               total: int | None = None) -> tuple[str, str, list[str]]:
+    """(the job's MemoryHigh, its MemoryMax, what was capped and why): MemoryHigh at most the slice's MemoryHigh, and
+    MemoryMax at most the slice's MemoryMax less `reserve` (the whole slice MemoryMax when the reserve would leave
+    nothing). A job with no ceiling of its own ("") takes the cap. A percentage is read against `total` (this host's
+    RAM; a value that cannot be read is left alone), and a slice limit that is off caps nothing."""
+    notes = []
+    sh = size_bytes(slice_high, total)
+    if sh is not None:
+        jh = size_bytes(high, total)
+        if not high or (jh is not None and jh > sh):
+            notes.append(f"MemoryHigh {high or 'none'} -> {slice_high} (the slice's MemoryHigh)")
+            high = slice_high
+    sm = size_bytes(slice_max, total)
+    if sm is not None:
+        rv = size_bytes(reserve, total) or 0
+        lim, why = sm - rv, f"the slice's MemoryMax {slice_max} less the {reserve} reserve"
+        if not rv:
+            lim, why = sm, f"the slice's MemoryMax {slice_max}"
+        elif lim <= 0:
+            lim, why = sm, f"the slice's MemoryMax {slice_max}; the {reserve} reserve would leave nothing"
+        jm = size_bytes(mx, total)
+        if not mx or (jm is not None and jm > lim):
+            new = fmt_size(lim)
+            notes.append(f"MemoryMax {mx or 'none'} -> {new} ({why})")
+            mx = new
+    return high, mx, notes
+
+
+def slice_usage_script() -> str:
+    """A shell snippet printing the slice's live state as `key=value` lines (parse_slice_usage): its cgroup (empty when
+    it is not running), memory.current, memory.high, memory.max, the host's RAM, and `occupant=<name> <bytes>` for each
+    child cgroup (a running job unit). The same snippet runs here and over ssh (`job run --on`), so both read alike;
+    SHOAL_CGROUP_ROOT points it at a fake tree."""
+    return (f"cg=$(systemctl --user show -p ControlGroup --value {JOBS_SLICE} 2>/dev/null) "
+            "|| { echo error=systemctl; exit 0; }; "
+            'r="${SHOAL_CGROUP_ROOT:-/sys/fs/cgroup}"; echo "cgroup=$cg"; '
+            "awk '/^MemTotal:/{printf \"total=%.0f\\n\", $2*1024}' /proc/meminfo 2>/dev/null; "
+            'if [ -n "$cg" ] && [ -d "$r$cg" ]; then d="$r$cg"; '
+            'for k in current high max; do echo "$k=$(cat "$d/memory.$k" 2>/dev/null)"; done; '
+            'for c in "$d"/*/; do [ -f "${c}memory.current" ] || continue; n=${c%/}; '
+            'echo "occupant=${n##*/} $(cat "${c}memory.current" 2>/dev/null)"; done; fi; true')
+
+
+def _int_or_none(v) -> int | None:
+    return int(v) if str(v).strip().isdigit() else None
+
+
+def parse_slice_usage(text: str) -> dict:
+    """{"ok", "running", "cgroup", "current_bytes", "live_high_bytes", "live_max_bytes", "total_bytes", "occupants"}
+    from slice_usage_script's output; {"ok": False, "error"} when systemd could not be asked. A slice that is not
+    running holds nothing (current 0); a live limit of `max` (or none read) is None."""
+    kv: dict = {}
+    occ = []
+    for line in str(text or "").splitlines():
+        k, _, v = line.partition("=")
+        if k == "occupant":
+            name, _, n = v.rpartition(" ")
+            occ.append({"name": name, "current_bytes": _int_or_none(n)})
+        elif k:
+            kv[k] = v.strip()
+    if "error" in kv or "cgroup" not in kv:
+        return {"ok": False, "error": kv.get("error") or "no answer"}
+    running = bool(kv["cgroup"]) and "current" in kv
+    cur = _int_or_none(kv.get("current", "")) if running else 0
+    out = {"ok": cur is not None, "running": running, "cgroup": kv["cgroup"], "current_bytes": cur,
+           "live_high_bytes": _int_or_none(kv.get("high", "")), "live_max_bytes": _int_or_none(kv.get("max", "")),
+           "total_bytes": _int_or_none(kv.get("total", "")),
+           "occupants": sorted(occ, key=lambda o: -(o["current_bytes"] or 0))}
+    if cur is None:
+        out["error"] = "memory.current unreadable"
+    return out
+
+
+def slice_usage(host: str = "") -> dict:
+    """The slice's live state on this host, or on `host` over ssh (parse_slice_usage); {"ok": False, "error"} when
+    it cannot be read."""
+    try:
+        if host:
+            r = _ssh(host, slice_usage_script(), timeout=30)
+        else:
+            r = subprocess.run(["bash", "-c", slice_usage_script()], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc)[:160]}
+    if r.returncode != 0:
+        return {"ok": False, "error": f"rc={r.returncode}: {(r.stderr or r.stdout).strip()[-160:]}"}
+    return parse_slice_usage(r.stdout)
+
+
+def slice_high_bytes(usage: dict, high_cfg: str) -> int | None:
+    """The MemoryHigh a job in the slice competes under: the smaller of the configured one (what ensure_slice writes,
+    a percentage read against the host's RAM) and the live cgroup's (what the kernel enforces now); None when neither
+    is set (an unlimited slice)."""
+    vals = [v for v in (size_bytes(high_cfg, usage.get("total_bytes")), usage.get("live_high_bytes")) if v]
+    return min(vals) if vals else None
+
+
+def slice_report(high_cfg: str) -> dict:
+    """This host's slice for the pool probe: its live state plus `high_bytes` (slice_high_bytes) and `headroom_bytes`
+    (high less current; None for an unlimited or unreadable slice)."""
+    u = slice_usage()
+    if not u.get("ok"):
+        return u
+    high = slice_high_bytes(u, high_cfg)
+    return dict(u, high_bytes=high, headroom_bytes=(high - u["current_bytes"]) if high is not None else None)
+
+
+def slice_admission(usage: dict, demand_gib: float, high_cfg: str, where: str = "") -> dict:
+    """Whether a job that declares `demand_gib` fits in the slice beside its current occupants: {"checked", "refuse",
+    "text", ...}. Only a declared demand is checked, against the slice's MemoryHigh (slice_high_bytes): no demand, an
+    unlimited slice or an unreadable one is admitted (the caps still hold)."""
+    on = f" on {where}" if where else ""
+    if not demand_gib or demand_gib <= 0:
+        return {"checked": False, "refuse": False, "text": "no declared demand (--memory-gib): caps only"}
+    if not usage.get("ok"):
+        return {"checked": False, "refuse": False,
+                "text": f"{JOBS_SLICE}{on} unreadable ({usage.get('error') or '?'}): not checked"}
+    high = slice_high_bytes(usage, high_cfg)
+    if high is None:
+        return {"checked": False, "refuse": False, "text": f"{JOBS_SLICE}{on} has no MemoryHigh: not checked"}
+    cur, dem = int(usage.get("current_bytes") or 0), int(demand_gib * (1 << 30))
+    occ = ", ".join(f"{o['name']} {_mem(o['current_bytes'])}" for o in usage.get("occupants") or []) or "none listed"
+    nums = (f"{JOBS_SLICE}{on} holds {gib(cur)} of its MemoryHigh {gib(high)} ({gib(max(high - cur, 0))} free); "
+            f"this job declares {gib(dem)} (--memory-gib)")
+    out = {"checked": True, "refuse": cur + dem > high, "high_bytes": high, "current_bytes": cur,
+           "demand_bytes": dem, "occupants": usage.get("occupants") or []}
+    if out["refuse"]:
+        out["text"] = (f"{nums}, so {gib(cur + dem)} would exceed it. Occupants: {occ}. Wait for one to end "
+                       f"(`shoal job status`), declare less, or let the pool place it (--place auto)")
+    else:
+        out["text"] = f"{nums}: it fits ({gib(cur + dem)} of {gib(high)})"
+    return out
+
+
+def _slice_meta(a, high: str, mx: str, swap: bool) -> dict:
+    return {"name": JOBS_SLICE, "high": high, "max": mx, "swap": swap,
+            "reserve": (getattr(a, "job_slice", None) or {}).get("reserve", "")}
+
+
+def _fit_meta(a) -> dict:
+    """The meta's record of fitting the job in the slice: the ceilings it asked for when a cap changed them, and
+    the usage check's verdict when one ran."""
+    out = {}
+    if getattr(a, "memory_requested", None):
+        out["memory_requested"] = a.memory_requested
+    if getattr(a, "slice_admission", None):
+        out["slice_admission"] = a.slice_admission
+    return out
 
 
 def oom_detail(meta: dict) -> str:
@@ -787,7 +998,8 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
         stage_alert = (f"echo {src} | base64 -d > {shlex.quote(rp['alert_py'])} && "
                        f"echo {js} | base64 -d > {shlex.quote(rp['alert_spec'])} && ")
     high, mx = _slice_limits(a)
-    slice_sh = ensure_slice_script(high, mx)
+    swap = _slice_swap(a)
+    slice_sh = ensure_slice_script(high, mx, swap)
     rargv = ["systemd-run", "--user", "--unit", unit, "--collect", "--quiet",
              "-p", f"WorkingDirectory={cwd}",
              "-p", f"StandardOutput=append:{rp['log']}", "-p", f"StandardError=append:{rp['log']}"]
@@ -816,7 +1028,7 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
             "started_utc": now_iso(), "host": host, "log": rp["log"], "rc_file": rp["rc"],
             "memory_high": a.memory_high, "memory_max": a.memory_max, "class": getattr(a, "job_class", "ci"),
             "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
-            "slice": {"name": JOBS_SLICE, "high": high, "max": mx} if slice_sh else {}, "boot_id": boot_id}
+            "slice": _slice_meta(a, high, mx, swap) if slice_sh else {}, "boot_id": boot_id, **_fit_meta(a)}
     if spec:
         meta["alert"] = spec
     with open(p["meta"], "w") as fh:
@@ -859,13 +1071,21 @@ def cmd_run(a) -> int:
                 print(f"ERROR: --memory-max {a.memory_max!r} is not a size (16G, 512M, 25%; 0 or '' for none)")
                 return 1
             a.memory_max = size
-        a.job_slice = {"high": lim["jobs_slice_memory_high"], "max": lim["jobs_slice_memory_max"]}
+        high = pool.memory_size(a.memory_high)
+        if high is None:
+            print(f"ERROR: --memory-high {a.memory_high!r} is not a size (24G, 512M, 25%; 0 or '' for none)")
+            return 1
+        a.memory_high = high
+        a.job_slice = {"high": lim["jobs_slice_memory_high"], "max": lim["jobs_slice_memory_max"],
+                       "reserve": lim["jobs_slice_reserve"], "swap": config.jobs_slice_swap()}
     except Exception as exc:  # noqa: BLE001 - a bad config never blocks a job: run it with the defaults
         print(f"(job memory ceilings unreadable: {exc}; using the defaults)", file=sys.stderr)
         import pool
         a.memory_max = pool.MEMORY_DEFAULTS["job_memory_max"] if a.memory_max is None else (pool.memory_size(a.memory_max) or "")
+        a.memory_high = pool.memory_size(a.memory_high) or ""
         a.job_slice = {"high": pool.MEMORY_DEFAULTS["jobs_slice_memory_high"],
-                       "max": pool.MEMORY_DEFAULTS["jobs_slice_memory_max"]}
+                       "max": pool.MEMORY_DEFAULTS["jobs_slice_memory_max"],
+                       "reserve": pool.MEMORY_DEFAULTS["jobs_slice_reserve"], "swap": False}
     if _fz is not None:
         print(f"JOB-REFUSED: freeze active since {_fz['ts']} ({_fz.get('note') or 'no note'}); "
               f"the maintainer lifts it with `shoal freeze off`")
@@ -895,6 +1115,7 @@ def cmd_run(a) -> int:
     if capped:
         print(f"(priority window: MemoryMax {capped} for this job, from {a.memory_max or 'none'})", file=sys.stderr)
         a.memory_max = capped
+    fit_in_slice(a)
     a.no_swap, a.swap_reason = swap_choice(a, needs_gpus(getattr(a, "needs", "cpu")))
     unit = unit_name(a.sid, a.slug, a.name)
     p = paths(a.sid, unit)
@@ -902,15 +1123,58 @@ def cmd_run(a) -> int:
         if getattr(a, "on", ""):
             print("ERROR: --place and --on are exclusive (--place <host> pins a pool host)")
             return 1
-        import pool_cli
+        import pool_cli  # placement judges each host's slice headroom itself (pool.compatible)
         return pool_cli.run_placed(a, cmd, unit, p)
     if getattr(a, "on", ""):
+        if not admit(a, a.on):
+            return 5
         return _run_remote(a, cmd, unit, p)
     st = unit_state(unit)
     if st.get("ActiveState") in ("active", "activating", "reloading"):
         print(f"JOB-ALREADY-RUNNING {unit} (follow it with `shoal job wait --shoal {a.sid} --slug {a.slug} --name {a.name}`)")
         return 4
+    if not admit(a):
+        return 5
     return _run_local(a, cmd, unit, p)
+
+
+def fit_in_slice(a) -> None:
+    """Cap the job's MemoryHigh and MemoryMax to the slice it runs in (slice_caps), with one note on stderr when a cap
+    applies; the requested values are kept as `a.memory_requested` for the meta."""
+    high, mx = _slice_limits(a)
+    if not (high or mx):
+        return  # no slice: the job runs outside it, under its own ceilings only
+    lim = getattr(a, "job_slice", None) or {}
+    total = host_memory_total() if any(str(v).endswith("%") for v in (high, mx, a.memory_high, a.memory_max,
+                                                                       lim.get("reserve") or "")) else None
+    new_high, new_max, notes = slice_caps(a.memory_high or "", a.memory_max or "", high, mx,
+                                          lim.get("reserve") or "", total)
+    if notes:
+        print(f"(jobs slice: {'; '.join(notes)})", file=sys.stderr)
+        a.memory_requested = {"high": a.memory_high or "", "max": a.memory_max or ""}
+        a.memory_high, a.memory_max = new_high, new_max
+
+
+def admit(a, host: str = "") -> bool:
+    """The slice usage check for a job started here or with --on (slice_admission): False after printing JOB-REFUSED
+    when its declared demand does not fit beside the slice's occupants. Under --dry-run it reports the verdict and
+    refuses nothing. The verdict goes to the meta as `slice_admission`."""
+    demand = float(getattr(a, "memory_gib", 0) or 0)
+    high, mx = _slice_limits(a)
+    if demand <= 0 or not (high or mx):
+        return True  # no declared demand, or a job outside the slice: caps only
+    v = slice_admission(slice_usage(host), demand, high, host)
+    a.slice_admission = {k: v[k] for k in ("checked", "refuse", "high_bytes", "current_bytes", "demand_bytes")
+                         if k in v}
+    if a.dry_run:
+        print(f"[dry-run] slice check: {'would refuse: ' if v['refuse'] else ''}{v['text']}")
+        return True
+    if v["refuse"]:
+        print(f"JOB-REFUSED: {v['text']}")
+        return False
+    if not v["checked"]:
+        print(f"({v['text']})", file=sys.stderr)
+    return True
 
 
 def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
@@ -921,7 +1185,8 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
     wrapper = ["/bin/bash", "-c", wrapper_script(p["rc"], {"py": SCANNER, "log": p["log"], "file": p["alert"],
                                                             "spec": p["alert_spec"]} if spec else None), "shoal-job"]
     high, mx = _slice_limits(a)
-    slice_name = JOBS_SLICE if slice_unit_text(high, mx) else ""
+    swap = _slice_swap(a)
+    slice_name = JOBS_SLICE if slice_unit_text(high, mx, swap) else ""
     argv = ["systemd-run", "--user", "--unit", unit, "--collect", "--quiet",
             "-p", f"WorkingDirectory={cwd}",
             "-p", f"StandardOutput=append:{p['log']}", "-p", f"StandardError=append:{p['log']}"]
@@ -938,7 +1203,7 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
     os.makedirs(p["jdir"], exist_ok=True)
     os.makedirs(p["sdir"], exist_ok=True)
     if slice_name:
-        ensure_slice(high, mx)
+        ensure_slice(high, mx, swap=swap)
     for f in (p["rc"], p["result"], p["granted"], p["alert"], p["alert_seen"]):
         if os.path.exists(f):
             os.remove(f)
@@ -957,7 +1222,7 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
             "started_utc": now_iso(), "log": p["log"], "rc_file": p["rc"],
             "memory_high": a.memory_high, "memory_max": a.memory_max, "class": getattr(a, "job_class", "ci"),
             "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
-            "slice": {"name": JOBS_SLICE, "high": high, "max": mx} if slice_name else {}}
+            "slice": _slice_meta(a, high, mx, swap) if slice_name else {}, **_fit_meta(a)}
     if spec:
         meta["alert"] = spec
     with open(p["meta"], "w") as fh:
@@ -1344,12 +1609,14 @@ def add_parsers(sub) -> None:
     q = jsub.add_parser("run", help="start CMD as a transient user unit")
     common(q)
     q.add_argument("--spec", default="", help="the group spec (for the freeze check; found from the id otherwise)")
-    q.add_argument("--memory-high", default="24G", help="MemoryHigh cap (throttles, never kills); '' = none")
+    q.add_argument("--memory-high", default="24G",
+                   help="MemoryHigh cap (throttles, never kills); '' = none. Capped at the slice's MemoryHigh")
     q.add_argument("--memory-max", default=None,
                    help="MemoryMax (OOM-kills inside the unit only; the verdict then reads result=oom-kill). Default: "
                         "[jobs] memory_max in the host config, else features.placement.job_memory_max, else 16G; "
                         "0 or '' = none. Every job also runs in shoal-jobs.slice, capped at 18G high / 20G max by "
-                        "default ([jobs] slice_memory_high / slice_memory_max)")
+                        "default ([jobs] slice_memory_high / slice_memory_max), and its MemoryMax is capped at the "
+                        "slice's MemoryMax less [jobs] slice_reserve (4G)")
     sw = q.add_mutually_exclusive_group()
     sw.add_argument("--no-swap", dest="swap", action="store_const", const=False, default=None,
                     help="MemorySwapMax=0 on the unit: its memory is never swapped out (MemoryHigh then only reclaims "
@@ -1378,7 +1645,10 @@ def add_parsers(sub) -> None:
     g.add_argument("--cpu-light", action="store_true",
                    help="CPU-only local suite: take `--lease cpu-light`, one per host, which yields to every cpu-heavy "
                         "holder and waiter so CI never waits behind it (the default choice for a local test suite)")
-    g.add_argument("--memory-gib", type=float, default=0, help="host memory the job needs available")
+    g.add_argument("--memory-gib", type=float, default=0,
+                   help="memory the job needs: placement wants that much host memory available and that much "
+                        "headroom in the host's shoal-jobs.slice; without --place the job is refused (exit 5) when "
+                        "the slice's current use plus this would pass its MemoryHigh")
     g.add_argument("--ci-env", default="", metavar="NAME", help="a named CI environment ([ci_envs.NAME] on the host)")
     g.add_argument("--repo", default="", metavar="PATH", help="the local checkout whose pushed SHA is staged elsewhere")
     g.add_argument("--ref", default="", metavar="SHA", help="the commit to run (default: the checkout's HEAD)")

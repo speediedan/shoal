@@ -195,6 +195,70 @@ class Capacity(unittest.TestCase):
         self.assertIn("insufficient or unknown memory", pool.compatible(a, pool.demand("cpu", memory_gib=200), "a"))
 
 
+def with_slice(p, high_gib, cur_gib, ok=True):
+    """A probe that reports its shoal-jobs.slice (high None: unlimited)."""
+    return dict(p, jobs_slice={"ok": ok, "current_bytes": int(cur_gib * 2 ** 30),
+                               "high_bytes": None if high_gib is None else int(high_gib * 2 ** 30)})
+
+
+class SliceHeadroom(unittest.TestCase):
+    """A job runs inside shoal-jobs.slice: a host whose slice cannot hold the declared demand beside its occupants is
+    ineligible however much host memory it has (issue 237's numbers: 44 GiB free, slice 18G high with 13.8 in use)."""
+
+    def test_physical_fit_with_slice_rejection(self):
+        a = pool.host_capacity(with_slice(probe("a", mem_gib=44), 18, 13.8), NOW)
+        self.assertAlmostEqual(a["slice_headroom_gib"], 4.2, places=3)
+        why = pool.compatible(a, pool.demand("cpu", memory_gib=16), "a")
+        self.assertEqual(why, ["jobs slice headroom 4.2 GiB < 16 GiB declared (13.8 of 18.0 GiB in use)"])
+        self.assertFalse(pool.compatible(a, pool.demand("cpu", memory_gib=4), "a"))
+        self.assertFalse(pool.compatible(a, pool.demand("cpu"), "a"))  # no declared demand: no check
+
+    def test_unlimited_unread_and_old_probes_are_not_judged(self):
+        for p in (with_slice(probe("a"), None, 30), with_slice(probe("a"), 18, 17, ok=False), probe("a")):
+            h = pool.host_capacity(p, NOW)
+            self.assertIsNone(h["slice_headroom_gib"])
+            self.assertFalse(pool.compatible(h, pool.demand("cpu", memory_gib=16), "a"), p)
+
+    def test_auto_places_on_the_host_with_room_and_readmits(self):
+        full = with_slice(probe("a"), 18, 14)
+        room = with_slice(probe("b"), 32, 4)
+        r = pool.place(hosts(full, room), job(needs="cpu", memory_gib=16), NOW)
+        self.assertEqual(r["host"], "b")
+        row = next(x for x in r["considered"] if x["host"] == "a")
+        self.assertIn("jobs slice headroom", "; ".join(row["reasons"]))
+        r = pool.place(hosts(full), job(needs="cpu", memory_gib=16), NOW)
+        self.assertIsNone(r["host"])
+        # the occupant exits: home takes it again
+        self.assertEqual(pool.place(hosts(with_slice(probe("a"), 18, 0.5)), job(needs="cpu", memory_gib=16),
+                                    NOW)["host"], "a")
+
+    def test_pool_status_shows_host_memory_and_slice_headroom(self):
+        import pool_cli
+        h = pool.host_capacity(with_slice(probe("a", mem_gib=44), 18, 13.8), NOW)
+        self.assertEqual(pool_cli._slice_text(h), "jobs slice 4.2 GiB headroom (13.8 of 18.0 GiB)")
+        self.assertEqual(pool_cli._slice_text(pool.host_capacity(with_slice(probe("a"), None, 3), NOW)),
+                         "jobs slice unlimited (3.0 GiB in use)")
+        self.assertEqual(pool_cli._slice_text(pool.host_capacity(probe("a"), NOW)), "jobs slice ?")
+
+    def test_probe_carries_the_slice(self):
+        """The probe reports this host's slice (jobs.slice_report), so a peer's planner judges it too; the reads are
+        faked at slice_usage."""
+        import jobs
+        import pool_cli
+        from unittest.mock import patch
+        u = {"ok": True, "running": True, "cgroup": "/x/shoal-jobs.slice", "current_bytes": 6 * 2 ** 30,
+             "live_high_bytes": None, "live_max_bytes": None, "total_bytes": 64 * 2 ** 30,
+             "occupants": [{"name": f"u{i}.service", "current_bytes": i} for i in range(8)]}
+        with patch.object(jobs, "slice_usage", return_value=u), \
+                patch.object(jobs, "memory_limits", return_value={"jobs_slice_memory_high": "18G"}):
+            js = pool_cli._jobs_slice()
+        self.assertEqual((js["high_bytes"], js["headroom_bytes"], len(js["occupants"])), (18 * 2 ** 30, 12 * 2 ** 30, 5))
+        h = pool.host_capacity(dict(probe("a"), jobs_slice=js), NOW)
+        self.assertEqual((h["slice_high_gib"], h["slice_current_gib"], h["slice_headroom_gib"]), (18.0, 6.0, 12.0))
+        with patch.object(jobs, "slice_usage", side_effect=RuntimeError("boom")):
+            self.assertEqual(pool_cli._jobs_slice(), {"ok": False, "error": "boom"})
+
+
 class Queue(unittest.TestCase):
     def test_fifo_all_or_nothing(self):
         h = hosts(probe("a", gpus=[("d1", "nvidia", 24), ("d2", "nvidia", 24)]))[0]

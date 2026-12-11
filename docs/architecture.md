@@ -613,6 +613,28 @@ each path's exact systemd-run argv through a model of systemd's expansion, with 
 (`job wait`, a reservation's `--until job:`) takes a malformed result line as a unit that ended with no exit code
 (`jobs.unit_result`).
 
+**A job fits inside the slice.** A job's own ceilings above the slice's buy it nothing and starve its neighbours
+(measured 2026-12-11: a slice at `MemoryHigh=32G` / `MemoryMax=38G` held a job at `MemoryHigh=34G` / `MemoryMax=36G`,
+and the slice sat in reclaim storms). `job run` (local, `--on` and placed alike, before the launch) therefore caps the
+job's `MemoryHigh` at the slice's `MemoryHigh` and its `MemoryMax` at the slice's `MemoryMax` less a reserve
+(`[jobs] slice_reserve`, else `features.placement.jobs_slice_reserve`, default 4G; the whole slice `MemoryMax` when
+the reserve would leave nothing), so no single job can take the whole slice; a job with no ceiling of its own takes
+the cap, and a slice limit that is off caps nothing (`jobs.slice_caps`). A cap prints one line on stderr,
+`(jobs slice: MemoryHigh 34G -> 32G (the slice's MemoryHigh); MemoryMax ...)`, and the meta records the effective
+`memory_high` and `memory_max` with what was asked for in `memory_requested`. `--memory-high` is read as a size like
+`--memory-max` (a bad one is an error). A job that declares its demand (`--memory-gib`) also gets a usage check:
+the slice's `memory.current` (and each child cgroup's, its occupants) is read live, here or over the `--on` ssh, by
+one shell snippet (`jobs.slice_usage_script`), and when current plus the declared demand would exceed the slice's
+`MemoryHigh` (the smaller of the configured one and the cgroup's `memory.high`) the job is refused with
+`JOB-REFUSED: shoal-jobs.slice holds <c> GiB of its MemoryHigh <h> GiB ...; Occupants: <unit> <GiB>, ...` and exit 5,
+the convention of the freeze and maintenance refusals (`jobs.slice_admission`). A job with no declared demand gets only
+the caps; a slice with no `MemoryHigh`, or one that cannot be read, is not checked; `--dry-run` prints the verdict
+(`[dry-run] slice check: would refuse: ...`) and refuses nothing. The meta records the verdict as `slice_admission`.
+A placed job's check is the planner's (Pool placement: Demand). The slice itself carries `MemorySwapMax=0`: at its
+`MemoryHigh` the kernel then reclaims page cache and throttles rather than swapping lane jobs out; `[jobs] slice_swap =
+true` in the launching host's config drops the line (a placed job's request carries the choice). A job unit's own
+`MemorySwapMax=0` (below) is separate and unchanged.
+
 **No swap for research GPU jobs.** A unit's `MemoryHigh` caps its page cache too, so a job that maps a store larger
 than its `--memory-high` reclaims continuously, and with swap allowed the kernel swaps its anonymous memory as well
 (measured 2026-12-01: two research fits mapping a 94 GB store under `MemoryHigh=60G` logged 2,090 `high` events and
@@ -623,8 +645,8 @@ placed, a reservation that holds GPUs (`jobs.swap_choice`). `--swap` opts such a
 research_gpu_no_swap = false` in the launching host's config turns the default off there; CI and CPU research jobs
 keep swap as before. The meta records `no_swap` and `swap_reason` (a placed job's request carries both, so a move
 keeps them), and `job status` shows `swap=off (<reason>)`. Without swap, `MemoryHigh` still evicts page cache, so a
-research job mapping a large store should size `--memory-high` above the store it streams, or leave it off and rely
-on `MemoryMax`.
+research job mapping a large store should size `--memory-high` above the store it streams (the slice's `MemoryHigh`
+caps it, so raise `[jobs] slice_memory_high` on such a host), or leave it off and rely on `MemoryMax`.
 
 **Memory pressure.** A ceiling that throttles rather than kills is silent: a unit at its slice's `MemoryHigh` reads
 `active` while its tasks stall on reclaim (measured 2026-11-25: `shoal-jobs.slice` sat above its 18G `MemoryHigh` for an
@@ -675,7 +697,9 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
 
 - **Probe.** `shoal pool probe --json` describes one host: the lease helper's `--status --json` (the
   provider contract), the newest resource sample's devices (vendor, VRAM, an arch tag such as `sm_89` or
-  `gfx1100`) and memory (a live read when no sample is fresh), cores, `ci_envs`, `worktree_root`, the
+  `gfx1100`) and memory (a live read when no sample is fresh), its `shoal-jobs.slice` read live (`jobs_slice`: the
+  slice's MemoryHigh, the smaller of the configured one and the cgroup's `memory.high`, its `memory.current`, the
+  headroom between them and its largest occupants), cores, `ci_envs`, `worktree_root`, the
   lease helper's path, its holders' observed durations from the resource stream, and the probe time.
   Home runs it in process and over each route's ssh (20 s timeout, cached 20 s). A failed or stale
   probe (older than 120 s by home's receive time, so a skewed remote clock does not age it) makes the
@@ -688,7 +712,12 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   vendor; above one GPU is the whole host), `--cpu-heavy`, `--memory-gib`, `--ci-env NAME`,
   `--repo PATH [--ref SHA]` (default the checkout's HEAD), `--est MIN` (the duration prior),
   `--priority`, and `--place <host>` to pin. A host other than home needs a SHA on a remote-tracking
-  branch and a clean tree (or an explicit `--ref`); otherwise only home is eligible.
+  branch and a clean tree (or an explicit `--ref`); otherwise only home is eligible. A `--memory-gib` demand needs
+  that much host memory available and that much headroom in the host's job slice (its MemoryHigh less its current
+  use): a host with the memory but not the headroom is ineligible (`jobs slice headroom <h> GiB < <d> GiB
+  declared`), so the job places elsewhere or, with no host left, is refused. A slice that is unlimited, unread, or
+  reported by a peer too old to send it is not judged. `pool status` shows each host's memory and slice headroom side
+  by side.
 - **Estimates.** p50 and p90 per (repo, normalized job name, host), learned from
   `<data_root>/_pool/history.jsonl` (one record per finished placed run, grant to exit) and shrunk toward
   `--est`; a running job's remaining time is `max(p50 - elapsed, tail)`, the tail growing once elapsed
@@ -2211,7 +2240,7 @@ with `next_max`), `health` (`validity_wake_min`, `page`, `direct_wake`), `contin
 `matcher` (`live`, `model`, `free_recheck_min`, `stale_hours`, `go_fallbacks`, `paid_fallback`,
 `private_repos`), `placement` (`true`, or an object with `margin_s`, `staging_s`, `max_moves`, `interval_s`,
 `max_age_s`: queue transfers of placed jobs, section 6, off until a manual trial passes; `ci_budget_min`, the CI
-job runtime budget, and `job_memory_max`, `jobs_slice_memory_high`, `jobs_slice_memory_max`, the job memory ceilings,
+job runtime budget, and `job_memory_max`, `jobs_slice_memory_high`, `jobs_slice_memory_max`, `jobs_slice_reserve`, the job memory ceilings,
 all read whether or not transfers are on), and `prune` (`true`, or `{"enabled": true, "delete": false}`: automatic N-1 pruning of old
 incarnations, section 7; retirement condition: fold into the default after two clean weeks). An absent flag leaves the
 component off.

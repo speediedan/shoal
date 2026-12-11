@@ -41,8 +41,10 @@ DEFAULTS = {"margin_s": 180.0, "staging_s": 120.0, "max_moves": 2, "max_age_s": 
 # Lane job memory ceilings (jobs.py): each job unit's MemoryMax and the shared `shoal-jobs.slice` every job unit runs in
 # (MemoryHigh throttles the slice, MemoryMax OOM-kills inside it). systemd sizes ("16G", "512M", "25%" of RAM); a bare
 # number is GiB; 0 or "" turns that ceiling off. features.placement sets them per group, `[jobs]` in the host config
-# per host (the host wins), and `job run --memory-max` per job.
-MEMORY_DEFAULTS = {"job_memory_max": "16G", "jobs_slice_memory_high": "18G", "jobs_slice_memory_max": "20G"}
+# per host (the host wins), and `job run --memory-max` per job. `jobs_slice_reserve` is how far below the slice's
+# MemoryMax a job's own MemoryMax must stay (jobs.slice_caps), so one job cannot take the whole slice.
+MEMORY_DEFAULTS = {"job_memory_max": "16G", "jobs_slice_memory_high": "18G", "jobs_slice_memory_max": "20G",
+                   "jobs_slice_reserve": "4G"}
 CLASSES = ("ci", "research")
 FUTURE_SKEW_S = 30.0       # a probe dated further ahead than this is as untrustworthy as a stale one
 PRIOR_WEIGHT = 2.0         # the --est prior counts as this many observed runs
@@ -56,9 +58,9 @@ CPU_ONLY_ENV = {"CUDA_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": "", "HIP_VIS
 def feature(spec) -> dict:
     """features.placement: false/absent (off), true (on, defaults), or {"enabled": true, "margin_s",
     "staging_s", "max_moves", "interval_s", "max_age_s", "ci_budget_min", "ci_stall_min", "ci_idle_cpu_s", "ci_cap_x",
-    "ci_autostop", "job_memory_max", "jobs_slice_memory_high", "jobs_slice_memory_max"}. Only queue transfers need it
-    on; `job run --place`, the CI runtime budget (`ci_budget_min`, 0 = none; `ci_autostop`, default on, stops a stalled
-    or capped CI job) and the job memory ceilings (MEMORY_DEFAULTS) work without it."""
+    "ci_autostop", "job_memory_max", "jobs_slice_memory_high", "jobs_slice_memory_max", "jobs_slice_reserve"}. Only
+    queue transfers need it on; `job run --place`, the CI runtime budget (`ci_budget_min`, 0 = none; `ci_autostop`,
+    default on, stops a stalled or capped CI job) and the job memory ceilings (MEMORY_DEFAULTS) work without it."""
     v = (getattr(spec, "features", {}) or {}).get("placement")
     out = dict(DEFAULTS, enabled=bool(v), ci_autostop=True, **MEMORY_DEFAULTS)
     if isinstance(v, dict):
@@ -380,6 +382,8 @@ def host_capacity(probe: dict, now: float, max_age_s: float = DEFAULTS["max_age_
                      "vram_gib": float(mib) / 1024 if isinstance(mib, (int, float)) else None,
                      "arch": g.get("arch")})
     mem = (p.get("memory") or {}).get("available_bytes")
+    js = p.get("jobs_slice") if isinstance(p.get("jobs_slice"), dict) and p["jobs_slice"].get("ok") else {}
+    s_high, s_cur, num = js.get("high_bytes"), js.get("current_bytes"), (int, float)
     holders, tickets = occupancy(lease)
     offset = (now - seen) if isinstance(seen, (int, float)) else 0.0
     for h in holders:
@@ -392,6 +396,12 @@ def host_capacity(probe: dict, now: float, max_age_s: float = DEFAULTS["max_age_
             "lease_ok": bool(lease.get("ok")), "lease_cmd": str(p.get("lease_cmd") or ""), "keys": known,
             "gpus": gpus, "cores": p.get("cores"),
             "mem_avail_gib": float(mem) / 2 ** 30 if isinstance(mem, (int, float)) else None,
+            # the shared shoal-jobs.slice every job runs in: its MemoryHigh, current use and the difference (None when
+            # unlimited, unread, or the probe comes from a shoal that does not report it)
+            "slice_high_gib": float(s_high) / 2 ** 30 if isinstance(s_high, num) else None,
+            "slice_current_gib": float(s_cur) / 2 ** 30 if isinstance(s_cur, num) else None,
+            "slice_headroom_gib": (float(s_high) - float(s_cur)) / 2 ** 30
+            if isinstance(s_high, num) and isinstance(s_cur, num) else None,
             "envs": p.get("ci_envs") if isinstance(p.get("ci_envs"), dict) else {},
             "worktree_root": str(p.get("worktree_root") or ""), "holders": holders, "tickets": tickets,
             "class": hname, "ts": ts, "reservations": resv,
@@ -439,6 +449,12 @@ def compatible(host: dict, dem: dict, home: str) -> list[str]:
         r.append("cpu-heavy is reserved for research")
     if dem.get("memory_gib") and (host["mem_avail_gib"] is None or host["mem_avail_gib"] < dem["memory_gib"]):
         r.append("insufficient or unknown memory")
+    # the job runs inside shoal-jobs.slice, so host memory is not enough: the slice must hold the demand beside its
+    # current occupants (an unlimited or unreported slice is not judged here; the job's caps still hold)
+    room = host.get("slice_headroom_gib")
+    if dem.get("memory_gib") and room is not None and room < dem["memory_gib"]:
+        r.append(f"jobs slice headroom {max(room, 0):.1f} GiB < {dem['memory_gib']:g} GiB declared "
+                 f"({host['slice_current_gib']:.1f} of {host['slice_high_gib']:.1f} GiB in use)")
     if dem.get("env"):
         e = host["envs"].get(dem["env"])
         if not isinstance(e, dict):

@@ -231,7 +231,10 @@ class TestCommand(Base):
         rc, out = self.run_cli("job", "run", "--shoal", SID, "--slug", "looped-lens", "--name", "r", "--dry-run",
                                "--memory-max", "64G", "--needs", "gpu", "--", "python", "train.py")
         self.assertEqual(rc, 0, out)
-        self.assertIn("MemoryMax=64G", out)
+        # the window leaves the owner's ceiling alone; only the jobs slice caps it (20G slice MemoryMax less 4G)
+        self.assertNotIn("priority window", out)
+        self.assertIn("MemoryMax=16G", out)
+        self.assertIn("MemoryMax 64G -> 16G", out)
 
     def test_pool_reserve_refuses(self):
         self.window()

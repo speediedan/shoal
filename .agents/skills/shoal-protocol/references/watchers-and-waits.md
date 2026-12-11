@@ -53,6 +53,12 @@ the command in that host's lease with the right scope, and prints `JOB-PLACED`. 
 `--place <host>` for exact-hardware comparisons. Record a `job:<name>` target and use the wait
 path above. If the job moves to another host while queued (`JOB-MOVED`), the waiter follows it.
 
+**Every job runs inside the host's `shoal-jobs.slice`.** Its `--memory-high` and `--memory-max` are capped to fit
+the slice (a `(jobs slice: ...)` note says so). Declare a large job's working set with `--memory-gib N`: placement
+then skips a host whose slice lacks N GiB of headroom, and a job without `--place` is refused
+(`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming the jobs that hold it) when N does not fit beside them.
+Wait for one of those jobs to end, or place it; do not drop `--memory-gib` to get past the check.
+
 **CI jobs that hold a lease have a runtime budget** (90 min by default, from the lease grant). Past it
 you are told once (`JOB-OVERRUN`) while the job progresses. A job with no progress for 20 min (idle CPU,
 log unchanged), or still running at twice the budget, is stopped to free its lease, and you are woken

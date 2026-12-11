@@ -514,14 +514,26 @@ def ci_envs() -> dict[str, dict]:
 
 def jobs_memory() -> dict:
     """`[jobs]` in the host config: this host's lane job memory ceilings, as given (`memory_max`, a job unit's
-    MemoryMax; `slice_memory_high` and `slice_memory_max`, the shared `shoal-jobs.slice`). Only the keys present;
-    pool.memory_size reads the values, and they win over the spec's features.placement."""
+    MemoryMax; `slice_memory_high` and `slice_memory_max`, the shared `shoal-jobs.slice`; `slice_reserve`, how far
+    below the slice's MemoryMax a job's own MemoryMax must stay). Only the keys present; pool.memory_size reads the
+    values, and they win over the spec's features.placement."""
     v = file_values().get("jobs") or {}
     if not isinstance(v, dict):
         return {}
     keys = {"memory_max": "job_memory_max", "slice_memory_high": "jobs_slice_memory_high",
-            "slice_memory_max": "jobs_slice_memory_max"}
+            "slice_memory_max": "jobs_slice_memory_max", "slice_reserve": "jobs_slice_reserve"}
     return {keys[k]: v[k] for k in keys if k in v}
+
+
+def jobs_slice_swap() -> bool:
+    """`[jobs] slice_swap` in the host config: whether `shoal-jobs.slice` may swap. Default false: the slice unit
+    carries `MemorySwapMax=0`, so its MemoryHigh reclaims page cache and throttles instead of swapping lane jobs out;
+    true, 1, yes or on drops that line (systemd's default, swap allowed) on the host that launches the job."""
+    v = file_values().get("jobs") or {}
+    v = v.get("slice_swap", False) if isinstance(v, dict) else False
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
 def jobs_research_gpu_no_swap() -> bool:
