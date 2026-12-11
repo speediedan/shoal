@@ -193,7 +193,7 @@ def cmd_aux_launch(a) -> int:
         # opencode create takes no prompt: the brief must be sent, or the new
         # session idles forever with an empty transcript (measured 2026-09-23:
         # the aux lane's r1 session sat promptless until the brief was sent by hand).
-        be.send(role.session, spec.dir, brief, model=role.model)
+        be.send(role.session, spec.dir, brief, model=role.model, effort=role.effort)
     was, role.parked = role.parked, {}  # relaunched: no longer parked
     spec.record_generation()
     persist_spec(spec, path, note=f"aux-launch {role.tag}")

@@ -685,7 +685,7 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
                 created.append(role.slug)
                 print(f"lane {tag}: {role.session}")
                 be.send(role.session, spec.dir, brief_for(role, spec),
-                        model=role.model)
+                        model=role.model, effort=role.effort)
         elif role.ecosystem in ("muse", "codex"):
             # one `<harness> exec` turn per wake; shoal starts the role's persistent watcher itself, so the
             # role never needs permission to run a detached process

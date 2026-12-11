@@ -345,7 +345,8 @@ class OpenChamberBackend(Backend):
         if dry_run:
             return "opencode-send (dry-run)"
         try:
-            self.send(role.session, spec.dir, text)
+            self.send(role.session, spec.dir, text, model=getattr(role, "model", ""),
+                      effort=getattr(role, "effort", ""))
             return "opencode-send"
         except Exception as exc:  # noqa: BLE001
             return f"opencode-send FAILED ({str(exc)[:80]})"

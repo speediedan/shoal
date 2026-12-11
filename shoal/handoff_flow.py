@@ -100,7 +100,8 @@ def wake_seat(label: str, text: str, dry_run: bool = False) -> str:
         # and never retry it (2026-12-01: two looped-lens reports to the overnight seat, deferred for a pending session
         # cron, which a stop would drop). Only a channel that ran is a wake.
         return ("not woken: " if ch.startswith(("deferred", "FAILED")) else "woken: ") + ch
-    backend.send(entry["session"], entry.get("cwd") or os.getcwd(), text, model=entry.get("model", ""))
+    backend.send(entry["session"], entry.get("cwd") or os.getcwd(), text, model=entry.get("model", ""),
+                 effort=entry.get("effort", ""))
     return "woken: send"
 
 
@@ -432,7 +433,8 @@ def standalone_handoff(a, entry: dict, doc: str, eco: str, deadline: float, prep
             if channel.startswith(("deferred", "FAILED", "no-adapter", "unsupported")):
                 raise HandoffError(f"checkpoint request was not delivered: {channel}")
         else:
-            backend.send(old, entry.get("cwd") or os.getcwd(), text, model=entry.get("model", ""))
+            backend.send(old, entry.get("cwd") or os.getcwd(), text, model=entry.get("model", ""),
+                         effort=entry.get("effort", ""))
         def ready():
             unchanged()
             return startdoc.check(doc, startdoc.parse_ts(stamp))["ok"] and fingerprint(doc) != before and between(entry)

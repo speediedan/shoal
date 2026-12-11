@@ -58,6 +58,18 @@ class HandoffRespawn(unittest.TestCase):
             self.assertTrue(ledger_watch.fire("exec:t2", "wake", "/d", "muse", "m", "e"))
         self.assertEqual(sent, [("t1", {"model": "gpt-6.1-sol", "effort": "high"}), ("t2", {})])
 
+    def test_an_opencode_wake_send_carries_the_role_model_and_variant(self):
+        # measured 2026-12-11: opencode roles restarted at variant default although the spec named max,
+        # because the brief send and every ledger-watch wake dropped effort (only a manual /effort set it)
+        import subprocess
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with patch("subprocess.run", return_value=done) as run:
+            self.assertTrue(ledger_watch.fire("send:ses1", "wake", "/d", "opencode",
+                                              "opencode-go/muse-ember-1.1-free", "max"))
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--model") + 1], "opencode-go/muse-ember-1.1-free")
+        self.assertEqual(argv[argv.index("--variant") + 1], "max")
+
     def test_the_request_asks_for_background_tasks_to_end(self):
         src = Path(__file__).resolve().parents[1].joinpath("shoal", "handoff_flow.py").read_text()
         self.assertIn("Stop every in-session background task or monitor you hold", src)

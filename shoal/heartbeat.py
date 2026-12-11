@@ -409,7 +409,8 @@ def cmd_heartbeat(spec, threshold_min: float,
                 f"board candidate, transition, re-arm ledger-watch and VERIFY "
                 f"the new pid with TWO separate commands: first `cat /tmp/{spec.sid}/ledger-watch-"
                 f"{role.slug}.state` (its pid= line), then `ps -p <that number>`; never use $(...) "
-                f"command substitution. REPORT.")
+                f"command substitution. REPORT.",
+                model=role.model, effort=role.effort)
             print(f"direct WAKEUP-READ sent to {role.slug} ({role.session})")
         except Exception as exc:  # noqa: BLE001
             print(f"ERROR: WAKEUP-READ send to {role.slug} failed: {exc}")
