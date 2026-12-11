@@ -261,6 +261,47 @@ class Watcher(unittest.TestCase):
         self.assertEqual(b["startdocs"], {"docs": 0, "over_cap": 0}, "an unreadable doc is not counted")
 
 
+class HolderMail(unittest.TestCase):
+    """A direct msg from the role a session-blocked wait names wakes the waiter (measured 2026-12-10:
+    looped-lens's handoff mail never woke jlens-research from its session-blocked wait on it)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.sid = f"holder-mail-{os.getpid()}-{id(self) % 10000}"
+        self.addCleanup(shutil.rmtree, state_dir(self.sid), True)
+        roles = [Role(slug=s, ecosystem="claude", title=s, doc=f"/x/{s}.md", fill="assigned", session=f"{s}000000-0000")
+                 for s in ("r", "h", "x")]
+        self.spec = ShoalSpec(sid=self.sid, dir=self.root, incarnation=1, roles=roles, features={"workwake": True},
+                              ledger={"repo": "example.invalid/x.git", "dir": self.root})
+        self.led = Ledger(self.sid, root=self.root, sync=False)
+
+    def actionable_ids(self):
+        from ledger import View
+        view = View(self.led, self.spec)
+        return [i for i, _ in lw.actionable(view, "r", self.spec.role("r"), self.spec, board=False)]
+
+    def test_holder_mail_wakes_and_other_mail_does_not(self):
+        self.led.append("r", "state", _commit=False, state="waiting", sub="session-blocked", holder="h", blocked_on="h:app#1")
+        holder = self.led.append("h", "msg", _commit=False, to="r", text="take app#2 now", kind="info")
+        other = self.led.append("x", "msg", _commit=False, to="r", text="fyi only", kind="info")
+        bcast = self.led.append("h", "msg", _commit=False, to="*", text="broadcast", kind="info")
+        got = self.actionable_ids()
+        self.assertIn(holder["id"], got, "the blocking role's direct mail wakes the waiter whatever its kind")
+        self.assertNotIn(other["id"], got, "a third role's plain mail stays mail")
+        self.assertNotIn(bcast["id"], got, "the holder's broadcast does not wake")
+        self.led.append("h", "msg", _commit=False, to="r", text="ack requested", kind="request", ack=True)
+        self.assertEqual(len([i for i in self.actionable_ids() if i in (holder["id"], other["id"], bcast["id"])]), 1)
+        # once the wait is no longer session-blocked on h, the holder's plain mail is mail again
+        self.led.append("r", "state", _commit=False, state="waiting", sub="research-proto", holder="job fit", target="job:fit")
+        got2 = self.actionable_ids()
+        self.assertNotIn(holder["id"], got2)
+        from ledger import View as _View
+        self.assertFalse(lw.holder_mail_wakes(_View(self.led, self.spec), "r",
+                                              {"to": "r", "by": "h", "kind": "info"}))
+
+
 class Cost(unittest.TestCase):
     def test_cold_wake_cost_reads_the_deduplicated_first_call(self):
         with tempfile.TemporaryDirectory() as cc:
