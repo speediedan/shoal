@@ -480,6 +480,8 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   the occupants) when the slice's current use plus N would pass its MemoryHigh; wait for an occupant to end or use
   `--place auto`, which skips hosts without that much slice headroom. No `--memory-gib`: caps only. `--dry-run`
   prints the verdict and refuses nothing. `pool status` shows each host's memory and slice headroom side by side.
+- A job started on another host (`--on`, or placed there) is capped and checked against that host's live slice, and
+  never rewrites that host's slice file (it creates one only where none exists).
 - The slice runs without swap (`MemorySwapMax=0` on `shoal-jobs.slice`); `[jobs] slice_swap = true` in the host
   config restores it.
 - `--no-swap` runs a job with `MemorySwapMax=0`; a `--class research` job that asks for GPUs gets it by default

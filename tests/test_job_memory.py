@@ -109,6 +109,20 @@ class Slice(unittest.TestCase):
         subprocess.run(["bash", "-c", sh], capture_output=True, text=True, env=env)
         self.assertEqual(Path(self.path).read_text(), "[Slice]\nMemoryMax=4G\n")
 
+    def test_remote_launch_creates_only(self):
+        """A remote launch writes the slice only where none exists: a peer's slice, marked or not, keeps its own limits
+        (a launcher's 32G/38G once replaced a peer's 80G/96G)."""
+        env = dict(os.environ, SHOAL_SYSTEMD_USER_DIR=self.d)
+        sh = jobs.ensure_slice_script("32G", "38G", create_only=True) + " && echo started"
+        r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, env=env)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "started"), r.stderr)
+        self.assertEqual(Path(self.path).read_text(), jobs.slice_unit_text("32G", "38G"))
+        own = jobs.slice_unit_text("80G", "96G")
+        Path(self.path).write_text(own)
+        r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, env=env)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "started"), r.stderr)
+        self.assertEqual(Path(self.path).read_text(), own)
+
 
 def run_args(**kw):
     a = dict(sid="memtest", slug="tl", name="suite", on="", place="", cwd="", env=[], memory_high="24G",
@@ -199,7 +213,8 @@ class Run(RunCase):
         self.assertIn("not a size", out)
 
     def test_remote_start_writes_slice_there(self):
-        """--on: the ssh script ensures the slice on the remote host before systemd-run (run here with stubs)."""
+        """--on: the ssh script creates the slice on the remote host when it has none, before systemd-run (run here
+        with stubs)."""
         bindir = os.path.join(self.tmp.name, "bin")
         os.makedirs(bindir)
         log = os.path.join(self.tmp.name, "systemd-run.argv")
@@ -212,7 +227,9 @@ class Run(RunCase):
         def fake_ssh(host, script, timeout=60):
             return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
         a = run_args(on="fakehost", cwd=os.path.join(rhome, "work"))
-        with mock.patch.object(jobs, "_ssh", side_effect=fake_ssh), redirect_stdout(io.StringIO()) as out:
+        idle = dict(usage(0), running=False, live_high_bytes=None)  # no slice running there yet: none is read live
+        with mock.patch.object(jobs, "_ssh", side_effect=fake_ssh), redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(jobs, "slice_usage", return_value=idle):
             rc = jobs.cmd_run(a)
         self.assertEqual(rc, 0, out.getvalue())
         argv = Path(log).read_text().splitlines()
@@ -477,6 +494,58 @@ class Admission(RunCase):
         self.assertEqual(rc, 5, out)
         su.assert_called_once_with("fakehost")
         self.assertIn("JOB-REFUSED: shoal-jobs.slice on fakehost holds 14.0 GiB", out)
+
+
+def live(cur_gib, high_gib, max_gib):
+    u = usage(cur_gib, live_high_gib=high_gib)
+    u["live_max_bytes"] = int(max_gib * GIB)
+    return u
+
+
+class TargetSlice(RunCase):
+    """A job started on another host (--on, or placed there) runs in that host's slice: its caps and the usage check
+    read that slice's live limits, not the launcher's host config (here 18G/20G)."""
+
+    def remote(self, u, **kw):
+        a = run_args(on="peer", cwd="/w", **kw)
+        with mock.patch.object(jobs, "slice_usage", return_value=u) as su, \
+                mock.patch.object(jobs, "remote_home", return_value="/home/x"), \
+                mock.patch.object(jobs, "remote_state", return_value={}), \
+                mock.patch.object(jobs, "_ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh, \
+                mock.patch("sys.stderr", new_callable=io.StringIO), redirect_stdout(io.StringIO()) as out:
+            rc = jobs.cmd_run(a)
+        return rc, out.getvalue(), su, ssh
+
+    def meta(self):
+        return json.loads(Path(jobs.paths("memtest", jobs.unit_name("memtest", "tl", "suite"))["meta"]).read_text())
+
+    def test_caps_follow_the_peer_slice(self):
+        rc, out, su, ssh = self.remote(live(10, 80, 96), memory_high="36G", memory_max="40G", memory_gib=30)
+        self.assertEqual(rc, 0, out)
+        su.assert_called_once_with("peer")  # one read serves the check and the start
+        script = ssh.call_args[0][1]
+        self.assertIn("-p MemoryHigh=36G -p MemoryMax=40G", script)
+        self.assertNotIn("grep -qxF", script)  # the peer's own slice file is never rewritten
+        m = self.meta()
+        self.assertEqual((m["slice"]["high"], m["slice"]["max"], m["slice"]["source"]), ("80G", "96G", "live on peer"))
+        self.assertEqual(m["slice_admission"]["high_bytes"], 80 * GIB)
+
+    def test_a_smaller_peer_slice_caps_harder(self):
+        rc, out, _su, ssh = self.remote(live(1, 12, 14), memory_high="16G", memory_max="16G")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("-p MemoryHigh=12G -p MemoryMax=10G", ssh.call_args[0][1])
+
+    def test_check_uses_the_peer_high(self):
+        rc, out, _su, _ssh = self.remote(live(70, 80, 96), memory_gib=16)
+        self.assertEqual(rc, 5)
+        self.assertIn("JOB-REFUSED: shoal-jobs.slice on peer holds 70.0 GiB of its MemoryHigh 80.0 GiB", out)
+
+    def test_peer_slice_not_running_keeps_the_launcher_limits(self):
+        u = dict(usage(0), running=False, live_high_bytes=None)
+        rc, out, _su, ssh = self.remote(u, memory_high="24G", memory_max="")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("-p MemoryHigh=18G -p MemoryMax=16G", ssh.call_args[0][1])
+        self.assertNotIn("source", self.meta()["slice"])
 
 
 class SliceSwap(RunCase):
