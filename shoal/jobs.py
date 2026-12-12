@@ -267,16 +267,23 @@ def slice_live_props(high: str, mx: str, swap: bool = False) -> list[str]:
             f"MemorySwapMax={'infinity' if swap else '0'}"]
 
 
-def ensure_slice_script(high: str, mx: str, swap: bool = False) -> str:
+def ensure_slice_script(high: str, mx: str, swap: bool = False, create_only: bool = False) -> str:
     """ensure_slice as one shell group, for a job started on another host over ssh ("" when both limits are off).
-    A failed write still starts the job (its own MemoryMax holds); only the slice then has no ceiling."""
+    A failed write still starts the job (its own MemoryMax holds); only the slice then has no ceiling.
+
+    With `create_only` (every remote launch) the file is written only when it is missing: an existing slice is that
+    host's own, sized by its own host config, and a launcher's limits must not replace it (measured 2026-12-12: a job
+    placed from a host with a 32G/38G slice rewrote its peer's 80G/96G slice to 32G/38G, and the peer's captures
+    thrashed in it for hours)."""
     text = slice_unit_text(high, mx, swap)
     if not text:
         return ""
+    rewrite = "" if create_only else (f' || {{ head -1 "$f" | grep -qxF {shlex.quote(SLICE_MARK)} && '
+                                      f'[ "$(cat "$f")" != "$c" ]; }}')
     return (f'{{ if [ -n "${{SHOAL_SYSTEMD_USER_DIR:-}}" ]; then d=$SHOAL_SYSTEMD_USER_DIR; rl=0; '
             f'else d="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user"; rl=1; fi; f="$d/{JOBS_SLICE}"; '
             f"c={shlex.quote(text.rstrip(chr(10)))}; "
-            f'if [ ! -e "$f" ] || {{ head -1 "$f" | grep -qxF {shlex.quote(SLICE_MARK)} && [ "$(cat "$f")" != "$c" ]; }}; then '
+            f'if [ ! -e "$f" ]{rewrite}; then '
             f'mkdir -p "$d" && printf \'%s\\n\' "$c" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f" && '
             f'if [ "$rl" = 1 ]; then systemctl --user daemon-reload || true; systemctl --user set-property --runtime '
             f'{JOBS_SLICE} {shlex.join(slice_live_props(high, mx, swap))} || true; fi; fi; true; }}')
@@ -538,8 +545,11 @@ def slice_admission(usage: dict, demand_gib: float, high_cfg: str, where: str = 
 
 
 def _slice_meta(a, high: str, mx: str, swap: bool) -> dict:
-    return {"name": JOBS_SLICE, "high": high, "max": mx, "swap": swap,
-            "reserve": (getattr(a, "job_slice", None) or {}).get("reserve", "")}
+    lim = getattr(a, "job_slice", None) or {}
+    out = {"name": JOBS_SLICE, "high": high, "max": mx, "swap": swap, "reserve": lim.get("reserve", "")}
+    if lim.get("source"):
+        out["source"] = lim["source"]
+    return out
 
 
 def _fit_meta(a) -> dict:
@@ -1010,9 +1020,10 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
         js = base64.b64encode(json.dumps(spec).encode()).decode()
         stage_alert = (f"echo {src} | base64 -d > {shlex.quote(rp['alert_py'])} && "
                        f"echo {js} | base64 -d > {shlex.quote(rp['alert_spec'])} && ")
+    adopt_target_slice(a, host)
     high, mx = _slice_limits(a)
     swap = _slice_swap(a)
-    slice_sh = ensure_slice_script(high, mx, swap)
+    slice_sh = ensure_slice_script(high, mx, swap, create_only=True)
     rargv = ["systemd-run", "--user", "--unit", unit, "--collect", "--quiet",
              "-p", f"WorkingDirectory={cwd}",
              "-p", f"StandardOutput=append:{rp['log']}", "-p", f"StandardError=append:{rp['log']}"]
@@ -1168,15 +1179,58 @@ def fit_in_slice(a) -> None:
         a.memory_high, a.memory_max = new_high, new_max
 
 
+def target_slice(a, host: str) -> dict:
+    """The slice's live state on `host` (slice_usage), read once per launch and kept on `a`: the usage check and the
+    remote start both need it, and each read is an ssh round trip."""
+    got = getattr(a, "target_slice_usage", None)
+    if isinstance(got, dict) and got.get("host") == host:
+        return got["usage"]
+    u = slice_usage(host)
+    a.target_slice_usage = {"host": host, "usage": u}
+    return u
+
+
+def adopt_target_slice(a, host: str) -> None:
+    """A job started on another host runs in that host's slice, so its caps come from that slice's live limits, not
+    the launcher's host config: the job's ceilings are fitted again from what it asked for (fit_in_slice), and the
+    meta records the limits it ran under. Nothing changes when the launcher runs jobs outside any slice (both limits
+    off), or when the target's slice is not running, unreadable or unlimited: the launcher's limits stand then."""
+    high, mx = _slice_limits(a)
+    if not (high or mx):
+        return
+    u = target_slice(a, host)
+    if not (u.get("ok") and u.get("running")):
+        return
+    lh, lm = u.get("live_high_bytes"), u.get("live_max_bytes")
+    if not (lh or lm):
+        return
+    new = {"high": fmt_size(lh) if lh else "", "max": fmt_size(lm) if lm else ""}
+    if (high, mx) == (new["high"], new["max"]):
+        return
+    lim = dict(getattr(a, "job_slice", None) or {})
+    lim.update(new, source=f"live on {host}")
+    a.job_slice = lim
+    asked = getattr(a, "memory_requested", None)
+    if asked:
+        a.memory_high, a.memory_max = asked.get("high", ""), asked.get("max", "")
+    fit_in_slice(a)
+
+
 def admit(a, host: str = "") -> bool:
     """The slice usage check for a job started here or with --on (slice_admission): False after printing JOB-REFUSED
     when its declared demand does not fit beside the slice's occupants. Under --dry-run it reports the verdict and
-    refuses nothing. The verdict goes to the meta as `slice_admission`."""
+    refuses nothing. The verdict goes to the meta as `slice_admission`. On another host the check reads that host's
+    live slice and its own MemoryHigh (adopt_target_slice), never the launcher's configured one."""
     demand = float(getattr(a, "memory_gib", 0) or 0)
     high, mx = _slice_limits(a)
     if demand <= 0 or not (high or mx):
         return True  # no declared demand, or a job outside the slice: caps only
-    v = slice_admission(slice_usage(host), demand, high, host)
+    if host:
+        u = target_slice(a, host)
+        adopt_target_slice(a, host)
+        v = slice_admission(u, demand, "" if u.get("live_high_bytes") else high, host)
+    else:
+        v = slice_admission(slice_usage(host), demand, high, host)
     a.slice_admission = {k: v[k] for k in ("checked", "refuse", "high_bytes", "current_bytes", "demand_bytes")
                          if k in v}
     if a.dry_run:
