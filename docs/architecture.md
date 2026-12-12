@@ -1584,7 +1584,9 @@ existing `unacked-work` health ladder tracks a request even when its recipient w
 job, with the same bounded wake/page policy as offers. The recipient answers with a message linked
 by `--re <request-id>` before returning to a long wait, including when the action needs its own
 maintainer grant. Only a response from that recipient clears it: a mail cursor, queue write or
-third-party response cannot. No new timer, health condition or persistent flag is introduced. A matching `job wait` monitor
+third-party response cannot. The maintainer's side counts as one sender: a request signed `user` (the maintainer, or an
+operator seat signing for them) is cleared by the recipient's linked reply to `user` or to any seat's `ext:<label>`, and
+a seat's `ext:` request by one to `user` (`View.acknowledged`). No new timer, health condition or persistent flag is introduced. A matching `job wait` monitor
 also yields at the role's declared rescan deadline, with exit 75 and `RESCAN-DUE`; the job unit
 continues. This frees the session to read retained wakes, revalidate the wait and re-arm the monitor,
 instead of keeping a background task in flight indefinitely. Local and SSH job monitors share this

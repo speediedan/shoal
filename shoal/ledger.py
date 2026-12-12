@@ -848,10 +848,21 @@ class View:
         return [m for m in self.msgs if m["by"] == slug and m.get("ack") and not self.acknowledged(m)]
 
     def acknowledged(self, request: dict) -> bool:
-        """A linked response from the addressed recipient, never an unrelated writer or queue write."""
-        return any(m.get("re") == request["id"] and m.get("to") in (request["by"], "*")
+        """A linked response from the addressed recipient, never an unrelated writer or queue write. The maintainer's
+        side is one sender: a request signed `user` (the maintainer, or an operator seat acting for them) is acked by
+        a reply to `user` or to a seat's `ext:<label>`, and a seat's `ext:` request by a reply to `user` (2026-12-12: a
+        role acked the operator seat's `--by user` request to `ext:<seat>`, and health kept chasing it)."""
+        return any(m.get("re") == request["id"] and self._to_sender(m.get("to"), request["by"])
                    and (m.get("by") == request.get("to") or
                         (request.get("to") == "*" and m.get("by") != request["by"])) for m in self.msgs)
+
+    @staticmethod
+    def _to_sender(to, by) -> bool:
+        """Whether a reply addressed `to` reaches a request's sender `by` (acknowledged)."""
+        if to in (by, "*"):
+            return True
+        side = lambda x: x == "user" or str(x or "").startswith("ext:")  # noqa: E731
+        return side(to) and side(by)
 
     def _still_blocked(self, request: dict) -> bool:
         """A `session-blocked` wait's request to its holder (`worker.blocked_requests`) is work only while its sender
