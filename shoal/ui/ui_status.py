@@ -512,7 +512,10 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
              if role.ecosystem == "claude" and "blocked-says-waiting" in reasons else "")
     prompt = (_h.claude_open_prompt(role.session)
               if role.ecosystem == "claude" and "blocked-on-question" in reasons else "")
-    agent = agent_state(role, hstatus, sub, st, q, reasons, sess, wait_done, stale_nb, answer)
+    # its harness still says busy long after the role's last write put it to sleep: that is no running turn (a role ends
+    # its turn on that write), so the row neither hides its asks nor reads working for it
+    slept = sess_slept(sess, hstatus, boundary, now)
+    agent = agent_state(role, hstatus, sub, st, q, reasons, "idle" if slept else sess, wait_done, stale_nb, answer)
     if role.ecosystem == "claude" and sess == "blocked" and not {"blocked-says-waiting", "blocked-on-question"} & set(reasons):
         said = claude_says(claude_session(rows, role.session) or {}, role.session)
         if said:  # the words stay readable beside the ledger's reason, without making them a need
@@ -551,6 +554,8 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
         "wait_done": wait_done,
         "watcher": "remote" if remote else ("alive" if alive else ("none" if not sc else "dead")),
         "session": sess,
+        # True while `session` says working but the role's sleep status is older than SLEPT_BUSY_GRACE_S (sess_slept)
+        "session_stale": slept,
         "last_write_age_s": age_s(last, now) if last else None,
         "heartbeat_age_s": int(hb * 60) if hb is not None else None,
         "context_k": ctx_k,
@@ -1431,6 +1436,18 @@ NEEDS_REASONS = {"dead-worker", "blocked-on-question", "blocked-says-waiting", "
 # The attention axis of the agents list (docs/ui.md): every role is in exactly one group, and its `state` says why
 AGENT_GROUPS = ("needs-you", "working", "waiting", "blocked", "held")
 BLOCKED_SUBS = ("session-blocked", "upstream")
+SLEPT_BUSY_GRACE_S = 600
+
+
+def sess_slept(sess: str, status: str, boundary: str, now=None) -> bool:
+    """Whether a session its harness reports working is in fact between turns: the role's last write is a sleep status
+    (waiting or idle, the last write of every turn) older than SLEPT_BUSY_GRACE_S. Measured 2026-12-12: an OpenCode role
+    sat 14.5 h in a user-auth wait with an open ask while its server said `status:busy` all along, so the agents list read
+    it as mid-turn and never put it in Needs you; it took the maintainer's return wake within 76 s, so no turn was running."""
+    if sess != "working" or status not in ("idle", "waiting") or not boundary:
+        return False
+    age = age_s(boundary, now)
+    return age is not None and age > SLEPT_BUSY_GRACE_S
 
 
 def asks_text(asks: list) -> str:

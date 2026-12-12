@@ -214,6 +214,40 @@ class Health(Fixture):
         self.assertNotIn("Draft 2:", lines[0], "first line only")
 
 
+class SleptBusy(Fixture):
+    """A harness that still says busy long after the role's sleep write is no running turn (2026-12-12: an OpenCode role
+    sat 14.5 h in a user-auth wait with an open ask under `status:busy`, so it never reached Needs you)."""
+
+    def row(self, after_s):
+        self.led.append("r", "state", _commit=False, state="waiting", sub="user-auth", target="gh-issue:acme/app#9",
+                        holder="the maintainer")
+        now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=after_s)
+        with patch.object(ui_status, "session_state", return_value="working"):
+            return ui_status.role_row(self.spec, self.view(), self.role, [], now)
+
+    def test_just_slept_still_reads_its_running_turn(self):
+        r = self.row(60)
+        self.assertFalse(r["session_stale"])
+        self.assertEqual(r["agent"]["group"], "working")
+        self.assertFalse(r["needs_you"])
+
+    def test_long_slept_under_busy_needs_you(self):
+        r = self.row(ui_status.SLEPT_BUSY_GRACE_S + 60)
+        self.assertTrue(r["session_stale"])
+        self.assertEqual((r["agent"]["group"], r["agent"]["state"]), ("needs-you", "asked"), r["agent"])
+        self.assertTrue(r["needs_you"])
+        import ui_herdr
+        self.assertEqual(ui_herdr.role_mode(r), "", "no turn mode for a stale busy")
+
+    def test_rule(self):
+        t = "2026-12-12T04:34:27Z"
+        at = datetime.datetime(2026, 12, 12, 17, 1, tzinfo=datetime.timezone.utc)
+        self.assertTrue(ui_status.sess_slept("working", "waiting", t, at))
+        self.assertFalse(ui_status.sess_slept("working", "active", t, at), "an active role is mid-turn")
+        self.assertFalse(ui_status.sess_slept("idle", "waiting", t, at), "only a busy harness is in question")
+        self.assertFalse(ui_status.sess_slept("working", "waiting", "", at))
+
+
 class ReadModel(Fixture):
     def state(self, q, nb=None, sub="remote-ci", reasons=()):
         q = dict(q, next_blocked=nb or {}, next=list((nb or {}).keys()))

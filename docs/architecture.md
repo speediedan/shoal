@@ -376,7 +376,11 @@ status table (`shoal show` and `ui status`, first lines under the table), the ro
 view's text and `held` list, and a card message when the role has no open ask; an item blocked on a held ask reads
 `held`/`ask held` in the agents list, not Needs you. And a role in Needs you for its open asks always shows what to
 answer: the `asked` row's detail is every open ask by its first line (`ui_status.asks_text`), and `shoal show` lists
-them (`ledger.ask_lines`). `next` lists held asks with their times. `next` prints every
+them (`ledger.ask_lines`). A harness that still reports a running turn more than ten minutes after the role's last
+write put it to sleep (a waiting or idle status) is not taken as one (`ui_status.sess_slept`, the row's `session_stale`):
+its open asks and user waits reach Needs you, and its card shows no turn mode (2026-12-12: an OpenCode role sat 14.5 h
+in a user-auth wait with an open ask under `status:busy`, and answered the return wake within 76 s). `next` lists held
+asks with their times. `next` prints every
 unread message of the maintainer's beside the newest five (it marks them all read). A
 prompting role is answered this way as well (`briefs.ANSWER_MAIL` in both briefs), and the answer reaches it through an
 open question (Wakes held for a person at the session, below). Each
@@ -1589,11 +1593,13 @@ by `--re <request-id>` before returning to a long wait, including when the actio
 maintainer grant. Only a response from that recipient clears it: a mail cursor, queue write or
 third-party response cannot. The maintainer's side counts as one sender: a request signed `user` (the maintainer, or an
 operator seat signing for them) is cleared by the recipient's linked reply to `user` or to any seat's `ext:<label>`, and
-a seat's `ext:` request by one to `user` (`View.acknowledged`). No new timer, health condition or persistent flag is introduced. A matching `job wait` monitor
-also yields at the role's declared rescan deadline, with exit 75 and `RESCAN-DUE`; the job unit
+a seat's `ext:` request by one to `user` (`View.acknowledged`). No new timer, health condition or persistent flag is introduced. A role's `job wait` monitor, on any
+job, also yields at the role's declared rescan deadline, with exit 75 and `RESCAN-DUE`; the job unit
 continues. This frees the session to read retained wakes, revalidate the wait and re-arm the monitor,
 instead of keeping a background task in flight indefinitely. Local and SSH job monitors share this
-rule. A completed job still reports its actual verdict before the rescan check.
+rule. A completed job still reports its actual verdict before the rescan check. The deadline is the session's promise,
+not one job's: before 2026-12-12 only a monitor on the declared wait's own job yielded, and an opencode role whose wait
+named job A ran a foreground monitor on job C for 8.8 h past its rescan, with every wake queued behind that turn.
 
 ## 8. Host configuration and providers
 

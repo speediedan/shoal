@@ -577,7 +577,8 @@ lands about every 22 s; a pass lists `claude agents` once per kind, `backends.ag
   already groups agents by workspace.
 - **What the icons mean** (`shoal ui legend`, or the palette's `legend` entry). Herdr draws the state icon from the
   state shoal reports: half-moon yellow is `working`, hollow circle green is `idle`, red x is `blocked`, a grey dot is
-  nothing reported. `working` covers two different things, so the `mode` token says which: `▶` a turn is running,
+  nothing reported. `working` covers two different things, so the `mode` token says which: `▶` a turn is running
+(not when the harness says busy more than ten minutes after the role's sleep write: that role needs you or waits),
   `◷` the role waits on a job, CI build or lease running for it (by design it reads working, so a lane with a job in
   flight does not look stalled). No glyph means asleep, idle or needing you. The glyphs live in the client's sidebar
   rows: after an upgrade re-run `shoal ui herdr-config --client --write` (the laptop's `shoal-herdr-setup.sh`) and

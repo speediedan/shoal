@@ -2682,6 +2682,11 @@ with patch("state.wait_status", return_value=("stale",proof)), \
     with patch("state.wait_status", return_value=("covered",proof)):
         assert not jobs.yield_for_rescan(args, unit)
     with patch("state.wait_status", return_value=("stale",dict(proof,target="job:another"))):
+        # the rescan promise is the session's: a monitor on another job yields too (2026-12-12: 8.8 h behind one)
+        assert jobs.yield_for_rescan(args, unit)
+    with patch("state.wait_status", return_value=("stale",dict(proof,sub="user-auth",target="gh-issue:acme/app#9"))):
+        assert jobs.yield_for_rescan(args, unit)
+    with patch("state.wait_status", return_value=("stale",None)):
         assert not jobs.yield_for_rescan(args, unit)
 # 2026-11-14: a covered wait whose local job has exited reads ended in `shoal status`, not covered until its rescan; a
 # remote or unreadable target, or one only the network can check, says nothing
