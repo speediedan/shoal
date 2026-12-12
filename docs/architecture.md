@@ -635,7 +635,10 @@ the reserve would leave nothing), so no single job can take the whole slice; a j
 the cap, and a slice limit that is off caps nothing (`jobs.slice_caps`). A cap prints one line on stderr,
 `(jobs slice: MemoryHigh 34G -> 32G (the slice's MemoryHigh); MemoryMax ...)`, and the meta records the effective
 `memory_high` and `memory_max` with what was asked for in `memory_requested`. `--memory-high` is read as a size like
-`--memory-max` (a bad one is an error). A job that declares its demand (`--memory-gib`) also gets a usage check:
+`--memory-max` (a bad one is an error). A declared demand (`--memory-gib N`) also sizes the unit when those are not
+given (`jobs.size_from_demand`): `MemoryHigh` N and `MemoryMax` N plus a quarter (at least 4G), rounded up, before the
+slice caps; before 2026-12-12 it sized nothing, and a capture declaring 32 GiB ran under the default `MemoryMax` 16G and
+was OOM-killed while loading. Without a demand, `MemoryHigh` defaults to 24G. Such a job also gets a usage check:
 the slice's `memory.current` (and each child cgroup's, its occupants) is read live, here or over the `--on` ssh, by
 one shell snippet (`jobs.slice_usage_script`), and when current plus the declared demand would exceed the slice's
 `MemoryHigh` (the smaller of the configured one and the cgroup's `memory.high`) the job is refused with

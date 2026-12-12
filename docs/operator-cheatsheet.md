@@ -478,7 +478,9 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   slice's MemoryMax less `[jobs] slice_reserve` (default 4G), with one `(jobs slice: ...)` note on stderr when a cap
   applies. A job that declares `--memory-gib N` is refused (`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming
   the occupants) when the slice's current use plus N would pass its MemoryHigh; wait for an occupant to end or use
-  `--place auto`, which skips hosts without that much slice headroom. No `--memory-gib`: caps only. `--dry-run`
+  `--place auto`, which skips hosts without that much slice headroom. `--memory-gib N` also sets the unit's
+  MemoryHigh to N and its MemoryMax to N plus a quarter (at least 4G) unless `--memory-high` / `--memory-max` are
+  given. No `--memory-gib`: caps only. `--dry-run`
   prints the verdict and refuses nothing. `pool status` shows each host's memory and slice headroom side by side.
 - A job started on another host (`--on`, or placed there) is capped and checked against that host's live slice, and
   never rewrites that host's slice file (it creates one only where none exists).

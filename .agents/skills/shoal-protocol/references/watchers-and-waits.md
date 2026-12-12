@@ -54,7 +54,8 @@ the command in that host's lease with the right scope, and prints `JOB-PLACED`. 
 path above. If the job moves to another host while queued (`JOB-MOVED`), the waiter follows it.
 
 **Every job runs inside the host's `shoal-jobs.slice`.** Its `--memory-high` and `--memory-max` are capped to fit
-the slice (a `(jobs slice: ...)` note says so). Declare a large job's working set with `--memory-gib N`: placement
+the slice (a `(jobs slice: ...)` note says so). Declare a large job's working set with `--memory-gib N`: it sizes the
+unit (MemoryHigh N, MemoryMax N plus a quarter) unless you give the ceilings yourself, placement
 then skips a host whose slice lacks N GiB of headroom, and a job without `--place` is refused
 (`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming the jobs that hold it) when N does not fit beside them.
 Wait for one of those jobs to end, or place it; do not drop `--memory-gib` to get past the check.
