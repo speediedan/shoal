@@ -853,11 +853,19 @@ class View:
                    and (m.get("by") == request.get("to") or
                         (request.get("to") == "*" and m.get("by") != request["by"])) for m in self.msgs)
 
+    def _still_blocked(self, request: dict) -> bool:
+        """A `session-blocked` wait's request to its holder (`worker.blocked_requests`) is work only while its sender
+        still waits on that target: once the wait ends (the holder did it, or the sender moved on) it is not chased."""
+        st = self.states.get(request["by"]) or {}
+        return (st.get("state") == "waiting" and st.get("sub") == "session-blocked"
+                and request["blocked"] in (st.get("target") or "", st.get("blocked_on") or ""))
+
     def unacked_to(self, slug: str) -> list[dict]:
         # a replaced queue order, and a transfer's request once its handoff landed (or it failed or was replaced), are
         # no longer work to chase
         closed = ({o["id"] for o in self.queue_orders(slug) if o["status"] == "superseded"}
-                  | {t["req"] for t in self._transfers if t["req"] and t["status"] != "pending"})
+                  | {t["req"] for t in self._transfers if t["req"] and t["status"] != "pending"}
+                  | {m["id"] for m in self.msgs if m.get("blocked") and not self._still_blocked(m)})
         return [m for m in self.msgs if m.get("to") == slug and m.get("kind") == "request"
                 and m.get("ack") and not self.acknowledged(m) and m["id"] not in closed]
 

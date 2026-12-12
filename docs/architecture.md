@@ -247,6 +247,13 @@ prints them, and they wake nobody unless `user` sends one with `--wake`, or a pe
 A direct msg from the role a `session-blocked` wait names (`blocked_on`) also wakes the waiter, whatever its
 kind (`ledger_watch.holder_mail_wakes`): the blocker speaks for the wait itself (measured 2026-12-10, a
 handoff mail from the blocking role never woke the waiter, and the seat had to wake it as user).
+The other direction is work too: recording a `session-blocked` wait on a role files a `request` with `--ack` from the
+waiter to that holder, once per blocked target (`worker.blocked_requests`, field `blocked`), so it wakes the holder and
+is chased while unacked; it stops being chased once the waiter no longer waits on that target (`View._still_blocked`).
+Before, a holder that had the item queued but slept was woken by nothing (`blocking-unscheduled` covers only an item
+missing from its queue): measured 2026-12-11, challenge-data waited 22+ minutes on an idle looped-lens-data. A request
+between roles is acked by its recipient only: `msg --by user --re <it>` is refused (a role's ack signed `user` was not
+counted, and health paged for an answered request).
 So a peer's notice that a resource a waiting role needs is free goes as `--kind request --ack`: sent as `info`, it
 waited for the role's next boundary (measured 2026-12-02: a role waiting on one reservation slept about 4 h beside a
 GPU another had freed, its peer's mail saying so unread). `msg` keeps plain mail plain, and prints a one-line hint

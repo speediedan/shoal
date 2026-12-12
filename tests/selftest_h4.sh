@@ -810,8 +810,32 @@ PY
   || fail "a session-blocked wait naming the lane itself was accepted"
 [ "$(rc_of $H queue --shoal $SID --spec "$SPEC" --slug tl --wait upstream --holder "engine release" --no-sync)" = 3 ] \
   || fail "an upstream wait without a target was accepted"
-check "status=waiting/session-blocked" $H queue --shoal $SID --spec "$SPEC" --slug tl --wait session-blocked --holder "up #9301" \
-   --blocked-on up:app#9301 --no-sync
+OUT=$($H queue --shoal $SID --spec "$SPEC" --slug tl --wait session-blocked --holder "up #9301" --blocked-on up:app#9301 --no-sync 2>&1)
+grep -q "status=waiting/session-blocked" <<<"$OUT" || fail "session-blocked queue write :: $OUT"
+# the wait files a request with its holder (it wakes it and is chased unacked), once per target (2026-12-11: a holder
+# with the item queued slept 22+ minutes; plain mail and `BLOCKING` in its next woke nothing)
+grep -q "up: told you are blocked on it" <<<"$OUT" || fail "a session-blocked wait did not file a request with its holder :: $OUT"
+$H queue --shoal $SID --spec "$SPEC" --slug tl --wait session-blocked --holder "up #9301" --blocked-on up:app#9301 --no-sync \
+  | grep -q "told you are blocked" && fail "a re-declared wait filed a second request for the same target"
+BREQ=$(python3 - "$SHOALD" "$SPEC" "$A" <<'PY'
+import sys; sys.path.insert(0,sys.argv[1])
+from roles import ShoalSpec; from ledger import Ledger, View
+s=ShoalSpec.load(sys.argv[2]); v=View(Ledger(s.sid,root=sys.argv[3],sync=False),s)
+got=[m for m in v.unacked_to("up") if m.get("blocked")]
+assert len(got)==1 and got[0]["by"]=="tl" and got[0]["blocked"]=="up:app#9301" and "blocked on you for app#9301" in got[0]["text"], got
+print(got[0]["id"])
+PY
+) || fail "the holder's blocked request is not unacked work"
+# a request between roles is acked by its recipient: the maintainer's name is refused (control: the holder's own ack)
+check "only up acks it, signed .--by up." $H msg --shoal $SID --spec "$SPEC" --by user --to tl --re "$BREQ" --text "on it" --no-sync
+[ "$(rc_of $H msg --shoal $SID --spec "$SPEC" --by user --to tl --re "$BREQ" --text "on it" --no-sync)" = 1 ] || fail "--by user ack of a role's request accepted"
+check "msg up->tl" $H msg --shoal $SID --spec "$SPEC" --by up --to tl --re "$BREQ" --text "on it" --no-sync
+python3 - "$SHOALD" "$SPEC" "$A" <<'PY' || fail "the holder's ack did not close the blocked request"
+import sys; sys.path.insert(0,sys.argv[1])
+from roles import ShoalSpec; from ledger import Ledger, View
+s=ShoalSpec.load(sys.argv[2]); v=View(Ledger(s.sid,root=sys.argv[3],sync=False),s)
+assert not [m for m in v.unacked_to("up") if m.get("blocked")]
+PY
 check "BLOCKING tl since .* on app#9301 -- NOT in your queue" $H next --shoal $SID --spec "$SPEC" --slug up --no-sync --peek
 check "BLOCKING tl on app#9301" $H show --shoal $SID --spec "$SPEC" --slug up --no-sync
 check "up blocking-unscheduled step1:wake" env SHOAL_HEALTH_SHIFT_MIN=31 $H health --spec "$SPEC" --instance a --dry-run
@@ -857,6 +881,15 @@ env SHOAL_HEALTH_SHIFT_MIN=31 $H health --spec "$SPEC" --instance a --dry-run | 
   && fail "health woke a role for a peer's own claim"
 check "status=waiting/session-blocked" $H queue --shoal $SID --spec "$SPEC" --slug tl --wait session-blocked --holder "up #9301" \
    --blocked-on up:app#9301 --no-sync
+# the app#9401 wait filed its own request; once tl waits on something else it is no longer chased (nobody acked it)
+python3 - "$SHOALD" "$SPEC" "$A" <<'PY' || fail "a blocked request was still chased after its wait ended"
+import sys; sys.path.insert(0,sys.argv[1])
+from roles import ShoalSpec; from ledger import Ledger, View
+s=ShoalSpec.load(sys.argv[2]); v=View(Ledger(s.sid,root=sys.argv[3],sync=False),s)
+filed=[m for m in v.msgs if m.get("blocked")=="up:app#9401"]
+assert len(filed)==1, filed
+assert not [m for m in v.unacked_to("up") if m.get("blocked")], v.unacked_to("up")
+PY
 
 echo "== 12b GPU waits: another role's reservation, a time guess that outlives it, a request of one's own"
 # a synthetic reservation on this host held by another shoal's role: its holder pidfile names this shell (alive)
