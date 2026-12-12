@@ -672,6 +672,28 @@ def _items(csv: str) -> list[str]:
     return [x.strip() for x in (csv or "").split(",") if x.strip()]
 
 
+def blocked_requests(spec, view, slug: str, a) -> list[tuple[str, str, str]]:
+    """(holder, key, text) for the request a `session-blocked` wait files with the role it names, once per blocked
+    target. A wait declared on another role used to wake nobody: challenge-data (2026-12-11) waited 22+ minutes on an
+    idle looped-lens-data, which had only plain mail about it, while `next` printed `BLOCKING challenge-data`. The
+    request wakes the holder between turns and is chased while unacked like any other (health `unacked-work`).
+    Nothing is filed for a holder with no session (parked: `next` and health already name it) or when this role
+    already filed one for the same target."""
+    if (a.wait or "") != "session-blocked" or not (a.blocked_on or ""):
+        return []
+    holder, _, item = a.blocked_on.partition(":")
+    r = spec.role(holder)
+    if holder == slug or r is None or not r.session:
+        return []
+    key = a.target or a.blocked_on
+    if any(m.get("by") == slug and m.get("to") == holder and m.get("blocked") == key for m in view.msgs):
+        return []
+    text = (f"{slug} is blocked on you{f' for {item}' if item else ''}: {a.holder or 'see its wait'}"
+            f"{f' (target {a.target})' if a.target else ''}. It cannot continue until you act. Do it now if you can, "
+            f"or reply with `msg --re <this id>` saying what blocks it and when you expect to")
+    return [(holder, key, text)]
+
+
 def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately linear
     try:
         spec, led, view = _load(a)
@@ -1045,6 +1067,10 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
     for p in passes:
         led.append(slug, "release", _commit=False, item=item_key(p["item"]), kind="decline", cls=p["cls"],
                    suggest=p["suggest"] or None, reason=p["note"] or p["cls"])
+    for to, key, text in blocked_requests(spec, view, slug, a):
+        # the holder hears it as work, not mail: a request wakes it, and health chases it unacked (wake, wake, page)
+        led.append(slug, "msg", _commit=False, to=to, kind="request", ack=True, blocked=key, text=text)
+        print(f"{to}: told you are blocked on it (request, wakes it; ack expected)")
     w = _state.read_wait(spec.sid, slug) if a.wait else None
     led.append(slug, "state", _commit=False, state=role_status, sub=a.wait or "", holder=a.holder or "",
                rescan_utc=(w or {}).get("rescan_utc", ""), target=a.target or "", note=f"queue v{version}",

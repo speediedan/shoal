@@ -354,6 +354,16 @@ def cmd_msg(a) -> int:
         # themselves (2026-11-15: fts-core's ack of a request read `user -> user`, a self-loop in the lattice)
         print(f"ERROR: a message from {by} to {by}: a role signs its own mail with --by <its slug>")
         return 1
+    if by == "user" and getattr(a, "re", "") and spec is not None:
+        # a request from one role to another is acked by its recipient, never by the maintainer's name: an ack signed
+        # `--by user` is not counted (health kept chasing it and paged), and it reads as the maintainer speaking
+        # (2026-12-11: jlens-research acked looped-lens's R9700 order as `user` from its OpenCode session, whose shell
+        # does not tell shoal which role runs it)
+        req = next((m for m in View(led, spec).msgs if m.get("id") == a.re), None)
+        if req and req.get("kind") == "request" and spec.role(req.get("to") or "") is not None:
+            print(f"ERROR: {a.re} is {req['by']}'s request to {req['to']}: only {req['to']} acks it, signed "
+                  f"`--by {req['to']}` (`--by user` is the maintainer's own words, never a role's reply) (nothing written)")
+            return 1
     if spec is not None and a.to not in ("*", "user") and not to_ext and spec.role(a.to) is None:
         print(f"ERROR: unknown target {a.to!r} (roles: {[r.slug for r in spec.roles]}, or * / user)")
         return 1

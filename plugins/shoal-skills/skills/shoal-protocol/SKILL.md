@@ -35,7 +35,12 @@ per decision. That is stigmergy: coordination through the traces each agent leav
    binds nothing once `next` stops showing it.
 3. **Only work wakes you.** New work while idle, a change to your active item, a wait you armed, or
    a health wake. Mail never wakes you (except a peer's `--kind request --ack`, which wakes you between turns:
-   ack it with `msg --re <id>`); read it at the boundary. So a notice that a resource a waiting peer needs is
+   ack it with `msg --by <your slug> --re <id>`, never `--by user`); read it at the boundary. **Do what a request asks,
+   as asked, or say in that ack what blocks it and when you can:** an ack that accepts and then does something narrower
+   or later (a "start now" kept for after your current job) is a silent refusal. A sender reads the ack of its request:
+   one that changes its scope or timing is a refusal to follow up. A `session-blocked` wait (`queue --wait
+   session-blocked --blocked-on <role>`) files a request with that role for you, which wakes it: name exactly what it
+   must do in `--holder`. So a notice that a resource a waiting peer needs is
    free (a GPU, a reservation you released) goes as `msg --kind request --ack`, never plain mail. Mail
    meant for an operator seat (a session outside the shoal acting for the maintainer, named in the USER
    OFFLINE banner) goes `msg --to ext:<seat label>`, never `--to user`, which only the maintainer reads. In a GPU
