@@ -867,7 +867,7 @@ def role_mode(r: dict) -> str:
     session is mid-turn (an open question prompt excepted: that is the maintainer's to answer), MODE_JOB
     while it waits on a job or CI build running for it, else empty (asleep, idle or needing you)."""
     reasons = r["can_progress"]["reasons"]
-    if r["session"] == "working" and "blocked-on-question" not in reasons:
+    if r["session"] == "working" and not r.get("session_stale") and "blocked-on-question" not in reasons:
         return MODE_TURN
     import ui_status
     if ui_status.working_wait(r) and "watcher-dead" not in reasons and r["session"] != "dead":

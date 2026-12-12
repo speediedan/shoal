@@ -376,7 +376,11 @@ status table (`shoal show` and `ui status`, first lines under the table), the ro
 view's text and `held` list, and a card message when the role has no open ask; an item blocked on a held ask reads
 `held`/`ask held` in the agents list, not Needs you. And a role in Needs you for its open asks always shows what to
 answer: the `asked` row's detail is every open ask by its first line (`ui_status.asks_text`), and `shoal show` lists
-them (`ledger.ask_lines`). `next` lists held asks with their times. `next` prints every
+them (`ledger.ask_lines`). A harness that still reports a running turn more than ten minutes after the role's last
+write put it to sleep (a waiting or idle status) is not taken as one (`ui_status.sess_slept`, the row's `session_stale`):
+its open asks and user waits reach Needs you, and its card shows no turn mode (2026-12-12: an OpenCode role sat 14.5 h
+in a user-auth wait with an open ask under `status:busy`, and answered the return wake within 76 s). `next` lists held
+asks with their times. `next` prints every
 unread message of the maintainer's beside the newest five (it marks them all read). A
 prompting role is answered this way as well (`briefs.ANSWER_MAIL` in both briefs), and the answer reaches it through an
 open question (Wakes held for a person at the session, below). Each
