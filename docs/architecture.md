@@ -3039,6 +3039,12 @@ that is not in it, once. One with no live role yet waits for its first; one hidd
 computer, and a retired one are not opened. The app shows every space and tab at once as it makes them, so
 `_in_background` shows the person's own space again after each, unless they went elsewhere meanwhile.
 
+A saved standalone seat follows the same rule by its own record: one this app has never built a space for (no `_built`
+entry) is opened once by the quiet sync, and one built and then gone was closed by a person and stays closed. Before
+2026-12-12 the sync marked a new seat seen without opening it, so every later pass read it as closed and the seat never
+showed; such a record (seen, never built) heals at the next sync, and a seat on screen with no `_built` entry (opened
+before seats had one) is recorded so that its later close counts.
+
 A role card in a herdr-core terminal (`HC_TERMINAL_ID` set) prints its
 own OSC 7501 status each refresh, so the app's agents list, dots, sounds and toasts follow the role without a
 feeder push; through an attach it writes a changed report (a Claude card) and, whatever the harness, writes its report

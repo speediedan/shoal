@@ -1252,7 +1252,8 @@ class Reconciler:
         """`sync`: the status bar's quiet pass: only roles tabs follow the roles, and what a person closed stays closed. A live
         shoal this app has never shown is opened, once (`_shoals`): nobody closed it, and nobody has seen it (2026-12-07: a
         shoal made that day was nowhere in the app until `app-open` was run by hand). It stays closed once closed, as does
-        one hidden here; a retired one, or one its home host hides, is in no plan."""
+        one hidden here; a retired one, or one its home host hides, is in no plan. A saved standalone seat is the same: one
+        this app has never built a space for (`_built`) gets its space once, and one a person closed stays closed."""
         import ui_status
         ls = app_ls()
         self.boot_ms = doc.get("boot_ms") if isinstance(doc.get("boot_ms"), int) else None
@@ -1297,7 +1298,10 @@ class Reconciler:
             cards = {p["label"]: str(p.get("since") or "") for t in s["tabs"] if ROLE_TAB.match(t["name"])
                      and not t.get("mod") for p in t["panes"]} if s.get("kind") == "shoal" else {}
             lab = s.get("standalone")
-            if got is None and lab and lab in seen and lab not in (show or set()) and \
+            # a seat this app never built a space for is new here, not closed: until 2026-12-12 a quiet sync marked a
+            # newly saved seat seen without opening it, so every later pass read it as closed and the seat never showed
+            new_seat = bool(lab) and f"{key}/{s['name']}" not in built
+            if got is None and lab and lab in seen and not new_seat and lab not in (show or set()) and \
                     s["name"] not in (show or set()):
                 # opened here before and gone now: closed in the app on purpose, so it stays closed
                 self.say(f"standalone {s['name']}: closed in the app, left closed (`--show {s['name']}` reopens it)")
@@ -1306,8 +1310,10 @@ class Reconciler:
                 seen.add(lab)
             if got is not None and s.get("kind") == "shoal":
                 shown.add(s.get("shoal"))
+            if got is not None and lab and not self.dry_run:
+                built.setdefault(f"{key}/{s['name']}", TABS_V)  # on screen: a later absence is a person's close
             if got is None:
-                if sync and not never_shown(s, cards):
+                if sync and not (never_shown(s, cards) or new_seat):
                     note_hidden(s, cards)
                     continue
                 if s.get("kind") == "shoal":

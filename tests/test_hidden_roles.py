@@ -295,6 +295,44 @@ class Closed(Fixture):
         self.assertEqual(ui_app.load_opened(), before)
 
 
+class Seat(Fixture):
+    """A saved standalone seat's space: the quiet sync opens a seat this app has never built a space for, once, and leaves
+    one a person closed closed (2026-12-12: a seat saved after the last `app-open` was marked seen by a sync that never
+    opened it, so it never showed in the app)."""
+
+    def plan(self, *slugs):
+        return {"spaces": [{"name": "alpha", "kind": "standalone", "standalone": "standalone/alpha",
+                            "tabs": [{"name": "session", "layout": "stack",
+                                      "panes": [{"label": "standalone/alpha", "argv": ["card"]}]}]}]}
+
+    def test_a_new_seat_is_opened_once_then_a_close_is_kept(self):
+        self.app.open, self.app.tabs = False, []
+        self.sync()
+        self.assertTrue(self.app.open, "a seat never shown here gets its space")
+        self.assertIn("space.new", self.app.did)
+        self.app.open = False  # a person closes it
+        out = self.sync()
+        self.assertFalse(self.app.open)
+        self.assertTrue(any("closed in the app, left closed" in x for x in out), out)
+
+    def test_the_stuck_record_heals(self):
+        """The record the old sync left: the seat in `seen`, no space ever built for it."""
+        self.app.open, self.app.tabs = False, []
+        ui_app.save_opened({self.machine: ["standalone/alpha"]})
+        self.sync()
+        self.assertTrue(self.app.open)
+        self.assertIn(f"{self.machine}/alpha", ui_app.load_opened()["_built"])
+
+    def test_a_seat_on_screen_is_recorded_so_its_close_counts(self):
+        """A seat opened before `_built` named seats: on screen now, so recorded, and its later close is kept."""
+        ui_app.save_opened({self.machine: ["standalone/alpha"]})
+        self.sync()
+        self.assertIn(f"{self.machine}/alpha", ui_app.load_opened()["_built"])
+        self.app.open = False
+        self.sync()
+        self.assertFalse(self.app.open)
+
+
 class Said(Fixture):
     """The overview and the status output, on the shoal's home host (its core) and on the app's computer (its record)."""
 
