@@ -1013,6 +1013,8 @@ shoal ui queue --shoal ID --role R [--json]        # one role's queue and its ca
 - **A new shoal** needs no `app-open`: the two-minute `app-sync` opens the space, with its role cards, of a live shoal this
   app has never shown, once, and leaves the space you are in in view. Close it and it stays closed, like a shoal hidden
   with `shoal ui hide`.
+- **A new standalone seat** needs no `app-open` either: the sync opens the space of a saved seat this app has never built
+  one for, once. Close it and it stays closed (`app-open --show <label>` reopens it).
 - **A new role from the app.** The actions dialog's **New role**, on a shoal, starts a new session as one of its roles:
   a name (slug), a title, its start doc (a `plan_state.md` on the shoal's home host with `## Mission`, `## Current state`
   and a grants-needed section), a provider, and optionally a model, an effort, the host it runs on (a `[hosts.*]` route;
