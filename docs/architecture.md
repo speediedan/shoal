@@ -1593,11 +1593,13 @@ by `--re <request-id>` before returning to a long wait, including when the actio
 maintainer grant. Only a response from that recipient clears it: a mail cursor, queue write or
 third-party response cannot. The maintainer's side counts as one sender: a request signed `user` (the maintainer, or an
 operator seat signing for them) is cleared by the recipient's linked reply to `user` or to any seat's `ext:<label>`, and
-a seat's `ext:` request by one to `user` (`View.acknowledged`). No new timer, health condition or persistent flag is introduced. A matching `job wait` monitor
-also yields at the role's declared rescan deadline, with exit 75 and `RESCAN-DUE`; the job unit
+a seat's `ext:` request by one to `user` (`View.acknowledged`). No new timer, health condition or persistent flag is introduced. A role's `job wait` monitor, on any
+job, also yields at the role's declared rescan deadline, with exit 75 and `RESCAN-DUE`; the job unit
 continues. This frees the session to read retained wakes, revalidate the wait and re-arm the monitor,
 instead of keeping a background task in flight indefinitely. Local and SSH job monitors share this
-rule. A completed job still reports its actual verdict before the rescan check.
+rule. A completed job still reports its actual verdict before the rescan check. The deadline is the session's promise,
+not one job's: before 2026-12-12 only a monitor on the declared wait's own job yielded, and an opencode role whose wait
+named job A ran a foreground monitor on job C for 8.8 h past its rescan, with every wake queued behind that turn.
 
 ## 8. Host configuration and providers
 

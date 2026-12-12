@@ -1340,18 +1340,15 @@ def _meta_for(a, unit: str) -> dict:
 
 
 def yield_for_rescan(a, unit: str) -> bool:
-    """A monitor must not keep its session uninterruptible past that session's rescan promise."""
+    """A monitor must not keep its session uninterruptible past that session's rescan promise. The promise is the
+    session's, whatever job this monitor follows: before 2026-12-12 only a monitor on the declared wait's own job
+    yielded, and an OpenCode role whose wait named job A ran a foreground monitor on job C inside its turn for 8.8 h,
+    past its rescan, while every wake (mail, a handoff, the rescan itself) queued behind that turn."""
     if not a.slug:
         return False
     from state import wait_status
     status, proof = wait_status(a.sid, a.slug)
-    if status != "stale" or not proof or proof.get("sub") not in ("local-ci", "remote-ci", "research-proto", "research-window"):
-        return False
-    kind, _, ref = str(proof.get("target") or "").partition(":")
-    if kind != "job":
-        return False
-    expected = ref.removesuffix(".service") if ref.startswith("shoal-") else find_unit(a.sid, a.slug, ref)
-    if expected != unit.removesuffix(".service"):
+    if status != "stale" or not proof:
         return False
     text = f"{unit} RESCAN-DUE: monitor yielded; job unit was not stopped. Revalidate and write a fresh queue/wait."
     print("JOB-WAIT-VERDICT " + text)

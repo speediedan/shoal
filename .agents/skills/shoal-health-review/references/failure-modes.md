@@ -233,7 +233,8 @@ Status is `open` (detected by this review only), `guarded` (a check or refusal i
   beyond `rescan_utc`; health wakes are retained and repeatedly deferred instead of being read.
 - **Cause:** the job's lifetime and its observer's lifetime were coupled, though only the observer
   needed to yield for the role to revalidate its wait and answer operational requests.
-- **Fix:** local and SSH `job wait` monitors yield at a stale matching job wait proof, returning
+- **Fix:** local and SSH `job wait` monitors yield at a stale wait proof (any job the monitor follows, since
+  2026-12-12), returning
   exit 75 with `RESCAN-DUE`. The productive job unit continues. The role reads `next`, revalidates,
   writes its queue/wait and re-arms as needed. A completed unit's actual verdict takes precedence.
 - **Metric:** `watch_event.kind=job-wait-yield`, compared with expired-rescan duration and deferred

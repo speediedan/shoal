@@ -37,6 +37,10 @@ turn. For long waits use a durable job, a provider run or a lease and record its
   that must outlive the turn. With `waittargets`, the ledger watcher checks job and lease
   verdicts. The health quorum checks recorded targets such as hosted CI. To check a completed
   job's result or collect its outputs, run `shoal job wait` when you wake.
+- **opencode has no background commands:** a `shoal job wait` (or any long poll) in a foreground shell keeps your turn
+  running, and every wake (mail, a handoff, your own rescan) queues behind it. Record the wait with its `job:` target
+  and end the turn; the watcher wakes you when the job ends. (2026-12-12: an opencode role's foreground monitor held its
+  turn 8.8 h past its rescan, and mail, a handoff and an operator request all waited behind it.)
 
 **Run CI on the best pool host.** For local CI expected to take more than a few minutes, let the
 pool place it instead of queueing behind your own host's lease:
@@ -117,7 +121,7 @@ and page the maintainer when a wake has no effect. You never need a self-check t
 
 ### A job monitor can yield before its job ends
 
-`shoal job wait` yields with exit 75 and `RESCAN-DUE` when the role's matching job wait proof
-expires. The job unit keeps running: this is a revalidation boundary, not a failed computation.
+`shoal job wait` yields with exit 75 and `RESCAN-DUE` when the role's wait proof expires
+(its rescan deadline passed), whatever job the monitor follows. The job unit keeps running: this is a revalidation boundary, not a failed computation.
 Run `next`, inspect the live target, write a fresh queue/wait and make sure the corresponding wake path is ready.
 Do not mark the job failed or start duplicate work from this observer verdict.
