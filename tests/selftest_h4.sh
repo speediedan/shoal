@@ -2635,6 +2635,17 @@ with patch.object(health, "session_between_turns", return_value=True):
     view.msgs.append({"id":"answer", "by":role.slug, "to":"source", "re":request["id"], "kind":"ack"})
     assert not view.unacked_to(role.slug) and not view.unacked("source")
     assert not any(c["key"] == "request:request-fixture" for c in health.evaluate(spec, view, {}))
+    # the maintainer's side is one sender: a `user` request acked to an operator seat's ext: label, and back
+    for rid, by, to in (("req-user", "user", "ext:op-seat"), ("req-seat", "ext:op-seat", "user")):
+        r = dict(request, id=rid, by=by)
+        view.msgs.append(r)
+        assert r in view.unacked_to(role.slug)
+        view.msgs.append({"id": rid + "-ack", "by": role.slug, "to": to, "re": rid, "kind": "ack"})
+        assert r not in view.unacked_to(role.slug), (by, to)
+    r = dict(request, id="req-role", by="source")
+    view.msgs.append(r)
+    view.msgs.append({"id": "req-role-ack", "by": role.slug, "to": "ext:op-seat", "re": "req-role", "kind": "ack"})
+    assert r in view.unacked_to(role.slug), "a role's request is acked only to that role"
 # The writer makes requests acknowledgment-required and refuses unavailable recipients.
 import ledger_cli, types, contextlib, io
 recorded = []
