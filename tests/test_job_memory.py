@@ -548,6 +548,44 @@ class TargetSlice(RunCase):
         self.assertNotIn("source", self.meta()["slice"])
 
 
+class DemandSizes(RunCase):
+    """A declared demand (--memory-gib) sizes the unit unless the ceilings are given (2026-12-12: a capture declaring 32
+    GiB ran under the default MemoryMax 16G and was OOM-killed while loading)."""
+
+    def argv(self, **kw):
+        self.host_config('[jobs]\nslice_memory_high = "40G"\nslice_memory_max = "44G"\n')
+        kw.setdefault("memory_high", None)
+        with mock.patch.object(jobs, "slice_usage", return_value=usage(1, live_high_gib=40)):
+            rc, calls, out = self.start(run_args(**kw))
+        self.assertEqual(rc, 0, out)
+        return calls[-1]
+
+    def test_ceilings(self):
+        self.assertEqual(jobs.demand_ceilings(32), ("32G", "40G"))
+        self.assertEqual(jobs.demand_ceilings(8), ("8G", "12G"))
+        self.assertEqual(jobs.demand_ceilings(12.5), ("13G", "17G"))
+
+    def test_demand_sizes_the_unit(self):
+        argv = self.argv(memory_gib=32)
+        self.assertIn("MemoryHigh=32G", argv)
+        self.assertIn("MemoryMax=40G", argv)  # 32 + 8, under the slice's 44G less the 4G reserve
+
+    def test_capped_by_the_slice(self):
+        argv = self.argv(name="big", memory_gib=38)
+        self.assertIn("MemoryHigh=38G", argv)
+        self.assertIn("MemoryMax=40G", argv)  # 48G asked, capped at 44G less 4G
+
+    def test_explicit_ceilings_win(self):
+        argv = self.argv(name="mine", memory_gib=32, memory_high="20G", memory_max="30G")
+        self.assertIn("MemoryHigh=20G", argv)
+        self.assertIn("MemoryMax=30G", argv)
+
+    def test_no_demand_keeps_the_defaults(self):
+        argv = self.argv(name="plain")
+        self.assertIn("MemoryHigh=24G", argv)
+        self.assertIn("MemoryMax=16G", argv)
+
+
 class SliceSwap(RunCase):
     """MemorySwapMax=0 on the slice by default; `[jobs] slice_swap = true` restores swap. A unit's own no-swap
     (`--no-swap`, the research GPU default) is independent of it."""

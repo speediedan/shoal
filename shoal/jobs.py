@@ -1084,6 +1084,7 @@ def cmd_run(a) -> int:
         _fz = _view.freeze()
     except Exception:  # noqa: BLE001 - no spec/ledger reachable (tests, ad-hoc use): not frozen
         _fz = None
+    size_from_demand(a)
     try:  # the memory ceilings: --memory-max, else the host config's [jobs], the spec's features.placement, defaults
         import pool
         lim = memory_limits(_spec if _view is not None else None)
@@ -1160,6 +1161,31 @@ def cmd_run(a) -> int:
     if not admit(a):
         return 5
     return _run_local(a, cmd, unit, p)
+
+
+DEFAULT_MEMORY_HIGH = "24G"
+
+
+def demand_ceilings(demand_gib: float) -> tuple[str, str]:
+    """(MemoryHigh, MemoryMax) for a job that declares `demand_gib` (--memory-gib): its demand, and the demand plus a
+    margin of a quarter (at least 4G), in whole GiB rounded up."""
+    import math
+    high = math.ceil(demand_gib)
+    return f"{high}G", f"{math.ceil(demand_gib + max(4.0, demand_gib / 4))}G"
+
+
+def size_from_demand(a) -> None:
+    """A declared demand (--memory-gib) sizes the unit unless --memory-high / --memory-max were given: before, it was only
+    the admission and placement demand, and the unit kept the default ceilings (measured 2026-12-12: a capture declaring
+    32 GiB ran under the research default MemoryMax 16G and was OOM-killed while loading). Without a demand, MemoryHigh
+    defaults to 24G and MemoryMax to the configured default as before. Either is then capped to the slice
+    (fit_in_slice)."""
+    demand = float(getattr(a, "memory_gib", 0) or 0)
+    high, mx = demand_ceilings(demand) if demand > 0 else (DEFAULT_MEMORY_HIGH, None)
+    if getattr(a, "memory_high", None) is None:
+        a.memory_high = high
+    if getattr(a, "memory_max", None) is None and mx is not None:
+        a.memory_max = mx
 
 
 def fit_in_slice(a) -> None:
@@ -1676,10 +1702,12 @@ def add_parsers(sub) -> None:
     q = jsub.add_parser("run", help="start CMD as a transient user unit")
     common(q)
     q.add_argument("--spec", default="", help="the group spec (for the freeze check; found from the id otherwise)")
-    q.add_argument("--memory-high", default="24G",
-                   help="MemoryHigh cap (throttles, never kills); '' = none. Capped at the slice's MemoryHigh")
+    q.add_argument("--memory-high", default=None,
+                   help="MemoryHigh cap (throttles, never kills); '' = none. Default: the --memory-gib demand when one "
+                        "is declared, else 24G. Capped at the slice's MemoryHigh")
     q.add_argument("--memory-max", default=None,
                    help="MemoryMax (OOM-kills inside the unit only; the verdict then reads result=oom-kill). Default: "
+                        "the --memory-gib demand plus a margin (25%%, at least 4G) when one is declared, else "
                         "[jobs] memory_max in the host config, else features.placement.job_memory_max, else 16G; "
                         "0 or '' = none. Every job also runs in shoal-jobs.slice, capped at 18G high / 20G max by "
                         "default ([jobs] slice_memory_high / slice_memory_max), and its MemoryMax is capped at the "
