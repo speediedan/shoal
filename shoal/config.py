@@ -579,6 +579,7 @@ def jobs_psi_guard() -> dict:
 
 
 GPU_WATCH_DEFAULTS = {"model": "opencode/muse-spark-1.3-contributor", "free_model": "opencode-go/muse-ember-1.1-free",
+                      "free_fallbacks": [],
                       "paid_budget_usd_day": 0.5, "paid_budget_calls_day": 10, "model_calls_day": 8,
                       "role_msgs_day": 3, "wakes_day": 2, "model_min": 20.0, "wake_grace_min": 30.0,
                       "escalate_grace_min": 30.0, "recheck_min": 120.0, "timeout_s": 300.0}
@@ -587,7 +588,8 @@ GPU_WATCH_DEFAULTS = {"model": "opencode/muse-spark-1.3-contributor", "free_mode
 def gpu_watch() -> dict:
     """`[gpu_watch]` in the host config (`shoal gpu-watch`, gpu_watch.py). `model`: the paid model its L2 evaluation
     uses until today's paid budget is spent (`paid_budget_usd_day` when the route reports cost, else
-    `paid_budget_calls_day` calls), then `free_model` for the rest of the UTC day (and as the paid model's fallback).
+    `paid_budget_calls_day` calls), then `free_model` for the rest of the UTC day (and as the paid model's fallback). Before each free call the model
+    is checked to be still free (matcher.free_replacement); `free_fallbacks` is the order a replacement is picked in.
     Caps per armed set per UTC day: `model_calls_day`, `role_msgs_day`, `wakes_day`. Ladder defaults (an armed set
     may override them): `model_min`, `wake_grace_min`, `escalate_grace_min`, `recheck_min`. `timeout_s`: one model
     call. A value of the wrong type keeps its default."""
@@ -597,9 +599,11 @@ def gpu_watch() -> dict:
     for key in ("model", "free_model"):
         if isinstance(v.get(key), str) and v[key].strip():
             out[key] = v[key].strip()
+    if isinstance(v.get("free_fallbacks"), list):
+        out["free_fallbacks"] = [str(m).strip() for m in v["free_fallbacks"] if str(m).strip()]
     for key, dflt in GPU_WATCH_DEFAULTS.items():
         n = v.get(key)
-        if not isinstance(dflt, str) and isinstance(n, (int, float)) and not isinstance(n, bool) \
+        if isinstance(dflt, (int, float)) and isinstance(n, (int, float)) and not isinstance(n, bool) \
                 and 0 <= n < float("inf"):
             out[key] = type(dflt)(n)
     return out

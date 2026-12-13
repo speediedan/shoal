@@ -100,6 +100,14 @@ class Base(unittest.TestCase):
         Ledger(SID, root=self.root).init()
         self.model_calls, self.replies, self.pool, self.wakes, self.mid_turn = [], [], [], [], set()
         self.cost = None
+        # the Zen pricing table as matcher.pricing_table reads it: never the network here
+        self.pricing, self.fetches = {"muse-ember-1.1-free": True, "muse-spark-1.3-contributor": False}, []
+
+        def pricing_table(*a, **k):
+            self.fetches.append(1)
+            if isinstance(self.pricing, Exception):
+                raise self.pricing
+            return dict(self.pricing)
 
         def transport(model, prompt, workdir, timeout, usage):
             self.model_calls.append((model, prompt))
@@ -110,7 +118,8 @@ class Base(unittest.TestCase):
                 raise r
             return r
 
-        for p in (mock.patch.object(gw, "transport", transport), mock.patch.object(gw, "pool_facts", lambda: self.pool),
+        for p in (mock.patch.object(matcher, "pricing_table", pricing_table),
+                  mock.patch.object(gw, "transport", transport), mock.patch.object(gw, "pool_facts", lambda: self.pool),
                   mock.patch.object(gw, "role_mid_turn", lambda spec, slug: slug in self.mid_turn),
                   mock.patch.object(gw, "role_context_tokens", lambda spec, slug: 300000),
                   mock.patch.object(gw, "wake_role", lambda spec, slug, reason: self.wakes.append(slug) or "direct")):
@@ -478,6 +487,77 @@ class Ladder(Base):
 
 def esc_after():
     return 1800
+
+
+class FreeModel(Base):
+    """The free model is checked before each call (matcher.free_replacement over a cached pricing table)."""
+
+    def setUp(self):
+        super().setUp()
+        self.config("[gpu_watch]\npaid_budget_calls_day = 0\n")  # the paid budget is spent: the free tier only
+        self.arm()
+        self.set_rec(recheck_min=10)
+        self.tick(NOW)
+
+    def free_users(self):
+        return [m for m in self.msgs("user") if "no longer free" in m["text"]]
+
+    def test_still_free_is_called_and_the_table_is_cached(self):
+        self.tick(L2)
+        self.tick(L2 + 700)
+        self.assertEqual([c[0] for c in self.model_calls], [FREE, FREE])
+        self.assertEqual(len(self.fetches), 1)
+
+    def test_became_paid_is_replaced_once_and_the_operator_told(self):
+        self.config('[gpu_watch]\npaid_budget_calls_day = 0\nfree_fallbacks = ["opencode/gone-free", '
+                    '"opencode/next-free"]\n')
+        self.pricing = {"muse-ember-1.1-free": False, "gone-free": False, "next-free": True, "big-pickle": True}
+        self.tick(L2)
+        self.tick(L2 + 700)
+        self.assertEqual([c[0] for c in self.model_calls], ["opencode/next-free"] * 2)
+        told = self.free_users()
+        self.assertEqual(len(told), 1)
+        self.assertEqual(told[0]["kind"], "info")
+        self.assertTrue(told[0]["text"].startswith("GPU-WATCH: "))
+        self.assertIn(FREE, told[0]["text"])
+        self.assertIn("opencode/next-free", told[0]["text"])
+        self.assertEqual(len(self.logged("free-model-replaced")), 1)
+        self.assertEqual(gw.effective_free(gw.gw_config()), "opencode/next-free")
+
+    def test_replacement_without_fallbacks_comes_from_the_table(self):
+        self.pricing = {"muse-ember-1.1-free": False, "big-pickle": True}
+        self.tick(L2)
+        self.assertEqual([c[0] for c in self.model_calls], ["opencode/big-pickle"])
+
+    def test_fetch_failure_falls_back_to_the_cache(self):
+        self.tick(L2)
+        self.pricing = OSError("offline")
+        self.tick(L2 + 7 * 3600)  # the cache is stale, the fetch fails: the cached answer stands
+        self.assertEqual([c[0] for c in self.model_calls], [FREE, FREE])
+        self.assertEqual(len(self.fetches), 2)
+
+    def test_fetch_failure_with_no_cache_does_not_block(self):
+        self.pricing = OSError("offline")
+        self.tick(L2)
+        self.assertEqual([c[0] for c in self.model_calls], [FREE])
+
+    def test_no_replacement_skips_the_model_tier_and_says_so_once(self):
+        self.pricing = {"muse-ember-1.1-free": False, "other": False}
+        self.tick(L2)
+        self.tick(L2 + 700)
+        self.assertEqual(self.model_calls, [])
+        self.assertIn("free tier was skipped", self.rec()["last_verdict"]["reason"])
+        self.assertEqual(len(self.free_users()), 1)
+        self.assertEqual(self.role_msgs(), [])
+
+    def test_free_replacement_is_reusable(self):
+        cache = str(T / "data" / "pricing-cache.json")
+        self.pricing = {"a-free": True, "b": False}
+        self.assertEqual(matcher.free_replacement("opencode/a-free", [], cache)["free"], True)
+        self.assertIsNone(matcher.free_replacement("opencode/unlisted", [], cache)["free"])
+        r = matcher.free_replacement("opencode/b", ["opencode/b", "opencode/a-free"], cache)
+        self.assertEqual((r["free"], r["replacement"]), (False, "opencode/a-free"))
+        self.assertEqual(len(self.fetches), 1)
 
 
 class NoWake(Base):

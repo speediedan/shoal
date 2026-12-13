@@ -14,7 +14,8 @@ The ladder, by how long the set has been idle (each threshold configurable, `[gp
       a factual note where tier 1 can say something specific, no model: the role holding an idle GPU, the owner of a
       reservation waiting on another host that the idle set fits. The operator gets one async `GPU-WATCH:` note.
   L2  idle >= model_min: one model evaluation (paid `model` until today's `paid_budget_*`, then `free_model`) over
-      the facts; a `nudge`, `wake` (a nudge naming runnable GPU work) or `ask_lead` verdict is one async mail, never a
+      the facts (the free model is checked to be still free before each call, and replaced when it is not:
+      ensure_free); a `nudge`, `wake` (a nudge naming runnable GPU work) or `ask_lead` verdict is one async mail, never a
       wake. The model is called again only when the facts' fingerprint changes or `recheck_min` passes: a `none`
       (legitimately blocked) costs nothing more until something changes.
   L3  a WAKE only after a model evaluation: the role the model said has runnable GPU work was mailed, has had
@@ -379,15 +380,77 @@ def paid_over(rec: dict, cfg: dict) -> bool:
     return s["calls"] >= cfg["paid_budget_calls_day"]
 
 
-def routes(name: str, rec: dict, cfg: dict) -> list[str]:
+def _models_path() -> str:
+    return os.path.join(state_dir(), "models.json")
+
+
+def _models_state() -> dict:
+    try:
+        with open(_models_path()) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def effective_free(cfg: dict) -> str:
+    """The free model in use: a replacement recorded for the configured `free_model`, else that model. A new
+    `[gpu_watch] free_model` in the host config is used as it stands (the old replacement no longer applies)."""
+    st = _models_state()
+    return st["free_model"] if st.get("replaced") == cfg["free_model"] and st.get("free_model") else cfg["free_model"]
+
+
+def free_check(model: str, prefer: list[str]) -> dict:
+    """matcher.free_replacement over the Zen pricing table, cached under this watch's state for 6 hours."""
+    import matcher
+    return matcher.free_replacement(model, prefer, os.path.join(state_dir(), "free_pricing.json"), now=_now())
+
+
+def _now() -> float:
+    return _CLOCK[-1] if _CLOCK else time.time()
+
+
+def ensure_free(name: str, spec, cfg: dict) -> str:
+    """The free model to call now, or "" when none is free. Checked before every free call: a model the pricing
+    table lists with a price is not called; the first free replacement (`free_fallbacks` order, then the table's free
+    rows) is recorded so later ticks use it, logged, and the operator told once (async, GPU-WATCH:) to update
+    `[gpu_watch] free_model`. With no replacement the model tier is skipped, said once per model."""
+    model = effective_free(cfg)
+    r = free_check(model, list(cfg.get("free_fallbacks") or []))
+    if r.get("free") is not False:
+        return model
+    st = _models_state()
+    if r.get("replacement"):
+        new = r["replacement"]
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(_models_path() + ".tmp", "w") as fh:
+            json.dump({"replaced": cfg["free_model"], "free_model": new, "from": model, "at": now_utc(_now())}, fh)
+        os.replace(_models_path() + ".tmp", _models_path())
+        log(name, "free-model-replaced", old=model, new=new, error=r.get("error", ""))
+        send_user(spec, f"free model {model} is no longer free (the Zen pricing table lists a price): gpu-watch now "
+                        f"uses {new}. Update `[gpu_watch] free_model` in the host config.")
+        return new
+    if st.get("no_free_told") != model:
+        st["no_free_told"] = model
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(_models_path(), "w") as fh:
+            json.dump(st, fh)
+        log(name, "free-model-none", old=model, error=r.get("error", ""))
+        send_user(spec, f"free model {model} is no longer free and no free replacement was found: gpu-watch skips its "
+                        "model step on the free tier. Set `[gpu_watch] free_model` (or free_fallbacks) in the host config.")
+    return ""
+
+
+def routes(name: str, rec: dict, cfg: dict) -> list[tuple[str, bool]]:
+    """[(model, is the free tier)] in the order to try: the paid model within today's budget, then the free one."""
     if cfg["model"] == cfg["free_model"]:
-        return [cfg["model"]]
+        return [(cfg["model"], True)]
     if paid_over(rec, cfg):
         if not rec["day"].get("switched"):
             rec["day"]["switched"] = True
-            log(name, "model-switch", to=cfg["free_model"], spend=_spend(rec, cfg["model"]))
-        return [cfg["free_model"]]
-    return [cfg["model"], cfg["free_model"]]
+            log(name, "model-switch", to=effective_free(cfg), spend=_spend(rec, cfg["model"]))
+        return [("", True)]
+    return [(cfg["model"], False), ("", True)]
 
 
 def _tokens(t) -> int:
@@ -398,16 +461,23 @@ def _tokens(t) -> int:
     return 0
 
 
-def ask_model(name: str, facts: dict, slugs: set[str], notify: str, rec: dict, cfg: dict) -> tuple[dict | None, str, list]:
+def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict) -> tuple[dict | None, str, list]:
     """(verdict, "", calls) or (None, why, calls). Each route tried is one call against the daily cap, and its spend
-    (cost and tokens when the reply reports them) is added to today's per-model record."""
+    (cost and tokens when the reply reports them) is added to today's per-model record. The free tier's model is
+    checked to be still free right before its call (ensure_free)."""
     import matcher
     prompt = PROMPT + json.dumps(facts, indent=1, default=str)
+    slugs = {r.slug for r in spec.roles}
     errs, calls = [], []
-    for model in routes(name, rec, cfg):
+    for model, free in routes(name, rec, cfg):
         if rec["day"]["model_calls"] >= cfg["model_calls_day"]:
             errs.append("daily model-call cap reached")
             break
+        if free:
+            model = ensure_free(name, spec, cfg)
+            if not model:
+                errs.append("no free model available: the free tier was skipped")
+                continue
         rec["day"]["model_calls"] += 1
         usage: dict = {}
         s = _spend(rec, model)
@@ -737,7 +807,7 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
             elif dry:
                 v, why = {"verdict": "(dry-run: no model call)", "role": "", "reason": "", "tier": 2}, ""
             else:
-                v, why, calls = ask_model(name, facts, {r.slug for r in spec.roles}, rec.get("notify") or "", rec, cfg)
+                v, why, calls = ask_model(name, spec, facts, rec.get("notify") or "", rec, cfg)
                 v = dict(v, tier=2) if v else {"verdict": "none", "role": "", "reason": why, "tier": "1 (model fallback)"}
             if not dry:
                 ep["model_ts"], ep["model_fp"] = now, fp

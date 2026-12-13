@@ -1105,7 +1105,20 @@ route reports them. `[gpu_watch] model` (default `opencode/muse-spark-1.3-contri
 today's paid budget for the set is spent: `paid_budget_usd_day` (0.50) when the route reports cost, else
 `paid_budget_calls_day` (10) calls. Then `free_model` (default `opencode-go/muse-ember-1.1-free`, which the operator
 keeps current) runs for the rest of the UTC day; it is also the paid model's fallback on a failed call. Each switch is
-logged (`model-switch`). At most `model_calls_day` (8) calls per set per day, every route tried counting. The reply
+logged (`model-switch`). At most `model_calls_day` (8) calls per set per day, every route tried counting.
+
+A free model does not stay free (`opencode-go/muse-ember-1.1-free` stops being free on 2026-12-15, time of day
+unknown, and stays listed with a price). So before each call on the free tier the model is checked against the Zen
+pricing table (`matcher.free_replacement`: the table is fetched at most every 6 hours and cached under
+`<data_root>/_gpu_watch/free_pricing.json`; a failed fetch falls back to the cached table, whatever its age, and
+never blocks). A model the table lists with a price is not called: the first currently free model in
+`[gpu_watch] free_fallbacks` order, else among the table's free rows (as `opencode/<name>`, `discover_free`'s form),
+replaces it. The switch is recorded in `<data_root>/_gpu_watch/models.json` (later ticks use the replacement until
+`free_model` in the host config names another model), logged (`free-model-replaced`), and the operator told once with
+an async `GPU-WATCH:` note naming the old and new model, so they can update `free_model`. With no free replacement the
+free tier is skipped (`free-model-none`, said once per model) and the L2 verdict falls back to `none`. A model absent
+from the table is unknown and still called. `matcher.free_replacement` takes the model, a preference list and a cache
+path, so other free-model users (the matcher) can call it too. The reply
 must be one JSON object `{"verdict": "none"|"nudge"|"wake"|"ask_lead", "role", "reason", "message"}`, validated
 strictly (an unknown verdict, a nudge or wake to a slug that is not a role, an `ask_lead` with no `--notify` role, a
 missing message); a refused reply or no route falls back to verdict `none` (no mail, no escalation). Nothing beyond

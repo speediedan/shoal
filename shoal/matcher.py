@@ -282,19 +282,71 @@ def save_state(sid: str, st: dict) -> None:
     os.replace(tmp, _state_path(sid))
 
 
-def pricing_free_names(url: str = PRICING_URL, timeout: float = 30) -> set[str]:
-    """Normalized names of the Zen pricing rows whose Input column reads `Free`."""
+def pricing_table(url: str = PRICING_URL, timeout: float = 30) -> dict[str, bool]:
+    """{normalized model name: free?} for every row of the Zen pricing table (free: its Input column reads `Free`).
+    A model that is listed with a price is paid: a row stays when a model stops being free."""
     req = urllib.request.Request(url, headers={"User-Agent": "shoal-matcher/1"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         t = r.read().decode("utf-8", "replace")
     i = t.lower().find('id="pricing"')
-    names = set()
+    out: dict[str, bool] = {}
     for row in re.findall(r"<tr>(.*?)</tr>", t[i if i >= 0 else 0:], re.S):
         cells = [html.unescape(re.sub(r"<[^>]+>", "", c)).strip()
                  for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)]
-        if len(cells) >= 2 and cells[1].lower() == "free":
-            names.add(re.sub(r"\s+", "-", cells[0].lower()))
-    return names
+        if len(cells) >= 2 and cells[0]:
+            out[re.sub(r"\s+", "-", cells[0].lower())] = cells[1].lower() == "free"
+    return out
+
+
+def pricing_free_names(url: str = PRICING_URL, timeout: float = 30) -> set[str]:
+    """Normalized names of the Zen pricing rows whose Input column reads `Free`."""
+    return {n for n, free in pricing_table(url, timeout).items() if free}
+
+
+FREE_CACHE_S = 6 * 3600  # the pricing table is read at most this often by free_pricing
+
+
+def free_pricing(cache_path: str, max_age_s: float = FREE_CACHE_S, now: float | None = None) -> tuple[dict, str]:
+    """(the pricing table, the fetch error or ""), cached in `cache_path` for `max_age_s`. A failed fetch never
+    blocks: the cached table is returned whatever its age ({} when there is none)."""
+    now = time.time() if now is None else now
+    try:
+        with open(cache_path) as fh:
+            cached = json.load(fh)
+    except (OSError, ValueError):
+        cached = {}
+    if cached.get("table") and now - float(cached.get("ts") or 0) < max_age_s:
+        return cached["table"], ""
+    try:
+        table = pricing_table()
+        if not table:
+            raise ValueError("no pricing rows")
+    except Exception as exc:  # noqa: BLE001 - the cached answer stands
+        return cached.get("table") or {}, f"pricing table unreadable ({str(exc)[:120]})"
+    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+    with open(cache_path + ".tmp", "w") as fh:
+        json.dump({"ts": now, "table": table}, fh)
+    os.replace(cache_path + ".tmp", cache_path)
+    return table, ""
+
+
+def model_free(model: str, table: dict) -> bool | None:
+    """True free, False listed with a price (it stopped being free), None not in the table (unknown)."""
+    return table.get(model.split("/", 1)[-1].lower())
+
+
+def free_replacement(model: str, prefer: list[str], cache_path: str, now: float | None = None) -> dict:
+    """Is `model` still free, and if not, which model replaces it? The reusable check for any free-model user.
+    Returns {"model", "free" (True | False | None unknown), "replacement" ("" when free, unknown or none found),
+    "error"}. The replacement is the first currently free model of `prefer` (the caller's configured order), else of
+    the pricing table's free rows as `opencode/<name>` (discover_free's form). An unknown model is not replaced."""
+    table, err = free_pricing(cache_path, now=now)
+    st = model_free(model, table)
+    out = {"model": model, "free": st, "replacement": "", "error": err}
+    if st is False:
+        cands = [m for m in prefer if m != model] + sorted(f"opencode/{n}" for n, f in table.items() if f)
+        out["replacement"] = next((m for m in cands if m != model and model_free(m, table) is True), "")
+    return out
 
 
 def discover_free(warn) -> list[str]:

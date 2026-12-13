@@ -446,7 +446,8 @@ shoal gpu-watch off --name <set>                 # or --all; the timer goes when
   at `--model-min` (20) one model evaluation (paid model within `[gpu_watch] paid_budget_*`, then `free_model`) that
   may mail one role or the `--notify` lead; a wake only when that evaluation found runnable work and the mailed role
   did nothing for `--wake-grace-min` (30); then one `GPU-WATCH ESCALATE:` request to you. Every other note to you is
-  async info prefixed `GPU-WATCH:`. Roles are mailed only in a `workwake` shoal. Details: architecture section 6,
+  async info prefixed `GPU-WATCH:`, including a free model that stopped being free and what replaced it (then
+  update `[gpu_watch] free_model`). Roles are mailed only in a `workwake` shoal. Details: architecture section 6,
   "Idle-GPU watch".
 
 - A placed job's meta records the hosts considered, their predicted starts, the choice and

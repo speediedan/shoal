@@ -151,7 +151,8 @@ only after that model found runnable work the mailed role left alone. Its routin
 prefixed `GPU-WATCH:`; only `GPU-WATCH ESCALATE:` (a request, at most once per idle episode) needs you: the steps did
 not get the GPUs used. `shoal gpu-watch status` shows what it found and spent, `shoal gpu-watch report` how each step
 did; `shoal gpu-watch off --all` when the queue is done (it also ends at `--for`). Update `[gpu_watch] free_model`
-in the host config when a better free model appears.
+in the host config when a better free model appears, or when a `GPU-WATCH:` note says the free model
+stopped being free and names its replacement.
 
 ## Inbox
 
