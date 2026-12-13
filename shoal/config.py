@@ -42,6 +42,9 @@ when neither is importable the file is skipped with one warning on stderr.
                                                                  (lane job memory ceilings; 0 or "": off)
   jobs.research_gpu_no_swap (none)                           true (a `--class research` job that asks for GPUs runs
                                                                  with MemorySwapMax=0 unless it passes --swap)
+  gpu_watch.model, gpu_watch.fallbacks, gpu_watch.model_calls_day, gpu_watch.role_msgs_day, gpu_watch.max_backoff_min
+                 (none)                                      see gpu_watch() (`shoal gpu-watch`: tier-2 model routes,
+                                                                 daily caps, longest backoff)
   jobs.psi_guard, jobs.psi_guard_full, jobs.psi_guard_seconds, jobs.psi_guard_cooldown_s (none)
                                                              true, 60, 30, 300 (`resources watch` stops the job thrashing
                                                                  shoal-jobs.slice: see jobs_psi_guard())
@@ -573,6 +576,30 @@ def jobs_psi_guard() -> dict:
             continue
         if 0 < n < float("inf") and not isinstance(v[name], bool) and (key != "slice_frac" or n <= 1):
             out[key] = n
+    return out
+
+
+GPU_WATCH_DEFAULTS = {"model": "opencode/muse-spark-1.3-contributor-free",
+                      "fallbacks": ["opencode-go/muse-ember-1.1-free"],
+                      "model_calls_day": 8, "role_msgs_day": 3, "max_backoff_min": 240.0, "timeout_s": 300.0}
+
+
+def gpu_watch() -> dict:
+    """`[gpu_watch]` in the host config (`shoal gpu-watch`, gpu_watch.py): `model` and `fallbacks` (the tier-2 routes,
+    tried in order), `model_calls_day` and `role_msgs_day` (caps per armed set per UTC day), `max_backoff_min` (the
+    longest wait between two evaluations of one idle episode) and `timeout_s` (one model call). A value of the wrong
+    type keeps its default."""
+    v = file_values().get("gpu_watch") or {}
+    v = v if isinstance(v, dict) else {}
+    out = dict(GPU_WATCH_DEFAULTS)
+    if isinstance(v.get("model"), str) and v["model"].strip():
+        out["model"] = v["model"].strip()
+    if isinstance(v.get("fallbacks"), list):
+        out["fallbacks"] = [str(m) for m in v["fallbacks"] if str(m).strip()]
+    for key in ("model_calls_day", "role_msgs_day", "max_backoff_min", "timeout_s"):
+        n = v.get(key)
+        if isinstance(n, (int, float)) and not isinstance(n, bool) and 0 <= n < float("inf"):
+            out[key] = type(GPU_WATCH_DEFAULTS[key])(n)
     return out
 
 

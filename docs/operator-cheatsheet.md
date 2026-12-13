@@ -433,7 +433,19 @@ shoal maintenance on --server <host> --until +90m --note "<why>" --wake   # befo
 shoal maintenance status --server <host>         # jobs, reservations and placement refuse the host while it is on
 shoal maintenance off --server <host>            # (also ends at --until); a test still holds the host's leases itself
 shoal job run --shoal $S --slug <role> --name <job> --class research --place auto -- <cmd>   # runs inside it
+shoal gpu-watch on --shoal $S --idle-min 10 --for 12h --notify <lead>   # opt-in idle-GPU watch on THIS host (all GPUs)
+shoal gpu-watch on --shoal $S --gpus <uuid>,<uuid> --name <set> --wake-after 3   # some GPUs; wake a role on the 3rd episode
+shoal gpu-watch status                           # per set: idle since, episode step, last verdict, next evaluation, counts
+shoal gpu-watch tick --dry-run                   # what the next tick would do: nothing sent, no model call
+shoal gpu-watch off --name <set>                 # or --all; the timer goes when nothing is armed
 ```
+
+- `gpu-watch` notices this host's GPUs idle past `--idle-min` and tells the operator once per episode (`GPU-IDLE`
+  msg to `user`); a GPU held by a lease yet idle is reported with its holder. A reservation of the shoal waiting on
+  another host that the idle GPUs fit gets one mail to its role; otherwise a free model may mail one role or the
+  `--notify` lead. It never wakes a role unless `--wake-after N`, and mails roles only in a `workwake` shoal (there a
+  plain msg is mail, not a wake). Backoff, daily caps and the log are in architecture section 6, "Idle-GPU watch";
+  the model and caps are `[gpu_watch]` in the host config.
 
 - A placed job's meta records the hosts considered, their predicted starts, the choice and
   `lease_granted`; `job status` shows `lease_granted=`.

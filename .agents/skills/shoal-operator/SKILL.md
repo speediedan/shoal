@@ -141,6 +141,15 @@ hold is not enough on its own: each one dies at the host's first reboot. Still h
 `gpu` and `cpu-heavy` leases for the CI agent, and take them again after every boot in the window.
 End it with `shoal maintenance off --server <host>`, then wake any role that did not come back.
 
+## A long queue of GPU work
+
+When GPU work is expected to keep a host busy for hours, arm the idle-GPU watch on that host:
+`shoal gpu-watch on --shoal <id> --for 12h --notify <lead role>` (`--gpus <uuid>,...` for some of its GPUs).
+It tells you once per idle episode (a `GPU-IDLE` msg to `user`), mails a role whose reservation waits on another
+host that these GPUs fit, and may ask a free model whether one role or the lead should hear about it. It never
+wakes a role unless you pass `--wake-after N`, and mails roles only in a `workwake` shoal. `shoal gpu-watch status`
+shows what it found and decided; `shoal gpu-watch off --all` when the queue is done (it also ends at `--for`).
+
 ## Inbox
 
 Health pages are ledger messages to `user`, and, when the spec sets
