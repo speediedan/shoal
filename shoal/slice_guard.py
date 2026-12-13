@@ -18,6 +18,13 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   with the measured pressure, the job's memory peak and what to do, then runs `systemctl --user stop <unit>`;
 - at most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must stay high for a fresh
   window before the next one;
+- it does NOT stop anything when the pressure is a job throttled at its OWN unit MemoryHigh, not the slice's or the
+  host's: a child's throttling shows in the slice's PSI too (2026-12-13: a CPU fit at its own 6G cap read as 74% slice
+  pressure while the slice held 9G of 40G, and was stopped). When the slice's memory.current is below
+  `psi_guard_slice_frac` (0.9) of its own ceiling (memory.high, else memory.max), the host's `full avg10` (the cgroup
+  root's memory.pressure) is below the threshold, and one or more jobs' memory.events `high` count rose over the window,
+  those jobs are told "unit cap too small" (role msg plus operator page, at most once per cooldown per job, record
+  `self_throttled`) and none is stopped. When any of the three cannot be read, the guard stops as before;
 - it tells the job's role (a ledger msg) and the operator (a health page), and emits a `job-guard-stop` event.
 
 Only a direct child of the slice whose name is a job unit (`shoal-*.service`) is ever stopped: never the slice itself,
@@ -60,6 +67,20 @@ def pgscan(child: str):
     return None
 
 
+def high_events(child: str):
+    """The cgroup's memory.events `high` (times it was throttled at its own memory.high), or None when not reported."""
+    for line in _read(os.path.join(child, "memory.events")).splitlines():
+        k, _, v = line.partition(" ")
+        if k == "high":
+            return _int(v)
+    return None
+
+
+def limit(path: str):
+    """A cgroup memory limit file: bytes, or None for "max" (no limit) or an unreadable file."""
+    return _int(_read(path))
+
+
 def is_job_unit(name: str) -> bool:
     """A child cgroup the guard may stop: a job unit (`shoal-<sid>-<slug>-<name>.service`, jobs.unit_name)."""
     return (name.startswith(jobs.UNIT_PREFIX + "-") and name.endswith(".service")
@@ -91,11 +112,13 @@ class SliceGuard:
         self.cg, self.cg_at = "", None
         self.last_stop = None
         self.stops = 0
+        self.told_at: dict[str, float] = {}  # unit -> when its owner was last told "unit cap too small"
         self.reset()
 
     def reset(self):
         self.above_since = None
         self.base: dict[str, int] = {}   # child -> pgscan when the window opened
+        self.high_base: dict[str, int] = {}  # child -> memory.events high when the window opened
         self.peak: dict[str, int] = {}   # child -> the largest memory.current seen in the window
         self.full_max = 0.0
 
@@ -138,6 +161,7 @@ class SliceGuard:
         if self.above_since is None:
             self.above_since = now
             self.base = {k: v for k in kids if (v := pgscan(os.path.join(d, k))) is not None}
+            self.high_base = {k: v for k in kids if (v := high_events(os.path.join(d, k))) is not None}
         self.full_max = max(self.full_max, full)
         for k in kids:
             cur = _int(_read(os.path.join(d, k, "memory.current")))
@@ -147,6 +171,13 @@ class SliceGuard:
         out["psi"]["above_s"] = round(held, 1)
         if held < s["seconds"]:
             return out
+        own = self.own_cap(d, kids, s)
+        if own:
+            told = self.tell_own_cap(d, own, s, now, held)
+            if told:
+                out["self_throttled"] = told
+            self.reset()  # a fresh window: the slice is not what holds the pressure
+            return out
         if self.last_stop is not None and now - self.last_stop < s["cooldown_s"]:
             return out
         pick = self.pick(d, kids)
@@ -154,6 +185,51 @@ class SliceGuard:
             return out
         out["stop"] = self.act(d, pick, s, now, held)
         return out
+
+    def own_cap(self, d: str, kids: list[str], s: dict) -> list[str]:
+        """The job children throttled at their OWN memory.high over the window, when that (not the slice or the host)
+        is what the pressure is: the slice below `slice_frac` of its ceiling, the host's full avg10 below the
+        threshold, and each listed child's memory.events `high` count risen. [] when any of it cannot be shown (the
+        guard then stops as before)."""
+        cur = _int(_read(os.path.join(d, "memory.current")))
+        ceiling = limit(os.path.join(d, "memory.high")) or limit(os.path.join(d, "memory.max"))
+        if cur is None or not ceiling or cur >= s.get("slice_frac", 0.9) * ceiling:
+            return []
+        host = jobs.parse_pressure(_read(os.path.join(self.root, "memory.pressure")))
+        hfull = (host.get("full") or {}).get("avg10")
+        if hfull is None or hfull >= s["full"]:
+            return []
+        out = []
+        for k in kids:
+            v = high_events(os.path.join(d, k))
+            if v is not None and k in self.high_base and v > self.high_base[k]:
+                out.append(k)
+        return out
+
+    def tell_own_cap(self, d: str, own: list[str], s: dict, now: float, held: float) -> list[dict]:
+        """Tell each self-throttled job's role and the operator that its unit cap is too small (no stop), at most
+        once per cooldown per job. Returns the records sent."""
+        sent = []
+        for child in own:
+            unit = child[:-len(".service")]
+            last = self.told_at.get(unit)
+            if last is not None and now - last < s["cooldown_s"]:
+                continue
+            cdir = os.path.join(d, child)
+            owner = jobs.unit_owner(unit)
+            rec = {"unit": unit, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                   "host": config.server(), "slice": jobs.JOBS_SLICE, "threshold": s["full"],
+                   "sustained_s": round(held), "full10_max": round(self.full_max, 1), "own_cap": True,
+                   "current_bytes": _int(_read(os.path.join(cdir, "memory.current"))),
+                   "unit_high_bytes": limit(os.path.join(cdir, "memory.high")),
+                   "sid": owner.get("sid", ""), "slug": owner.get("slug", ""), "name": owner.get("name", "")}
+            self.told_at[unit] = now
+            try:
+                self._notify(rec)
+            except Exception as exc:  # noqa: BLE001 - telling never stops the sampler
+                rec["notify_error"] = str(exc)[:160]
+            sent.append(rec)
+        return sent
 
     def pick(self, d: str, kids: list[str]):
         """(child, "pgscan", delta) for the job with the most reclaim since the window opened, else (child,
@@ -216,6 +292,13 @@ class SliceGuard:
 
 
 def notice_text(rec: dict) -> str:
+    if rec.get("own_cap"):
+        gib = lambda b: f"{b / (1 << 30):.1f} GiB" if b else "?"  # noqa: E731
+        return (f"UNIT-CAP {rec['unit']} on {rec.get('host') or 'this host'}: the job is throttled at its OWN memory "
+                f"cap ({gib(rec.get('current_bytes'))} of a {gib(rec.get('unit_high_bytes'))} MemoryHigh), which "
+                f"reads as {rec.get('full10_max')}% memory pressure in shoal-jobs.slice for {rec.get('sustained_s')} s; "
+                "the slice and the host have room, so it was NOT stopped. It runs slowly: relaunch it at a resume-safe "
+                "boundary with a larger --memory-gib N (or --memory-high/--memory-max) if its speed matters")
     return f"GUARD-STOP {rec['unit']} on {rec.get('host') or 'this host'}: {jobs.guard_detail(rec)}"
 
 

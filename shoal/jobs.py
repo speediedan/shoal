@@ -262,6 +262,30 @@ def ensure_slice(high: str, mx: str, unit_dir: str = "", reload: bool | None = N
     return JOBS_SLICE
 
 
+def slice_control_dropins(unit_dir: str = "") -> list[str]:
+    """Persistent `systemctl --user set-property` drop-ins for the slice's memory limits
+    (`<config>/systemd/user.control/shoal-jobs.slice.d/*.conf`), as `<file>: Key=value`. Such a drop-in outranks the
+    slice file and the runtime ones `set-property --runtime` (and ensure_slice) write, so every daemon-reload puts its
+    value back (2026-12-13: one left from 2026-11-24 held a host's slice at 32G/38G through a week of raises to
+    40G/44G that read as applied). Shoal never removes one (it is the operator's); pool status names it."""
+    d = os.path.join(os.path.dirname((unit_dir or systemd_user_dir()[0]).rstrip("/")), "user.control",
+                     f"{JOBS_SLICE}.d")
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".conf"))
+    except OSError:
+        return out
+    for n in names:
+        try:
+            with open(os.path.join(d, n)) as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        out += [f"{os.path.join(d, n)}: {ln.strip()}" for ln in lines
+                if ln.strip().split("=", 1)[0] in ("MemoryHigh", "MemoryMax", "MemorySwapMax")]
+    return out
+
+
 def slice_live_props(high: str, mx: str, swap: bool = False) -> list[str]:
     """The slice's limits as `systemctl set-property` assignments. A daemon-reload reads a rewritten slice file but leaves
     a running slice's cgroup at its old limits (measured 2026-12-11: the file said MemoryHigh=38G, the cgroup kept 32G
@@ -444,7 +468,8 @@ def slice_caps(high: str, mx: str, slice_high: str, slice_max: str, reserve: str
 
 def slice_usage_script() -> str:
     """A shell snippet printing the slice's live state as `key=value` lines (parse_slice_usage): its cgroup (empty when
-    it is not running), memory.current, memory.high, memory.max, the host's RAM, and `occupant=<name> <bytes>` for each
+    it is not running), memory.current, memory.high, memory.max, memory.stat's `file` (page cache, reclaimable), the
+    host's RAM, and `occupant=<name> <bytes>` for each
     child cgroup (a running job unit). The same snippet runs here and over ssh (`job run --on`), so both read alike;
     SHOAL_CGROUP_ROOT points it at a fake tree."""
     return (f"cg=$(systemctl --user show -p ControlGroup --value {JOBS_SLICE} 2>/dev/null) "
@@ -453,6 +478,7 @@ def slice_usage_script() -> str:
             "awk '/^MemTotal:/{printf \"total=%.0f\\n\", $2*1024}' /proc/meminfo 2>/dev/null; "
             'if [ -n "$cg" ] && [ -d "$r$cg" ]; then d="$r$cg"; '
             'for k in current high max; do echo "$k=$(cat "$d/memory.$k" 2>/dev/null)"; done; '
+            'echo "file=$(awk \'$1=="file"{print $2}\' "$d/memory.stat" 2>/dev/null)"; '
             'for c in "$d"/*/; do [ -f "${c}memory.current" ] || continue; n=${c%/}; '
             'echo "occupant=${n##*/} $(cat "${c}memory.current" 2>/dev/null)"; done; fi; true')
 
@@ -462,9 +488,12 @@ def _int_or_none(v) -> int | None:
 
 
 def parse_slice_usage(text: str) -> dict:
-    """{"ok", "running", "cgroup", "current_bytes", "live_high_bytes", "live_max_bytes", "total_bytes", "occupants"}
-    from slice_usage_script's output; {"ok": False, "error"} when systemd could not be asked. A slice that is not
-    running holds nothing (current 0); a live limit of `max` (or none read) is None."""
+    """{"ok", "running", "cgroup", "current_bytes", "file_bytes", "in_use_bytes", "live_high_bytes", "live_max_bytes",
+    "total_bytes", "occupants"} from slice_usage_script's output; {"ok": False, "error"} when systemd could not be
+    asked. A slice that is not running holds nothing (current 0); a live limit of `max` (or none read) is None.
+    `in_use_bytes` is memory.current less its page cache (`file`, which the kernel reclaims before it throttles a job:
+    2026-12-13 a slice holding 21 GiB of cache refused jobs that fit three times); memory.current when `file` is not
+    read."""
     kv: dict = {}
     occ = []
     for line in str(text or "").splitlines():
@@ -478,7 +507,10 @@ def parse_slice_usage(text: str) -> dict:
         return {"ok": False, "error": kv.get("error") or "no answer"}
     running = bool(kv["cgroup"]) and "current" in kv
     cur = _int_or_none(kv.get("current", "")) if running else 0
+    fil = _int_or_none(kv.get("file", "")) if running else 0
+    use = None if cur is None else max(cur - (fil or 0), 0)
     out = {"ok": cur is not None, "running": running, "cgroup": kv["cgroup"], "current_bytes": cur,
+           "file_bytes": fil, "in_use_bytes": use,
            "live_high_bytes": _int_or_none(kv.get("high", "")), "live_max_bytes": _int_or_none(kv.get("max", "")),
            "total_bytes": _int_or_none(kv.get("total", "")),
            "occupants": sorted(occ, key=lambda o: -(o["current_bytes"] or 0))}
@@ -512,12 +544,22 @@ def slice_high_bytes(usage: dict, high_cfg: str) -> int | None:
 
 def slice_report(high_cfg: str) -> dict:
     """This host's slice for the pool probe: its live state plus `high_bytes` (slice_high_bytes) and `headroom_bytes`
-    (high less current; None for an unlimited or unreadable slice)."""
+    (high less what is in use, page cache not counted (parse_slice_usage); None for an unlimited or unreadable slice)."""
     u = slice_usage()
     if not u.get("ok"):
         return u
     high = slice_high_bytes(u, high_cfg)
-    return dict(u, high_bytes=high, headroom_bytes=(high - u["current_bytes"]) if high is not None else None)
+    out = dict(u, high_bytes=high, headroom_bytes=(high - _in_use(u)) if high is not None else None)
+    shadow = slice_control_dropins()
+    if shadow:
+        out["control_dropins"] = shadow
+    return out
+
+
+def _in_use(usage: dict) -> int:
+    """What the slice holds that a new job must fit beside: memory.current less page cache (parse_slice_usage)."""
+    v = usage.get("in_use_bytes")
+    return int(usage.get("current_bytes") or 0) if v is None else int(v)
 
 
 def slice_admission(usage: dict, demand_gib: float, high_cfg: str, where: str = "") -> dict:
@@ -533,9 +575,11 @@ def slice_admission(usage: dict, demand_gib: float, high_cfg: str, where: str = 
     high = slice_high_bytes(usage, high_cfg)
     if high is None:
         return {"checked": False, "refuse": False, "text": f"{JOBS_SLICE}{on} has no MemoryHigh: not checked"}
-    cur, dem = int(usage.get("current_bytes") or 0), int(demand_gib * (1 << 30))
+    cur, dem = _in_use(usage), int(demand_gib * (1 << 30))
+    fil = int(usage.get("file_bytes") or 0)
     occ = ", ".join(f"{o['name']} {_mem(o['current_bytes'])}" for o in usage.get("occupants") or []) or "none listed"
-    nums = (f"{JOBS_SLICE}{on} holds {gib(cur)} of its MemoryHigh {gib(high)} ({gib(max(high - cur, 0))} free); "
+    cache = f", plus {gib(fil)} of page cache it reclaims first" if fil else ""
+    nums = (f"{JOBS_SLICE}{on} holds {gib(cur)} of its MemoryHigh {gib(high)}{cache} ({gib(max(high - cur, 0))} free); "
             f"this job declares {gib(dem)} (--memory-gib)")
     out = {"checked": True, "refuse": cur + dem > high, "high_bytes": high, "current_bytes": cur,
            "demand_bytes": dem, "occupants": usage.get("occupants") or []}

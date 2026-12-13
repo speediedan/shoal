@@ -317,11 +317,14 @@ class NoSwap(RunCase):
 GIB = 1 << 30
 
 
-def usage(cur_gib, live_high_gib=None, occupants=(), ok=True):
-    """A slice_usage answer: the slice running with `cur_gib` in use, its live memory.high (None: `max`)."""
+def usage(cur_gib, live_high_gib=None, occupants=(), ok=True, file_gib=None):
+    """A slice_usage answer: the slice running with `cur_gib` in memory.current, `file_gib` of it page cache (None:
+    not read), its live memory.high (None: `max`)."""
     if not ok:
         return {"ok": False, "error": "systemctl"}
+    fil = None if file_gib is None else int(file_gib * GIB)
     return {"ok": True, "running": True, "cgroup": "/u/shoal.slice/shoal-jobs.slice", "current_bytes": int(cur_gib * GIB),
+            "file_bytes": fil, "in_use_bytes": None if fil is None else int(cur_gib * GIB) - fil,
             "live_high_bytes": None if live_high_gib is None else int(live_high_gib * GIB), "live_max_bytes": None,
             "total_bytes": 64 * GIB, "occupants": [{"name": n, "current_bytes": int(g * GIB)} for n, g in occupants]}
 
@@ -402,9 +405,11 @@ class Usage(unittest.TestCase):
         (d / "memory.current").write_text(f"{12 * GIB}\n")
         (d / "memory.high").write_text(f"{18 * GIB}\n")
         (d / "memory.max").write_text("max\n")
+        (d / "memory.stat").write_text(f"anon {4 * GIB}\nfile {8 * GIB}\nkernel 1\n")
         u = self.read()
         self.assertTrue(u["ok"] and u["running"])
         self.assertEqual((u["current_bytes"], u["live_high_bytes"], u["live_max_bytes"]), (12 * GIB, 18 * GIB, None))
+        self.assertEqual((u["file_bytes"], u["in_use_bytes"]), (8 * GIB, 4 * GIB))  # page cache is not in use
         self.assertEqual([o["name"] for o in u["occupants"]], ["shoal-b.service", "shoal-a.service"])
         self.assertGreater(u["total_bytes"] or 0, 0)
 
@@ -446,6 +451,20 @@ class Admission(RunCase):
         self.assertIn("Occupants: shoal-x-tl-a.service 9.5 GiB, shoal-x-tl-b.service 4.3 GiB", out)
         su.assert_called_once_with("")
         self.assertFalse(os.path.exists(jobs.paths("memtest", jobs.unit_name("memtest", "tl", "suite"))["meta"]))
+
+    def test_page_cache_does_not_refuse(self):
+        # 2026-12-13: a slice full of page cache refused jobs that fit (12.9 GiB held, 7.7 GiB of it cache)
+        rc, calls, out, _ = self.run_with(usage(12.9, live_high_gib=18, file_gib=7.7), memory_gib=10)
+        self.assertEqual(rc, 0, out)
+        adm = self.meta()["slice_admission"]
+        self.assertEqual(adm["current_bytes"], int(12.9 * GIB) - int(7.7 * GIB))
+        # the same slice with its cache not read is refused, as before
+        rc, calls, out, _ = self.run_with(usage(12.9, live_high_gib=18), memory_gib=10, name="suite2")
+        self.assertEqual(rc, 5, out)
+        # real use still refuses, and the text names the cache
+        rc, calls, out, _ = self.run_with(usage(12, live_high_gib=18, file_gib=2), memory_gib=10, name="suite3")
+        self.assertEqual(rc, 5, out)
+        self.assertIn("holds 10.0 GiB of its MemoryHigh 18.0 GiB, plus 2.0 GiB of page cache it reclaims first", out)
 
     def test_admitted_when_it_fits(self):
         rc, calls, out, _ = self.run_with(usage(1.5, live_high_gib=18), memory_gib=12)

@@ -481,7 +481,12 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   `--place auto`, which skips hosts without that much slice headroom. `--memory-gib N` also sets the unit's
   MemoryHigh to N and its MemoryMax to N plus a quarter (at least 4G) unless `--memory-high` / `--memory-max` are
   given. No `--memory-gib`: caps only. `--dry-run`
-  prints the verdict and refuses nothing. `pool status` shows each host's memory and slice headroom side by side.
+  prints the verdict and refuses nothing. The slice's page cache does not count as in use (the kernel reclaims it
+  first), for the check and for the headroom `pool status` shows beside each host's memory.
+- To change the slice's limits by hand, use `systemctl --user set-property shoal-jobs.slice MemoryHigh=.. MemoryMax=..`
+  WITHOUT `--runtime`, and restore it the same way (and `[jobs] slice_memory_*` in the host config). A `--runtime`
+  change loses to any persistent one at the next daemon-reload (job launches reload), and `pool status` warns when such
+  a persistent drop-in sets the slice's limits.
 - A job started on another host (`--on`, or placed there) is capped and checked against that host's live slice, and
   never rewrites that host's slice file (it creates one only where none exists).
 - The slice runs without swap (`MemorySwapMax=0` on `shoal-jobs.slice`); `[jobs] slice_swap = true` in the host
@@ -498,9 +503,12 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   `shoal-jobs.slice` when the slice's own `full` memory pressure (avg10) stays at or above 60% for 30 s: the job unit
   in the slice with the most reclaim (`pgscan`), else the largest, at most one per 5 min, never anything outside the
   slice. You get a page (`GUARD-STOP <unit> on <host>: ...`, with the pressure and the job's memory peak), its role a
-  ledger msg, and its `job wait` reads `JOB-VERDICT ... result=guard-stop`. Tune or turn it off under `[jobs]` in the
-  host config: `psi_guard = false`, `psi_guard_full = 60`, `psi_guard_seconds = 30`, `psi_guard_cooldown_s = 300`
-  (read each tick; no restart). The journal line is `jobs_slice_guard_stop`.
+  ledger msg, and its `job wait` reads `JOB-VERDICT ... result=guard-stop`. A job throttled only at its own unit cap,
+  with the slice below 90% of its ceiling and the host calm, is not stopped: you and its role get `UNIT-CAP <unit> on
+  <host>: ...` (relaunch it with a larger `--memory-gib` if its speed matters). Tune or turn it off under `[jobs]` in the
+  host config: `psi_guard = false`, `psi_guard_full = 60`, `psi_guard_seconds = 30`, `psi_guard_cooldown_s = 300`,
+  `psi_guard_slice_frac = 0.9` (read each tick; no restart). The journal lines are `jobs_slice_guard_stop` and
+  `jobs_slice_guard_own_cap`.
 - `job run --alert-re REGEX --stall-min N [--stall-paths DIR[:DIR...]]` watches a job that can stop working without
   exiting (a fault caught and logged, one card of a pool out of memory, a hang). A scanner inside the unit records an
   alert on a new log line matching REGEX, or after N minutes with nothing written to the log or under the paths (a

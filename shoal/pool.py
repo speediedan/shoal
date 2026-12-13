@@ -383,7 +383,9 @@ def host_capacity(probe: dict, now: float, max_age_s: float = DEFAULTS["max_age_
                      "arch": g.get("arch")})
     mem = (p.get("memory") or {}).get("available_bytes")
     js = p.get("jobs_slice") if isinstance(p.get("jobs_slice"), dict) and p["jobs_slice"].get("ok") else {}
-    s_high, s_cur, num = js.get("high_bytes"), js.get("current_bytes"), (int, float)
+    # in use: memory.current less page cache (jobs.parse_slice_usage), memory.current from an older probe
+    s_high, num = js.get("high_bytes"), (int, float)
+    s_cur = js.get("in_use_bytes") if isinstance(js.get("in_use_bytes"), num) else js.get("current_bytes")
     holders, tickets = occupancy(lease)
     offset = (now - seen) if isinstance(seen, (int, float)) else 0.0
     for h in holders:
@@ -402,6 +404,7 @@ def host_capacity(probe: dict, now: float, max_age_s: float = DEFAULTS["max_age_
             "slice_current_gib": float(s_cur) / 2 ** 30 if isinstance(s_cur, num) else None,
             "slice_headroom_gib": (float(s_high) - float(s_cur)) / 2 ** 30
             if isinstance(s_high, num) and isinstance(s_cur, num) else None,
+            "slice_control_dropins": [str(x) for x in js.get("control_dropins") or []],
             "envs": p.get("ci_envs") if isinstance(p.get("ci_envs"), dict) else {},
             "worktree_root": str(p.get("worktree_root") or ""), "holders": holders, "tickets": tickets,
             "class": hname, "ts": ts, "reservations": resv,

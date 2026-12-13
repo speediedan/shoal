@@ -249,14 +249,50 @@ class SliceHeadroom(unittest.TestCase):
         u = {"ok": True, "running": True, "cgroup": "/x/shoal-jobs.slice", "current_bytes": 6 * 2 ** 30,
              "live_high_bytes": None, "live_max_bytes": None, "total_bytes": 64 * 2 ** 30,
              "occupants": [{"name": f"u{i}.service", "current_bytes": i} for i in range(8)]}
-        with patch.object(jobs, "slice_usage", return_value=u), \
+        with patch.object(jobs, "slice_usage", return_value=u), patch.object(jobs, "slice_control_dropins", return_value=[]), \
                 patch.object(jobs, "memory_limits", return_value={"jobs_slice_memory_high": "18G"}):
             js = pool_cli._jobs_slice()
         self.assertEqual((js["high_bytes"], js["headroom_bytes"], len(js["occupants"])), (18 * 2 ** 30, 12 * 2 ** 30, 5))
+        self.assertNotIn("control_dropins", js)
         h = pool.host_capacity(dict(probe("a"), jobs_slice=js), NOW)
         self.assertEqual((h["slice_high_gib"], h["slice_current_gib"], h["slice_headroom_gib"]), (18.0, 6.0, 12.0))
         with patch.object(jobs, "slice_usage", side_effect=RuntimeError("boom")):
             self.assertEqual(pool_cli._jobs_slice(), {"ok": False, "error": "boom"})
+
+
+class SliceCacheAndDropins(unittest.TestCase):
+    """Headroom counts what the slice holds less its page cache, and a persistent set-property drop-in that overrides
+    the slice's limits is named in pool status (2026-12-13)."""
+
+    def test_headroom_leaves_out_page_cache(self):
+        p = dict(probe("a"), jobs_slice={"ok": True, "current_bytes": 13 * 2 ** 30, "in_use_bytes": 5 * 2 ** 30,
+                                         "high_bytes": 40 * 2 ** 30})
+        h = pool.host_capacity(p, NOW)
+        self.assertEqual((h["slice_current_gib"], h["slice_headroom_gib"]), (5.0, 35.0))
+        self.assertFalse(pool.compatible(h, pool.demand("cpu", memory_gib=30), "a"))
+
+    def test_dropins_are_read_and_shown(self):
+        import io
+        import jobs
+        import pool_cli
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as t:
+            unit_dir = os.path.join(t, "systemd", "user")
+            d = os.path.join(t, "systemd", "user.control", "shoal-jobs.slice.d")
+            os.makedirs(d)
+            self.assertEqual(jobs.slice_control_dropins(unit_dir), [])
+            with open(os.path.join(d, "50-MemoryHigh.conf"), "w") as fh:
+                fh.write("# created via set-property\n[Slice]\nMemoryHigh=34359738368\n")
+            with open(os.path.join(d, "50-CPUWeight.conf"), "w") as fh:
+                fh.write("[Slice]\nCPUWeight=50\n")
+            self.assertEqual(jobs.slice_control_dropins(unit_dir),
+                             [f"{d}/50-MemoryHigh.conf: MemoryHigh=34359738368"])
+        js = {"ok": True, "current_bytes": 0, "high_bytes": 32 * 2 ** 30, "control_dropins": ["f: MemoryHigh=1"]}
+        h = pool.host_capacity(dict(probe("a"), jobs_slice=js), NOW)
+        self.assertEqual(h["slice_control_dropins"], ["f: MemoryHigh=1"])
+        self.assertEqual(pool.host_capacity(probe("a"), NOW)["slice_control_dropins"], [])
 
 
 class Queue(unittest.TestCase):

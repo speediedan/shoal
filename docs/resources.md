@@ -75,7 +75,7 @@ The service's journal gets a start line, each distinct error once, an `oom_kill`
 samples taken, the lowest `MemAvailable` and `SwapFree`, the highest `some` and `full` avg10, the largest unit or
 container, and the OOM kills in the window, plus, with the guard, the highest `jobs_slice` full avg10
 (`jobs_full10_max`) and its stops (`guard_stops`). A guard stop is logged at once as one `jobs_slice_guard_stop`
-line. No sample is echoed (the earlier sampler printed each one, about
+line, and a job told it is throttled at its own cap (not stopped) as one `jobs_slice_guard_own_cap` line. No sample is echoed (the earlier sampler printed each one, about
 4,600 lines a day). `--proc-root` and `--cgroup-root` point the fast path at a planted tree (tests). When the code
 changes on disk it logs `resources_watch_reexec` as it re-executes itself in place, or `resources_watch_reexec_refused`
 once when the new code does not import (it runs on); `--no-reexec` turns that off ([architecture](architecture.md),
