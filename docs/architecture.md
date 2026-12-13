@@ -1729,6 +1729,21 @@ default `~/.codex`).
   it lasts and no CLI call is added to a pick. `shoal accounts` prints such an account as `SIGNED OUT` with what the CLI
   said and the remedy (`CLAUDE_CONFIG_DIR=<its dir> claude auth login`; `env -u CLAUDE_CONFIG_DIR claude auth login`
   for the default account), and its `--json` carries `signed_out` and `remedy`.
+- **The sign-in limit.** A Claude login also has a hard end: its refresh token's `refreshTokenExpiresAt` in
+  `.credentials.json`, about 28 days after the login. Past it no call refreshes anything, and the keepalive renews only
+  the access token, so it cannot help. Measured 2026-12-13: a lead's account passed its limit overnight; each relaunch
+  started a session that died printing "Login reached its time limit · Please run /login", which read as a dead role
+  again, and the quorum relaunched it three times without a page (the launch itself had succeeded, so no restart failed
+  and nothing marked the account). Now `accounts.signin_limit` reads that time from the stored sign-in, and once it has
+  passed the account is signed out (`signin_failure` source `limit`) with no call needed, until a new login writes a new
+  limit. A restart of a role onto a signed-out account that no other account of its provider can take is held, not
+  launched (`health.signout_hold`): its action line says why and how to sign in, and the operator is paged once per role,
+  account and reason; the role restarts on the first run after the login. Ahead of it, each health run pages the operator
+  once when an account on its host comes within 3 days of its limit and once within 1 day
+  (`accounts.SIGNIN_WARN_DAYS`, `health.signin_limit_pages`), with the login command; the record
+  (`signin_limit_paged.json` beside `signin.json`) is the host's, so every shoal's quorum there pages it once, and a new
+  login starts it over. `shoal accounts` prints each Claude account's `sign-in limit <time> (<days> d)`, marked `SIGN IN
+  AGAIN SOON` within 3 days.
 - **Balance (spend down).** As a window nears its limit its remaining quota is used, not avoided: an account leaves
   service only at the reserve (`[accounts] reserve_pct`, default 2: enough to restart a role on another account,
   erring towards now and then reaching the limit and taking the restart-ready handover). An account's headroom in a

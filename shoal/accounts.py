@@ -265,6 +265,39 @@ def token_hours(provider: str, account: str = "") -> float | None:
         return None
 
 
+# A Claude sign-in also has a hard limit: its refresh token's `refreshTokenExpiresAt` (about 28 days after the login).
+# Past it no call refreshes anything: the CLI says "Login reached its time limit · Please run /login" and every session
+# launched on the account dies at start (2026-12-13: a lead relaunched three times into one lapsed overnight, unseen,
+# while the keepalive kept renewing nothing). So the limit is read ahead: past it the account is signed out
+# (`signin_failure`, source "limit"), and the health quorum pages SIGNIN_WARN_DAYS before it.
+SIGNIN_WARN_DAYS = (3.0, 1.0)
+
+
+def signin_limit(provider: str, account: str = "") -> float | None:
+    """When an account's sign-in can no longer be renewed (epoch seconds: Claude's stored `refreshTokenExpiresAt`), or
+    None where none is kept (another provider, a keychain, an older CLI, never signed in)."""
+    import json
+    if provider != "claude":
+        return None
+    try:
+        with open(os.path.join(home(provider, account), ".credentials.json")) as fh:
+            exp = ((json.load(fh) or {}).get("claudeAiOauth") or {}).get("refreshTokenExpiresAt")
+        return float(exp) / 1000 if exp else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def signin_limit_text(limit: float | None, now: float | None = None) -> str:
+    """`sign-in limit 2026-12-14T04:16Z (0.4 d)` ("" without one); `sign-in limit PASSED ...` once it has."""
+    import time
+    if not limit:
+        return ""
+    now = time.time() if now is None else now
+    at = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(limit))
+    days = (limit - now) / 86400
+    return f"sign-in limit PASSED {at}" if days <= 0 else f"sign-in limit {at} ({days:.1f} d)"
+
+
 def keepalive_on() -> bool:
     """`[accounts] keepalive = true`: let the usage meter refresh a Claude account's sign-in when it is about to lapse
     (opt-in: it costs one tiny model call per account about every 8 hours)."""
@@ -442,6 +475,9 @@ def signin_failure(provider: str, account: str = "", now: float | None = None) -
     success, one older than SIGNIN_TTL_S, or one the account's credentials file was written after (a new sign-in)."""
     import time
     now = time.time() if now is None else now
+    lim = signin_limit(provider, account)
+    if lim is not None and now >= lim:  # read from the stored sign-in itself: no call needed, and it holds until a login
+        return {"why": f"{signin_limit_text(lim, now)}: it cannot be renewed", "source": "limit", "at": lim}
     rec = _signin_doc().get(f"{provider}/{account or ''}")
     if not isinstance(rec, dict) or rec.get("ok"):
         return {}
@@ -1060,6 +1096,7 @@ def note_share_move(at: str, what: str) -> None:
 def cmd_accounts(a) -> int:
     """`shoal accounts`: each provider's accounts on this host (declared ones and the defaults beside them)."""
     import json
+    import time
     rows = describe()
     if not any(r["provider"] == "claude" for r in rows):  # the default Claude account has a sign-in to show and keep too
         rows = [{"provider": "claude", "account": "", "name": "claude", "home": home("claude"),
@@ -1109,6 +1146,9 @@ def cmd_accounts(a) -> int:
             line += f"  token {'expired ' + format(-r['token_hours'], '.1f') + ' h ago' if r['token_hours'] < 0 else format(r['token_hours'], '.1f') + ' h left'}"
         if "signin" in r:
             line += f"  {r['signin']}"
+        lim = signin_limit(r["provider"], r["account"])
+        if lim is not None:
+            line += f"  {signin_limit_text(lim)}" + ("  SIGN IN AGAIN SOON" if 0 < lim - time.time() <= SIGNIN_WARN_DAYS[0] * 86400 else "")
         units, plan = capacity(r["provider"], r["account"])
         line += f"  {units} units" + (f" ({plan})" if plan else "")
         if r.get("binding"):

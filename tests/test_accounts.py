@@ -507,6 +507,75 @@ os.remove(accounts.signin_path())
 subscription_usage.snapshot = _snapshot
 RSPEC.roles[0].account = "claude-2"
 
+# ---- the sign-in limit: a login's refresh token has a hard end (refreshTokenExpiresAt), read ahead (2026-12-13) --------
+
+
+def creds_limit(base: str, days: float, hours: float = 8) -> None:
+    json.dump({"claudeAiOauth": {"accessToken": "tok", "expiresAt": int((_time.time() + hours * 3600) * 1000),
+                                 "refreshTokenExpiresAt": int((_time.time() + days * 86400) * 1000)}},
+              open(os.path.join(base, ".credentials.json"), "w"))
+
+
+if os.path.exists(accounts.signin_path()):
+    os.remove(accounts.signin_path())
+creds_limit(D1, -0.1)  # the default's login passed its limit; no call has failed yet
+creds_limit(D2, 20)
+check(accounts.signin_limit("claude", "claude-2") and accounts.signin_limit("codex", "") is None, "the limit is read")
+gone = accounts.signed_out("claude", "")
+check(gone.startswith("sign-in limit PASSED ") and gone.endswith("(limit)") and accounts.signed_out("claude", "claude-2") == "",
+      f"a passed limit is signed out with no failed call: {gone!r}")
+check(accounts.signout_pick("claude", "", NOW, SPENT_2) is not None, "and a role on it relaunches on the working account")
+check(accounts.signin_limit_text(_time.time() + 2.5 * 86400).endswith("(2.5 d)") and accounts.signin_limit_text(None) == "",
+      "the limit as text")
+# a restart onto a signed-out account with nowhere better is held and paged once (no relaunch into the wall)
+creds_limit(D2, -0.1)
+pages = []
+_page = health.page_user
+health.page_user = lambda spec, text, state, dry_run=False: pages.append(text) or "paged"
+role_x = Role(slug="x", ecosystem="claude", account="", session="s-2")
+st = {}
+held = health.signout_hold(RSPEC, role_x, (), st, False)
+check(held.startswith("restart held: account claude is signed out (sign-in limit PASSED") and held.endswith("; paged")
+      and "`env -u CLAUDE_CONFIG_DIR claude auth login`" in held and len(pages) == 1, f"held and paged: {held!r}")
+check(health.signout_hold(RSPEC, role_x, (), st, False).startswith("restart held") and len(pages) == 1,
+      "held again on the next run, paged once")
+creds_limit(D1, 28)
+check(health.signout_hold(RSPEC, role_x, (), st, False) == "", "a new login lets the restart go ahead")
+# pages ahead of the limit: once at 3 days, once at 1 day, again after a new login's limit comes near
+pages.clear()
+paged_file = os.path.join(os.path.dirname(accounts.signin_path()), "signin_limit_paged.json")
+if os.path.exists(paged_file):
+    os.remove(paged_file)
+creds_limit(D2, 2.5)
+health.signin_limit_pages(RSPEC, {}, False)
+check(len(pages) == 1 and "claude-2" in pages[0] and "(2.5 d)" in pages[0] and
+      f"`CLAUDE_CONFIG_DIR={D2} claude auth login`" in pages[0], f"paged at 3 days: {pages}")
+health.signin_limit_pages(RSPEC, {}, False)
+check(len(pages) == 1, "once per threshold (the record is the host's, shared by every quorum)")
+_lim = accounts.signin_limit("claude", "claude-2")
+json.dump({"claudeAiOauth": {"accessToken": "tok", "refreshTokenExpiresAt": int((_time.time() + 0.5 * 86400) * 1000)}},
+          open(os.path.join(D2, ".credentials.json"), "w"))
+health.signin_limit_pages(RSPEC, {}, False)
+health.signin_limit_pages(RSPEC, {}, False)
+check(len(pages) == 2 and "(0.5 d)" in pages[1], f"and once more at 1 day: {pages}")
+creds_limit(D2, 28)
+health.signin_limit_pages(RSPEC, {}, False)
+check(len(pages) == 2, "a fresh login is far from its limit: no page")
+health.signin_limit_pages(RSPEC, {}, True)
+check(len(pages) == 2, "dry run pages nothing new")
+health.page_user = _page
+buf = io.StringIO()
+creds_limit(D1, 1.5)
+with contextlib.redirect_stdout(buf):
+    accounts.cmd_accounts(types.SimpleNamespace(json=False, check=False, keepalive=False))
+check("sign-in limit " in buf.getvalue() and "(1.5 d)  SIGN IN AGAIN SOON" in buf.getvalue(),
+      f"`shoal accounts` shows each limit and marks a near one: {buf.getvalue()}")
+os.remove(paged_file)
+if os.path.exists(accounts.signin_path()):
+    os.remove(accounts.signin_path())
+creds(D1, 8)
+creds(D2, 8)
+
 # ---- capacity: a plan's units weigh its headroom; shares and the quota handoff ---------------------------------------
 check(accounts.capacity("claude", "") == (100, "") and accounts.capacity("codex", "") == (100, ""),
       "an account with no capacity declared is the base, so raw headroom compares as before")

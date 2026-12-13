@@ -55,6 +55,12 @@ export S=<id> SPEC=<path to the group's spec>
     shoal accounts [--check] [--json]
     ```
 
+- A Claude login has a hard end about 28 days after it (`sign-in limit <time> (<days> d)` in `shoal accounts`;
+  `SIGN IN AGAIN SOON` within 3 days). The keepalive cannot extend it. You are paged at 3 days and at 1 day with the
+  command (`CLAUDE_CONFIG_DIR=<dir> claude auth login` on that host). Past it the account is signed out: roles move to
+  another account of the provider, and a role with none left is not relaunched (`restart held: ...`, paged once)
+  until you sign in.
+
 ## Operator UI (Herdr; details in [`ui.md`](ui.md))
 
 - Everything above as one read-only document for every shoal on the host, or one line:
