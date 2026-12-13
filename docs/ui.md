@@ -156,7 +156,8 @@ their records as activity.
 - `dormant`: a Claude session with no worker (the background service retired it idle) behind a live
   detached watcher. The watcher resumes it directly when work arrives, so it is not blocking and shows
   as `DORMANT`.
-- `blocked-on-question`: the session waits on a pending question to the maintainer.
+- `blocked-on-question`: the session waits on a pending question to the maintainer: a Claude question prompt, or an
+  OpenCode session's `question` tool call that has not returned while its server says busy.
 - `watcher-dead`: the session is between turns with no `ledger-watch`, and the role is active or has work its watcher
   would deliver.
 - `watcher-dormant`: the same dead watcher on a role with nothing it would be woken for (`lazy_rearm`): its next real
