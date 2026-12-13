@@ -295,6 +295,7 @@ echo "== 6c pool placement: job run --place over two fake hosts (probe over an s
 python3 "$TESTD/test_pool.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_pool.py"; fail "pool planner unit tests (tests/test_pool.py)"; }
 python3 "$TESTD/test_job_memory.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_memory.py"; fail "job memory ceilings (tests/test_job_memory.py)"; }
 python3 "$TESTD/test_psi_guard.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_psi_guard.py"; fail "the jobs-slice memory guard stops the thrashing job (tests/test_psi_guard.py)"; }
+python3 "$TESTD/test_gpu_watch.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_gpu_watch.py"; fail "the opt-in idle-GPU watch: tiers, backoff, caps, no wakes by default (tests/test_gpu_watch.py)"; }
 python3 "$TESTD/test_job_host_paths.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_host_paths.py"; fail "a job's status files on its own host (tests/test_job_host_paths.py)"; }
 python3 "$TESTD/test_job_alert.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_alert.py"; fail "job alerts: scanner, wrapper, JOB-ALERT wait and the watcher's wake (tests/test_job_alert.py)"; }
 python3 "$TESTD/test_job_result_hook.py" 2>&1 | tail -1 | grep -qx OK ||{ python3 "$TESTD/test_job_result_hook.py"; fail "a job unit's result hook survives a reload on every launch path (tests/test_job_result_hook.py)"; }

@@ -87,8 +87,9 @@ to match against), so a group can work from other trackers or a plain file.
 | session wake | `Backend.wake` in `shoal/backends.py`, one implementation per harness | always | put a wake in front of one role's session (section 7) |
 | job units | `shoal/jobs.py` (`job run`, `wait`, `status`, `stop`) | always (brief guidance with `jobs`) | long local work outside the harness |
 | pool placement | `shoal/pool.py` (pure planner), `shoal/pool_cli.py` (`pool probe`, `pool status`, `pool expire`, `pool plan`, `job run --place`) | always (queue transfers with `placement`) | place CI jobs across this host and its `[hosts]` routes by predicted queue wait (section 6) |
+| idle-GPU watch | `shoal/gpu_watch.py` (`gpu-watch on`, `off`, `status`, `report`, `tick`; timer `shoal-gpu-watch`) | armed per host by the operator, for a bounded period | notice this host's GPUs idle (held or not) past a threshold and climb a measured ladder: facts and factual mail, a budgeted model evaluation, a wake only after that, one operator escalation (section 6, "Idle-GPU watch") |
 | board digest | `shoal/digest.py`, `shoal/sources.py` (`digest`, `triage`, `context`) | `digest` | one board read per group, ranked per role |
-| semantic matcher | `shoal/matcher.py`, run by the digest | `matcher` (`live: false` is shadow) | a model scores items against each lane's brief |
+| semantic matcher | `shoal/matcher.py`, run by the digest (its transport also serves `gpu-watch`) | `matcher` (`live: false` is shadow) | a model scores items against each lane's brief |
 | residual lane | a role with `aux: true`, `aux-init`, `aux-launch` (`shoal/aux.py`) | optional role | work no active lane covers |
 | wait-target providers | `shoal/providers.py` | always | resolve `--target <kind>:<ref>` to pending, resolved or unknown |
 | harness adapters | `shoal/backends.py` | always | create, message and probe sessions per harness |
@@ -1046,6 +1047,122 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   follows the job there. A job whose claim is already taken is running and never moves. `shoal pool
   status` shows each host's capacity, holders, queue and predicted drain; `shoal pool plan` shows the
   plan and the transfers it would advise, and never moves a job itself.
+
+### Idle-GPU watch (`shoal gpu-watch`)
+
+Motivating incident: one host's two GPUs sat idle for about four hours while another role's reservation waited ten
+hours for a different host's cards, and nothing noticed. The pool grants reservations per host and the quorum's
+`capacity-freed` wake fires only on a freeing event, so GPUs that never get taken, or that a lease holds while its
+job is dead or never launched, are invisible to both. `shoal gpu-watch` (`shoal/gpu_watch.py`) is an opt-in watch
+for periods when a long queue of GPU work is expected:
+
+```
+shoal gpu-watch on --shoal <id> [--gpus all|<uuid>,...] [--idle-min 10] [--model-min 20] [--wake-grace-min 30]
+                   [--escalate-grace-min 30] [--recheck-min 120] [--for 12h | --until ISO] [--notify <lead role>]
+                   [--no-wake] [--name NAME]
+shoal gpu-watch off [--name NAME | --all]     shoal gpu-watch status [--json]     shoal gpu-watch tick [--dry-run]
+shoal gpu-watch report [--days 7] [--within-min 30] [--json]
+```
+
+`on` arms a set of THIS host's GPUs for one shoal and writes the `shoal-gpu-watch` user timer (every 2 minutes,
+`gpu-watch tick`) if it is missing; `off` disarms, and removes the timer once nothing is armed. A set past its
+`--until` (default: 12 hours from arming) disarms itself on the next tick and tells the operator once. The armed sets
+and an append-only log of everything the watch did are host state under `<data_root>/_gpu_watch/` (`sets.json`,
+`log.jsonl`). `status` shows per set: armed by and at, until, idle since, the episode's last step, holders, the last
+verdict, and today's counts and spend per model. `tick --dry-run` prints what it would do and sends nothing, calls no
+model and saves no state.
+
+**Idle.** From this host's own `resource_sample` records (`resources watch`, every 15 s, under
+`<data_root>/_resources/<host>/`): every sample in the last `--idle-min` shows the GPU under 5% utilization and 1 GiB of
+VRAM (a missing utilization is never read as idle), and the samples cover the whole window. A GPU a lease or
+reservation holds counts as idle only when the same holder held it through the window, so a job that just got its
+lease is not flagged while it loads, and a change of holder ends the episode (`lease-changed`). **Held but idle is a
+primary failure mode** (the holder's job died, or it reserved and never launched): held GPUs go through the same
+ladder as unheld ones, with the holder's role as the first target. Only a maintenance window (`maintenance.read_local`)
+skips the watch and ends an episode; missing or stale samples (none for 3 minutes) skip a tick, logged once, and
+leave the episode as it is. The episode ends `busy` when any GPU of the set is busy for 2 consecutive samples; a
+single busy sample is a blip that changes nothing.
+
+**The ladder.** No assumed backoff: each step is driven by how long the set has been idle and by whether the facts
+changed. Thresholds are `[gpu_watch]` defaults that `on` flags override per set.
+
+| step | when | what | model | wakes |
+| --- | --- | --- | --- | --- |
+| L1 | idle >= `idle_min` (10) | facts: pool reservations on every pool host (`pool_cli.gather`, cached 20 s), the armed shoal's role table (state, wait target, blocker, active and next items, asks, parked, last ledger event), offline mode. A factual mail where tier 1 can say something specific: the role holding an idle GPU (a reservation on this host naming the device, or a job unit `shoal-<id>-<role>-...`), the owner of a reservation WAITING on another host that the unheld idle GPUs fit (count, vendor, VRAM) | no | no |
+| L2 | idle >= `model_min` (20) | one model evaluation over the facts; `nudge`, `wake` (or a nudge with `"runnable": true`) or `ask_lead` is one async mail to the named role or the `--notify` lead | yes | no |
+| L3 | `wake_grace_min` (30) after an L2 `wake` verdict was mailed | wake that role (`health.request_wake`, condition `gpu-idle`) if it wrote nothing to the ledger since the mail, the GPUs are still idle and its session is not proven mid-turn (`health.session_between_turns`) | no | one per role per episode, `wakes_day` (2) per set |
+| L4 | `escalate_grace_min` (30) after the wake, or after an L2 verdict other than `none` when no wake applies | one `GPU-WATCH ESCALATE:` request to the operator | no | the operator, once per episode |
+
+A wake therefore happens only AFTER a model evaluation said one role has GPU work it can run now, that role was
+mailed and given the grace, and it did nothing: never on idle time alone. A role mid-turn holds the wake (it is
+working); past the wake and escalation graces together the wake is dropped and the escalation goes ahead.
+`--no-wake` turns L3 off.
+
+**Re-evaluation by fingerprint.** After L1 the facts are re-read at most every 10 minutes. Their fingerprint (the
+set's holders, waiting reservations on every host, each role's state, wait target, blocker, active item and parked
+flag) decides whether L2 runs again: the same fingerprint means no new model call, until `recheck_min` (120) passes.
+So a `none` verdict (the roles are legitimately blocked) costs nothing more until something changes. Mail is keyed by
+(role, fingerprint) within an episode, so one role never gets the same finding twice.
+
+**The model and its spend.** `matcher.call_opencode` (one session on the OpenChamber-run opencode server, deleted
+afterwards) with the facts as JSON and instructions; it also hands back the reply's own `cost` and `tokens` when the
+route reports them. `[gpu_watch] model` (default `opencode-go/muse-spark-1.3-contributor`, a paid model) is used until
+today's paid budget for the set is spent: `paid_budget_usd_day` (0.50) when the route reports cost, else
+`paid_budget_calls_day` (10) calls. Then `free_model` (default `opencode-go/muse-ember-1.1-free`, which the operator
+keeps current) runs for the rest of the UTC day; it is also the paid model's fallback on a failed call. Each switch is
+logged (`model-switch`). At most `model_calls_day` (8) calls per set per day, every route tried counting.
+
+A free model does not stay free (`opencode-go/muse-ember-1.1-free` stops being free on 2026-12-15, time of day
+unknown, and may stay listed). So before each call on the free tier the model is checked by `matcher.free_replacement`
+with three cheap signals, in order: a configured end date (`[gpu_watch] free_until`, a map of model id to
+`YYYY-MM-DD`, default `{"opencode-go/muse-ember-1.1-free" = "2026-12-15"}`: the model counts as not free from 00:00Z
+that day unless the operator removes or moves the entry; a `free_until` table in the host config replaces the default
+map); the id still being listed by `opencode models` (the listing is cached for 6 hours under
+`<data_root>/_gpu_watch/opencode_models.json`); and, for an `opencode/` id only, the Zen pricing table (fetched only
+then, cached 6 hours in `free_pricing.json`; the table does not cover `opencode-go/` ids and `opencode models` reports
+no price). A listed id with a `-free` suffix and no end date passed counts as free. A failed listing or fetch falls
+back to its cache, whatever its age, and never blocks. A model that fails a check is not called: the first candidate
+that passes the same checks replaces it, in `[gpu_watch] free_fallbacks` order, then the listed `-free` ids, then the
+table's free rows (as `opencode/<name>`). The switch is recorded in `<data_root>/_gpu_watch/models.json` (later ticks
+use the replacement until `free_model` in the host config names another model), logged (`free-model-replaced`), and
+the operator told once with an async `GPU-WATCH:` note naming the old and new model and why, so they can update
+`free_model`. With no free replacement the free tier is skipped (`free-model-none`, said once per model) and the L2
+verdict falls back to `none`. A model the signals cannot place (no `-free` suffix, no table row) is unknown and still
+called. `matcher.free_replacement` takes the model, a preference list, the end-date map and cache paths, so other
+free-model users (the matcher) can call it too. `opencode` is looked up on PATH, then the configured tool PATH, then
+`~/.opencode/bin/opencode` (`matcher.opencode_bin`), since a systemd unit's PATH lacks it. `opencode models` runs at
+most once per 6 hours per host for this. The reply
+must be one JSON object `{"verdict": "none"|"nudge"|"wake"|"ask_lead", "role", "reason", "message"}`, validated
+strictly (an unknown verdict, a nudge or wake to a slug that is not a role, an `ask_lead` with no `--notify` role, a
+missing message); a refused reply or no route falls back to verdict `none` (no mail, no escalation). Nothing beyond
+the facts bundle is sent.
+
+**Messages.** Role mail is a plain ledger `msg` from the system writer, kind `info`, prefixed `GPU-IDLE:`, never
+`--wake`. Under `features.workwake` the role's watcher treats it as mail (`ledger_watch.actionable` wakes only for a
+user `--wake` msg, a peer's ack-requested request, or mail from the holder of a session-blocked wait, none of which a
+system msg is), so the role reads it at its next boundary at no extra turn. Without workwake every msg wakes its role,
+so the watch mails no role at all in such a shoal (as `offline off` does): `on` says so, and the operator note names
+what would have been sent. Every report to the operator is an async `msg` to `user`, kind `info`, prefixed
+`GPU-WATCH:` (one at L1, one per L2 evaluation, the expiry), which the operator's seat watcher does not wake on and
+which never goes to a page channel. The only exception is the L4 escalation: kind `request`, prefixed `GPU-WATCH
+ESCALATE:`, also delivered to the spec's page channels (`health.deliver_page`) while the maintainer is online, and
+left as a ledger message read on return while offline, as `health.page_user` defers its pages. Per set per UTC day
+at most `role_msgs_day` (3) role mails.
+
+**Why wakes are late and rare.** A wake costs a turn that re-reads the role's whole context (200k to 500k tokens
+cold), far more than a few idle GPU minutes are worth, and a role that is legitimately blocked gains nothing from it.
+Mail costs nothing until the role's next boundary. So the ladder spends in order of cost: facts, then a capped model
+call (paid only within a daily budget), then mail, and a wake only when a model evaluation found runnable work that
+the mailed role left alone for the grace.
+
+**Measurement.** The log records each episode's start (idle since, GPUs, holders), every step (type, target, model,
+each call's cost and tokens, the woken role's context size from `context.tokens`) and its end (outcome: `busy`,
+`lease-changed`, `maintenance`, `expired`, `disarmed`, `re-armed`; idle minutes; the last step and the minutes since
+it; the last verdict, `none` reading as legitimately blocked). `shoal gpu-watch report` sums them: per step type, how
+often the set got busy within `--within-min` (30) of it and the median minutes from the step to busy; outcomes; idle
+minutes per episode; model calls, failures, cost and tokens per model; wakes and the context they re-read. The
+thresholds above are starting values, meant to be tuned from these reports (a step rarely followed by busy GPUs is a
+cost to cut; a long time to busy after L1 argues for an earlier L2).
 
 ## 7. Health quorum (`health`)
 

@@ -1,0 +1,1120 @@
+#!/usr/bin/env python3
+"""`shoal gpu-watch`: an opt-in watch that notices this host's GPUs sitting idle and acts on it in measured steps.
+
+Armed per set of GPUs on this host for a bounded period (a long queue of GPU work is expected), it runs from a
+systemd user timer every 2 minutes (`shoal gpu-watch tick`). A GPU is idle when every one of this host's own
+`resource_sample` records (`resources watch`) in the last `--idle-min` shows it under 5% utilization and 1 GiB of
+VRAM; a GPU a lease holds counts as idle only when the same holder held it through that window. Held-but-idle is a
+primary failure mode (a job that died, a reservation never launched), so held and unheld idle GPUs go through the
+same ladder; only a maintenance window skips it.
+
+The ladder, by how long the set has been idle (each threshold configurable, `[gpu_watch]` and `on` flags):
+
+  L1  idle >= idle_min: deterministic facts (pool reservations on every pool host, the armed shoal's role table) and
+      a factual note where tier 1 can say something specific, no model: the role holding an idle GPU, the owner of a
+      reservation waiting on another host that the idle set fits. The operator gets one async `GPU-WATCH:` note.
+  L2  idle >= model_min: one model evaluation (paid `model` until today's `paid_budget_*`, then `free_model`) over
+      the facts (the free model is checked to be still free before each call, and replaced when it is not:
+      ensure_free); a `nudge`, `wake` (a nudge naming runnable GPU work) or `ask_lead` verdict is one async mail, never a
+      wake. The model is called again only when the facts' fingerprint changes or `recheck_min` passes: a `none`
+      (legitimately blocked) costs nothing more until something changes.
+  L3  a WAKE only after a model evaluation: the role the model said has runnable GPU work was mailed, has had
+      `wake_grace_min` and written nothing to the ledger since, the GPUs are still idle and it is not mid-turn. At
+      most one wake per role per episode and `wakes_day` per set per day; `--no-wake` turns L3 off.
+  L4  still idle `escalate_grace_min` after the wake (or after an L2 verdict other than none, when no wake applies):
+      one `GPU-WATCH ESCALATE:` request to the operator, the only message meant to wake them. Once per episode.
+
+Role mail is a plain ledger `msg` from the system writer, kind info: under `features.workwake` the role's watcher
+holds it as mail for the next boundary (ledger_watch.actionable); without workwake every msg wakes its role, so none
+is sent and the operator note says what would have been. Every episode, step and outcome is logged to
+`<data_root>/_gpu_watch/log.jsonl` (`report` reads it, to tune the thresholds from data).
+"""
+from __future__ import annotations
+
+import datetime
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import config  # noqa: E402
+
+IDLE_UTIL_PCT = 5.0
+IDLE_VRAM_MIB = 1024.0
+STALE_S = 180.0        # the sampler writes every 15 s: no sample for 3 minutes is a dead or stopped sampler
+COVER_S = 90.0         # the oldest sample in the window must be this close to its start (no gap hides a busy spell)
+FACTS_EVERY_S = 600.0  # after L1, the pool probes and role table are re-read at most this often per episode
+UNIT = "shoal-gpu-watch"
+ON_CALENDAR = "*:0/2"
+VERDICTS = ("none", "nudge", "wake", "ask_lead")
+PREFIX = "GPU-IDLE:"
+NOTE = "GPU-WATCH:"
+ESCALATE = "GPU-WATCH ESCALATE:"
+PROMPT = """You watch GPUs for a group of agent roles that coordinate through a shared ledger. The GPUs listed under
+`idle` have been idle (no utilization, no VRAM in use) since `idle_since` while GPU work was expected; `holder` names
+a lease or reservation holding one. Decide whether one short message would get them used. A message is cheap: the
+role reads it at its next boundary. Be conservative: a role waiting on something real (an ask to the maintainer, CI,
+its own job, a review) is legitimately blocked and must not be nudged. Choose:
+  none      nobody should be told (legitimately blocked, or no GPU work exists);
+  nudge     one named role has GPU work it could pick up, but it is not clearly runnable now;
+  wake      one named role has GPU work it can run NOW (its active or next item needs a GPU, or it holds an idle GPU);
+  ask_lead  GPU work exists but no single role clearly owns it.
+Reply with one JSON object only, no prose:
+{"verdict": "none"|"nudge"|"wake"|"ask_lead", "role": "<role slug for nudge or wake, else empty>",
+ "reason": "<one line>", "message": "<the message to send, at most 300 characters, empty for none>"}
+
+Facts:
+"""
+
+
+def now_utc(t: float | None = None) -> str:
+    return datetime.datetime.fromtimestamp(time.time() if t is None else t,
+                                           datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _epoch(text: str) -> float | None:
+    try:
+        return datetime.datetime.strptime(str(text)[:19], "%Y-%m-%dT%H:%M:%S").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+# ---- state -------------------------------------------------------------------------------------------
+
+def state_dir() -> str:
+    return os.path.join(config.data_root(), "_gpu_watch")
+
+
+def _sets_path() -> str:
+    return os.path.join(state_dir(), "sets.json")
+
+
+def log_path() -> str:
+    return os.path.join(state_dir(), "log.jsonl")
+
+
+def load_sets() -> dict:
+    try:
+        with open(_sets_path()) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_sets(sets: dict) -> None:
+    os.makedirs(state_dir(), exist_ok=True)
+    tmp = _sets_path() + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(sets, fh, indent=1, sort_keys=True)
+    os.replace(tmp, _sets_path())
+
+
+_CLOCK: list[float] = []  # the tick's clock, so a test's simulated time stamps the log too
+
+
+def log(name: str, event: str, **fields) -> None:
+    os.makedirs(state_dir(), exist_ok=True)
+    t = _CLOCK[-1] if _CLOCK else time.time()
+    with open(log_path(), "a") as fh:
+        fh.write(json.dumps({"ts": now_utc(t), "t": t, "set": name, "event": event, **fields},
+                            sort_keys=True, default=str) + "\n")
+
+
+class Locked:
+    def __enter__(self):
+        os.makedirs(state_dir(), exist_ok=True)
+        self.fh = open(os.path.join(state_dir(), "lock"), "a")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.fh.close()
+
+
+# ---- this host's samples -------------------------------------------------------------------------------
+
+def samples_dir() -> str:
+    """Where `resources watch` writes (resource_usage.defaults: `<data_root>/_resources`)."""
+    return os.path.join(config.data_root(), "_resources")
+
+
+def recent_samples(host: str, since: float) -> list[dict]:
+    """This host's `resource_sample` records at or after `since`, oldest first (only the newest files' tails)."""
+    files = sorted(glob.glob(os.path.join(samples_dir(), host, "events-*.jsonl")))[-2:]
+    out = []
+    for f in files:
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(0, 2)
+                fh.seek(max(0, fh.tell() - (4 << 20)))
+                lines = fh.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if '"resource_sample"' not in line:
+                continue
+            try:
+                v = json.loads(line)
+            except ValueError:
+                continue  # a torn final append, or the first line cut by the seek
+            if isinstance(v, dict) and v.get("type") == "resource_sample" and float(v.get("ts") or 0) >= since:
+                out.append(v)
+    return sorted(out, key=lambda s: s["ts"])
+
+
+def _gpu(sample: dict, uuid: str) -> dict:
+    return next((g for g in sample.get("gpus") or [] if g.get("uuid") == uuid), {})
+
+
+def gpu_idle(g: dict) -> bool:
+    """Idle needs a measured utilization: a missing metric is never read as zero."""
+    u, v = g.get("utilization_pct"), g.get("vram_used_mib")
+    return isinstance(u, (int, float)) and u < IDLE_UTIL_PCT and (not isinstance(v, (int, float)) or v < IDLE_VRAM_MIB)
+
+
+def gpu_busy(g: dict) -> bool:
+    u, v = g.get("utilization_pct"), g.get("vram_used_mib")
+    return (isinstance(u, (int, float)) and u >= IDLE_UTIL_PCT) or (isinstance(v, (int, float)) and v >= IDLE_VRAM_MIB)
+
+
+def held_by(sample: dict) -> dict[str, str]:
+    """{device uuid: holder} for every GPU a lease in the sample holds."""
+    out = {}
+    for lease in sample.get("leases") or []:
+        if lease.get("gpu_reserved"):
+            for d in lease.get("devices") or []:
+                out[str(d)] = str(lease.get("holder") or lease.get("key") or "?")
+    return out
+
+
+def observe(rec: dict, samples: list[dict], now: float) -> dict:
+    """What the samples say about this set: {"skip": why} or {gpus, idle, holders, busy, latest}. A held GPU is idle
+    only when one holder held it through the whole window (a job that just got its lease is still loading)."""
+    if not samples or now - float(samples[-1]["ts"]) > STALE_S:
+        return {"skip": "stale" if samples else "no-samples"}
+    latest = samples[-1]
+    present = [str(g.get("uuid")) for g in latest.get("gpus") or [] if g.get("uuid")]
+    uuids = present if rec.get("gpus") in ("all", None) else [u for u in rec["gpus"] if u in present]
+    if not uuids:
+        return {"skip": "no-gpus"}
+    start = now - float(rec["idle_min"]) * 60
+    win = [s for s in samples if float(s["ts"]) >= start]
+    covered = bool(win) and float(win[0]["ts"]) <= start + COVER_S
+    last2 = samples[-2:]
+    busy = [u for u in uuids if len(last2) == 2 and all(gpu_busy(_gpu(s, u)) for s in last2)]
+    holders = {u: held_by(latest).get(u, "") for u in uuids}
+    held = [held_by(s) for s in win]
+    idle = [u for u in uuids if covered and all(gpu_idle(_gpu(s, u)) for s in win)
+            and all(h.get(u, "") == holders[u] for h in held)]
+    return {"gpus": uuids, "busy": busy, "holders": holders, "latest": latest, "idle": idle}
+
+
+# ---- facts ---------------------------------------------------------------------------------------------
+
+def pool_facts() -> list[dict]:
+    """Every pool host's GPUs and reservations, as `shoal pool status` reads them (probes cached 20 s)."""
+    import pool_cli
+    try:
+        hosts = pool_cli.capacities(pool_cli.gather(), time.time())
+    except Exception as exc:  # noqa: BLE001 - facts are best effort; the idle finding stands without them
+        return [{"error": str(exc)[:160]}]
+    keep = ("id", "for", "state", "want", "waiting", "waiting_since", "until")
+    return [{"name": h.get("name"), "fresh": h.get("fresh"),
+             "gpus": [{k: g.get(k) for k in ("uuid", "vendor", "name", "vram_gib")} for g in h.get("gpus") or []],
+             "reservations": [{k: r.get(k) for k in keep} | {"devices": [d.get("uuid") for d in r.get("devices") or []
+                                                                       if isinstance(d, dict)]}
+                              for r in h.get("reservations") or []]} for h in hosts]
+
+
+def last_events(view) -> dict[str, str]:
+    last: dict[str, str] = {}
+    for e in view.ledger.events():
+        last[e.get("by", "")] = max(last.get(e.get("by", ""), ""), e.get("ts", ""))
+    return last
+
+
+def role_facts(spec, view) -> dict:
+    from roles import host_of
+    last = last_events(view)
+    out = {}
+    for r in spec.roles:
+        st = view.role_state(r.slug) or {}
+        q = view.current_queue(r.slug) or {}
+        out[r.slug] = {"state": st.get("state"), "sub": st.get("sub"), "target": st.get("target"),
+                       "blocked_on": st.get("blocked_on"),
+                       "active": str(q.get("active") or [c.get("item") for c in view.active(r.slug)] or "")[:160],
+                       "next": [str(x)[:120] for x in (q.get("next") or [])[:3]], "asks": len(q.get("asks") or []),
+                       "parked": bool(r.parked), "host": host_of(r, spec) or config.server(),
+                       "last_event_utc": last.get(r.slug, "")}
+    return out
+
+
+def fingerprint(facts: dict) -> str:
+    """What a re-evaluation would be about: the set's holders, waiting reservations anywhere, and each role's state,
+    wait target, blocker and active item. The same fingerprint means the same facts: no new model call."""
+    waiting = sorted((h.get("name"), r.get("id"), r.get("for"), r.get("state")) for h in facts.get("pool") or []
+                     for r in h.get("reservations") or [] if (r.get("state") or "held") == "waiting")
+    roles = {s: [r.get(k) for k in ("state", "sub", "target", "blocked_on", "active", "parked")]
+             for s, r in sorted((facts.get("roles") or {}).items())}
+    blob = json.dumps({"holders": facts.get("holders"), "waiting": waiting, "roles": roles}, sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode()).hexdigest()[:16]
+
+
+def _gpu_row(g: dict) -> dict:
+    mib = g.get("vram_total_mib")
+    return {"uuid": g.get("uuid"), "name": g.get("name"), "vendor": g.get("vendor"),
+            "vram_gib": round(mib / 1024, 1) if isinstance(mib, (int, float)) else None}
+
+
+def reservation_fits(resv: dict, host: dict, idle: list[dict]) -> bool:
+    """Could the idle set satisfy this waiting reservation (count, vendor, VRAM of what it asks for there)?"""
+    need, vendors, vram = 0, set(), 0.0
+    devs = {g.get("uuid"): g for g in host.get("gpus") or []}
+    for tok in [t.strip() for t in str(resv.get("want") or "").split(",") if t.strip()]:
+        if tok.startswith("gpus:") and tok[5:].isdigit():
+            need += int(tok[5:])
+            vendors |= {g.get("vendor") for g in devs.values() if g.get("vendor")}
+            vram = max(vram, min((g.get("vram_gib") or 0 for g in devs.values()), default=0))
+        elif tok.startswith("gpu@"):
+            need += 1
+            g = devs.get(tok[4:]) or {}
+            vendors |= {g["vendor"]} if g.get("vendor") else set()
+            vram = max(vram, g.get("vram_gib") or 0)
+    if not need:
+        return False
+    ok = [g for g in idle if (len(vendors) != 1 or g.get("vendor") in vendors) and (g.get("vram_gib") or 0) >= vram]
+    return len(ok) >= need
+
+
+def waiting_elsewhere(facts: dict, sid: str) -> list[tuple[str, dict, str]]:
+    """[(owning role, reservation, its host)] for reservations of this shoal waiting on another host that the
+    unheld idle GPUs could satisfy: a factual note, no model."""
+    free = [g for g in facts["idle"] if not g.get("holder")]
+    out = []
+    for h in facts.get("pool") or []:
+        if h.get("name") in (None, facts["host"]):
+            continue
+        for r in h.get("reservations") or []:
+            owner_sid, _, role = str(r.get("for") or "").partition("/")
+            if (r.get("state") or "held") == "waiting" and owner_sid == sid and role and free \
+                    and reservation_fits(r, h, free):
+                out.append((role, r, h["name"]))
+    return out
+
+
+def holder_role(uuid: str, holder: str, facts: dict, spec) -> tuple[str, str]:
+    """(the armed shoal's role behind the lease holding `uuid`, what it holds by) or ("", why not): a reservation on
+    this host naming the device, else a job unit named `shoal-<id>-<role>-...` (jobs.unit_name)."""
+    for h in facts.get("pool") or []:
+        if h.get("name") != facts["host"]:
+            continue
+        for r in h.get("reservations") or []:
+            if uuid in (r.get("devices") or []):
+                owner_sid, _, role = str(r.get("for") or "").partition("/")
+                if owner_sid == spec.sid and spec.role(role) is not None:
+                    return role, f"reservation {r.get('id')}"
+                return "", f"reservation {r.get('id')} for {r.get('for')}"
+    pre = f"shoal-{spec.sid}-"
+    if holder.startswith(pre):
+        rest = holder[len(pre):]
+        for r in sorted(spec.roles, key=lambda r: -len(r.slug)):
+            if rest == r.slug or rest.startswith(r.slug + "-"):
+                return r.slug, f"lease {holder}"
+    return "", f"lease {holder}"
+
+
+# ---- the model and its spend ---------------------------------------------------------------------------
+
+def gw_config() -> dict:
+    return config.gpu_watch()
+
+
+def transport(model: str, prompt: str, workdir: str, timeout: float, usage: dict) -> str:
+    import matcher
+    return matcher.call_opencode(model, prompt, workdir, timeout, usage=usage)
+
+
+def parse_verdict(text: str, slugs: set[str], notify: str) -> dict:
+    """The model's reply as a verdict, or ValueError. Strict: an unknown verdict, a nudge or wake to no known role,
+    an ask_lead with no lead to ask, or a message missing where one is needed are all refused. `"runnable": true` on
+    a nudge reads as a wake."""
+    t = re.sub(r"^```(?:json)?|```$", "", (text or "").strip(), flags=re.M).strip()
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j < i:
+        raise ValueError("no JSON object in the reply")
+    d = json.loads(t[i:j + 1])
+    if not isinstance(d, dict) or d.get("verdict") not in VERDICTS:
+        raise ValueError(f"verdict must be one of {VERDICTS}")
+    v = {k: str(d.get(k) or "").strip() for k in ("verdict", "role", "reason", "message")}
+    if v["verdict"] == "nudge" and d.get("runnable") is True:
+        v["verdict"] = "wake"
+    v["message"] = v["message"][:300]
+    if v["verdict"] in ("nudge", "wake") and v["role"] not in slugs:
+        raise ValueError(f"{v['verdict']} names {v['role']!r}, not a role of this shoal")
+    if v["verdict"] == "ask_lead" and not notify:
+        raise ValueError("ask_lead with no --notify role armed")
+    if v["verdict"] != "none" and not v["message"]:
+        raise ValueError(f"a {v['verdict']} needs a message")
+    return v
+
+
+def _spend(rec: dict, model: str) -> dict:
+    return rec["day"].setdefault("spend", {}).setdefault(model, {"calls": 0, "usd": 0.0, "costed": 0, "tokens": 0})
+
+
+def paid_over(rec: dict, cfg: dict) -> bool:
+    """Today's paid spend for this set is at its budget: USD when the route reports cost, else calls."""
+    s = _spend(rec, cfg["model"])
+    if s["costed"]:
+        return s["usd"] >= cfg["paid_budget_usd_day"]
+    return s["calls"] >= cfg["paid_budget_calls_day"]
+
+
+def _models_path() -> str:
+    return os.path.join(state_dir(), "models.json")
+
+
+def _models_state() -> dict:
+    try:
+        with open(_models_path()) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def effective_free(cfg: dict) -> str:
+    """The free model in use: a replacement recorded for the configured `free_model`, else that model. A new
+    `[gpu_watch] free_model` in the host config is used as it stands (the old replacement no longer applies)."""
+    st = _models_state()
+    return st["free_model"] if st.get("replaced") == cfg["free_model"] and st.get("free_model") else cfg["free_model"]
+
+
+def free_check(model: str, prefer: list[str], free_until: dict) -> dict:
+    """matcher.free_replacement: `[gpu_watch] free_until` end dates, the `opencode models` listing and, for an
+    `opencode/` id, the Zen pricing table; both caches under this watch's state, read at most every 6 hours."""
+    import matcher
+    return matcher.free_replacement(model, prefer, os.path.join(state_dir(), "free_pricing.json"), now=_now(),
+                                    free_until=free_until, models_cache=os.path.join(state_dir(), "opencode_models.json"))
+
+
+def _now() -> float:
+    return _CLOCK[-1] if _CLOCK else time.time()
+
+
+def ensure_free(name: str, spec, cfg: dict) -> str:
+    """The free model to call now, or "" when none is free. Checked before every free call (free_check): a model past
+    its `free_until` date, no longer listed, or priced in the Zen table is not called; the first free replacement
+    (`free_fallbacks` order, then listed -free ids, then the table's free
+    rows) is recorded so later ticks use it, logged, and the operator told once (async, GPU-WATCH:) to update
+    `[gpu_watch] free_model`. With no replacement the model tier is skipped, said once per model."""
+    model = effective_free(cfg)
+    r = free_check(model, list(cfg.get("free_fallbacks") or []), dict(cfg.get("free_until") or {}))
+    if r.get("free") is not False:
+        return model
+    st = _models_state()
+    if r.get("replacement"):
+        new = r["replacement"]
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(_models_path() + ".tmp", "w") as fh:
+            json.dump({"replaced": cfg["free_model"], "free_model": new, "from": model, "at": now_utc(_now())}, fh)
+        os.replace(_models_path() + ".tmp", _models_path())
+        log(name, "free-model-replaced", old=model, new=new, error=r.get("error", ""))
+        send_user(spec, f"free model {model} is no longer free ({r.get('why')}): gpu-watch now "
+                        f"uses {new}. Update `[gpu_watch] free_model` in the host config.")
+        return new
+    if st.get("no_free_told") != model:
+        st["no_free_told"] = model
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(_models_path(), "w") as fh:
+            json.dump(st, fh)
+        log(name, "free-model-none", old=model, error=r.get("error", ""))
+        send_user(spec, f"free model {model} is no longer free ({r.get('why')}) and no free replacement was found: gpu-watch skips its "
+                        "model step on the free tier. Set `[gpu_watch] free_model` (or free_fallbacks) in the host config.")
+    return ""
+
+
+def routes(name: str, rec: dict, cfg: dict) -> list[tuple[str, bool]]:
+    """[(model, is the free tier)] in the order to try: the paid model within today's budget, then the free one."""
+    if cfg["model"] == cfg["free_model"]:
+        return [(cfg["model"], True)]
+    if paid_over(rec, cfg):
+        if not rec["day"].get("switched"):
+            rec["day"]["switched"] = True
+            log(name, "model-switch", to=effective_free(cfg), spend=_spend(rec, cfg["model"]))
+        return [("", True)]
+    return [(cfg["model"], False), ("", True)]
+
+
+def _tokens(t) -> int:
+    if isinstance(t, (int, float)):
+        return int(t)
+    if isinstance(t, dict):
+        return sum(_tokens(v) for v in t.values())
+    return 0
+
+
+def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict) -> tuple[dict | None, str, list]:
+    """(verdict, "", calls) or (None, why, calls). Each route tried is one call against the daily cap, and its spend
+    (cost and tokens when the reply reports them) is added to today's per-model record. The free tier's model is
+    checked to be still free right before its call (ensure_free)."""
+    import matcher
+    prompt = PROMPT + json.dumps(facts, indent=1, default=str)
+    slugs = {r.slug for r in spec.roles}
+    errs, calls = [], []
+    for model, free in routes(name, rec, cfg):
+        if rec["day"]["model_calls"] >= cfg["model_calls_day"]:
+            errs.append("daily model-call cap reached")
+            break
+        if free:
+            model = ensure_free(name, spec, cfg)
+            if not model:
+                errs.append("no free model available: the free tier was skipped")
+                continue
+        rec["day"]["model_calls"] += 1
+        usage: dict = {}
+        s = _spend(rec, model)
+        s["calls"] += 1
+        try:
+            text = transport(model, prompt, os.path.join(state_dir(), "model-work"), cfg["timeout_s"], usage)
+        except (matcher.Unavailable, matcher.Transient, OSError) as exc:
+            errs.append(f"{model}: {str(exc)[:120]}")
+            calls.append({"model": model, "error": str(exc)[:120]})
+            continue
+        finally:
+            if isinstance(usage.get("cost"), (int, float)):
+                s["usd"] = round(s["usd"] + float(usage["cost"]), 6)
+                s["costed"] += 1
+            s["tokens"] += _tokens(usage.get("tokens"))
+        calls.append({"model": model, **usage})
+        try:
+            return dict(parse_verdict(text, slugs, notify), model=model), "", calls
+        except ValueError as exc:
+            return None, f"{model}: invalid reply ({str(exc)[:120]})", calls
+    return None, "no route: " + "; ".join(errs), calls
+
+
+# ---- delivery ------------------------------------------------------------------------------------------
+
+def _ledger(spec):
+    from ledger import Ledger, View
+    led = Ledger(spec.sid, root=spec.ledger_dir)
+    return led, View(led, spec)
+
+
+def workwake(spec) -> bool:
+    return bool((getattr(spec, "features", {}) or {}).get("workwake"))
+
+
+def send_role(spec, slug: str, text: str) -> str:
+    """Plain mail from the system writer: kind info, never --wake. Under features.workwake the role's watcher holds
+    it as mail for the role's next boundary; without workwake every msg wakes its role, so none is sent."""
+    if not workwake(spec):
+        return f"NOT sent to {slug} (no features.workwake: a msg would wake it)"
+    from ledger import SYSTEM_WRITER
+    led, _ = _ledger(spec)
+    led.append(SYSTEM_WRITER, "msg", to=slug, kind="info", text=f"{PREFIX} {text}"[:500])
+    return f"mailed {slug}"
+
+
+def send_user(spec, text: str, escalate: bool = False) -> str:
+    """A routine note: one msg to `user`, kind info, prefixed GPU-WATCH: (the operator's seat watcher does not wake
+    on it), never to a page channel. An escalation: kind request, prefixed GPU-WATCH ESCALATE:, the one meant to wake
+    the operator; online it also goes to the page channels (health.deliver_page), offline it stays a ledger message
+    read on return, as health.page_user defers its pages."""
+    from ledger import SYSTEM_WRITER
+    led, view = _ledger(spec)
+    if not escalate:
+        led.append(SYSTEM_WRITER, "msg", to="user", kind="info", text=f"{NOTE} {text}"[:500])
+        return "operator: note"
+    led.append(SYSTEM_WRITER, "msg", to="user", kind="request", ack=True, text=f"{ESCALATE} {text}"[:500])
+    if view.user_offline() is not None:
+        return "operator: escalation (offline, read on return)"
+    import health
+    return "operator: escalation" + health.deliver_page(spec, f"{ESCALATE} {text}")
+
+
+def role_mid_turn(spec, slug: str) -> bool:
+    """True only when the role's session is proven mid-turn (health.session_between_turns says False)."""
+    import health
+    role = spec.role(slug)
+    if role is None or not role.session:
+        return False
+    try:
+        return health.session_between_turns(role, health.claude_busy(), spec.dir) is False
+    except Exception:  # noqa: BLE001 - an unknown turn state never blocks the wake; the backend's own wake holds it
+        return False
+
+
+def role_context_tokens(spec, slug: str) -> int | None:
+    """The role's context size (context.tokens), recorded with each wake as its approximate cost."""
+    try:
+        import context
+        role = spec.role(slug)
+        return context.tokens(role) if role is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def wake_role(spec, slug: str, reason: str) -> str:
+    import health
+    return health.request_wake(spec, slug, reason, condition="gpu-idle")
+
+
+# ---- the timer -----------------------------------------------------------------------------------------
+
+def _unit_texts() -> tuple[str, str]:
+    import systemd
+    return (systemd.service_unit("shoal gpu idle watch", config.REPO_DIR, ["gpu-watch", "tick"]),
+            systemd.timer_unit("shoal gpu idle watch timer", ON_CALENDAR))
+
+
+def ensure_timer() -> str:
+    import jobs
+    d, reload = jobs.systemd_user_dir()
+    svc, tmr = _unit_texts()
+    os.makedirs(d, exist_ok=True)
+    changed = False
+    for ext, text in (("service", svc), ("timer", tmr)):
+        p = os.path.join(d, f"{UNIT}.{ext}")
+        try:
+            same = open(p).read() == text
+        except OSError:
+            same = False
+        if not same:
+            with open(p, "w") as fh:
+                fh.write(text)
+            changed = True
+    if reload:
+        if changed:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        r = subprocess.run(["systemctl", "--user", "enable", "--now", f"{UNIT}.timer"], capture_output=True, text=True)
+        return f"{UNIT}.timer " + ("enabled" if r.returncode == 0 else f"ENABLE FAILED: {(r.stderr or r.stdout)[-120:]}")
+    return f"{UNIT}.timer written to {d} ({'new' if changed else 'unchanged'}; not enabled: redirected unit dir)"
+
+
+def remove_timer() -> str:
+    import jobs
+    d, reload = jobs.systemd_user_dir()
+    if reload:
+        subprocess.run(["systemctl", "--user", "disable", "--now", f"{UNIT}.timer"], capture_output=True)
+    gone = []
+    for ext in ("timer", "service"):
+        p = os.path.join(d, f"{UNIT}.{ext}")
+        if os.path.exists(p):
+            os.remove(p)
+            gone.append(os.path.basename(p))
+    if reload and gone:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+    return f"removed {', '.join(gone)}" if gone else "no timer to remove"
+
+
+# ---- the tick ------------------------------------------------------------------------------------------
+
+def _day(rec: dict, now: float) -> None:
+    today = now_utc(now)[:10]
+    if (rec.get("day") or {}).get("date") != today:
+        rec["day"] = {"date": today, "model_calls": 0, "role_msgs": 0, "wakes": 0, "spend": {}}
+
+
+def end_episode(name: str, rec: dict, outcome: str, now: float, dry: bool, detail: str = "") -> None:
+    """Close the episode with its outcome; for `busy`, how long the set was idle and which step came last."""
+    ep = rec.get("episode")
+    if not ep:
+        return
+    if not dry:
+        last = ep["steps"][-1] if ep.get("steps") else {}
+        log(name, "episode-end", episode=ep["id"], outcome=outcome, detail=detail,
+            idle_min=round((now - ep["since_ts"]) / 60, 1), steps=len(ep.get("steps") or []),
+            last_step=last.get("type", ""), since_last_step_min=round((now - last["t"]) / 60, 1) if last else None,
+            last_verdict=(ep.get("verdict") or {}).get("verdict", ""))
+    rec["episode"] = None
+
+
+def _load_spec(sid: str):
+    from roles import ShoalSpec, find_spec
+    return ShoalSpec.load(find_spec(sid))
+
+
+def tick(dry: bool = False, now: float | None = None, out=print) -> int:
+    now = time.time() if now is None else now
+    _CLOCK.append(now)
+    try:
+        return _tick(dry, now, out)
+    finally:
+        _CLOCK.pop()
+
+
+def _tick(dry: bool, now: float, out) -> int:
+    host = config.server()
+    cfg = gw_config()
+    with Locked():
+        sets = load_sets()
+        for name in sorted(sets):
+            rec = sets[name]
+            _day(rec, now)
+            until = _epoch(rec.get("until") or "")
+            if until is not None and until <= now:
+                out(f"{name}: expired at {rec['until']}: disarmed")
+                if not dry:
+                    end_episode(name, rec, "expired", now, dry)
+                    del sets[name]
+                    log(name, "expired", until=rec["until"])
+                    try:
+                        out("  " + send_user(_load_spec(rec["sid"]), f"watch {name} on {host} expired at "
+                                                                     f"{rec['until']} and disarmed itself."))
+                    except Exception as exc:  # noqa: BLE001 - a missing spec never keeps a set armed
+                        out(f"  operator not told: {str(exc)[:120]}")
+                continue
+            try:
+                step(name, rec, host, now, cfg, dry, out)
+            except Exception as exc:  # noqa: BLE001 - one set's failure never stops the others
+                out(f"{name}: ERROR {type(exc).__name__}: {str(exc)[:200]}")
+                if not dry:
+                    log(name, "error", error=f"{type(exc).__name__}: {str(exc)[:200]}")
+        if not dry:
+            save_sets(sets)
+            if not sets:
+                out(remove_timer())
+    return 0
+
+
+def step(name: str, rec: dict, host: str, now: float, cfg: dict, dry: bool, out) -> None:
+    import maintenance
+    if maintenance.read_local(now):
+        obs = {"skip": "maintenance"}
+    else:
+        obs = observe(rec, recent_samples(host, now - float(rec["idle_min"]) * 60 - 120), now)
+    if obs.get("skip"):
+        if rec.get("skip") != obs["skip"]:  # logged once per reason, not every two minutes
+            out(f"{name}: skipped ({obs['skip']})")
+            if not dry:
+                log(name, "skip", why=obs["skip"])
+        rec["skip"] = obs["skip"]
+        if obs["skip"] == "maintenance":
+            end_episode(name, rec, "maintenance", now, dry)
+        return  # stale or missing samples say nothing either way: the episode stands
+    rec["skip"] = ""
+    ep = rec.get("episode")
+    if obs["busy"]:
+        end_episode(name, rec, "busy", now, dry, ",".join(obs["busy"]))
+        return
+    if ep and any(obs["holders"].get(u, "") != h for u, h in (ep.get("holders") or {}).items()):
+        end_episode(name, rec, "lease-changed", now, dry)
+        ep = None
+    if not obs["idle"]:
+        out(f"{name}: not idle for {rec['idle_min']:g} min")
+        return  # a one-sample blip: not idle now, but the episode and its ladder stand
+    if not ep:
+        since = now - float(rec["idle_min"]) * 60
+        ep = rec["episode"] = {"id": now_utc(now), "since_ts": since, "since": now_utc(since), "detected": now_utc(now),
+                               "holders": {u: obs["holders"][u] for u in obs["idle"]}, "steps": [], "sent": [],
+                               "l1": False, "model_ts": 0.0, "model_fp": "", "facts_ts": 0.0, "verdict": None,
+                               "wake": None, "woken": {}, "escalated": False, "acted_ts": 0.0}
+        if not dry:
+            log(name, "episode-start", episode=ep["id"], since=ep["since"],
+                gpus=obs["idle"], held={u: h for u, h in ep["holders"].items() if h})
+    for u in obs["idle"]:
+        ep["holders"].setdefault(u, obs["holders"][u])
+    ladder(name, rec, ep, obs, host, now, cfg, dry, out)
+
+
+def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
+    spec = _load_spec(rec["sid"])
+    idle_for = now - ep["since_ts"]
+    model_due_at = float(rec.get("model_min", cfg["model_min"])) * 60
+    gpus = {u: dict(_gpu_row(_gpu(obs["latest"], u)), holder=obs["holders"][u]) for u in obs["idle"]}
+    names = ", ".join(g["name"] or g["uuid"] for g in gpus.values())
+    done: list[str] = []
+
+    def record(kind: str, **fields) -> None:
+        st = {"type": kind, "t": now, **fields}
+        ep["steps"].append(st)
+        if not dry:
+            log(name, "step", episode=ep["id"], **{k: v for k, v in st.items() if k != "t"})
+
+    def mail(slug: str, key: str, text: str) -> bool:
+        if [slug, key] in ep["sent"]:
+            done.append(f"{slug}: already told ({key})")
+            return False
+        if rec["day"]["role_msgs"] >= cfg["role_msgs_day"]:
+            done.append(f"{slug}: daily role-message cap reached")
+            return False
+        if dry:
+            done.append(f"[dry-run] would mail {slug}: {PREFIX} {text[:160]}")
+            return False
+        how = send_role(spec, slug, text)
+        done.append(how)
+        if not how.startswith("mailed"):
+            return False
+        ep["sent"].append([slug, key])
+        rec["day"]["role_msgs"] += 1
+        return True
+
+    facts = None
+    if not ep["l1"] or (idle_for >= model_due_at and now - ep["facts_ts"] >= FACTS_EVERY_S):
+        led, view = _ledger(spec)
+        if not dry:
+            led.pull()
+        facts = {"host": host, "idle_min": rec["idle_min"], "idle": list(gpus.values()), "idle_since": ep["since"],
+                 "holders": {u: h for u, h in obs["holders"].items() if u in gpus},
+                 "lease_queue_here": obs["latest"].get("queue") or [], "pool": pool_facts(), "shoal": spec.sid,
+                 "maintainer_offline": view.user_offline() is not None, "roles": role_facts(spec, view)}
+        ep["facts_ts"] = now
+
+    # L1: deterministic facts, factual notes, no model
+    if not ep["l1"]:
+        ep["l1"] = True
+        found = [f"{len(gpus)} GPU(s) idle since {ep['since']} ({names})"]
+        for u, g in gpus.items():
+            if not g["holder"]:
+                continue
+            role, how = holder_role(u, g["holder"], facts, spec)
+            found.append(f"{g['name'] or u} held but idle ({how})")
+            if role and mail(role, f"held:{u}", f"{g['name'] or u} on {host} is held by your {how} but has been idle "
+                             f"since {ep['since']}: its job may have died or never launched. Launch the work, or "
+                             f"release the hold so others can use it."):
+                record("L1-holder", target=role, gpu=u)
+        for slug, r, there in waiting_elsewhere(facts, spec.sid):
+            free = ", ".join(g["name"] or g["uuid"] for g in gpus.values() if not g["holder"])
+            if mail(slug, f"reservation:{r.get('id')}",
+                    f"unheld GPU(s) on {host} have been idle since {ep['since']} ({free}) while your reservation "
+                    f"{r.get('id')} ({r.get('want')}) waits on {there} since {r.get('waiting_since') or '?'}. If the "
+                    f"work can run on {host}, `shoal pool release {r.get('id')} --host {there}` and reserve on {host}."):
+                record("L1-reservation", target=slug, reservation=r.get("id"))
+        line = "; ".join(found) + (". Did: " + "; ".join(done) if done else ". No role told yet.")
+        out(f"{name}: L1 {line}")
+        if not dry:
+            record("L1-note", target="user", how=send_user(spec, f"{host} [{name}, shoal {rec['sid']}]: {line}"))
+        done.clear()
+
+    # L2: one model evaluation, again only on new facts or after recheck_min
+    if idle_for >= model_due_at and facts is not None:
+        fp = fingerprint(facts)
+        recheck = float(rec.get("recheck_min", cfg["recheck_min"])) * 60
+        if not ep["model_ts"] or fp != ep["model_fp"] or now - ep["model_ts"] >= recheck:
+            live = [s for s, r in facts["roles"].items() if not r["parked"]]
+            calls: list = []
+            if not live:
+                v, why = {"verdict": "none", "role": "", "reason": "no unparked role in the shoal", "tier": 1}, ""
+            elif dry:
+                v, why = {"verdict": "(dry-run: no model call)", "role": "", "reason": "", "tier": 2}, ""
+            else:
+                v, why, calls = ask_model(name, spec, facts, rec.get("notify") or "", rec, cfg)
+                v = dict(v, tier=2) if v else {"verdict": "none", "role": "", "reason": why, "tier": "1 (model fallback)"}
+            if not dry:
+                ep["model_ts"], ep["model_fp"] = now, fp
+            ep["verdict"] = v
+            rec["last_verdict"] = dict(v, at=now_utc(now))
+            target, sent = "", False
+            if v["verdict"] in ("nudge", "wake"):
+                target = v["role"]
+                sent = mail(target, f"model:{fp}", v["message"])
+            elif v["verdict"] == "ask_lead":
+                target = rec["notify"]
+                sent = mail(target, f"model:{fp}", v["message"])
+            if sent:
+                ep["acted_ts"] = now
+                if v["verdict"] == "wake":
+                    ep["wake"] = {"role": target, "t": now, "closed": ""}
+            elif v["verdict"] not in ("none",) and not dry:
+                ep["acted_ts"] = ep["acted_ts"] or now  # told nobody (no workwake, cap): the operator is the backstop
+            line = (f"model verdict {v['verdict']}" + (f" for {target}" if target else "")
+                    + (f" ({v.get('reason')})" if v.get("reason") else "") + (". Did: " + "; ".join(done) if done else ""))
+            out(f"{name}: L2 {line}")
+            if not dry:
+                record("L2-model", target=target, verdict=v["verdict"], model=v.get("model", ""), calls=calls,
+                       sent=sent, fingerprint=fp)
+                record("L2-note", target="user", how=send_user(spec, f"{host} [{name}]: {line}"))
+        else:
+            out(f"{name}: idle since {ep['since']}; facts unchanged since the last verdict "
+                f"({(ep.get('verdict') or {}).get('verdict')}): no model call")
+
+    # L3: a wake, only after a model evaluation named a role with runnable GPU work
+    w = ep.get("wake")
+    grace = float(rec.get("wake_grace_min", cfg["wake_grace_min"])) * 60
+    esc_grace = float(rec.get("escalate_grace_min", cfg["escalate_grace_min"])) * 60
+    if w and not w["closed"] and now - w["t"] >= grace:
+        slug = w["role"]
+        led, view = _ledger(spec)
+        if not dry:
+            led.pull()
+        if rec.get("no_wake"):
+            w["closed"] = "wakes off (--no-wake)"
+        elif slug in ep["woken"]:
+            w["closed"] = "already woken this episode"
+        elif last_events(view).get(slug, "") > now_utc(w["t"]):
+            w["closed"] = "it acted after the mail"
+        elif rec["day"].get("wakes", 0) >= cfg["wakes_day"]:
+            w["closed"] = "daily wake cap reached"
+        elif role_mid_turn(spec, slug):
+            if now - w["t"] >= grace + esc_grace:
+                w["closed"] = "mid-turn through the whole grace"
+            else:
+                out(f"{name}: L3 {slug} is mid-turn: the wake waits")
+        elif dry:
+            out(f"{name}: [dry-run] L3 would wake {slug}")
+        else:
+            ctx = role_context_tokens(spec, slug)
+            how = wake_role(spec, slug, f"{PREFIX} {len(gpus)} GPU(s) on {host} idle since {ep['since']} ({names}); "
+                                        "you were mailed runnable GPU work and have not acted")
+            ep["woken"][slug] = now
+            rec["day"]["wakes"] = rec["day"].get("wakes", 0) + 1
+            w["closed"] = "woken"
+            record("L3-wake", target=slug, how=how, context_tokens=ctx)
+            out(f"{name}: L3 woke {slug} ({how})")
+        if w["closed"] and w["closed"] != "woken" and not dry:
+            record("L3-skip", target=slug, why=w["closed"])
+
+    # L4: one escalation to the operator when the model-driven intervention did not get the GPUs busy
+    if not ep["escalated"] and (ep.get("verdict") or {}).get("verdict") != "none":
+        base = None
+        if ep["woken"]:
+            base = max(ep["woken"].values())
+        elif ep["acted_ts"] and not (w and not w["closed"]):
+            base = ep["acted_ts"]
+        if base is not None and now - base >= esc_grace:
+            v = ep.get("verdict") or {}
+            line = (f"{len(gpus)} GPU(s) on {host} idle since {ep['since']} ({names}) for shoal {rec['sid']}; "
+                    f"last verdict {v.get('verdict')} ({v.get('reason', '')})"
+                    + (f"; woke {', '.join(ep['woken'])}" if ep["woken"] else "") + ". The steps did not get them used.")
+            if dry:
+                out(f"{name}: [dry-run] L4 would escalate: {line}")
+            else:
+                ep["escalated"] = True
+                record("L4-escalate", target="user", how=send_user(spec, line, escalate=True))
+                out(f"{name}: L4 escalated")
+
+
+# ---- report --------------------------------------------------------------------------------------------
+
+def read_log(since: float) -> list[dict]:
+    out = []
+    try:
+        with open(log_path()) as fh:
+            for line in fh:
+                try:
+                    v = json.loads(line)
+                except ValueError:
+                    continue
+                if float(v.get("t") or _epoch(v.get("ts", "")) or 0) >= since:
+                    out.append(v)
+    except OSError:
+        pass
+    return out
+
+
+def report(days: float, now: float | None = None, within_min: float = 30.0) -> dict:
+    """Per step type: how often the set got busy within `within_min` of it, the median minutes from it to busy;
+    model calls and spend per model; wakes and their woken roles' context; idle minutes per episode."""
+    now = time.time() if now is None else now
+    rows = read_log(now - days * 86400)
+    ends = {(r["set"], r["episode"]): r for r in rows if r["event"] == "episode-end" and r.get("episode")}
+    steps: dict[str, dict] = {}
+    models: dict[str, dict] = {}
+    wakes = {"count": 0, "context_tokens": 0, "measured": 0}
+    for r in rows:
+        if r["event"] != "step":
+            continue
+        k = steps.setdefault(r["type"], {"count": 0, "busy_within": 0, "to_busy_min": []})
+        k["count"] += 1
+        end = ends.get((r["set"], r.get("episode")))
+        if end and end.get("outcome") == "busy":
+            to_busy = (float(end["t"]) - float(r["t"])) / 60
+            if 0 <= to_busy <= within_min:
+                k["busy_within"] += 1
+                k["to_busy_min"].append(round(to_busy, 1))
+        for c in r.get("calls") or []:
+            m = models.setdefault(c.get("model", "?"), {"calls": 0, "errors": 0, "usd": 0.0, "tokens": 0})
+            m["calls"] += 1
+            m["errors"] += 1 if c.get("error") else 0
+            m["usd"] = round(m["usd"] + float(c.get("cost") or 0), 6)
+            m["tokens"] += _tokens(c.get("tokens"))
+        if r["type"] == "L3-wake":
+            wakes["count"] += 1
+            if isinstance(r.get("context_tokens"), int):
+                wakes["context_tokens"] += r["context_tokens"]
+                wakes["measured"] += 1
+    for k in steps.values():
+        k["median_to_busy_min"] = statistics.median(k["to_busy_min"]) if k["to_busy_min"] else None
+        del k["to_busy_min"]
+    idle = [float(e["idle_min"]) for e in ends.values() if e.get("idle_min") is not None]
+    outcomes: dict[str, int] = {}
+    for e in ends.values():
+        key = e.get("outcome", "?") + ("/legit-blocked" if e.get("last_verdict") == "none" else "")
+        outcomes[key] = outcomes.get(key, 0) + 1
+    return {"days": days, "within_min": within_min, "episodes": len(ends), "outcomes": outcomes,
+            "idle_min_per_episode": {"median": statistics.median(idle) if idle else None, "total": round(sum(idle), 1)},
+            "steps": steps, "models": models, "wakes": wakes}
+
+
+# ---- commands ------------------------------------------------------------------------------------------
+
+def _duration_s(text: str) -> float:
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([mhd])", (text or "").strip())
+    if not m:
+        raise ValueError(f"--for {text!r}: give <n>m, <n>h or <n>d")
+    return float(m.group(1)) * {"m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def cmd_on(a) -> int:
+    try:
+        spec = _load_spec(a.sid)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: shoal {a.sid}: {str(exc)[:160]}")
+        return 1
+    if a.notify and spec.role(a.notify) is None:
+        print(f"ERROR: --notify {a.notify}: not a role of {a.sid}")
+        return 1
+    now = time.time()
+    try:
+        until = now_utc(_epoch(a.until) or 0) if a.until else now_utc(now + _duration_s(a.for_))
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    if a.until and (_epoch(a.until) or 0) <= now:
+        print(f"ERROR: --until {a.until}: give a future ISO UTC time (YYYY-MM-DDTHH:MM:SSZ)")
+        return 1
+    cfg = gw_config()
+    gpus = "all" if a.gpus == "all" else [g.strip() for g in a.gpus.split(",") if g.strip()]
+    name = a.name or a.sid
+    rec = {"sid": a.sid, "gpus": gpus, "idle_min": a.idle_min, "until": until, "notify": a.notify or "",
+           "no_wake": bool(a.no_wake), "armed_by": a.by, "armed_at": now_utc(now)}
+    for k in ("model_min", "wake_grace_min", "escalate_grace_min", "recheck_min"):
+        rec[k] = getattr(a, k) if getattr(a, k) is not None else cfg[k]
+    with Locked():
+        sets = load_sets()
+        if name in sets and sets[name].get("episode"):
+            end_episode(name, sets[name], "re-armed", now, False)
+        sets[name] = dict(rec, episode=None, skip="", day={})
+        save_sets(sets)
+        log(name, "armed", **rec)
+    print(f"armed {name}: shoal {a.sid}, gpus {gpus if gpus == 'all' else ','.join(gpus)}, until {until}; ladder: "
+          f"facts at {a.idle_min:g} min idle, model at {rec['model_min']:g}, "
+          + ("no wakes" if a.no_wake else f"a wake {rec['wake_grace_min']:g} min after a runnable nudge")
+          + f", escalation {rec['escalate_grace_min']:g} min later" + (f"; notify {a.notify}" if a.notify else ""))
+    if not workwake(spec):
+        print(f"note: {a.sid} has no features.workwake, so every msg wakes its role: this watch mails no role, it "
+              "tells the operator what it would have sent")
+    print(ensure_timer())
+    return 0
+
+
+def cmd_off(a) -> int:
+    with Locked():
+        sets = load_sets()
+        names = sorted(sets) if a.all else [a.name] if a.name else []
+        if not names:
+            print("give --name NAME or --all")
+            return 1
+        for n in names:
+            if n not in sets:
+                print(f"{n}: not armed")
+                continue
+            end_episode(n, sets[n], "disarmed", time.time(), False)
+            del sets[n]
+            log(n, "disarmed")
+            print(f"disarmed {n}")
+        save_sets(sets)
+        if not sets:
+            print(remove_timer())
+    return 0
+
+
+def cmd_status(a) -> int:
+    sets = load_sets()
+    rows = {}
+    for n, r in sorted(sets.items()):
+        ep = r.get("episode") or {}
+        steps = ep.get("steps") or []
+        rows[n] = {"shoal": r["sid"], "gpus": r["gpus"], "armed_by": r.get("armed_by"), "armed_at": r.get("armed_at"),
+                   "until": r.get("until"), "idle_min": r.get("idle_min"), "model_min": r.get("model_min"),
+                   "notify": r.get("notify"), "no_wake": r.get("no_wake"), "skip": r.get("skip") or "",
+                   "idle_since": ep.get("since"), "episode_step": steps[-1]["type"] if steps else ("detected" if ep else None),
+                   "held": {u: h for u, h in (ep.get("holders") or {}).items() if h},
+                   "last_verdict": r.get("last_verdict"), "escalated": ep.get("escalated"),
+                   "today": r.get("day") or {}}
+    if a.json:
+        print(json.dumps({"host": config.server(), "sets": rows}, indent=1))
+        return 0
+    if not rows:
+        print("gpu-watch: nothing armed on this host")
+        return 0
+    for n, v in rows.items():
+        lv, d = v["last_verdict"] or {}, v["today"]
+        print(f"{n}: shoal {v['shoal']} gpus {v['gpus'] if v['gpus'] == 'all' else ','.join(v['gpus'])} "
+              f"armed by {v['armed_by']} at {v['armed_at']} until {v['until']}" + ("  (no wakes)" if v["no_wake"] else ""))
+        print(f"  idle since {v['idle_since'] or '-'}  step {v['episode_step'] or '-'}"
+              + (f"  held: {v['held']}" if v["held"] else "") + (f"  skipped: {v['skip']}" if v["skip"] else "")
+              + ("  ESCALATED" if v["escalated"] else ""))
+        print(f"  last verdict {lv.get('verdict', '-')} {lv.get('at', '')}  today: {d.get('model_calls', 0)} model "
+              f"call(s), {d.get('role_msgs', 0)} role message(s), {d.get('wakes', 0)} wake(s)")
+        for m, s in sorted((d.get("spend") or {}).items()):
+            print(f"  spend {m}: {s['calls']} call(s), "
+                  + (f"${s['usd']:.4f}" if s.get("costed") else "cost not reported") + f", {s['tokens']} tokens")
+    return 0
+
+
+def cmd_report(a) -> int:
+    r = report(a.days, within_min=a.within_min)
+    if a.json:
+        print(json.dumps(r, indent=1))
+        return 0
+    print(f"gpu-watch report, last {a.days:g} day(s): {r['episodes']} episode(s), outcomes {r['outcomes']}, idle "
+          f"minutes per episode median {r['idle_min_per_episode']['median']}, total {r['idle_min_per_episode']['total']}")
+    for k, v in sorted(r["steps"].items()):
+        print(f"  {k}: {v['count']}, followed by busy within {a.within_min:g} min: {v['busy_within']}"
+              f" (median {v['median_to_busy_min']} min to busy)")
+    for m, v in sorted(r["models"].items()):
+        print(f"  model {m}: {v['calls']} call(s), {v['errors']} failed, ${v['usd']:.4f} reported, {v['tokens']} tokens")
+    w = r["wakes"]
+    print(f"  wakes: {w['count']}" + (f", {w['context_tokens']} context tokens over {w['measured']} measured"
+                                     if w["measured"] else ""))
+    return 0
+
+
+def cmd_gpu_watch(a) -> int:
+    return {"on": cmd_on, "off": cmd_off, "status": cmd_status, "report": cmd_report}.get(
+        a.gw_cmd, lambda a: tick(dry=a.dry_run))(a)
+
+
+def add_parser(sub) -> None:
+    p = sub.add_parser("gpu-watch", help="opt-in idle-GPU watch on this host (a measured ladder, wakes only late)")
+    s = p.add_subparsers(dest="gw_cmd", required=True)
+    q = s.add_parser("on", help="arm a set of this host's GPUs for one shoal")
+    config.add_id_arg(q, required=True)
+    q.add_argument("--gpus", default="all", help="all, or <uuid>[,<uuid>...]")
+    q.add_argument("--idle-min", type=float, default=10.0, help="L1: minutes every GPU of the set must stay idle")
+    q.add_argument("--model-min", type=float, default=None, help="L2: idle minutes before a model evaluation")
+    q.add_argument("--wake-grace-min", type=float, default=None, help="L3: minutes a mailed role has to act")
+    q.add_argument("--escalate-grace-min", type=float, default=None, help="L4: minutes after the wake or verdict")
+    q.add_argument("--recheck-min", type=float, default=None, help="re-ask the model on unchanged facts after this")
+    g = q.add_mutually_exclusive_group()
+    g.add_argument("--for", dest="for_", default="12h", help="how long it stays armed: <n>m, <n>h or <n>d (12h)")
+    g.add_argument("--until", default="", help="an ISO UTC time it disarms at")
+    q.add_argument("--notify", default="", help="the lead role an ask_lead verdict mails")
+    q.add_argument("--no-wake", action="store_true", help="never wake a role (L3 off)")
+    q.add_argument("--name", default="", help="the set's name (default: the shoal id)")
+    q.add_argument("--by", default="user", help="who armed it (shown by status)")
+    q = s.add_parser("off", help="disarm a set (the timer goes when nothing is armed)")
+    q.add_argument("--name", default="")
+    q.add_argument("--all", action="store_true")
+    q = s.add_parser("status", help="armed sets, episodes, verdicts, today's counts and spend")
+    q.add_argument("--json", action="store_true")
+    q = s.add_parser("report", help="which steps were followed by busy GPUs, spend, wakes, idle minutes")
+    q.add_argument("--days", type=float, default=7.0)
+    q.add_argument("--within-min", type=float, default=30.0, help="a step counts when busy followed within this")
+    q.add_argument("--json", action="store_true")
+    q = s.add_parser("tick", help="one pass over the armed sets (the timer runs this every 2 minutes)")
+    q.add_argument("--dry-run", action="store_true", help="print what it would do: nothing sent, no model call")
+    p.set_defaults(func=cmd_gpu_watch)

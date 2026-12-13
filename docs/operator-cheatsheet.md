@@ -439,7 +439,22 @@ shoal maintenance on --server <host> --until +90m --note "<why>" --wake   # befo
 shoal maintenance status --server <host>         # jobs, reservations and placement refuse the host while it is on
 shoal maintenance off --server <host>            # (also ends at --until); a test still holds the host's leases itself
 shoal job run --shoal $S --slug <role> --name <job> --class research --place auto -- <cmd>   # runs inside it
+shoal gpu-watch on --shoal $S --for 12h --notify <lead>   # opt-in idle-GPU watch on THIS host (all GPUs)
+shoal gpu-watch on --shoal $S --gpus <uuid>,<uuid> --name <set> --no-wake   # some GPUs; never wake a role
+shoal gpu-watch status                           # per set: idle since, last step, holders, verdict, today's spend
+shoal gpu-watch report --days 7                  # which steps were followed by busy GPUs, spend, wakes, idle minutes
+shoal gpu-watch tick --dry-run                   # what the next tick would do: nothing sent, no model call
+shoal gpu-watch off --name <set>                 # or --all; the timer goes when nothing is armed
 ```
+
+- `gpu-watch` climbs a ladder while this host's GPUs stay idle, held by a lease or not: at `--idle-min` (10) the
+  facts and a factual mail to the role holding an idle GPU or owning a reservation waiting elsewhere that these fit;
+  at `--model-min` (20) one model evaluation (paid model within `[gpu_watch] paid_budget_*`, then `free_model`) that
+  may mail one role or the `--notify` lead; a wake only when that evaluation found runnable work and the mailed role
+  did nothing for `--wake-grace-min` (30); then one `GPU-WATCH ESCALATE:` request to you. Every other note to you is
+  async info prefixed `GPU-WATCH:`, including a free model that stopped being free and what replaced it (then
+  update `[gpu_watch] free_model`). Roles are mailed only in a `workwake` shoal. Details: architecture section 6,
+  "Idle-GPU watch".
 
 - A placed job's meta records the hosts considered, their predicted starts, the choice and
   `lease_granted`; `job status` shows `lease_granted=`.
