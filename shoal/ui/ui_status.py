@@ -417,6 +417,7 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
 
     # can this role make progress? (the stalls measured 2026-10-08, in order of severity)
     reasons = []
+    oc_question = None
     if not role.session:
         reasons.append("parked")
     else:
@@ -436,6 +437,9 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
         e = claude_session(rows, role.session) if role.ecosystem == "claude" else None
         question = (role.ecosystem == "claude" and sess in ("blocked", "working", "idle")
                     and pending_question(e or {}, role.session))
+        # OpenCode's question tool holds the turn open, so its server says busy while the question waits on you
+        oc_question = opencode_question(role, sess, remote)
+        question = question or oc_question is not None
         if question:
             reasons.append("blocked-on-question")
         elif sess == "blocked" and not ledger_explains_stop(hstatus, q):
@@ -512,6 +516,8 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
              if role.ecosystem == "claude" and "blocked-says-waiting" in reasons else "")
     prompt = (_h.claude_open_prompt(role.session)
               if role.ecosystem == "claude" and "blocked-on-question" in reasons else "")
+    if role.ecosystem == "opencode" and "blocked-on-question" in reasons:
+        prompt = oc_question or ""
     # its harness still says busy long after the role's last write put it to sleep: that is no running turn (a role ends
     # its turn on that write), so the row neither hides its asks nor reads working for it
     slept = sess_slept(sess, hstatus, boundary, now)
@@ -1374,6 +1380,21 @@ def cmd_line(a) -> int:
 
 
 # ---- quiet check: prove that viewing woke nobody ---------------------------------------
+
+def opencode_question(role, sess: str, remote: bool) -> str | None:
+    """The question an OpenCode role's session holds open (opencode_store.open_question: its text, "" when unreadable),
+    or None. Read only while its server says a turn runs, since a question holds its turn open: a call left open by a
+    session that has since died is no question to anyone. Measured 2026-12-13: an OpenCode role recorded a merge ask,
+    put it to the maintainer through the question tool and read working (`asks you`) for 6.5 min, never Needs you,
+    because only a Claude session's open question was read; the ledger ask beside a running turn reads as working."""
+    if role.ecosystem != "opencode" or sess != "working" or remote or not role.session:
+        return None
+    try:
+        import opencode_store
+        return opencode_store.open_question(role.session)
+    except Exception:  # noqa: BLE001 - a read model never fails on a harness's store
+        return None
+
 
 def pending_question(row: dict, session: str) -> bool:
     """A real question prompt is open (health.claude_prompt_open: waitingFor, or an unanswered

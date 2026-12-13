@@ -248,6 +248,103 @@ class SleptBusy(Fixture):
         self.assertFalse(ui_status.sess_slept("working", "waiting", "", at))
 
 
+def opencode_store(path, layout="v2", status="running", tool="question", question=MERGE):
+    """A synthetic OpenCode message store at `path`: one session `ses_x` whose newest assistant message calls `tool`,
+    its call in state `status`, in the 2.x layout (session_message/session_part) or the 1.x one (message/part)."""
+    import sqlite3
+    if os.path.exists(path):
+        os.remove(path)
+    con = sqlite3.connect(path)
+    call = {"type": "tool", "state": {"status": status, "input": {"questions": [{"question": question}]}}}
+    if layout == "v2":
+        con.executescript("CREATE TABLE session_v2 (id TEXT); CREATE TABLE session_message (id TEXT, session_id TEXT, "
+                          "type TEXT, seq INTEGER, time_created INTEGER, data TEXT); CREATE TABLE session_part "
+                          "(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, "
+                          "time_created INTEGER, data TEXT);")
+        msgs = [("m1", "user", 1), ("m2", "assistant", 2), ("m3", "assistant", 3)]
+        con.executemany("INSERT INTO session_message VALUES (?, 'ses_x', ?, ?, 0, '{}')", msgs)
+        done = dict(call, name="question", state=dict(call["state"], status="completed"))
+        con.execute("INSERT INTO session_part VALUES ('m2', 'ses_x', 0, 'tool', 'c1', 0, ?)", (json.dumps(done),))
+        con.execute("INSERT INTO session_part VALUES ('m3', 'ses_x', 0, 'tool', 'c2', 0, ?)",
+                    (json.dumps(dict(call, name=tool)),))
+    else:
+        con.executescript("CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT); "
+                          "CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);")
+        con.executemany("INSERT INTO message VALUES (?, 'ses_x', ?, ?)",
+                        [("m1", 1, json.dumps({"role": "user"})), ("m2", 2, json.dumps({"role": "assistant"}))])
+        con.execute("INSERT INTO part VALUES ('p1', 'm2', 'ses_x', 2, ?)", (json.dumps(dict(call, tool=tool)),))
+    con.commit()
+    con.close()
+
+
+class OpenCodeQuestion(Fixture):
+    """An OpenCode role that records an ask, then puts it to the maintainer through OpenCode's question tool. The tool
+    holds the turn open, so the server says busy while the question waits (measured 2026-12-13: a role read working,
+    `asks you`, for the 6.5 min until the maintainer answered in its client, never Needs you; only a Claude session's
+    open question was read). Beside it the role held an ask deferred by the maintainer, which must not matter."""
+
+    def setUp(self):
+        super().setUp()
+        self.role = Role(slug="r", ecosystem="opencode", title="r", doc="/x/r.md", fill="assigned", session="ses_x")
+        self.spec = ShoalSpec(sid=self.sid, dir=self.root, incarnation=1, roles=[self.role],
+                              ledger={"repo": "example.invalid/x.git", "dir": self.root})
+        self.spec.save(self.spec_path)
+        self.led.append("r", "queue", _commit=False, version=2, active="acme/app#5:fix", next=[], status="waiting",
+                        asks=[MERGE], asks_held=[{"ask": DRAFTS, "until": "maintainer", "at": "2026-01-01T00:00:00Z"}],
+                        session=self.role.session)
+        self.led.append("r", "state", _commit=False, state="waiting", sub="user-auth", holder="the maintainer")
+        self.db = os.path.join(self.root, "opencode.db")
+
+    def row(self, sess="working", after_s=60, **store):
+        opencode_store(self.db, **store)
+        now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=after_s)
+        with patch.dict(os.environ, {"OPENCODE_DB": self.db}), patch.object(ui_status, "session_state", return_value=sess):
+            return ui_status.role_row(self.spec, self.view(), self.role, [], now)
+
+    def test_open_question_needs_you_at_once(self):
+        r = self.row()
+        self.assertIn("blocked-on-question", r["can_progress"]["reasons"])
+        self.assertFalse(r["session_stale"], "within the busy grace: the question, not the grace, surfaces it")
+        self.assertEqual((r["agent"]["group"], r["agent"]["state"]), ("needs-you", "asked"), r["agent"])
+        self.assertTrue(r["needs_you"])
+        self.assertEqual(r["asks"], [MERGE])
+        self.assertEqual(len(r["asks_held"]), 1, "the deferred ask stays listed as held")
+        import ui_herdr
+        self.assertEqual(ui_herdr.herdr_state(r), "blocked")
+        self.assertEqual(ui_app.card_report(r, "t")["kind"], "question")
+
+    def test_a_question_with_no_ledger_ask(self):
+        self.led.append("r", "queue", _commit=False, version=3, active="acme/app#5:fix", next=[], status="waiting",
+                        session=self.role.session)
+        r = self.row()
+        self.assertEqual((r["agent"]["group"], r["agent"]["state"]), ("needs-you", "question"), r["agent"])
+
+    def test_answered_question_reads_its_running_turn(self):
+        r = self.row(status="completed")
+        self.assertNotIn("blocked-on-question", r["can_progress"]["reasons"])
+        self.assertEqual(r["agent"]["group"], "working")
+
+    def test_another_tool_or_a_quiet_session_is_no_question(self):
+        self.assertEqual(self.row(tool="shell")["agent"]["group"], "working")
+        self.assertNotIn("blocked-on-question", self.row(sess="idle")["can_progress"]["reasons"],
+                         "a call left open by a session with no turn running is nobody's question")
+
+    def test_store_layouts(self):
+        import opencode_store as store
+        for layout in ("v2", "v1"):
+            path = os.path.join(self.root, f"{layout}.db")
+            opencode_store(path, layout=layout)
+            self.assertEqual(store.open_question("ses_x", path), MERGE, layout)
+            self.assertIsNone(store.open_question("ses_other", path), layout)
+        self.assertIsNone(store.open_question("ses_x", os.path.join(self.root, "missing.db")))
+
+    def test_open_ask_beside_a_held_ask_needs_you(self):
+        # checked 2026-12-13: an open ask wins over a held one, whatever the session reads
+        r = self.row(sess="idle")
+        self.assertEqual((r["agent"]["group"], r["agent"]["state"]), ("needs-you", "asked"), r["agent"])
+        self.assertTrue(r["needs_you"])
+
+
 class ReadModel(Fixture):
     def state(self, q, nb=None, sub="remote-ci", reasons=()):
         q = dict(q, next_blocked=nb or {}, next=list((nb or {}).keys()))
