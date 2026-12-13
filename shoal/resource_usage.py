@@ -261,7 +261,7 @@ class FastSampler:
         self._docker, self._docker_at = [], None
         self._oom_prev = {}  # cgroup path -> the oom_kill count last read
         self.logged = set()
-        self.guard, self.guard_stop = guard, None
+        self.guard, self.guard_stop, self.guard_told = guard, None, None
         self.reset_window()
 
     def reset_window(self):
@@ -317,7 +317,7 @@ class FastSampler:
         if not rec["cg"]:
             errors.append(f"no cgroup memory readable under {self.root}")
         rec["top"] = top_processes(self.proc)
-        self.guard_stop = None
+        self.guard_stop = self.guard_told = None
         if self.guard is not None:
             try:
                 g = self.guard.tick(now)
@@ -327,6 +327,7 @@ class FastSampler:
             if g.get("psi"):
                 rec["jobs_slice"] = g["psi"]
             self.guard_stop = g.get("stop")
+            self.guard_told = g.get("self_throttled")
         if errors:
             rec["errors"] = errors
         self.new_ooms = self._fold(rec)
@@ -382,6 +383,8 @@ class FastSampler:
             log({"oom_kill": {"ts": rec["ts"], "cgroups": self.new_ooms, "mem": rec["mem"], "psi": rec["psi"]}})
         if self.guard_stop:  # as decisive: the journal says which job the guard stopped, and why
             log({"jobs_slice_guard_stop": self.guard_stop})
+        if self.guard_told:  # a job at its own cap: told, not stopped (slice_guard.own_cap)
+            log({"jobs_slice_guard_own_cap": self.guard_told})
         return rec
 
     def summary(self, window_min):

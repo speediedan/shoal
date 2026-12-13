@@ -643,14 +643,24 @@ the cap, and a slice limit that is off caps nothing (`jobs.slice_caps`). A cap p
 given (`jobs.size_from_demand`): `MemoryHigh` N and `MemoryMax` N plus a quarter (at least 4G), rounded up, before the
 slice caps; before 2026-12-12 it sized nothing, and a capture declaring 32 GiB ran under the default `MemoryMax` 16G and
 was OOM-killed while loading. Without a demand, `MemoryHigh` defaults to 24G. Such a job also gets a usage check:
-the slice's `memory.current` (and each child cgroup's, its occupants) is read live, here or over the `--on` ssh, by
-one shell snippet (`jobs.slice_usage_script`), and when current plus the declared demand would exceed the slice's
+the slice's `memory.current`, its `memory.stat` `file` (page cache) and each child cgroup's `memory.current` (its
+occupants) are read live, here or over the `--on` ssh, by one shell snippet (`jobs.slice_usage_script`). What the
+slice holds in use is `memory.current` less that page cache, which the kernel reclaims before it throttles a job
+(2026-12-13: a slice holding 21 GiB of cache refused jobs that fit three times, until the operator wrote
+`memory.reclaim` by hand); without a `file` reading it is `memory.current`. When that in-use amount plus the declared
+demand would exceed the slice's
 `MemoryHigh` (the smaller of the configured one and the cgroup's `memory.high`) the job is refused with
 `JOB-REFUSED: shoal-jobs.slice holds <c> GiB of its MemoryHigh <h> GiB ...; Occupants: <unit> <GiB>, ...` and exit 5,
 the convention of the freeze and maintenance refusals (`jobs.slice_admission`). A job with no declared demand gets only
 the caps; a slice with no `MemoryHigh`, or one that cannot be read, is not checked; `--dry-run` prints the verdict
 (`[dry-run] slice check: would refuse: ...`) and refuses nothing. The meta records the verdict as `slice_admission`.
-A placed job's check is the planner's (Pool placement: Demand). The slice itself carries `MemorySwapMax=0`: at its
+A placed job's check is the planner's (Pool placement: Demand), whose slice headroom leaves page cache out the same
+way. A persistent `systemctl --user set-property` (no `--runtime`) writes a drop-in under
+`<config>/systemd/user.control/shoal-jobs.slice.d/` that outranks both the slice file and every runtime change, so a
+daemon-reload puts its value back (2026-12-13: one left from 2026-11-24 held a slice at 32G/38G through a week of raises
+that read as applied). Shoal never removes one (it is the operator's), but the probe reads them
+(`jobs.slice_control_dropins`) and `pool status` prints a `WARNING jobs slice limit set by a persistent set-property
+drop-in ...` line per limit. The slice itself carries `MemorySwapMax=0`: at its
 `MemoryHigh` the kernel then reclaims page cache and throttles rather than swapping lane jobs out; `[jobs] slice_swap =
 true` in the launching host's config drops the line (a placed job's request carries the choice). A job unit's own
 `MemorySwapMax=0` (below) is separate and unchanged.
@@ -694,7 +704,14 @@ reclaim over that window (the child cgroup's `memory.stat` `pgscan` delta), or, 
 `pgscan`, the one with the largest `memory.current`, and runs `systemctl --user stop <unit>`. Only a direct child of
 the slice named like a job unit (`shoal-*.service`) is a candidate: never the slice, a session, a watcher or
 anything outside it. At most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must hold
-for a fresh window before the next. Before the stop it writes why to `<unit>.guard` beside the job's rc file (under
+for a fresh window before the next. A job throttled at its OWN unit `MemoryHigh` shows in the slice's pressure too
+(2026-12-13: a CPU fit at its own 6G cap read as 74% slice pressure while the slice held 9 GiB of 40, and was stopped).
+So when the slice's `memory.current` is below `[jobs] psi_guard_slice_frac` (0.9) of its own ceiling (`memory.high`,
+else `memory.max`), the host's `full` avg10 (the cgroup root's `memory.pressure`) is below the threshold, and one or
+more job units' `memory.events` `high` count rose over the window, the guard stops nothing: each such job's role and
+the operator get `UNIT-CAP <unit> on <host>: the job is throttled at its OWN memory cap ... NOT stopped ...` (at most
+once per cooldown per job, a `jobs_slice_guard_own_cap` journal line) and the window starts over. When any of the three
+cannot be read the guard stops as before. Before the stop it writes why to `<unit>.guard` beside the job's rc file (under
 `~/shoal-jobs` for a job started there from another host, which `remote_state` and `host_paths` read): the slice's
 pressure, the window, how the job was picked and its memory peak (`memory.peak`, else the largest `memory.current`
 seen). `job wait` then prints `JOB-VERDICT <unit> result=guard-stop exit=<rc|-> (stopped by the shoal-jobs.slice

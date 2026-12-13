@@ -550,27 +550,28 @@ def jobs_research_gpu_no_swap() -> bool:
     return str(v).strip().lower() not in ("0", "false", "no", "off")
 
 
-PSI_GUARD_DEFAULTS = {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0}
+PSI_GUARD_DEFAULTS = {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0, "slice_frac": 0.9}
 
 
 def jobs_psi_guard() -> dict:
     """`[jobs] psi_guard*` in the host config: the jobs-slice memory guard `resources watch` runs (slice_guard.py).
     {"enabled": `psi_guard` (default true; false, 0, no or off turns it off), "full": `psi_guard_full` (the slice's
     `full` avg10 memory pressure, percent, default 60), "seconds": `psi_guard_seconds` (how long it must stay there,
-    default 30), "cooldown_s": `psi_guard_cooldown_s` (at most one stop per this many seconds, default 300)}. A value
-    that is not a positive number keeps its default."""
+    default 30), "cooldown_s": `psi_guard_cooldown_s` (at most one stop per this many seconds, default 300),
+    "slice_frac": `psi_guard_slice_frac` (below this share of the slice's ceiling, pressure from a job at its own cap
+    is told, not stopped; default 0.9, at most 1)}. A value that is not a positive number keeps its default."""
     v = file_values().get("jobs") or {}
     v = v if isinstance(v, dict) else {}
     out = dict(PSI_GUARD_DEFAULTS)
     on = v.get("psi_guard", True)
     out["enabled"] = on if isinstance(on, bool) else str(on).strip().lower() not in ("0", "false", "no", "off")
     for key, name in (("full", "psi_guard_full"), ("seconds", "psi_guard_seconds"),
-                      ("cooldown_s", "psi_guard_cooldown_s")):
+                      ("cooldown_s", "psi_guard_cooldown_s"), ("slice_frac", "psi_guard_slice_frac")):
         try:
             n = float(v[name])
         except (KeyError, TypeError, ValueError):
             continue
-        if 0 < n < float("inf") and not isinstance(v[name], bool):
+        if 0 < n < float("inf") and not isinstance(v[name], bool) and (key != "slice_frac" or n <= 1):
             out[key] = n
     return out
 

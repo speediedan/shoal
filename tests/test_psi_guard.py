@@ -172,6 +172,65 @@ class Guard(unittest.TestCase):
         made = self.run_for(self.guard(), 0, 34, full=90)
         self.assertEqual([(m["unit"], m["picked_by"], m["peak_bytes"]) for m in made], [(CAPTURE, "memory", 15 * GIB)])
 
+    # ---- a job throttled at its own cap is told, not stopped (2026-12-13) -------------------------------------
+
+    def own_cap_setup(self, slice_cur=9 * GIB, slice_high=40 * GIB, host_full=2.0):
+        """The slice far below its ceiling, the host calm, TRAIN at its own 6G MemoryHigh with its high count rising."""
+        (self.slice / "memory.current").write_text(f"{slice_cur}\n")
+        (self.slice / "memory.high").write_text(f"{slice_high}\n" if slice_high else "max\n")
+        (self.slice / "memory.max").write_text("max\n")
+        if host_full is not None:
+            Path(ENV["SHOAL_CGROUP_ROOT"], "memory.pressure").write_text(psi(host_full))
+        (self.slice / f"{TRAIN}.service" / "memory.high").write_text(f"{6 * GIB}\n")
+
+    def throttle(self, t):
+        self.scan(TRAIN, 1000 + int(t) * 5000)
+        (self.slice / f"{TRAIN}.service" / "memory.events").write_text(f"low 0\nhigh {100 + int(t) * 40}\nmax 0\n")
+
+    def test_a_job_at_its_own_cap_is_told_not_stopped(self):
+        self.own_cap_setup()
+        g, told = self.guard(), []
+        t = 0.0
+        while t <= 40:
+            self.set_psi(74)
+            self.throttle(t)
+            r = g.tick(T0 + t)
+            told += r.get("self_throttled") or []
+            self.assertNotIn("stop", r)
+            t += 2
+        self.assertEqual(self.stops(), [])
+        self.assertEqual([(x["unit"], x["own_cap"], x["unit_high_bytes"]) for x in told], [(TRAIN, True, 6 * GIB)])
+        self.assertEqual(self.told, told)
+        text = slice_guard.notice_text(told[0])
+        self.assertTrue(text.startswith(f"UNIT-CAP {TRAIN} on "), text)
+        self.assertIn("NOT stopped", text)
+        self.assertIn("of a 6.0 GiB MemoryHigh", text)
+        # still throttled: told again only after the cooldown, never stopped
+        t = 42.0
+        while t <= 400:
+            self.set_psi(74)
+            self.throttle(t)
+            r = g.tick(T0 + t)
+            told += r.get("self_throttled") or []
+            t += 2
+        self.assertEqual(self.stops(), [])
+        self.assertEqual(len(told), 2)
+        self.assertGreaterEqual(told[1]["ts"], told[0]["ts"])
+
+    def test_own_cap_still_stops_when_the_slice_or_host_is_the_pressure(self):
+        for kw in ({"slice_cur": 37 * GIB}, {"host_full": 80.0}, {"host_full": None}, {"slice_high": 0}):
+            with self.subTest(**kw):
+                self.tearDown()
+                self.setUp()
+                self.own_cap_setup(**kw)
+                made = self.run_for(self.guard(), 0, 34, full=74, during=self.throttle)
+                self.assertEqual([m["unit"] for m in made], [TRAIN], kw)
+
+    def test_own_cap_needs_a_rising_high_count(self):
+        self.own_cap_setup()
+        made = self.run_for(self.guard(), 0, 34, full=74, during=lambda t: self.scan(TRAIN, 1000 + int(t) * 5000))
+        self.assertEqual([m["unit"] for m in made], [TRAIN])  # no memory.events: nothing shows its own cap, stop
+
     def test_units_outside_the_slice_are_never_touched(self):
         g = self.guard()
         self.run_for(g, 0, 1200, full=95)
@@ -202,16 +261,20 @@ class Guard(unittest.TestCase):
         self.assertEqual(g.tick(T0 + 602), {})
 
     def test_config_keys(self):
-        self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0})
+        self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0,
+                                                   "slice_frac": 0.9})
         self.config("[jobs]\npsi_guard_full = 40\npsi_guard_seconds = 10\n"
-                                             "psi_guard_cooldown_s = 60\n")
-        self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "full": 40.0, "seconds": 10.0, "cooldown_s": 60.0})
+                    "psi_guard_cooldown_s = 60\npsi_guard_slice_frac = 0.8\n")
+        self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "full": 40.0, "seconds": 10.0, "cooldown_s": 60.0,
+                                                   "slice_frac": 0.8})
         g = self.guard()
         self.run_for(g, 0, 12, full=45)
         self.assertEqual(len(self.stops()), 1)
         self.config('[jobs]\npsi_guard = "off"\npsi_guard_full = -3\n')
         self.assertEqual(config.jobs_psi_guard()["enabled"], False)
         self.assertEqual(config.jobs_psi_guard()["full"], 60.0)
+        self.config("[jobs]\npsi_guard_slice_frac = 1.5\n")  # a share above 1 keeps the default
+        self.assertEqual(config.jobs_psi_guard()["slice_frac"], 0.9)
 
     def test_a_failed_stop_leaves_no_record(self):
         meta = self.record(TRAIN, "up", "train")

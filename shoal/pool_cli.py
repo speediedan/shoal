@@ -1321,6 +1321,7 @@ def cmd_status(a) -> int:
             v = s["plan"]["hosts"].get(h["name"]) or {}
             out["hosts"].append({k: h[k] for k in ("name", "fresh", "reasons", "lease_ok", "cores", "mem_avail_gib",
                                                    "slice_high_gib", "slice_current_gib", "slice_headroom_gib",
+                                                   "slice_control_dropins",
                                                    "gpus", "envs", "worktree_root", "reservations",
                                                    "agent_rotation")}
                                 | {"holders": v.get("holders", []), "queue": v.get("queue", []),
@@ -1338,6 +1339,10 @@ def cmd_status(a) -> int:
             continue
         print(f"{h['name']}{tag}: cores {h['cores']}  memory {_gib(h['mem_avail_gib'])} available  "
               f"{_slice_text(h)}  lease {'ok' if h['lease_ok'] else 'unknown'}  predicted drain {_fmt_in((v.get('drain') or s['now']) - s['now'])}")
+        for x in h.get("slice_control_dropins") or []:
+            print(f"  WARNING jobs slice limit set by a persistent set-property drop-in, which outranks the slice file "
+                  f"and every --runtime change: {x} (change it with `systemctl --user set-property shoal-jobs.slice "
+                  f"...` without --runtime, or remove it and daemon-reload)")
         for g in h["gpus"]:
             print(f"  gpu {g['uuid']} {g['vendor']} {_gib(g['vram_gib'])} {g.get('arch') or ''}".rstrip())
         if h["envs"]:
