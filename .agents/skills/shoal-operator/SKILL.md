@@ -144,11 +144,14 @@ End it with `shoal maintenance off --server <host>`, then wake any role that did
 ## A long queue of GPU work
 
 When GPU work is expected to keep a host busy for hours, arm the idle-GPU watch on that host:
-`shoal gpu-watch on --shoal <id> --for 12h --notify <lead role>` (`--gpus <uuid>,...` for some of its GPUs).
-It tells you once per idle episode (a `GPU-IDLE` msg to `user`), mails a role whose reservation waits on another
-host that these GPUs fit, and may ask a free model whether one role or the lead should hear about it. It never
-wakes a role unless you pass `--wake-after N`, and mails roles only in a `workwake` shoal. `shoal gpu-watch status`
-shows what it found and decided; `shoal gpu-watch off --all` when the queue is done (it also ends at `--for`).
+`shoal gpu-watch on --shoal <id> --for 12h --notify <lead role>` (`--gpus <uuid>,...` for some of its GPUs,
+`--no-wake` to never wake a role). It treats a GPU held by a lease yet idle like an unheld one, mails the holder or
+the owner of a reservation waiting elsewhere first, asks a budgeted model only after `--model-min`, and wakes a role
+only after that model found runnable work the mailed role left alone. Its routine notes to you are async info
+prefixed `GPU-WATCH:`; only `GPU-WATCH ESCALATE:` (a request, at most once per idle episode) needs you: the steps did
+not get the GPUs used. `shoal gpu-watch status` shows what it found and spent, `shoal gpu-watch report` how each step
+did; `shoal gpu-watch off --all` when the queue is done (it also ends at `--for`). Update `[gpu_watch] free_model`
+in the host config when a better free model appears.
 
 ## Inbox
 

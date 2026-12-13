@@ -167,7 +167,7 @@ def openchamber_bin() -> str:
 PROMPT_INLINE_MAX = 100_000  # Linux caps one argv string at 128 KiB
 
 
-def call_opencode(model: str, prompt: str, workdir: str, timeout: float) -> str:
+def call_opencode(model: str, prompt: str, workdir: str, timeout: float, usage: dict | None = None) -> str:
     """One model call through the OpenChamber-managed opencode server; returns the reply text.
 
     opencode 2's own CLI (`opencode run`, `models`, `session`) starts a second server on the same
@@ -175,7 +175,10 @@ def call_opencode(model: str, prompt: str, workdir: str, timeout: float) -> str:
     ("Step interrupted", then "The server restarted while you were working"). Measured
     2026-09-27: every digest run interrupted the one lane mid-step, six times in an hour. So the
     matcher never starts its own server: it creates a session on the server OpenChamber runs and
-    sends the prompt there (`openchamber session create/send --wait --last-assistant --json`)."""
+    sends the prompt there (`openchamber session create/send --wait --last-assistant --json`).
+
+    `usage`, when given, receives what the reply reports about its own spend before the session is deleted: the
+    assistant message's `cost` (USD) and `tokens`, when present (absent keys mean the route did not report them)."""
     os.makedirs(workdir, exist_ok=True)
     workdir = os.path.abspath(workdir)
     oc = openchamber_bin()
@@ -213,6 +216,10 @@ def call_opencode(model: str, prompt: str, workdir: str, timeout: float) -> str:
         raise _classify(r.stderr or r.stdout)(f"{model}: rc={r.returncode} "
                                               f"{(r.stderr or r.stdout).strip()[-200:]}") from exc
     last = d.get("lastAssistantMessage") or {}
+    if usage is not None:
+        for k in ("cost", "tokens"):
+            if last.get(k) is not None:
+                usage[k] = last[k]
     text = last.get("text") or ""
     if d.get("status") != "ok" or not text:
         why = json.dumps(last.get("error") or d.get("error") or d.get("sessionStatus") or d)[:200]

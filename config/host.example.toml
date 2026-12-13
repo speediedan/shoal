@@ -144,15 +144,22 @@
 # psi_guard_seconds = 30
 # psi_guard_cooldown_s = 300
 
-# The opt-in idle-GPU watch (`shoal gpu-watch`): the free models its tier 2 tries in order, caps per armed set per UTC
-# day (each model route tried counts as one call), and the longest wait between two evaluations of one idle episode.
-# Defaults: model "opencode/muse-spark-1.3-contributor-free", fallbacks ["opencode-go/muse-ember-1.1-free"], 8, 3, 240
+# The opt-in idle-GPU watch (`shoal gpu-watch`). Its L2 model evaluation uses `model` (paid) until today's paid
+# budget for an armed set is spent (USD when the route reports cost, else calls), then `free_model` for the rest of
+# the UTC day; keep free_model current. Caps per armed set per UTC day, and the ladder's default thresholds in minutes
+# (`gpu-watch on` flags override them per set).
 # [gpu_watch]
-# model = "opencode/muse-spark-1.3-contributor-free"
-# fallbacks = ["opencode-go/muse-ember-1.1-free"]
+# model = "opencode/muse-spark-1.3-contributor"
+# free_model = "opencode-go/muse-ember-1.1-free"
+# paid_budget_usd_day = 0.5
+# paid_budget_calls_day = 10
 # model_calls_day = 8
 # role_msgs_day = 3
-# max_backoff_min = 240
+# wakes_day = 2
+# model_min = 20
+# wake_grace_min = 30
+# escalate_grace_min = 30
+# recheck_min = 120
 
 # Repositories whose .shoal/lifecycle.toml [hooks] this host runs (docs/lifecycle.md). Hooks are code
 # execution from repository content, so they are ignored for any repository not listed. Default: []
