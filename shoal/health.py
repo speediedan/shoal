@@ -1911,6 +1911,73 @@ def signin_retarget(spec: ShoalSpec, role, extra: tuple[str, ...]) -> tuple[tupl
             f"account {accounts.name(eco, acct)} -> {accounts.name(eco, to)} ({why})")
 
 
+def signout_hold(spec: ShoalSpec, role, extra: tuple[str, ...], state: dict, dry_run: bool = False) -> str:
+    """"" when a restart of `role` with `extra` may go ahead; else the action line of a restart held because the account
+    it would start on is known to be signed out and no other account of its provider could take it (signin_retarget
+    found none): no session can start there, and a launch that dies at start reads as a dead role again, so the quorum
+    would relaunch it into the same wall every few minutes (2026-12-13: three silent relaunches of a lead overnight).
+    The operator is paged once per account and reason (`state["signout_paged"]`); the role restarts on the first run
+    after a sign-in."""
+    eco, acct = restart_account(role, extra)
+    why = accounts.signed_out(eco, acct)
+    if not why:
+        return ""
+    key = f"{eco}/{acct}|{why}"
+    paged = state.setdefault("signout_paged", {})
+    line = (f"restart held: account {accounts.name(eco, acct)} is signed out ({why}) and no other {eco} account can take "
+            f"it; sign in with `{accounts.signin_remedy(eco, acct)}` on {config.server()}")
+    if paged.get(role.slug) == key:
+        return line
+    if not dry_run:
+        paged[role.slug] = key
+    return line + "; " + page_user(spec, f"{role.slug}: {line}", state, dry_run)
+
+
+def signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool = False) -> list[str]:
+    """Page the operator once when a Claude account on this host comes within each of accounts.SIGNIN_WARN_DAYS of its
+    sign-in limit (accounts.signin_limit), with the command that signs it in again. One record per host
+    (`signin_limit_paged.json` beside the sign-in record), so every shoal's quorum on the host pages it once; a new
+    login (a new limit) starts over. Returns what it paged."""
+    import time
+    out = []
+    try:
+        names = [("claude", a) for a in accounts.of("claude")]
+    except Exception:  # noqa: BLE001 - no account settings: nothing to watch
+        return out
+    path = os.path.join(os.path.dirname(accounts.signin_path()), "signin_limit_paged.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+        doc = doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        doc = {}
+    now, changed = time.time(), False
+    for eco, acct in names:
+        lim = accounts.signin_limit(eco, acct)
+        if lim is None or lim <= now:
+            continue  # none kept, or already passed: signed out, which the restart hold pages
+        k = f"{eco}/{acct}"
+        rec = doc.get(k) if isinstance(doc.get(k), dict) and doc[k].get("limit") == lim else {"limit": lim, "sent": []}
+        due = [d for d in accounts.SIGNIN_WARN_DAYS if lim - now <= d * 86400 and d not in rec["sent"]]
+        if not due:
+            continue
+        text = (f"account {accounts.name(eco, acct)} on {config.server()}: {accounts.signin_limit_text(lim, now)}; "
+                f"after it every session on it dies at start. Sign in again before then: "
+                f"`{accounts.signin_remedy(eco, acct)}`")
+        out.append(page_user(spec, text, state, dry_run))
+        rec["sent"] = sorted(set(rec["sent"]) | set(due))
+        doc[k], changed = rec, True
+    if changed and not dry_run:
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            with open(path + ".tmp", "w") as fh:
+                json.dump(doc, fh)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
+    return out
+
+
 def rebalance(spec: ShoalSpec, role) -> tuple[str, ...]:
     """`[accounts] rebalance`: (the restart argument, what it does, kind, the account left) to start this role's
     automatic restart on the account `balance_pick` moves it to within its provider (the quota handoff's pick: one
@@ -2827,11 +2894,19 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 # its recorded arguments may name the account the failure was on: off it when it is signed out
                 extra_, moved_ = signin_retarget(spec, role_, tuple(c.get("extra") or ())) if role_ is not None \
                     else (tuple(c.get("extra") or ()), "")
+                held = signout_hold(spec, role_, extra_, state, dry_run) if role_ is not None else ""
+                if held:
+                    acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:restart", held))
+                    break
                 ch = context_restart(spec, spec_path, role_, dry_run, extra_)
                 if moved_ and not ch.startswith("FAILED"):
                     ch += f"; {moved_}"
             elif action == "restart":
                 moved = rebalance(spec, role_)
+                held = signout_hold(spec, role_, tuple(moved[:1]), state, dry_run) if role_ is not None else ""
+                if held:
+                    acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:restart", held))
+                    break
                 ch = context_restart(spec, spec_path, role_, dry_run, moved[:1])
                 if moved and not ch.startswith("FAILED"):
                     ch += f"; {moved[1]}"
@@ -2940,6 +3015,11 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         # a group duty: every host's quorum sees the same ledger, so only home sends it
         acts.append(("user", "user-waits digest", page_user(spec, "roles waiting on you: " + "; ".join(waits), state, dry_run)))
         state["digest_day"] = today
+    try:
+        for ch in signin_limit_pages(spec, state, dry_run):
+            acts.append(("user", "sign-in limit", ch))
+    except Exception as exc:  # noqa: BLE001 - never breaks a health run
+        acts.append(("health", "sign-in limit", f"skipped ({str(exc)[:80]})"))
     if view.user_offline() is None and state.get("deferred_pages"):
         dp = state.pop("deferred_pages")
         acts.append(("user", "deferred pages", page_user(spec, f"{len(dp)} pages deferred while offline: "
