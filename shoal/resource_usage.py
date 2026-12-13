@@ -239,27 +239,36 @@ class FastSampler:
          "cg": {"<cgroup path below the root, short_cg>": {"cur", "peak", "anon", "file", "oom"}, ...},
          "rest": {"n": <units folded>, "cur": <their MiB>},              # small app.slice units
          "top": [{"pid", "uid", "rss_mib", "comm", "cg"}, ...],          # largest RSS first
+         "jobs_slice": {"some10", "full10", "above_s"},                  # shoal-jobs.slice's own memory.pressure
          "errors": [...]}                                                # only when a read failed
 
     Sizes are MiB (rounded), `oom` is memory.events' running oom_kill count, and a field that could not be read is
     absent, never zero. `cg` always holds `system.slice`, every `user.slice/user-<uid>.slice` and every
     `docker-*.scope` under user.slice (rootless containers of any uid); a unit under a user manager's `app.slice` is
     listed while it uses at least `min_mib` and is otherwise counted in `rest`. Closed days are gzipped by the first
-    record of a new UTC day and compressed days older than `retain_days` are removed (compact_events)."""
+    record of a new UTC day and compressed days older than `retain_days` are removed (compact_events).
+
+    With a `guard` (slice_guard.SliceGuard, which `watch` gives it on a host with the shoal package), each record also
+    reads `shoal-jobs.slice`'s own memory pressure (`jobs_slice`, present while the slice runs; `above_s` while its
+    full avg10 is at or above the guard's threshold), and the guard may stop the job thrashing it: the stop is logged
+    at once (`jobs_slice_guard_stop`) and counted in the summary (`guard_stops`)."""
 
     def __init__(self, host, directory, proc="/proc", cgroup_root="/sys/fs/cgroup", retain_days=FAST_RETAIN_DAYS,
-                 min_mib=FAST_MIN_MIB):
+                 min_mib=FAST_MIN_MIB, guard=None):
         self.host, self.dir = host, Path(directory) / host
         self.proc, self.root = proc, cgroup_root
         self.retain_days, self.min_mib = retain_days, min_mib
         self._docker, self._docker_at = [], None
         self._oom_prev = {}  # cgroup path -> the oom_kill count last read
         self.logged = set()
+        self.guard, self.guard_stop = guard, None
         self.reset_window()
 
     def reset_window(self):
         self.win = {"samples": 0, "full_samples": 0, "errors": 0, "avail_min_mib": None, "swap_free_min_mib": None,
                     "some10_max": None, "full10_max": None, "max_cg": None, "oom_kills": {}}
+        if self.guard is not None:
+            self.win.update(jobs_full10_max=None, guard_stops=0)
 
     def docker_scopes(self, now):
         if self._docker_at is None or now - self._docker_at >= DOCKER_RESCAN_S:
@@ -308,6 +317,16 @@ class FastSampler:
         if not rec["cg"]:
             errors.append(f"no cgroup memory readable under {self.root}")
         rec["top"] = top_processes(self.proc)
+        self.guard_stop = None
+        if self.guard is not None:
+            try:
+                g = self.guard.tick(now)
+            except Exception as exc:  # noqa: BLE001 - the guard never stops the record
+                g = {}
+                errors.append(f"jobs slice guard: {str(exc)[:160]}")
+            if g.get("psi"):
+                rec["jobs_slice"] = g["psi"]
+            self.guard_stop = g.get("stop")
         if errors:
             rec["errors"] = errors
         self.new_ooms = self._fold(rec)
@@ -325,6 +344,11 @@ class FastSampler:
             v = rec["psi"].get(field)
             if v is not None and (w[key] is None or v > w[key]):
                 w[key] = v
+        if "jobs_full10_max" in w:
+            v = (rec.get("jobs_slice") or {}).get("full10")
+            if v is not None and (w["jobs_full10_max"] is None or v > w["jobs_full10_max"]):
+                w["jobs_full10_max"] = v
+            w["guard_stops"] += 1 if self.guard_stop and self.guard_stop.get("stopped") else 0
         new_ooms = {}
         for path, m in rec["cg"].items():
             # the largest unit or container (a slice that only sums its children is not a culprit)
@@ -356,6 +380,8 @@ class FastSampler:
                 log({"fast_path_error": e})
         if self.new_ooms:  # rare and decisive: said at once, not only in the next summary
             log({"oom_kill": {"ts": rec["ts"], "cgroups": self.new_ooms, "mem": rec["mem"], "psi": rec["psi"]}})
+        if self.guard_stop:  # as decisive: the journal says which job the guard stopped, and why
+            log({"jobs_slice_guard_stop": self.guard_stop})
         return rec
 
     def summary(self, window_min):
@@ -824,7 +850,7 @@ REEXEC_TRIED_MAX = 32
 PREFLIGHT_TIMEOUT_S = 60
 # what the sampler imports, at once or lazily per sample: each must import cleanly before it re-executes onto them
 PREFLIGHT_MODULES = ("resource_usage", "config", "pool", "pool_cli", "pool_metrics", "pool_reserve", "agent_rotation",
-                     "jobs", "maintenance", "roles", "role_time_adapters")
+                     "jobs", "maintenance", "roles", "role_time_adapters", "slice_guard")
 
 
 def code_files(directory=None):
@@ -927,6 +953,21 @@ def reexec(frm, to, tried):
     return 0
 
 
+def slice_guard(a):
+    """The jobs-slice memory guard for `watch`'s fast path (slice_guard.py), or None: a copied standalone sampler has
+    no shoal package beside it, and `--no-slice-guard` leaves it out (`[jobs] psi_guard = false` turns it off at
+    run time). Its cgroup root is `--cgroup-root` when given, else SHOAL_CGROUP_ROOT or /sys/fs/cgroup."""
+    if config is None or getattr(a, "no_slice_guard", False):
+        return None
+    try:
+        import slice_guard as _sg
+    except Exception as exc:  # noqa: BLE001 - the sampler runs on without it
+        log({"jobs_slice_guard_error": str(exc)[:200]})
+        return None
+    root = getattr(a, "cgroup_root", "/sys/fs/cgroup")
+    return _sg.SliceGuard(root=None if root == "/sys/fs/cgroup" else root)
+
+
 def watch(a, stop=None):
     """The `watch` loop: full samples every `interval` in a thread, fast records every `fast_interval` here, and a
     journal summary every `summary_min`. `stop()` true ends it (tests); a failed full sample ends it with the
@@ -939,7 +980,7 @@ def watch(a, stop=None):
     fast_s = float(getattr(a, "fast_interval", FAST_INTERVAL) or 0)
     fast = (FastSampler(a.host, a.directory, getattr(a, "proc_root", "/proc"),
                         getattr(a, "cgroup_root", "/sys/fs/cgroup"), getattr(a, "fast_retain_days", FAST_RETAIN_DAYS),
-                        getattr(a, "fast_min_mib", FAST_MIN_MIB)) if fast_s > 0 else None)
+                        getattr(a, "fast_min_mib", FAST_MIN_MIB), guard=slice_guard(a)) if fast_s > 0 else None)
     summary_s = float(getattr(a, "summary_min", SUMMARY_MIN) or 0) * 60
     log({"resources_watch_start": {"host": a.host, "directory": str(a.directory), "interval_s": a.interval,
                                    "fast_interval_s": fast_s, "summary_min": summary_s / 60}})
@@ -1101,6 +1142,9 @@ def add_parser(sub):
         if name == "watch":
             q.add_argument("--fast-min-mib", type=float, default=FAST_MIN_MIB,
                            help="an app.slice unit below this many MiB is folded into the record's rest")
+            q.add_argument("--no-slice-guard", action="store_true",
+                           help="do not run the jobs-slice memory guard (slice_guard.py; `[jobs] psi_guard = false` "
+                                "in the host config turns it off without a restart)")
             q.add_argument("--no-reexec", action="store_true",
                            help="keep running the code loaded at start (by default the sampler re-executes itself, "
                                 "between samples, when its code changes on disk)")

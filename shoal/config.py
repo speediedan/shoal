@@ -42,6 +42,9 @@ when neither is importable the file is skipped with one warning on stderr.
                                                                  (lane job memory ceilings; 0 or "": off)
   jobs.research_gpu_no_swap (none)                           true (a `--class research` job that asks for GPUs runs
                                                                  with MemorySwapMax=0 unless it passes --swap)
+  jobs.psi_guard, jobs.psi_guard_full, jobs.psi_guard_seconds, jobs.psi_guard_cooldown_s (none)
+                                                             true, 60, 30, 300 (`resources watch` stops the job thrashing
+                                                                 shoal-jobs.slice: see jobs_psi_guard())
 
 `lease_cmd` falls back to `GPU_LEASE_CMD` when `SHOAL_LEASE_CMD` is unset.
 
@@ -545,6 +548,31 @@ def jobs_research_gpu_no_swap() -> bool:
     if isinstance(v, bool):
         return v
     return str(v).strip().lower() not in ("0", "false", "no", "off")
+
+
+PSI_GUARD_DEFAULTS = {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0}
+
+
+def jobs_psi_guard() -> dict:
+    """`[jobs] psi_guard*` in the host config: the jobs-slice memory guard `resources watch` runs (slice_guard.py).
+    {"enabled": `psi_guard` (default true; false, 0, no or off turns it off), "full": `psi_guard_full` (the slice's
+    `full` avg10 memory pressure, percent, default 60), "seconds": `psi_guard_seconds` (how long it must stay there,
+    default 30), "cooldown_s": `psi_guard_cooldown_s` (at most one stop per this many seconds, default 300)}. A value
+    that is not a positive number keeps its default."""
+    v = file_values().get("jobs") or {}
+    v = v if isinstance(v, dict) else {}
+    out = dict(PSI_GUARD_DEFAULTS)
+    on = v.get("psi_guard", True)
+    out["enabled"] = on if isinstance(on, bool) else str(on).strip().lower() not in ("0", "false", "no", "off")
+    for key, name in (("full", "psi_guard_full"), ("seconds", "psi_guard_seconds"),
+                      ("cooldown_s", "psi_guard_cooldown_s")):
+        try:
+            n = float(v[name])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 < n < float("inf") and not isinstance(v[name], bool):
+            out[key] = n
+    return out
 
 
 def summary() -> dict:

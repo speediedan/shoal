@@ -494,6 +494,13 @@ shoal job run --shoal $S --slug <role> --name <job> --class research --place aut
   `THROTTLED` when its own `full` avg60 is 50% or more: it reads `active` but stalls on memory. `job wait` prints
   `JOB-THROTTLED` once; health logs a WARN (`job-throttled`) and pages if it lasts 30 min. Stop a job sharing the
   slice, or raise `[jobs] slice_memory_high` in the host config.
+- The jobs-slice memory guard (in `resources watch`, the `shoal-resources` user service) stops the job thrashing
+  `shoal-jobs.slice` when the slice's own `full` memory pressure (avg10) stays at or above 60% for 30 s: the job unit
+  in the slice with the most reclaim (`pgscan`), else the largest, at most one per 5 min, never anything outside the
+  slice. You get a page (`GUARD-STOP <unit> on <host>: ...`, with the pressure and the job's memory peak), its role a
+  ledger msg, and its `job wait` reads `JOB-VERDICT ... result=guard-stop`. Tune or turn it off under `[jobs]` in the
+  host config: `psi_guard = false`, `psi_guard_full = 60`, `psi_guard_seconds = 30`, `psi_guard_cooldown_s = 300`
+  (read each tick; no restart). The journal line is `jobs_slice_guard_stop`.
 - `job run --alert-re REGEX --stall-min N [--stall-paths DIR[:DIR...]]` watches a job that can stop working without
   exiting (a fault caught and logged, one card of a pool out of memory, a hang). A scanner inside the unit records an
   alert on a new log line matching REGEX, or after N minutes with nothing written to the log or under the paths (a

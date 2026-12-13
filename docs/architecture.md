@@ -576,7 +576,7 @@ work only offers to them or to `*`; `fill=none` roles never claim.
 | --- | --- | --- | --- |
 | `ledger-watch` | setsid-detached, then in a scope of its own (`shoal-watch-<slug>-<pid>.scope`, §7 Claude daemon) (Claude: `--wake direct`; opencode: `--wake send:<own id>`; muse/codex: `--wake exec:<own id>`), or an in-session background command (Claude under `direct_wake: dead`: `--wake exit`) | its own session, for work only | sidecar pid; health `watcher-dead`; a hold for an attached client, health `wakes-held` (§7) |
 | wait waiter (CI, lease, job) | an in-session background command, head-pinned, with verdict lines | its own session | a missing verdict; health `wait-resolved`, `wait-validity` |
-| job unit and `job wait` | a `systemd-run --user` transient unit in `shoal-jobs.slice`, with a `MemoryHigh` cap and a `MemoryMax` ceiling | its own session, through the waiter | `JOB-VERDICT` line (`result=oom-kill` when a memory ceiling killed it); unit state; on another host, `HOST-REBOOTED` when its boot id changed under the job |
+| job unit and `job wait` | a `systemd-run --user` transient unit in `shoal-jobs.slice`, with a `MemoryHigh` cap and a `MemoryMax` ceiling | its own session, through the waiter | `JOB-VERDICT` line (`result=oom-kill` when a memory ceiling killed it, `result=guard-stop` when the jobs-slice memory guard stopped it); unit state; on another host, `HOST-REBOOTED` when its boot id changed under the job |
 | `health-a`, `health-b` | systemd user timers | roles (through adapters), the maintainer | each checks the other's tick |
 | lanes, pipeline, digest, reconcile, weekly report | systemd user timers | the health adapters (sensor fires) | `/tmp/<id>/tick-<job>` older than three intervals |
 
@@ -678,6 +678,35 @@ own cgroup and of its parent slice (`some` and `full`, avg10/avg60, from the uni
 `JOB-THROTTLED <unit>: ...` line (and a `job-throttled` event) the first time it sees that, and a note beside the
 verdict. Health raises `job-throttled` for a throttled job of the group on its own host: a WARN line at first sight,
 a page if it is still throttled 30 min later.
+
+**The jobs-slice memory guard.** A slice held at its ceiling can take the host with it, and nothing else acts in
+time (measured 2026-12-12 on a 62 GiB host with 2 GiB swap: a GPU capture sat at the slice's ceiling for 20+
+minutes and the slice, then the whole host, livelocked in reclaim, memory PSI full 97% while `MemAvailable` still read
+about 20% because it counted hot page cache, until the kernel's global OOM killer fired; later that day two jobs sat
+pinned at the ceiling for one to two hours at full 30 to 60%, GPUs idle, starving their neighbours, until a human
+stopped them. earlyoom, which fires below 4% available, never acted, and systemd-oomd cannot watch a user slice on
+systemd 249). `resources watch` therefore runs a guard on its fast path (`shoal/slice_guard.py`, every 2 s, no
+sudo): it reads `shoal-jobs.slice`'s own `memory.pressure` (the slice's `ControlGroup`, as `jobs.slice_usage_script`
+finds it, looked up at most every 5 min and kept when systemd cannot be asked; under `SHOAL_CGROUP_ROOT` or
+`/sys/fs/cgroup`) into each fast record (`jobs_slice`). When the slice's `full` avg10 stays at or above `[jobs]
+psi_guard_full` (60%) for `psi_guard_seconds` (30 s) with no dip, it picks the job unit in the slice with the most
+reclaim over that window (the child cgroup's `memory.stat` `pgscan` delta), or, where the kernel reports no
+`pgscan`, the one with the largest `memory.current`, and runs `systemctl --user stop <unit>`. Only a direct child of
+the slice named like a job unit (`shoal-*.service`) is a candidate: never the slice, a session, a watcher or
+anything outside it. At most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must hold
+for a fresh window before the next. Before the stop it writes why to `<unit>.guard` beside the job's rc file (under
+`~/shoal-jobs` for a job started there from another host, which `remote_state` and `host_paths` read): the slice's
+pressure, the window, how the job was picked and its memory peak (`memory.peak`, else the largest `memory.current`
+seen). `job wait` then prints `JOB-VERDICT <unit> result=guard-stop exit=<rc|-> (stopped by the shoal-jobs.slice
+memory guard ...: re-run it on a host with a larger slice or cut its resident memory, and declare --memory-gib N)`
+and exits 1, and `job status` shows `GUARD-STOPPED` for it; a record older than the run's start is ignored. The
+owner is found from the unit's name (`jobs.unit_owner`: the shoal whose state dir holds the job's record, else the
+shoal whose spec has a role the name continues with). Its role gets a ledger msg from `shoal` (kind `health`), the
+operator a page (`health.page_user`; a plain ledger msg to `user` while they are offline), both in a background
+thread so a slow ledger push never delays a sample, and a `job-guard-stop` event is emitted. The service's journal
+gets one `jobs_slice_guard_stop` line, and the 15-minute `resources_summary` carries `jobs_full10_max` and
+`guard_stops`. `[jobs] psi_guard = false` turns it off without a restart (the host config is read each tick);
+`resources watch --no-slice-guard` leaves it out; a copied standalone sampler has none.
 
 **A job that stops working without exiting raises an alert.** A fit that catches and logs a device fault, a pool whose
 one card ran out of memory while the rest of its chain runs on, or a hung collective leaves its unit `active`, and a
@@ -3265,7 +3294,8 @@ cgroup), so it keeps recording through a memory wedge that stops process creatio
 15-second sampler had no per-cgroup memory or PSI when a host livelocked). Fast records go to
 `fast-YYYYMMDD.jsonl` beside the events, gzipped when the day closes and kept `--fast-retain-days` (7); the format
 is in [resource telemetry](resources.md). The service's journal gets only its start, errors, an `oom_kill` line
-when a cgroup's count rises and a summary every `--summary-min` (15), never each sample.
+when a cgroup's count rises and a summary every `--summary-min` (15), never each sample. The fast path also runs
+the jobs-slice memory guard (Job memory ceilings above), which may stop one job unit in `shoal-jobs.slice`.
 
 `watch` follows its own code. It imports the reservation sweep once, so a sweep fix reached a running sampler only
 by a restart (measured 2026-12-04: one host's sampler had run 10 days on code from before several fixes, and a

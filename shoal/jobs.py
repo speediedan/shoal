@@ -24,8 +24,9 @@ target read whichever of the data dir and ~/shoal-jobs holds the newer run.
 The command runs inside a wrapper that writes its exit code to a status file, because a
 collected transient unit forgets its result. `wait` prints exactly one verdict line on
 every designed exit: JOB-VERDICT <unit> result=success|failed exit=<rc> | result=oom-kill (its memory
-ceiling was reached) | UNIT-GONE-NO-STATUS | HOST-REBOOTED (another host's boot id changed under the job)
-| TIMEOUT | NOT-FOUND, followed by the log tail. An `ExecStopPost` writes the unit's result
+ceiling was reached) | result=guard-stop (the jobs-slice memory guard stopped it, slice_guard.py) |
+UNIT-GONE-NO-STATUS | HOST-REBOOTED (another host's boot id changed under the job) | TIMEOUT | NOT-FOUND, followed by
+the log tail. An `ExecStopPost` writes the unit's result
 (`$SERVICE_RESULT`) beside the exit code, so an OOM kill is named even after the unit is collected.
 
 A job fits inside the slice: its MemoryHigh is capped at the slice's, its MemoryMax at the slice's less a reserve
@@ -166,7 +167,9 @@ def paths(sid: str, unit: str) -> dict[str, str]:
             "out": os.path.join(jdir, f"{unit}.out"),
             # the alert scanner's output and spec (job_alert.py), and how much of it a waiter or watcher here reported
             "alert": os.path.join(sdir, f"{unit}.alert"), "alert_spec": os.path.join(sdir, f"{unit}.alert-spec"),
-            "alert_seen": os.path.join(sdir, f"{unit}.alert-seen")}
+            "alert_seen": os.path.join(sdir, f"{unit}.alert-seen"),
+            # why the jobs-slice memory guard stopped it (slice_guard.py), read by `wait` for its verdict
+            "guard": os.path.join(sdir, f"{unit}.guard")}
 
 
 def _systemctl(*argv: str) -> subprocess.CompletedProcess:
@@ -603,10 +606,10 @@ def remote_paths(unit: str, home: str = "") -> dict[str, str]:
             "granted": f"{base}/{unit}.granted",
             "claim": f"{base}/{unit}.claim", "out": f"{base}/{unit}.out",
             "alert": f"{base}/{unit}.alert", "alert_spec": f"{base}/{unit}.alert-spec",
-            "alert_py": f"{base}/{unit}.alert.py"}
+            "alert_py": f"{base}/{unit}.alert.py", "guard": f"{base}/{unit}.guard"}
 
 
-HOST_KEYS = ("log", "rc", "result", "granted", "claim", "out", "alert")
+HOST_KEYS = ("log", "rc", "result", "granted", "claim", "out", "alert", "guard")
 
 
 def _newest(d: dict) -> float:
@@ -759,14 +762,16 @@ def remote_state(host: str, unit: str, timeout: float = 30) -> dict[str, str]:
               f'echo ---; if [ -n "$cg" ]; then cat "$r$cg/memory.pressure" 2>/dev/null; fi; '
               f'echo ---; if [ -n "$cg" ]; then cat "$r$(dirname "$cg")/memory.pressure" 2>/dev/null; fi; '
               # the alert scanner's file: its last records (job_alert.py); each carries its own sequence number
-              f"echo ---; tail -n {ALERT_TAIL} {rp['alert']} 2>/dev/null; true")
+              f"echo ---; tail -n {ALERT_TAIL} {rp['alert']} 2>/dev/null; "
+              # the jobs-slice memory guard's record when it stopped the unit (slice_guard.py)
+              f"echo ---; cat {rp['guard']} 2>/dev/null; true")
     try:
         r = _ssh(host, script, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     if r.returncode != 0:
         return {}
-    parts = (r.stdout.split("---\n") + [""] * 10)[:10]
+    parts = (r.stdout.split("---\n") + [""] * 11)[:11]
     d = {}
     for line in parts[0].splitlines():
         k, _, v = line.partition("=")
@@ -777,6 +782,7 @@ def remote_state(host: str, unit: str, timeout: float = 30) -> dict[str, str]:
     d["ControlGroup"] = parts[6].strip()
     d["pressure"] = pressure_from(d["ControlGroup"], parts[7], parts[8]) if d["ControlGroup"] else {}
     d["alerts"] = parse_alerts(parts[9])
+    d["guard"] = parse_guard(parts[10])
     return d
 
 
@@ -951,6 +957,111 @@ class ThrottleWatch:
                 f"{self.peak:.0f}%): it may have run slow for lack of memory, not for its own work")
 
 
+# ---- the jobs-slice memory guard (slice_guard.py) -------------------------------------------------------
+# `resources watch` stops the job that thrashes `shoal-jobs.slice` (slice_guard.py) and first writes why to
+# `<unit>.guard` beside the job's rc file (or under ~/shoal-jobs for a job started here from another host), so its
+# `wait` names the guard in the verdict instead of reading a stop as `result=failed` or `UNIT-GONE-NO-STATUS`.
+
+def slice_cgroup() -> str:
+    """`shoal-jobs.slice`'s cgroup path as systemd gives it (`ControlGroup`, below the cgroup root), or "" when the
+    slice is not running or the user manager cannot be asked. The lookup slice_usage_script makes, in Python."""
+    try:
+        r = _systemctl("show", "-p", "ControlGroup", "--value", JOBS_SLICE)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def unit_owner(unit: str) -> dict:
+    """{"sid", "slug", "name", "meta"} of a job unit (`shoal-<sid>-<slug>-<name>`, unit_name) on this host: the shoal
+    whose state dir holds its record, else (a job started here from another host, whose record stays there) the
+    shoal whose spec in the ledger clone has a role the rest of the name starts with; {} when neither is found."""
+    unit = unit[:-len(".service")] if unit.endswith(".service") else unit
+    if not unit.startswith(UNIT_PREFIX + "-"):
+        return {}
+    parts = unit.split("-")[1:]
+    cands = ["-".join(parts[:n]) for n in range(1, len(parts))]
+    for sid in cands:
+        meta_path = os.path.join(state_dir(sid), "jobs", f"{unit}.json")
+        try:
+            with open(meta_path) as fh:
+                m = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict):
+            return {"sid": sid, "slug": str(m.get("slug") or ""), "name": str(m.get("name") or ""), "meta": m}
+    try:
+        from layout import spec_path
+        from roles import ShoalSpec
+        root = config.ledger_dir()
+    except Exception:  # noqa: BLE001 - no ledger clone here: the unit stays unattributed
+        return {}
+    for sid in cands:
+        path = spec_path(root, sid)
+        if not os.path.isfile(path):
+            continue
+        try:
+            spec = ShoalSpec.load(path)
+        except Exception:  # noqa: BLE001
+            continue
+        rest = unit[len(f"{UNIT_PREFIX}-{sid}-"):]
+        for slug in sorted((r.slug for r in spec.roles), key=len, reverse=True):
+            if rest.startswith(f"{slug}-"):
+                return {"sid": sid, "slug": slug, "name": rest[len(slug) + 1:], "meta": {}}
+    return {}
+
+
+def guard_path(unit: str, owner: dict | None = None) -> str:
+    """Where the guard's record for `unit` goes: beside its rc file when this host holds its record (unit_owner), else
+    in ~/shoal-jobs, where a job started here over ssh writes its rc (remote_paths; host_paths reads it there)."""
+    owner = unit_owner(unit) if owner is None else owner
+    if owner.get("meta") and not owner["meta"].get("host"):
+        return paths(owner["sid"], owner["meta"].get("unit") or unit)["guard"]
+    return remote_paths(unit, os.path.expanduser("~"))["guard"]
+
+
+def write_guard(path: str, rec: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(rec, fh)
+    os.replace(tmp, path)
+
+
+def parse_guard(text: str) -> dict:
+    try:
+        rec = json.loads(text or "")
+    except ValueError:
+        return {}
+    return rec if isinstance(rec, dict) and rec.get("unit") else {}
+
+
+def read_guard(path: str, meta: dict | None = None) -> dict:
+    """The guard's record for this run of a job, or {}: one older than the run's start (meta's started_utc) is a
+    previous run's."""
+    rec = parse_guard(_read_raw(path)) if path else {}
+    return guard_of_run(rec, meta)
+
+
+def guard_of_run(rec: dict, meta: dict | None = None) -> dict:
+    started = str((meta or {}).get("started_utc") or "")
+    if rec and started and str(rec.get("ts") or "") < started:
+        return {}
+    return rec
+
+
+def guard_detail(rec: dict) -> str:
+    """What the guard measured and what the owner should do: the verdict's explanation, the role's mail and the page."""
+    how = (f"it had the most reclaim in the slice ({rec['pgscan_delta']} pages scanned over the window)"
+           if rec.get("picked_by") == "pgscan" else "it held the most memory in the slice")
+    peak = rec.get("peak_bytes") or rec.get("current_bytes")
+    return (f"stopped by the {JOBS_SLICE} memory guard at {rec.get('ts', '?')}: the slice's full memory pressure "
+            f"stayed at or above {rec.get('threshold', '?')}% (avg10) for {rec.get('sustained_s', '?')} s, peak "
+            f"{rec.get('full10_max', '?')}%, and {how}; its memory peak {gib(peak)}. Re-run it on "
+            f"a host with a larger slice ([jobs] slice_memory_high in that host's config) or cut its resident memory, "
+            f"and declare --memory-gib N so the slice check refuses it where it cannot fit")
+
+
 def _emit(sid: str, slug: str, kind: str, note: str, extra: dict | None = None) -> None:
     """One watch_event; `extra` adds structured fields (a placement's hosts and predicted starts)."""
     try:
@@ -1033,7 +1144,7 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
     rargv += ["/bin/bash", "-c", inner, "shoal-job"] + cmd
     launch = " ".join(shlex.quote(x) for x in rargv)
     script = (f"test -d {shlex.quote(cwd)} || {{ echo 'no such remote cwd: {cwd}' >&2; exit 3; }}; "
-              f"mkdir -p {shlex.quote(os.path.dirname(rp['log']))} && rm -rf {rp['rc']} {rp['result']} {rp['granted']} {rp['claim']} {rp['alert']} && "
+              f"mkdir -p {shlex.quote(os.path.dirname(rp['log']))} && rm -rf {rp['rc']} {rp['result']} {rp['granted']} {rp['claim']} {rp['alert']} {rp['guard']} && "
               f"{stage_alert}"
               f"printf '\\n### job {unit} start on %s\\n' \"$(date -u +%FT%TZ)\" >> {rp['log']} && {slice_sh + ' && ' if slice_sh else ''}{launch}")
     if a.dry_run:
@@ -1297,7 +1408,7 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
     os.makedirs(p["sdir"], exist_ok=True)
     if slice_name:
         ensure_slice(high, mx, swap=swap)
-    for f in (p["rc"], p["result"], p["granted"], p["alert"], p["alert_seen"]):
+    for f in (p["rc"], p["result"], p["granted"], p["alert"], p["alert_seen"], p["guard"]):
         if os.path.exists(f):
             os.remove(f)
     if os.path.isdir(p["claim"]):
@@ -1453,7 +1564,11 @@ def _wait_remote(a, unit: str, meta: dict) -> int:
                     time.sleep(a.poll)
                     continue
                 rc = int(st["rc"]) if (st.get("rc") or "").lstrip("-").isdigit() else None
-                if unit_result(st.get("result") or "") == "oom-kill":
+                guard = guard_of_run(st.get("guard") or {}, meta)
+                if guard:
+                    verdict = (f"JOB-VERDICT {unit} result=guard-stop exit={rc if rc is not None else '-'} "
+                               f"({guard_detail(guard)})")
+                elif unit_result(st.get("result") or "") == "oom-kill":
                     verdict = (f"JOB-VERDICT {unit} result=oom-kill exit={rc if rc is not None else '-'} "
                                f"({oom_detail(meta)}; see {host} journal for {unit}.service)")
                 elif rc is not None:
@@ -1481,7 +1596,7 @@ def _wait_remote(a, unit: str, meta: dict) -> int:
                 end = float(st["rc_mtime"]) if (st.get("rc_mtime") or "").isdigit() else None
                 _placed_verdict(a, unit, meta, rc, st.get("granted", ""), end)
                 _emit(a.sid, a.slug or "?", "job-verdict", verdict[len("JOB-VERDICT "):][:160])
-                return 0 if rc == 0 else 1
+                return 0 if rc == 0 and not guard else 1
         if deadline and time.time() > deadline:
             print(f"JOB-VERDICT {unit} TIMEOUT after {a.timeout_min:g} min (job still running; re-arm to keep following)")
             return 5
@@ -1529,7 +1644,11 @@ def _wait_local(a, unit: str, p: dict, meta: dict) -> int:
                 time.sleep(a.poll)
                 continue
             result = unit_result(_read(p.get("result"))) or st.get("Result") or ""
-            if result == "oom-kill":
+            guard = read_guard(p.get("guard", ""), meta)
+            if guard:
+                verdict = (f"JOB-VERDICT {unit} result=guard-stop exit={rc if rc is not None else '-'} "
+                           f"({guard_detail(guard)})")
+            elif result == "oom-kill":
                 verdict = (f"JOB-VERDICT {unit} result=oom-kill exit={rc if rc is not None else '-'} "
                            f"({oom_detail(meta)}; see `journalctl --user -u {unit}.service`)")
             elif rc is not None:
@@ -1548,7 +1667,7 @@ def _wait_local(a, unit: str, p: dict, meta: dict) -> int:
                 end = os.path.getmtime(p["rc"]) if rc is not None else None
                 _placed_verdict(a, unit, meta, rc, _read(p.get("granted")), end)
             _emit(a.sid, a.slug or "?", "job-verdict", verdict[len("JOB-VERDICT "):][:160])
-            return 0 if rc == 0 else 1
+            return 0 if rc == 0 and not guard else 1
         if deadline and time.time() > deadline:
             print(f"JOB-VERDICT {unit} TIMEOUT after {a.timeout_min:g} min (job still running; re-arm to keep following)")
             return 5
@@ -1636,8 +1755,17 @@ def cmd_status(a) -> int:
         print(f"{m['unit']}: {st.get('ActiveState', '?')}/{st.get('SubState', '?')}{' THROTTLED' if pr.get('throttled') else ''} "
               f"rc={rc} started={m['started_utc']}{granted}{_swap_text(m)} :: {' '.join(m['cmd'])[:80]}"
               + (f"\n    last: {last}" if last else "") + (f"\n    {pressure_text(pr)}" if pr else "")
+              + _status_guard(a.sid, m, st)
               + _status_alerts(m, job_alerts(a.sid, m["unit"], m)))
     return 0
+
+
+def _status_guard(sid: str, m: dict, st: dict) -> str:
+    """`status`'s line for an ended local job the jobs-slice memory guard stopped (slice_guard.py)."""
+    if st.get("ActiveState") in ("active", "activating"):
+        return ""
+    rec = read_guard(host_paths(m["unit"], paths(sid, m["unit"])).get("guard", ""), m)
+    return f"\n    GUARD-STOPPED: {guard_detail(rec)}" if rec else ""
 
 
 def _status_alerts(m: dict, alerts: list[dict]) -> str:

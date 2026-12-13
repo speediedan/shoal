@@ -295,7 +295,7 @@ class FastPath(unittest.TestCase):
         a = argparse.Namespace(resource_cmd="watch", directory=str(self.out), host="host-a", lease_command="",
                                interval=0.05, session_ready="", prom_out="", role_time_spec=[], no_role_time_live=True,
                                retain_days=90, fast_interval=0.01, fast_retain_days=7, summary_min=0.002,
-                               fast_min_mib=64, proc_root=str(self.proc), cgroup_root=str(self.cg))
+                               fast_min_mib=64, proc_root=str(self.proc), cgroup_root=str(self.cg), no_slice_guard=True)
         fake = {"v": 1, "type": "resource_sample", "ts": 1_800_000_000.0, "ts_utc": r.utc(1_800_000_000.0),
                 "host": "host-a", "boot_id": "b", "gpus": [], "gpu_errors": [], "memory": {},
                 "lease_provider": {"ok": False, "error": "none", "known_keys": []}, "leases": [], "queue": []}
@@ -325,7 +325,7 @@ class FastPath(unittest.TestCase):
         a = argparse.Namespace(resource_cmd="watch", directory=str(self.out), host="host-a", lease_command="",
                                interval=0.05, session_ready="", prom_out="", role_time_spec=[], no_role_time_live=True,
                                retain_days=90, fast_interval=0.01, summary_min=0, proc_root=str(self.proc),
-                               cgroup_root=str(self.cg))
+                               cgroup_root=str(self.cg), no_slice_guard=True)
         with patch.object(r, "snapshot", side_effect=RuntimeError("probe broke")), redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError):
                 r.watch(a)
@@ -343,7 +343,7 @@ class Reexec(unittest.TestCase):
         return argparse.Namespace(resource_cmd="watch", directory=str(self.out), host="host-a", lease_command="",
                                   interval=0.05, session_ready="", prom_out="", role_time_spec=[],
                                   no_role_time_live=True, retain_days=90, fast_interval=0.01, fast_retain_days=7,
-                                  summary_min=0, fast_min_mib=64, proc_root=str(self.proc), cgroup_root=str(self.cg))
+                                  summary_min=0, fast_min_mib=64, proc_root=str(self.proc), cgroup_root=str(self.cg), no_slice_guard=True)
 
     def run_watch(self, stamps, preflight=(True, ""), env=None, max_stamps=0):
         """watch() with code_stamp answering `stamps(n)` for its n-th call and os.execv stood in for; returns (rc,
