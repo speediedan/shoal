@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """`shoal gpu-watch` (shoal/gpu_watch.py): the opt-in idle-GPU watch and its measured ladder, on synthetic resource
-samples, a scratch ledger and stubbed facts. Covers idle detection, the busy reset (and a one-sample blip that is not
-one), held-but-idle GPUs going through the ladder with their holder role first, a new lease restarting the count,
+samples, a scratch ledger and stubbed facts. Covers idle detection, the per-GPU busy reset (one busy card never hides
+an idle one; a one-sample blip is not one), held-but-idle GPUs going through the ladder with their holder role first, a new lease restarting the count,
 the waiting-reservation note, L2 only at model_min and again only on new facts or after recheck_min, the verdict
 paths (valid, wake, invalid JSON, no route, ask_lead), the paid budget switching to the free model, L3 wakes only
 after a runnable verdict and its grace (not when the role acted, is mid-turn, with --no-wake, or past the daily cap),
@@ -40,7 +40,11 @@ from ledger import Ledger, View  # noqa: E402
 from roles import Role, ShoalSpec  # noqa: E402
 
 G0, G1 = "GPU-0000-aaaa", "GPU-1111-bbbb"
+# A minute boundary that leaves the whole timeline (L4 and a little more) inside one UTC day: the daily caps and counts
+# reset at midnight, so a run started late in the day must not cross it.
 NOW = float(int(time.time()) // 60 * 60)
+if NOW % 86400 > 86400 - 2 * 3600:
+    NOW -= 3 * 3600
 L2, L3, L4 = NOW + 600, NOW + 600 + 1800, NOW + 600 + 3600  # detection at 10 min idle, model at 20, wake +30, +30
 PAID, FREE = "opencode-go/muse-spark-1.3-contributor", "opencode-go/muse-ember-1.1-free"
 NONE = '{"verdict": "none", "role": "", "reason": "blocked on CI", "message": ""}'
@@ -218,12 +222,34 @@ class Detection(Base):
         write_samples(NOW - 12 * 60, NOW + 120, at=lambda ts: [gpu(G0, util=90 if ts == NOW + 120 else 0), gpu(G1)])
         self.tick(NOW + 125, samples=False)
         self.assertIsNotNone(self.ep())
-        write_samples(NOW - 12 * 60, NOW + 240, at=lambda ts: [gpu(G0, util=90 if ts >= NOW + 225 else 0), gpu(G1)])
+        write_samples(NOW - 12 * 60, NOW + 240, at=lambda ts: [gpu(G0, util=90 if ts >= NOW + 225 else 0),
+                                                               gpu(G1, util=90 if ts >= NOW + 225 else 0)])
         self.tick(NOW + 245, samples=False)
         self.assertIsNone(self.ep())
         end = self.logged("episode-end")[-1]
         self.assertEqual(end["outcome"], "busy")
         self.assertEqual(end["last_step"], "L1-note")
+
+    def test_one_busy_gpu_leaves_the_episode_and_the_other_stays_on_the_ladder(self):
+        self.arm()
+        self.tick(NOW)
+        self.assertEqual(set(self.ep()["holders"]), {G0, G1})
+        write_samples(NOW - 12 * 60, NOW + 240, at=lambda ts: [gpu(G0, util=90 if ts >= NOW + 225 else 0), gpu(G1)])
+        self.tick(NOW + 245, samples=False)
+        self.assertEqual(list(self.ep()["holders"]), [G1])
+        self.assertEqual(self.logged("episode-end"), [])
+        self.assertEqual([e["gpu"] for e in self.logged("gpu-busy")], [G0])
+        self.assertEqual(len(self.msgs("user")), 1)  # the ladder goes on: no second L1 note
+
+    def test_a_busy_gpu_does_not_hide_an_idle_one(self):
+        """The live case: a busy 2070 beside an idle 4090 in an `all` set kept the 4090's episode from ever opening."""
+        self.arm()
+        write_samples(NOW - 12 * 60, NOW, at=lambda ts: [gpu(G0), gpu(G1, util=98, vram=6360)])
+        self.tick(NOW, samples=False)
+        self.assertEqual(list(self.ep()["holders"]), [G0])
+        self.assertIn("1 GPU(s) idle", self.msgs("user")[0]["text"])
+        self.tick(NOW + 120, samples=False)
+        self.assertIsNotNone(self.ep())
 
     def test_held_idle_goes_to_its_holder_role_first(self):
         self.arm("--gpus", G0)
@@ -484,7 +510,8 @@ class Ladder(Base):
         self.replies = [WAKE]
         self.tick(L2)
         self.tick(L3)
-        write_samples(NOW - 12 * 60, L3 + 600, at=lambda ts: [gpu(G0, util=90 if ts >= L3 + 500 else 0), gpu(G1)])
+        write_samples(NOW - 12 * 60, L3 + 600, at=lambda ts: [gpu(G0, util=90 if ts >= L3 + 500 else 0),
+                                                               gpu(G1, util=90 if ts >= L3 + 500 else 0)])
         self.tick(L3 + 600, samples=False)
         r = gw.report(1, now=L3 + 700)
         self.assertEqual(r["episodes"], 1)

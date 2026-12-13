@@ -1080,8 +1080,10 @@ lease is not flagged while it loads, and a change of holder ends the episode (`l
 primary failure mode** (the holder's job died, or it reserved and never launched): held GPUs go through the same
 ladder as unheld ones, with the holder's role as the first target. Only a maintenance window (`maintenance.read_local`)
 skips the watch and ends an episode; missing or stale samples (none for 3 minutes) skip a tick, logged once, and
-leave the episode as it is. The episode ends `busy` when any GPU of the set is busy for 2 consecutive samples; a
-single busy sample is a blip that changes nothing.
+leave the episode as it is. Busy is per GPU (2 consecutive busy samples; a single busy sample is a blip that changes
+nothing): a GPU of the episode that gets busy leaves it (`gpu-busy` in the log) and the rest stay on the ladder, the
+episode ends `busy` only when every GPU in it is busy, and a busy GPU outside the episode never hides an idle one
+beside it (an `all` set on a host whose second card runs a job still sees the idle card).
 
 **The ladder.** No assumed backoff: each step is driven by how long the set has been idle and by whether the facts
 changed. Thresholds are `[gpu_watch]` defaults that `on` flags override per set.

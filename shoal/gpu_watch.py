@@ -706,9 +706,17 @@ def step(name: str, rec: dict, host: str, now: float, cfg: dict, dry: bool, out)
         return  # stale or missing samples say nothing either way: the episode stands
     rec["skip"] = ""
     ep = rec.get("episode")
-    if obs["busy"]:
-        end_episode(name, rec, "busy", now, dry, ",".join(obs["busy"]))
+    # Busy is per GPU: a busy card never hides an idle one beside it. A GPU of the episode that got work leaves it;
+    # the episode ends `busy` only when every GPU in it did. A busy GPU outside the episode changes nothing.
+    gone = [u for u in obs["busy"] if ep and u in (ep.get("holders") or {})]
+    if gone and set(ep["holders"]) <= set(obs["busy"]):
+        end_episode(name, rec, "busy", now, dry, ",".join(gone))
         return
+    for u in gone:
+        ep["holders"].pop(u, None)
+        out(f"{name}: {u} busy again; the episode goes on for {', '.join(ep['holders'])}")
+        if not dry:
+            log(name, "gpu-busy", episode=ep["id"], gpu=u)
     if ep and any(obs["holders"].get(u, "") != h for u, h in (ep.get("holders") or {}).items()):
         end_episode(name, rec, "lease-changed", now, dry)
         ep = None
