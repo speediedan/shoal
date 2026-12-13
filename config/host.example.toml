@@ -135,6 +135,14 @@
 # MemoryHigh also caps its page cache, so a job mapping a store larger than its cap reclaims continuously and, with
 # swap allowed, swaps its anonymous memory out from under the GPU runtime. false keeps swap allowed. Default: true
 # research_gpu_no_swap = true
+# The jobs-slice memory guard (`shoal resources watch`, the shoal-resources user service): when the slice's own `full`
+# memory pressure (avg10) stays at or above psi_guard_full percent for psi_guard_seconds, it stops the one job unit in
+# the slice with the most reclaim (else the largest), at most one per psi_guard_cooldown_s, and tells its role and the
+# operator. false turns it off. Default: true, 60, 30, 300
+# psi_guard = true
+# psi_guard_full = 60
+# psi_guard_seconds = 30
+# psi_guard_cooldown_s = 300
 
 # Repositories whose .shoal/lifecycle.toml [hooks] this host runs (docs/lifecycle.md). Hooks are code
 # execution from repository content, so they are ignored for any repository not listed. Default: []
