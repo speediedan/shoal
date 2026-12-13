@@ -400,10 +400,12 @@ def effective_free(cfg: dict) -> str:
     return st["free_model"] if st.get("replaced") == cfg["free_model"] and st.get("free_model") else cfg["free_model"]
 
 
-def free_check(model: str, prefer: list[str]) -> dict:
-    """matcher.free_replacement over the Zen pricing table, cached under this watch's state for 6 hours."""
+def free_check(model: str, prefer: list[str], free_until: dict) -> dict:
+    """matcher.free_replacement: `[gpu_watch] free_until` end dates, the `opencode models` listing and, for an
+    `opencode/` id, the Zen pricing table; both caches under this watch's state, read at most every 6 hours."""
     import matcher
-    return matcher.free_replacement(model, prefer, os.path.join(state_dir(), "free_pricing.json"), now=_now())
+    return matcher.free_replacement(model, prefer, os.path.join(state_dir(), "free_pricing.json"), now=_now(),
+                                    free_until=free_until, models_cache=os.path.join(state_dir(), "opencode_models.json"))
 
 
 def _now() -> float:
@@ -411,12 +413,13 @@ def _now() -> float:
 
 
 def ensure_free(name: str, spec, cfg: dict) -> str:
-    """The free model to call now, or "" when none is free. Checked before every free call: a model the pricing
-    table lists with a price is not called; the first free replacement (`free_fallbacks` order, then the table's free
+    """The free model to call now, or "" when none is free. Checked before every free call (free_check): a model past
+    its `free_until` date, no longer listed, or priced in the Zen table is not called; the first free replacement
+    (`free_fallbacks` order, then listed -free ids, then the table's free
     rows) is recorded so later ticks use it, logged, and the operator told once (async, GPU-WATCH:) to update
     `[gpu_watch] free_model`. With no replacement the model tier is skipped, said once per model."""
     model = effective_free(cfg)
-    r = free_check(model, list(cfg.get("free_fallbacks") or []))
+    r = free_check(model, list(cfg.get("free_fallbacks") or []), dict(cfg.get("free_until") or {}))
     if r.get("free") is not False:
         return model
     st = _models_state()
@@ -427,7 +430,7 @@ def ensure_free(name: str, spec, cfg: dict) -> str:
             json.dump({"replaced": cfg["free_model"], "free_model": new, "from": model, "at": now_utc(_now())}, fh)
         os.replace(_models_path() + ".tmp", _models_path())
         log(name, "free-model-replaced", old=model, new=new, error=r.get("error", ""))
-        send_user(spec, f"free model {model} is no longer free (the Zen pricing table lists a price): gpu-watch now "
+        send_user(spec, f"free model {model} is no longer free ({r.get('why')}): gpu-watch now "
                         f"uses {new}. Update `[gpu_watch] free_model` in the host config.")
         return new
     if st.get("no_free_told") != model:
@@ -436,7 +439,7 @@ def ensure_free(name: str, spec, cfg: dict) -> str:
         with open(_models_path(), "w") as fh:
             json.dump(st, fh)
         log(name, "free-model-none", old=model, error=r.get("error", ""))
-        send_user(spec, f"free model {model} is no longer free and no free replacement was found: gpu-watch skips its "
+        send_user(spec, f"free model {model} is no longer free ({r.get('why')}) and no free replacement was found: gpu-watch skips its "
                         "model step on the free tier. Set `[gpu_watch] free_model` (or free_fallbacks) in the host config.")
     return ""
 

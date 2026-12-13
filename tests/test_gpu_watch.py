@@ -42,7 +42,7 @@ from roles import Role, ShoalSpec  # noqa: E402
 G0, G1 = "GPU-0000-aaaa", "GPU-1111-bbbb"
 NOW = float(int(time.time()) // 60 * 60)
 L2, L3, L4 = NOW + 600, NOW + 600 + 1800, NOW + 600 + 3600  # detection at 10 min idle, model at 20, wake +30, +30
-PAID, FREE = "opencode/muse-spark-1.3-contributor", "opencode-go/muse-ember-1.1-free"
+PAID, FREE = "opencode-go/muse-spark-1.3-contributor", "opencode-go/muse-ember-1.1-free"
 NONE = '{"verdict": "none", "role": "", "reason": "blocked on CI", "message": ""}'
 WAKE = '{"verdict": "wake", "role": "train", "reason": "next item needs a GPU", "message": "Start the sweep now."}'
 
@@ -101,7 +101,14 @@ class Base(unittest.TestCase):
         self.model_calls, self.replies, self.pool, self.wakes, self.mid_turn = [], [], [], [], set()
         self.cost = None
         # the Zen pricing table as matcher.pricing_table reads it: never the network here
-        self.pricing, self.fetches = {"muse-ember-1.1-free": True, "muse-spark-1.3-contributor": False}, []
+        self.pricing, self.fetches = {"muse-ember-1.1-free": True, "big-pickle": True}, []
+        self.listed, self.listings = [PAID, FREE, "opencode/muse-ember-1.1-free", "opencode/big-pickle"], []
+
+        def opencode_models(*a, **k):
+            self.listings.append(1)
+            if isinstance(self.listed, Exception):
+                raise self.listed
+            return list(self.listed)
 
         def pricing_table(*a, **k):
             self.fetches.append(1)
@@ -119,6 +126,7 @@ class Base(unittest.TestCase):
             return r
 
         for p in (mock.patch.object(matcher, "pricing_table", pricing_table),
+                  mock.patch.object(matcher, "opencode_models", opencode_models),
                   mock.patch.object(gw, "transport", transport), mock.patch.object(gw, "pool_facts", lambda: self.pool),
                   mock.patch.object(gw, "role_mid_turn", lambda spec, slug: slug in self.mid_turn),
                   mock.patch.object(gw, "role_context_tokens", lambda spec, slug: 300000),
@@ -126,8 +134,11 @@ class Base(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def config(self, text):
-        (T / "host.toml").write_text(text)
+    def config(self, text, free_until="{}"):
+        """The host config's [gpu_watch] table: the given keys, and `free_until` ({} unless given: the default end
+        date of the free model must not decide a test by the day it runs)."""
+        text = text.replace("[gpu_watch]\n", "")
+        (T / "host.toml").write_text(f"[gpu_watch]\nfree_until = {free_until}\n{text}")
 
     def arm(self, *extra):
         out = io.StringIO()
@@ -490,11 +501,12 @@ def esc_after():
 
 
 class FreeModel(Base):
-    """The free model is checked before each call (matcher.free_replacement over a cached pricing table)."""
+    """The free model is checked before each call (matcher.free_replacement): its configured end date, the
+    `opencode models` listing (cached), and for an `opencode/` id the Zen pricing table (cached)."""
 
     def setUp(self):
         super().setUp()
-        self.config("[gpu_watch]\npaid_budget_calls_day = 0\n")  # the paid budget is spent: the free tier only
+        self.config("paid_budget_calls_day = 0\n")  # the paid budget is spent: the free tier only
         self.arm()
         self.set_rec(recheck_min=10)
         self.tick(NOW)
@@ -502,47 +514,63 @@ class FreeModel(Base):
     def free_users(self):
         return [m for m in self.msgs("user") if "no longer free" in m["text"]]
 
-    def test_still_free_is_called_and_the_table_is_cached(self):
+    def test_still_free_is_called_and_the_listing_cached(self):
         self.tick(L2)
         self.tick(L2 + 700)
         self.assertEqual([c[0] for c in self.model_calls], [FREE, FREE])
-        self.assertEqual(len(self.fetches), 1)
+        self.assertEqual(len(self.listings), 1)
+        self.assertEqual(self.fetches, [])  # an opencode-go id is not in the Zen table: it is never fetched for it
 
-    def test_became_paid_is_replaced_once_and_the_operator_told(self):
-        self.config('[gpu_watch]\npaid_budget_calls_day = 0\nfree_fallbacks = ["opencode/gone-free", '
-                    '"opencode/next-free"]\n')
-        self.pricing = {"muse-ember-1.1-free": False, "gone-free": False, "next-free": True, "big-pickle": True}
+    def test_end_date_passed_is_replaced_once_and_the_operator_told(self):
+        day = gw.now_utc(NOW)[:10]
+        self.config('paid_budget_calls_day = 0\nfree_fallbacks = ["opencode-go/gone-free", "opencode/big-pickle"]\n',
+                    free_until=f'{{"{FREE}" = "{day}"}}')
         self.tick(L2)
         self.tick(L2 + 700)
-        self.assertEqual([c[0] for c in self.model_calls], ["opencode/next-free"] * 2)
+        self.assertEqual([c[0] for c in self.model_calls], ["opencode/big-pickle"] * 2)  # gone-free is not listed
         told = self.free_users()
         self.assertEqual(len(told), 1)
         self.assertEqual(told[0]["kind"], "info")
         self.assertTrue(told[0]["text"].startswith("GPU-WATCH: "))
         self.assertIn(FREE, told[0]["text"])
-        self.assertIn("opencode/next-free", told[0]["text"])
+        self.assertIn("free period ended", told[0]["text"])
+        self.assertIn("opencode/big-pickle", told[0]["text"])
         self.assertEqual(len(self.logged("free-model-replaced")), 1)
-        self.assertEqual(gw.effective_free(gw.gw_config()), "opencode/next-free")
+        self.assertEqual(gw.effective_free(gw.gw_config()), "opencode/big-pickle")
 
-    def test_replacement_without_fallbacks_comes_from_the_table(self):
+    def test_end_date_not_reached_is_still_free(self):
+        self.config("paid_budget_calls_day = 0\n", free_until=f'{{"{FREE}" = "2099-01-01"}}')
+        self.tick(L2)
+        self.assertEqual([c[0] for c in self.model_calls], [FREE])
+
+    def test_no_longer_listed_is_replaced_by_a_listed_free_id(self):
+        self.listed = [PAID, "opencode/muse-ember-1.1-free"]
+        self.tick(L2)
+        self.assertEqual([c[0] for c in self.model_calls], ["opencode/muse-ember-1.1-free"])
+        self.assertIn("no longer lists it", self.free_users()[0]["text"])
+
+    def test_zen_table_price_for_an_opencode_id(self):
+        self.config('paid_budget_calls_day = 0\nfree_model = "opencode/muse-ember-1.1-free"\n')
         self.pricing = {"muse-ember-1.1-free": False, "big-pickle": True}
         self.tick(L2)
-        self.assertEqual([c[0] for c in self.model_calls], ["opencode/big-pickle"])
+        self.assertEqual([c[0] for c in self.model_calls], [FREE])  # the first listed -free id that passes
+        self.assertIn("lists a price", self.free_users()[0]["text"])
 
-    def test_fetch_failure_falls_back_to_the_cache(self):
+    def test_listing_failure_falls_back_to_the_cache(self):
         self.tick(L2)
-        self.pricing = OSError("offline")
-        self.tick(L2 + 7 * 3600)  # the cache is stale, the fetch fails: the cached answer stands
+        self.listed = OSError("opencode not runnable")
+        self.tick(L2 + 7 * 3600)  # the cache is stale, the listing fails: the cached listing stands
         self.assertEqual([c[0] for c in self.model_calls], [FREE, FREE])
-        self.assertEqual(len(self.fetches), 2)
+        self.assertEqual(len(self.listings), 2)
 
-    def test_fetch_failure_with_no_cache_does_not_block(self):
-        self.pricing = OSError("offline")
+    def test_listing_failure_with_no_cache_does_not_block(self):
+        self.listed = OSError("opencode not runnable")
         self.tick(L2)
         self.assertEqual([c[0] for c in self.model_calls], [FREE])
 
     def test_no_replacement_skips_the_model_tier_and_says_so_once(self):
-        self.pricing = {"muse-ember-1.1-free": False, "other": False}
+        self.listed = [PAID]
+        self.pricing = {"big-pickle": False}
         self.tick(L2)
         self.tick(L2 + 700)
         self.assertEqual(self.model_calls, [])
@@ -552,12 +580,18 @@ class FreeModel(Base):
 
     def test_free_replacement_is_reusable(self):
         cache = str(T / "data" / "pricing-cache.json")
+        self.listed = ["opencode/a-free", "opencode/b", "opencode-go/c-free", "opencode-go/x"]
         self.pricing = {"a-free": True, "b": False}
         self.assertEqual(matcher.free_replacement("opencode/a-free", [], cache)["free"], True)
-        self.assertIsNone(matcher.free_replacement("opencode/unlisted", [], cache)["free"])
+        r = matcher.free_replacement("opencode/unlisted", [], cache)
+        self.assertEqual((r["free"], r["replacement"]), (False, "opencode-go/c-free"))
+        self.assertIsNone(matcher.free_replacement("opencode-go/x", [], cache)["free"])  # listed, no signal: unknown
         r = matcher.free_replacement("opencode/b", ["opencode/b", "opencode/a-free"], cache)
         self.assertEqual((r["free"], r["replacement"]), (False, "opencode/a-free"))
+        r = matcher.free_replacement("opencode-go/c-free", [], cache, free_until={"opencode-go/c-free": "2000-01-01"})
+        self.assertEqual((r["free"], r["replacement"]), (False, "opencode/a-free"))
         self.assertEqual(len(self.fetches), 1)
+        self.assertEqual(len(self.listings), 1)
 
 
 class NoWake(Base):

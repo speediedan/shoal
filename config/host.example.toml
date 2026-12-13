@@ -149,11 +149,16 @@
 # the UTC day; keep free_model current (it is checked to still be free before each call). Caps per armed set per UTC day, and the ladder's default thresholds in minutes
 # (`gpu-watch on` flags override them per set).
 # [gpu_watch]
-# model = "opencode/muse-spark-1.3-contributor"
+# model = "opencode-go/muse-spark-1.3-contributor"
 # free_model = "opencode-go/muse-ember-1.1-free"
-# Checked against the Zen pricing table before each free call; a model now listed with a price is replaced by the
-# first free one in this order (else any free row of the table), and the operator is told once. Default: []
+# Checked before each free call; a model no longer free is replaced by the first free one in this order (else a
+# listed -free id, else a free row of the Zen pricing table), and the operator is told once. Default: []
 # free_fallbacks = ["opencode/<free model>"]
+# The date (YYYY-MM-DD) a free model stops being free: from 00:00Z that day it is replaced as above. Also checked:
+# the id must still be listed by `opencode models`, and an `opencode/` id must be free in the Zen pricing table. This
+# table replaces the default map, so leaving an entry out lifts it.
+# [gpu_watch.free_until]
+# "opencode-go/muse-ember-1.1-free" = "2026-12-15"
 # paid_budget_usd_day = 0.5
 # paid_budget_calls_day = 10
 # model_calls_day = 8

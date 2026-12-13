@@ -124,8 +124,10 @@ def load_env(path: str = ENV_FILE) -> dict[str, str]:
 
 
 def opencode_bin() -> str:
-    # systemd timer units carry a bare PATH, so fall back to the installer's location
-    return shutil.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
+    # systemd timer units carry a bare PATH: search the configured tool PATH too, then the installer's location
+    import config
+    return (shutil.which("opencode") or shutil.which("opencode", path=config.tool_env()["PATH"])
+            or os.path.expanduser("~/.opencode/bin/opencode"))
 
 
 def _h(*parts) -> str:
@@ -331,21 +333,104 @@ def free_pricing(cache_path: str, max_age_s: float = FREE_CACHE_S, now: float | 
 
 
 def model_free(model: str, table: dict) -> bool | None:
-    """True free, False listed with a price (it stopped being free), None not in the table (unknown)."""
+    """By the Zen pricing table alone: True free, False listed with a price (it stopped being free), None not in the
+    table (unknown)."""
     return table.get(model.split("/", 1)[-1].lower())
 
 
-def free_replacement(model: str, prefer: list[str], cache_path: str, now: float | None = None) -> dict:
+MODELS_CACHE_S = 6 * 3600  # `opencode models` is listed at most this often by opencode_models_cached
+
+
+def opencode_models(timeout: float = 60) -> list[str]:
+    """Every model id `opencode models` lists (`<provider>/<model>`, one per line). Raises on failure."""
+    r = subprocess.run([opencode_bin(), "models"], capture_output=True, text=True, timeout=timeout,
+                       stdin=subprocess.DEVNULL)
+    ids = [x.strip() for x in r.stdout.splitlines() if re.fullmatch(r"[\w.-]+/\S+", x.strip())]
+    if r.returncode or not ids:
+        raise RuntimeError(f"opencode models rc={r.returncode}: {(r.stderr or r.stdout).strip()[-120:]}")
+    return ids
+
+
+def opencode_models_cached(cache_path: str, max_age_s: float = MODELS_CACHE_S,
+                           now: float | None = None) -> tuple[set[str] | None, str]:
+    """(the listed model ids, the listing error or ""), cached in `cache_path`. A failed listing never blocks: the
+    cached one is returned whatever its age, or None when there is none (the listing check is then skipped)."""
+    now = time.time() if now is None else now
+    try:
+        with open(cache_path) as fh:
+            cached = json.load(fh)
+    except (OSError, ValueError):
+        cached = {}
+    if cached.get("ids") and now - float(cached.get("ts") or 0) < max_age_s:
+        return set(cached["ids"]), ""
+    try:
+        ids = opencode_models()
+    except Exception as exc:  # noqa: BLE001 - the cached answer stands
+        return (set(cached["ids"]) if cached.get("ids") else None), f"model listing failed ({str(exc)[:120]})"
+    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+    with open(cache_path + ".tmp", "w") as fh:
+        json.dump({"ts": now, "ids": ids}, fh)
+    os.replace(cache_path + ".tmp", cache_path)
+    return set(ids), ""
+
+
+def _day_start(date: str) -> float | None:
+    try:
+        return datetime.datetime.strptime(str(date)[:10], "%Y-%m-%d").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def free_status(model: str, now: float, free_until: dict, listed: set[str] | None, table) -> tuple[bool | None, str]:
+    """(free? True | False | None unknown, why) by three cheap signals, in order: a configured end date
+    (`free_until[model]`, not free from 00:00Z that day), the id no longer listed by `opencode models`, and for an
+    `opencode/` id the Zen pricing table (`table()`, called only then). A listed id with a `-free` suffix and no end
+    date passed counts as free."""
+    end = _day_start(free_until.get(model, "")) if free_until.get(model) else None
+    if end is not None and now >= end:
+        return False, f"its free period ended {free_until[model]}"
+    if listed is not None and model not in listed:
+        return False, "`opencode models` no longer lists it"
+    if model.startswith("opencode/"):
+        z = model_free(model, table())
+        if z is not None:
+            return z, "the Zen pricing table " + ("lists it free" if z else "lists a price")
+    if model.split("/", 1)[-1].lower().endswith("-free"):
+        return True, "listed, -free, no end date passed"
+    return None, "unknown"
+
+
+def free_replacement(model: str, prefer: list[str], cache_path: str, now: float | None = None,
+                     free_until: dict | None = None, models_cache: str = "") -> dict:
     """Is `model` still free, and if not, which model replaces it? The reusable check for any free-model user.
-    Returns {"model", "free" (True | False | None unknown), "replacement" ("" when free, unknown or none found),
-    "error"}. The replacement is the first currently free model of `prefer` (the caller's configured order), else of
-    the pricing table's free rows as `opencode/<name>` (discover_free's form). An unknown model is not replaced."""
-    table, err = free_pricing(cache_path, now=now)
-    st = model_free(model, table)
-    out = {"model": model, "free": st, "replacement": "", "error": err}
+    Returns {"model", "free" (True | False | None unknown), "why", "replacement" ("" when free, unknown or none
+    found), "error"}. Signals (free_status): `free_until` end dates, the `opencode models` listing (cached in
+    `models_cache`, default beside `cache_path`), and the Zen pricing table (cached in `cache_path`, fetched only for
+    an `opencode/` id). The replacement is the first candidate that passes the same checks as free: `prefer` (the
+    caller's configured order), then listed `-free` ids, then the pricing table's free rows as `opencode/<name>`. An
+    unknown model is not replaced. No fetch or listing failure blocks: each falls back to its cache."""
+    now = time.time() if now is None else now
+    free_until = dict(free_until or {})
+    listed, lerr = opencode_models_cached(models_cache or os.path.join(os.path.dirname(cache_path) or ".",
+                                                                       "opencode_models.json"), now=now)
+    memo: dict = {}
+
+    def table() -> dict:
+        if "t" not in memo:
+            memo["t"], memo["err"] = free_pricing(cache_path, now=now)
+        return memo["t"]
+
+    st, why = free_status(model, now, free_until, listed, table)
+    out = {"model": model, "free": st, "why": why, "replacement": ""}
     if st is False:
-        cands = [m for m in prefer if m != model] + sorted(f"opencode/{n}" for n, f in table.items() if f)
-        out["replacement"] = next((m for m in cands if m != model and model_free(m, table) is True), "")
+        cands = [m for m in prefer if m != model]
+        cands += sorted(m for m in (listed or ()) if m.split("/", 1)[-1].lower().endswith("-free"))
+        if any(m.startswith("opencode/") for m in [model] + cands) or not listed:
+            cands += sorted(f"opencode/{n}" for n, f in table().items() if f)
+        out["replacement"] = next((m for m in dict.fromkeys(cands)
+                                   if m != model and free_status(m, now, free_until, listed, table)[0] is True), "")
+    out["error"] = "; ".join(e for e in (lerr, memo.get("err", "")) if e)
     return out
 
 
