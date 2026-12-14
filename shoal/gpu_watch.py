@@ -152,9 +152,10 @@ def samples_dir() -> str:
     return os.path.join(config.data_root(), "_resources")
 
 
-def recent_samples(host: str, since: float) -> list[dict]:
-    """This host's `resource_sample` records at or after `since`, oldest first (only the newest files' tails)."""
-    files = sorted(glob.glob(os.path.join(samples_dir(), host, "events-*.jsonl")))[-2:]
+def recent_samples(host: str, since: float, directory: str = "") -> list[dict]:
+    """This host's `resource_sample` records at or after `since`, oldest first (only the newest files' tails), from
+    `directory` (the sampler's `--directory`) or samples_dir()."""
+    files = sorted(glob.glob(os.path.join(directory or samples_dir(), host, "events-*.jsonl")))[-2:]
     out = []
     for f in files:
         try:

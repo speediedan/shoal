@@ -853,7 +853,7 @@ REEXEC_TRIED_MAX = 32
 PREFLIGHT_TIMEOUT_S = 60
 # what the sampler imports, at once or lazily per sample: each must import cleanly before it re-executes onto them
 PREFLIGHT_MODULES = ("resource_usage", "config", "pool", "pool_cli", "pool_metrics", "pool_reserve", "agent_rotation",
-                     "jobs", "maintenance", "roles", "role_time_adapters", "slice_guard")
+                     "jobs", "maintenance", "roles", "role_time_adapters", "slice_guard", "gpu_watch")
 
 
 def code_files(directory=None):
@@ -968,7 +968,10 @@ def slice_guard(a):
         log({"jobs_slice_guard_error": str(exc)[:200]})
         return None
     root = getattr(a, "cgroup_root", "/sys/fs/cgroup")
-    return _sg.SliceGuard(root=None if root == "/sys/fs/cgroup" else root)
+    host, directory = getattr(a, "host", ""), str(getattr(a, "directory", "") or "")
+    samples = (lambda since: _sg.default_samples(since, host, directory)) if host and directory else None
+    return _sg.SliceGuard(root=None if root == "/sys/fs/cgroup" else root, samples=samples,
+                          proc=getattr(a, "proc_root", "/proc") or "/proc")
 
 
 def watch(a, stop=None):

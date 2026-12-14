@@ -53,6 +53,7 @@ TAIL_FLOOR_S = 60.0        # a running job past its p50 is never predicted to en
 TAIL_FLOOR_FRAC = 0.1      # ... or than this fraction of its p50
 OVERRUN_GROWTH = 0.5       # predicted remaining time added per second elapsed past p90
 CPU_ONLY_ENV = {"CUDA_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": ""}
+GPU_SLICE_FRAC = 0.6  # config.GPU_JOB_SLICE_FRAC: the default share of a slice a GPU job may declare (compatible)
 
 
 def feature(spec) -> dict:
@@ -458,6 +459,11 @@ def compatible(host: dict, dem: dict, home: str) -> list[str]:
     if dem.get("memory_gib") and room is not None and room < dem["memory_gib"]:
         r.append(f"jobs slice headroom {max(room, 0):.1f} GiB < {dem['memory_gib']:g} GiB declared "
                  f"({host['slice_current_gib']:.1f} of {host['slice_high_gib']:.1f} GiB in use)")
+    # a GPU job above this share of the slice offloads layers to CPU RAM and stalls at its own cap (jobs.gpu_share_refusal)
+    frac, s_high = float(dem.get("gpu_slice_frac") or GPU_SLICE_FRAC), host.get("slice_high_gib")
+    if g and dem.get("memory_gib") and s_high and dem["memory_gib"] > frac * s_high and not dem.get("gpu_slice_override"):
+        r.append(f"a GPU job declaring {dem['memory_gib']:g} GiB is over {frac:g} of the jobs slice's MemoryHigh "
+                 f"{s_high:.1f} GiB (it would offload to CPU RAM and stall at its cap; [jobs] gpu_job_slice_frac)")
     if dem.get("env"):
         e = host["envs"].get(dem["env"])
         if not isinstance(e, dict):

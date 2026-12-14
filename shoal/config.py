@@ -47,6 +47,12 @@ when neither is importable the file is skipped with one warning on stderr.
   jobs.psi_guard, jobs.psi_guard_full, jobs.psi_guard_seconds, jobs.psi_guard_cooldown_s (none)
                                                              true, 60, 30, 300 (`resources watch` stops the job thrashing
                                                                  shoal-jobs.slice: see jobs_psi_guard())
+  jobs.psi_guard_stall_full, jobs.psi_guard_stall_min,
+  jobs.psi_guard_stall_log_min (none)
+                                                             15, 10, 10 (the guard also stops a job stalled at its own cap
+                                                                 with idle GPUs and a silent log under host pressure)
+  jobs.gpu_job_slice_frac (none)                             0.6 (`job run` refuses a GPU job whose memory is above this
+                                                                 share of the target slice's MemoryHigh)
 
 `lease_cmd` falls back to `GPU_LEASE_CMD` when `SHOAL_LEASE_CMD` is unset.
 
@@ -552,7 +558,8 @@ def jobs_research_gpu_no_swap() -> bool:
     return str(v).strip().lower() not in ("0", "false", "no", "off")
 
 
-PSI_GUARD_DEFAULTS = {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0, "slice_frac": 0.9}
+PSI_GUARD_DEFAULTS = {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0, "slice_frac": 0.9,
+                      "stall_full": 15.0, "stall_min": 10.0, "stall_log_min": 10.0}
 
 
 def jobs_psi_guard() -> dict:
@@ -561,14 +568,22 @@ def jobs_psi_guard() -> dict:
     `full` avg10 memory pressure, percent, default 60), "seconds": `psi_guard_seconds` (how long it must stay there,
     default 30), "cooldown_s": `psi_guard_cooldown_s` (at most one stop per this many seconds, default 300),
     "slice_frac": `psi_guard_slice_frac` (below this share of the slice's ceiling, pressure from a job at its own cap
-    is told, not stopped; default 0.9, at most 1)}. A value that is not a positive number keeps its default."""
+    is told, not stopped; default 0.9, at most 1), "stall_full": `psi_guard_stall_full` (the host's `full` avg300
+    memory pressure, percent, above which a job stalled at its own cap is stopped; default 15), "stall_min":
+    `psi_guard_stall_min` (how long that pressure, the job's idle GPUs and its silent log must all hold, minutes;
+    default 10), "stall_log_min": `psi_guard_stall_log_min` (how long the job's log must have been silent, minutes;
+    default 10, the PSI window: a healthy CPU-offloaded job also reads near 0% GPU, so host pressure is what tells
+    them apart, and a job with a long quiet phase should print a progress line every few minutes)}. A value that is
+    not a positive number keeps its default."""
     v = file_values().get("jobs") or {}
     v = v if isinstance(v, dict) else {}
     out = dict(PSI_GUARD_DEFAULTS)
     on = v.get("psi_guard", True)
     out["enabled"] = on if isinstance(on, bool) else str(on).strip().lower() not in ("0", "false", "no", "off")
     for key, name in (("full", "psi_guard_full"), ("seconds", "psi_guard_seconds"),
-                      ("cooldown_s", "psi_guard_cooldown_s"), ("slice_frac", "psi_guard_slice_frac")):
+                      ("cooldown_s", "psi_guard_cooldown_s"), ("slice_frac", "psi_guard_slice_frac"),
+                      ("stall_full", "psi_guard_stall_full"), ("stall_min", "psi_guard_stall_min"),
+                      ("stall_log_min", "psi_guard_stall_log_min")):
         try:
             n = float(v[name])
         except (KeyError, TypeError, ValueError):
@@ -576,6 +591,24 @@ def jobs_psi_guard() -> dict:
         if 0 < n < float("inf") and not isinstance(v[name], bool) and (key != "slice_frac" or n <= 1):
             out[key] = n
     return out
+
+
+GPU_JOB_SLICE_FRAC = 0.6
+
+
+def jobs_gpu_slice_frac() -> float:
+    """`[jobs] gpu_job_slice_frac` in the host config: the largest share of the target host's shoal-jobs.slice
+    MemoryHigh a job that asks for GPUs may declare (--memory-gib) or have shown (its last guard-stopped run's memory
+    peak) before `job run` refuses it (jobs.gpu_share_refusal). A GPU job that big offloads model layers to CPU RAM,
+    sits at its own cap with its GPUs idle and stalls the slice and the host. Default 0.6; a value that is not a
+    number in (0, 1] keeps the default."""
+    v = file_values().get("jobs") or {}
+    v = v.get("gpu_job_slice_frac") if isinstance(v, dict) else None
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return GPU_JOB_SLICE_FRAC
+    return n if 0 < n <= 1 and not isinstance(v, bool) else GPU_JOB_SLICE_FRAC
 
 
 GPU_WATCH_DEFAULTS = {"model": "opencode-go/muse-spark-1.3-contributor", "free_model": "opencode-go/muse-ember-1.1-free",

@@ -41,7 +41,9 @@ def psi(full, some=None):
             f"full avg10={full:.2f} avg60={full:.2f} avg300=0.00 total=1\n")
 
 
-class Guard(unittest.TestCase):
+class GuardCase(unittest.TestCase):
+    """The fake cgroup tree, stub systemctl and helpers the guard's tests share."""
+
     def setUp(self):
         for k, v in ENV.items():
             os.environ[k] = v
@@ -118,6 +120,17 @@ class Guard(unittest.TestCase):
             t += step
         return out
 
+    def record(self, unit, slug, name):
+        p = jobs.paths(SID, unit)
+        os.makedirs(p["sdir"], exist_ok=True)
+        meta = {"unit": unit, "shoal": SID, "slug": slug, "name": name, "cmd": ["python", "capture.py"],
+                "started_utc": "2026-01-01T00:00:00Z", "log": p["log"], "rc_file": p["rc"], "memory_max": "16G",
+                "slice": {"name": jobs.JOBS_SLICE, "high": "32G", "max": "38G"}}
+        Path(p["meta"]).write_text(json.dumps(meta))
+        return meta
+
+
+class Guard(GuardCase):
     # ---- the rule -------------------------------------------------------------------------------------------
 
     def test_below_threshold_does_nothing(self):
@@ -262,11 +275,14 @@ class Guard(unittest.TestCase):
 
     def test_config_keys(self):
         self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0,
-                                                   "slice_frac": 0.9})
+                                                   "slice_frac": 0.9, "stall_full": 15.0, "stall_min": 10.0,
+                                                   "stall_log_min": 10.0})
         self.config("[jobs]\npsi_guard_full = 40\npsi_guard_seconds = 10\n"
-                    "psi_guard_cooldown_s = 60\npsi_guard_slice_frac = 0.8\n")
+                    "psi_guard_cooldown_s = 60\npsi_guard_slice_frac = 0.8\npsi_guard_stall_full = 20\n"
+                    "psi_guard_stall_min = 5\npsi_guard_stall_log_min = 30\n")
         self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "full": 40.0, "seconds": 10.0, "cooldown_s": 60.0,
-                                                   "slice_frac": 0.8})
+                                                   "slice_frac": 0.8, "stall_full": 20.0, "stall_min": 5.0,
+                                                   "stall_log_min": 30.0})
         g = self.guard()
         self.run_for(g, 0, 12, full=45)
         self.assertEqual(len(self.stops()), 1)
@@ -286,15 +302,6 @@ class Guard(unittest.TestCase):
         self.assertTrue(meta)
 
     # ---- record and tell -------------------------------------------------------------------------------------
-
-    def record(self, unit, slug, name):
-        p = jobs.paths(SID, unit)
-        os.makedirs(p["sdir"], exist_ok=True)
-        meta = {"unit": unit, "shoal": SID, "slug": slug, "name": name, "cmd": ["python", "capture.py"],
-                "started_utc": "2026-01-01T00:00:00Z", "log": p["log"], "rc_file": p["rc"], "memory_max": "16G",
-                "slice": {"name": jobs.JOBS_SLICE, "high": "32G", "max": "38G"}}
-        Path(p["meta"]).write_text(json.dumps(meta))
-        return meta
 
     def test_the_verdict_names_the_guard(self):
         meta = self.record(TRAIN, "up", "train")
@@ -386,6 +393,156 @@ class Guard(unittest.TestCase):
             slice_guard.notify_owner(rec)
         self.assertEqual([a[2] for a in appended], ["up", "user"])
         self.assertEqual(slice_guard.notify_owner(dict(rec, sid="")), "nobody told (no shoal owns the unit here)")
+
+
+GPU_A, GPU_B = "GPU-0000aaaa-synthetic", "GPU-0000bbbb-synthetic"
+STALL_PID = 4242
+
+
+class Stall(GuardCase):
+    """A job stalled at its own cap under host pressure is stopped when ALL hold (2026-12-14): the host's full avg300
+    above 15% for 10 minutes, the job's GPUs idle in every sample over that window, and its log silent for 10
+    minutes; it is not when any one fails. The slice's own avg10 stays low throughout, so the older rule never acts."""
+
+    def setUp(self):
+        super().setUp()
+        self.meta = self.record(TRAIN, "up", "train")
+        self.log = Path(self.meta["log"])
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.log.write_text("offloading 40 layers to CPU\n")
+        os.utime(self.log, (T0 - 3600, T0 - 3600))  # silent since an hour before the clock starts
+        tdir = self.slice / f"{TRAIN}.service"
+        self.job(TRAIN, cur=6 * GIB - 1)
+        (tdir / "memory.high").write_text(f"{6 * GIB}\n")
+        (tdir / "cgroup.procs").write_text(f"{STALL_PID}\n")
+        self.set_psi(5)  # the slice's avg10: far below psi_guard_full
+        self.host(22)
+        self.util = {GPU_A: 0.0, GPU_B: 0.0}
+        self.busy_at = None   # (start, end) seconds when GPU_A reads busy
+        self.clock = 0.0
+        self.proc = T / "proc"
+        self.lease = True
+
+    def host(self, full300):
+        Path(ENV["SHOAL_CGROUP_ROOT"], "memory.pressure").write_text(
+            f"some avg10=30.00 avg60=30.00 avg300={full300:.2f} total=1\n"
+            f"full avg10=20.00 avg60=20.00 avg300={full300:.2f} total=1\n")
+
+    def samples(self, since):
+        """`resources watch` samples every 15 s from an hour before the clock to now: GPU_A leased by the job."""
+        out, ts = [], -3600.0
+        while ts <= self.clock:
+            if ts >= since - T0:
+                busy = self.busy_at and self.busy_at[0] <= ts <= self.busy_at[1]
+                out.append({"type": "resource_sample", "ts": T0 + ts,
+                            "gpus": [{"uuid": GPU_A, "utilization_pct": 61.0 if busy else self.util[GPU_A]},
+                                     {"uuid": GPU_B, "utilization_pct": self.util[GPU_B]}],
+                            "leases": [{"key": f"gpu@{GPU_A}", "gpu_reserved": True, "devices": [GPU_A],
+                                        "pid": STALL_PID}] if self.lease else []})
+            ts += 15
+        return out
+
+    def guard(self):
+        return slice_guard.SliceGuard(notify=self.told.append, samples=self.samples, proc=str(self.proc))
+
+    def throttle(self, t):
+        self.clock = t
+        (self.slice / f"{TRAIN}.service" / "memory.events").write_text(f"low 0\nhigh {100 + int(t) * 3}\nmax 0\n")
+
+    def run_stall(self, end=660, during=None):
+        def tick(t):
+            self.throttle(t)
+            if during:
+                during(t)
+        with mock.patch.object(jobs, "_emit"):
+            return self.run_for(self.guard(), 0, end, during=tick)
+
+    def test_all_three_stop_the_job(self):
+        made = self.run_stall()
+        self.assertEqual(len(made), 1, made)
+        rec = made[0]
+        self.assertEqual((rec["unit"], rec["picked_by"], rec["stall"], rec["stopped"]), (TRAIN, "stall", True, True))
+        self.assertEqual((rec["gpus"], rec["gpu_util_max"], rec["threshold"], rec["window_s"]),
+                         ([GPU_A], 0.0, 15.0, 600))
+        self.assertGreaterEqual(rec["sustained_s"], 600)
+        self.assertGreaterEqual(rec["log_silent_s"], 600)
+        self.assertEqual((rec["unit_high_bytes"], rec["sid"], rec["slug"]), (6 * GIB, SID, "up"))
+        self.assertEqual(self.stops(), [f"--user stop {TRAIN}.service"])
+        self.assertEqual(self.told, [rec])
+        # the record the job's `wait` reads, and the notice to its role and the operator, say it was the guard and why
+        p = jobs.paths(SID, TRAIN)
+        self.assertTrue(json.loads(Path(p["guard"]).read_text())["stall"])
+        text = slice_guard.notice_text(rec)
+        self.assertTrue(text.startswith(f"GUARD-STOP {TRAIN} on "), text)
+        for want in ("memory guard", "STALLED", "own memory cap", "6.0 GiB MemoryHigh", GPU_A, "read idle",
+                     "above 15.0%", "10 min", "resume-safe checkpoint", "jobs slice's MemoryHigh, not the host's RAM"):
+            self.assertIn(want, text)
+
+    def test_not_before_ten_minutes(self):
+        self.assertEqual(self.run_stall(end=580), [])
+        self.assertEqual(self.stops(), [])
+
+    def test_a_busy_gpu_spares_it(self):
+        self.busy_at = (300, 330)
+        self.assertEqual(self.run_stall(), [])
+        self.assertEqual(self.stops(), [])
+
+    def test_an_active_log_spares_it(self):
+        def write(t):
+            if int(t) % 120 == 0:
+                os.utime(self.log, (T0 + t, T0 + t))
+        self.assertEqual(self.run_stall(during=write), [])
+        self.assertEqual(self.stops(), [])
+
+    def test_the_log_window_is_its_own_key(self):
+        self.config("[jobs]\npsi_guard_stall_log_min = 120\n")  # silent 70 min is not silent enough then
+        self.assertEqual(self.run_stall(), [])
+        self.config("[jobs]\npsi_guard_stall_log_min = 60\n")
+        self.assertEqual(len(self.run_stall()), 1)
+
+    def test_host_pressure_under_the_threshold_spares_it(self):
+        self.host(14.9)
+        self.assertEqual(self.run_stall(), [])
+        self.assertEqual(self.stops(), [])
+
+    def test_host_pressure_for_less_than_the_window_spares_it(self):
+        def dip(t):
+            self.host(10 if 300 <= t < 302 else 22)  # one dip at 300 s: the window starts again
+        self.assertEqual(self.run_stall(during=dip), [])
+        self.assertEqual(self.stops(), [])
+        self.assertEqual(len(self.run_for(self.guard(), 0, 0)), 0)
+
+    def test_a_job_below_its_cap_is_spared(self):
+        self.job(TRAIN, cur=3 * GIB)
+        self.assertEqual(self.run_stall(), [])
+
+    def test_no_gpu_to_tie_to_the_job_spares_it(self):
+        self.lease = False  # no lease, no selector, no recorded GPU count: a CPU job
+        self.assertEqual(self.run_stall(), [])
+        self.assertEqual(self.stops(), [])
+
+    def test_selectors_and_the_recorded_gpu_count_tie_gpus(self):
+        self.lease = False
+        d = self.proc / str(STALL_PID)
+        d.mkdir(parents=True)
+        (d / "environ").write_bytes(f"PATH=/bin\0CUDA_VISIBLE_DEVICES={GPU_B}\0".encode())
+        sample = self.samples(T0 - 60)[-1]
+        cdir = str(self.slice / f"{TRAIN}.service")
+        self.assertEqual(slice_guard.unit_gpus(cdir, {}, sample, str(self.proc)), [GPU_B])
+        (d / "environ").write_bytes(b"CUDA_VISIBLE_DEVICES=1\0")       # an index: every GPU must be idle
+        self.assertEqual(slice_guard.unit_gpus(cdir, {}, sample, str(self.proc)), [GPU_A, GPU_B])
+        (d / "environ").write_bytes(b"CUDA_VISIBLE_DEVICES=\0ROCR_VISIBLE_DEVICES=\0")  # CPU-only work
+        self.assertEqual(slice_guard.unit_gpus(cdir, {}, sample, str(self.proc)), [])
+        self.assertEqual(slice_guard.unit_gpus(cdir, {"gpus": 1}, sample, str(self.proc)), [GPU_A, GPU_B])
+        # GPU_B busy: a job whose GPUs could be either is not stopped
+        self.util[GPU_B] = 40.0
+        self.meta["gpus"] = 1
+        Path(jobs.paths(SID, TRAIN)["meta"]).write_text(json.dumps(self.meta))
+        self.assertEqual(self.run_stall(), [])
+
+    def test_missing_samples_spare_it(self):
+        self.samples = lambda since: []  # noqa: E731 - no sampler: nothing is shown idle
+        self.assertEqual(self.run_stall(), [])
 
 
 class Sampler(unittest.TestCase):

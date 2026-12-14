@@ -143,6 +143,15 @@
 # psi_guard_full = 60
 # psi_guard_seconds = 30
 # psi_guard_cooldown_s = 300
+# It also stops a job stalled at its own unit cap: the host's memory pressure (full avg300) above psi_guard_stall_full
+# percent for psi_guard_stall_min minutes, the job's GPUs idle over that window and its log silent for
+# psi_guard_stall_log_min minutes, all at once. Default: 15, 10, 10
+# psi_guard_stall_full = 15
+# psi_guard_stall_min = 10
+# psi_guard_stall_log_min = 10
+# `job run` refuses a job asking for GPUs whose --memory-gib (or last guard-stopped peak) is over this share of the
+# target host's jobs slice MemoryHigh (`--admit-over-slice "<reason>"` waives it per job, on the record). Default: 0.6
+# gpu_job_slice_frac = 0.6
 
 # The opt-in idle-GPU watch (`shoal gpu-watch`). Its L2 model evaluation uses `model` (paid) until today's paid
 # budget for an armed set is spent (USD when the route reports cost, else calls), then `free_model` for the rest of

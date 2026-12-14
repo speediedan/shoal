@@ -731,6 +731,43 @@ gets one `jobs_slice_guard_stop` line, and the 15-minute `resources_summary` car
 `guard_stops`. `[jobs] psi_guard = false` turns it off without a restart (the host config is read each tick);
 `resources watch --no-slice-guard` leaves it out; a copied standalone sampler has none.
 
+**A GPU job stalled at its own cap under host pressure is stopped.** The rule above reads the slice's avg10 and never
+fired for the failure it was meant for (2026-12-14: on a host with a 32G/38G slice, two large-model GPU jobs offloaded
+model layers to CPU RAM, sat at their own MemoryHigh at 26 and 31 GiB with their GPUs at 0% and no log output for 20 to
+100 minutes, and held the host's memory PSI `full` avg300 near 22% for an hour, stalling every other job until the
+operator stopped them; the guard only sent `UNIT-CAP`). So the guard also reads the host's `full` avg300 (the cgroup
+root's `memory.pressure`) each tick, and once it has stayed above `[jobs] psi_guard_stall_full` (15%) for
+`psi_guard_stall_min` (10 min) with no dip, it reads the job units at most every 30 s and stops one when ALL hold: its
+`memory.events` `high` count rose over that window and its `memory.current` is at least 90% of its own `memory.high`;
+every GPU it holds read under 5% utilization (gpu-watch's idle line) in every `resources watch` sample over the
+window, the samples covering it; and its log (the job meta's `log`) has not been written for `psi_guard_stall_log_min`
+(10 min). The GPUs it holds (`slice_guard.unit_gpus`) are the devices of each GPU lease in the newest sample whose pid
+is in the unit's cgroup, plus the uuids its processes' `CUDA_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES` name; a job
+known to use GPUs whose devices cannot be told apart (index selectors, or the meta's `gpus` from `--needs` or a
+placement demand) counts every GPU on the host, so all must be idle; a job with no sign of a GPU is never stopped by
+this rule. Idle GPUs and a quiet log prove nothing alone (a healthy CPU-offloaded job is PCIe-bound and reads near 0%
+GPU, and a healthy capture can print nothing for an hour), so the host's sustained pressure is the discriminator and
+the three are ANDed; a role running a long silent phase should print a progress line to the job's log at least every
+few minutes. Anything that cannot be read (no samples, no GPU tied to the job, no log) stops nothing. The stop shares
+`psi_guard_cooldown_s` with the rule above and goes through the same path: the `<unit>.guard` record (with `stall`:
+true, the GPUs, their peak utilization, the log's silence, the unit cap and the host's avg300), `job wait`'s
+`JOB-VERDICT ... result=guard-stop (... as STALLED: ...)` and `GUARD-STOP` to the role and the operator, saying it
+was the guard, why, and to relaunch from the last resume-safe checkpoint with less CPU offload (sized from the jobs
+slice's MemoryHigh, not the host's RAM), a smaller model or batch, or on a host whose slice holds it.
+
+**A GPU job too large for the slice is refused at `job run`.** A job that asks for GPUs (`--needs gpu...`) and
+declares (`--memory-gib`), or last showed, more than `[jobs] gpu_job_slice_frac` (0.6, read on the launching host) of
+the target slice's MemoryHigh is refused (`JOB-REFUSED: this GPU job declares ... 25.0 GiB, more than 0.6 of
+shoal-jobs.slice's MemoryHigh 32.0 GiB ...`, exit 5), however empty the slice is (`jobs.gpu_share_refusal`, run by
+`admit` for a local and an `--on` job, the slice read once with the usage check). "Last showed" is the memory peak in
+the guard's record of the job's previous run here, when the guard stopped it (`jobs.learned_peak_bytes`); a declared
+`--memory-gib` wins over it, so a job whose footprint shrank says so. Placement applies the same share per host
+(`pool.compatible`, the share carried in the demand as `gpu_slice_frac`), so `--place auto` picks a host whose slice
+is large enough. `--admit-over-slice "<reason>"` waives it for a job that must run on that host (a numerics parity
+run on its GPUs): the reason goes into the job meta (`gpu_share.override`, or the placement demand's
+`gpu_slice_override`), a `gpu-share-waived` event and a ledger msg to `user` (`GPU-SHARE-WAIVED <unit> ...`); the
+guard still stops it if it stalls. The meta records the verdict as `gpu_share` and the GPU count asked for as `gpus`.
+
 **A job that stops working without exiting raises an alert.** A fit that catches and logs a device fault, a pool whose
 one card ran out of memory while the rest of its chain runs on, or a hung collective leaves its unit `active`, and a
 `job:` wait reads it as pending until its budget runs out (measured 2026-12-04: a fit's out-of-memory stop went unseen

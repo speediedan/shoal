@@ -232,6 +232,22 @@ class SliceHeadroom(unittest.TestCase):
         self.assertEqual(pool.place(hosts(with_slice(probe("a"), 18, 0.5)), job(needs="cpu", memory_gib=16),
                                     NOW)["host"], "a")
 
+    def test_a_gpu_job_over_the_slice_share_goes_elsewhere(self):
+        # a GPU job declaring 25 GiB is over 0.6 of a 32 GiB slice (19.2), not of an 80 GiB one
+        small = with_slice(probe("a", gpus=[("GPU-a", "nvidia", 24)]), 32, 0)
+        big = with_slice(probe("b", gpus=[("GPU-b", "nvidia", 24)]), 80, 0)
+        h = pool.host_capacity(small, NOW)
+        why = pool.compatible(h, pool.demand("gpu:1", memory_gib=25), "a")
+        self.assertEqual(len(why), 1, why)
+        self.assertIn("over 0.6 of the jobs slice's MemoryHigh 32.0 GiB", why[0])
+        self.assertFalse(pool.compatible(h, pool.demand("gpu:1", memory_gib=18), "a"))   # under the share
+        self.assertFalse(pool.compatible(h, pool.demand("cpu", memory_gib=25), "a"))     # not a GPU job
+        self.assertFalse(pool.compatible(h, dict(pool.demand("gpu:1", memory_gib=25), gpu_slice_frac=0.9), "a"))
+        self.assertFalse(pool.compatible(h, dict(pool.demand("gpu:1", memory_gib=25), gpu_slice_override="parity"),
+                                         "a"))
+        r = pool.place(hosts(small, big), job(needs="gpu:1:nvidia", memory_gib=25, sha="abc1234"), NOW)
+        self.assertEqual(r["host"], "b")
+
     def test_pool_status_shows_host_memory_and_slice_headroom(self):
         import pool_cli
         h = pool.host_capacity(with_slice(probe("a", mem_gib=44), 18, 13.8), NOW)

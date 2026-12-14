@@ -531,7 +531,12 @@ shoal gpu-watch off --name <set>                 # or --all; the timer goes when
   <host>: ...` (relaunch it with a larger `--memory-gib` if its speed matters). Tune or turn it off under `[jobs]` in the
   host config: `psi_guard = false`, `psi_guard_full = 60`, `psi_guard_seconds = 30`, `psi_guard_cooldown_s = 300`,
   `psi_guard_slice_frac = 0.9` (read each tick; no restart). The journal lines are `jobs_slice_guard_stop` and
-  `jobs_slice_guard_own_cap`.
+  `jobs_slice_guard_own_cap`. It also stops a job STALLED at its own cap: the host's memory pressure (full avg300)
+  above `psi_guard_stall_full = 15` for `psi_guard_stall_min = 10` minutes, the job's GPUs idle over that window and
+  its log silent for `psi_guard_stall_log_min = 10` minutes, all at once (`GUARD-STOP ... as STALLED`).
+- `job run` refuses a GPU job (`--needs gpu...`) whose `--memory-gib`, or last guard-stopped peak, is over
+  `[jobs] gpu_job_slice_frac = 0.6` of the target slice's MemoryHigh. A role that must run one there passes
+  `--admit-over-slice "<reason>"`; you get a ledger msg `GPU-SHARE-WAIVED <unit> ...` with the reason.
 - `job run --alert-re REGEX --stall-min N [--stall-paths DIR[:DIR...]]` watches a job that can stop working without
   exiting (a fault caught and logged, one card of a pool out of memory, a hang). A scanner inside the unit records an
   alert on a new log line matching REGEX, or after N minutes with nothing written to the log or under the paths (a
