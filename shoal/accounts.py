@@ -619,6 +619,24 @@ def headroom(usage_row: dict, now: float, held: bool = False) -> tuple[float | N
     return best if best is not None else (None, "no window reported")
 
 
+def room(usage_row: dict, now: float) -> float | None:
+    """The share of its longest windows an account has left to spend above the reserve (0 to 1), the least over its
+    windows of a day or more (every window when it reports none); a window inside its reset grace counts fresh. None
+    when it has no fresh reading. `headroom` is a rate (what is left over the time left), so an account a few hours
+    before its reset with 1% left scores like a fresh one; this is the amount, which a share move also needs."""
+    if not usage_row or usage_row.get("stale") or usage_row.get("error"):
+        return None
+    for r in usage_row.get("rows") or []:
+        if r.get("blocked"):
+            return 0.0
+    res, grace = reserve_pct() / 100, reset_grace_min() * 60
+    ws = [w for w in _windows(usage_row, now) if w[1] > 0]
+    if any(w[1] >= LONG_WINDOW_MIN for w in ws):
+        ws = [w for w in ws if w[1] >= LONG_WINDOW_MIN]
+    vals = [1 - res if left is None or left <= grace else max(free - res, 0.0) for _, _, _, free, left in ws]
+    return min(vals) if vals else None
+
+
 def _dur(s: float) -> str:
     return f"{s / 86400:.1f} d" if s >= 86400 else f"{s / 3600:.1f} h" if s >= 3600 else f"{int(s / 60)} min"
 
@@ -643,6 +661,7 @@ def rank(provider: str, now: float | None = None, snap: list | None = None) -> l
         out.append({"account": a, "name": name(provider, a), "score": score, "binding": why, "units": units,
                     "plan": plan, "weighted": None if score is None else score * units / BASE_UNITS,
                     "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now),
+                    "room": room(row, now),
                     "signout": signed_out(provider, a)})
     # ties (two fresh 5 h windows bind alike) go to the account whose longer windows lose the most quota unused
     return sorted(out, key=lambda r: (r["weighted"] is None, -(r["weighted"] or 0), -(r["held"] or 0)))
@@ -887,7 +906,7 @@ def shares(load: dict, providers: list[str] | None = None, now: float | None = N
         out[k] = {"load": load.get(k, 0), "roles": (counts if counts is not None else load).get(k, 0),
                   "share": share, "target": share * n, "units": r["units"],
                   "weighted": w, "near": r["near"], "open": bool(r["score"]) and not r["signout"],
-                  "binding": r["binding"], "signout": r["signout"]}
+                  "binding": r["binding"], "signout": r["signout"], "room": r.get("room")}
     return out
 
 
@@ -927,11 +946,18 @@ RETURN_H = 24
 SHARE_OVERRUN = 0.25  # a share move never leaves its destination more than this fraction over its own share
 SPEND_WINDOW_H = 24  # a role's spend is its cost-equivalent per day over this many hours (role_spend)
 SETTLE_MIN = 15  # after a share move on this host, no other share move here sooner: the specs and readings catch up
+SHARE_MIN_ROOM_PCT = 10  # a share move needs its destination to have this much of its long windows left above the reserve
 
 
 def share_margin_pct() -> float:
     """`[accounts] share_margin_pct` (default 10): the margin of a share move, as a percent of the pool's load."""
     return _num_setting("share_margin_pct", SHARE_MARGIN_PCT, 0.0, 100.0)
+
+
+def share_min_room_pct() -> float:
+    """`[accounts] share_min_room_pct` (default 10): the least of its long windows, in percent above the reserve, an
+    account must have left to take a role moved for share."""
+    return _num_setting("share_min_room_pct", SHARE_MIN_ROOM_PCT, 0.0, 100.0)
 
 
 def share_hold_min() -> float:
@@ -1020,7 +1046,8 @@ def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, 
       and the destination's shortfall must each be at least half the margin: a quiet, cheap role is never moved for
       share, and no move overshoots so far that a move back would pay. Nor does a move leave the destination more than
       SHARE_OVERRUN over its own share: an account with little of its week left has a small share, and a busy role
-      would spend it out. A move back to the account the role left within RETURN_H (`left`, that account's key) needs
+      would spend it out. Nor does it go to an account with less than `share_min_room_pct` of its long windows left
+      above the reserve, however high its rate-based share reads near its reset. A move back to the account the role left within RETURN_H (`left`, that account's key) needs
       RETURN_FACTOR margins.
 
     The shares are over the whole pool; `pinned`: only the role's own provider's accounts are destinations; `slug`: a
@@ -1048,6 +1075,11 @@ def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, 
     best = None
     for k, v in room:
         under = v["load"] - v["target"]
+        if v.get("room") is not None and v["room"] < share_min_room_pct() / 100:
+            # too little of its week left to take a role for share (measured 2026-12-14: both Claude roles moved for
+            # share onto an account at 97% of its week with 9 h to its reset, 1% above the reserve, whose rate-based
+            # share read 42M/day; the next quorum run, 5 min later, moved both back as near its limit: four restarts)
+            continue
         if under + weight > SHARE_OVERRUN * v["target"]:
             # the role alone would overrun the destination's own share (measured 2026-12-08: a 10.2M/day role moved for
             # share onto an account at 97% of its week, whose whole share was 7.5M/day; it was moved back 15 h later as

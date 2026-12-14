@@ -91,8 +91,25 @@ check(7 < plan[B]["target"] < 8, f"the 12-08 shape: a destination share of about
 check(pick("", {A: 60.0, B: 0.0}, 10.2, snap=low, over_for_min=60) is None,
       "a 10.2M/day role that alone would overrun the destination's whole share is not moved there")
 _keep, accounts.SHARE_OVERRUN = accounts.SHARE_OVERRUN, 1e9
-check(pick("", {A: 60.0, B: 0.0}, 10.2, snap=low, over_for_min=60), "(without that rule it was: the 12-08 move)")
-accounts.SHARE_OVERRUN = _keep
+_keep_room, accounts.SHARE_MIN_ROOM_PCT = accounts.SHARE_MIN_ROOM_PCT, 0  # 8% left above the reserve: it also binds
+check(pick("", {A: 60.0, B: 0.0}, 10.2, snap=low, over_for_min=60), "(without those rules it was: the 12-08 move)")
+accounts.SHARE_OVERRUN, accounts.SHARE_MIN_ROOM_PCT = _keep, _keep_room
+# measured 2026-12-14: two busy roles moved for share onto an account at 97% of its week with 9 h to its reset (1% left
+# above the 2% reserve, yet a rate-based share of 42M/day), and back 5 min later as near its limit
+late = [week(97, 9, "claude"), week(88, 94, "claude-2")]
+plan = accounts.shares({A: 0.0, B: 98.4}, ["claude"], NOW, late)
+check(plan[A]["target"] > 30 and abs(plan[A]["room"] - 0.01) < 1e-9,
+      f"the 12-14 shape: a large rate-based share on 1% of room: {plan}")
+check(pick("claude-2", {A: 0.0, B: 98.4}, 44.4, snap=late, over_for_min=60) is None,
+      "a busy role is not moved for share onto an account with 1% of its week left above the reserve")
+_keep, accounts.SHARE_MIN_ROOM_PCT = accounts.SHARE_MIN_ROOM_PCT, 0
+check(pick("claude-2", {A: 0.0, B: 98.4}, 44.4, snap=late, over_for_min=60), "(without that rule it was: the 12-14 move)")
+accounts.SHARE_MIN_ROOM_PCT = _keep
+fresh_late = [week(30, 9, "claude"), week(88, 94, "claude-2")]
+check(pick("claude-2", {A: 0.0, B: 98.4}, 44.4, snap=fresh_late, over_for_min=60),
+      "an account near its reset with plenty left still takes a role for share")
+check(accounts.room(week(97, 0.1, "claude"), NOW) == 1 - accounts.reserve_pct() / 100,
+      "a window inside its reset grace counts fresh")
 check(pick("", {A: 130.0, B: 70.0}, 35.0), "a move that lands a little over the destination's share still happens")
 check(pick("claude-2", load, 30.0) is None, "a role on the account under its share stays")
 check(pick("", load, 30.0, over_for_min=10) is None and pick("", load, 30.0, over_for_min=30),

@@ -210,6 +210,7 @@
 # near_5h = 70             # optional explicit override of 100 - reserve_pct for a 5 h window; near_week likewise
 # share_margin_pct = 10    # a share move needs its account over by this % of the pool's spend, and to cut that much
 # share_hold_min = 30      # ... over by it for this long first (several health runs)
+# share_min_room_pct = 10  # ... and its destination this % of its long windows left above the reserve
 # spend_window_h = 24      # a role's spend (its share weight) is its cost-equivalent per day over these hours
 # quota_cooldown_min = 360 # a role moved for share is not moved for share again sooner (default 360, was 60)
 # pin = ["<role-slug>"]    # roles balancing keeps on their own provider

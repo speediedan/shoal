@@ -48,7 +48,8 @@ export S=<id> SPEC=<path to the group's spec>
   at a quiet boundary; the account whose quota would expire unused soonest is preferred. Shares are of
   each role's spend (cost-equivalent per day over `spend_window_h`, 24), not of role counts, and a role
   moves for share only when its account is over by `share_margin_pct` (10) percent of the pool's spend
-  for `share_hold_min` (30) minutes and the move cuts that much; then it stays `quota_cooldown_min`
+  for `share_hold_min` (30) minutes and the move cuts that much, onto an account with at least
+  `share_min_room_pct` (10) percent of its week left above the reserve; then it stays `quota_cooldown_min`
   (360) minutes. A context restart (`rebalance`) uses the same pick:
 
     ```bash
