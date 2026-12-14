@@ -1946,7 +1946,10 @@ default `~/.codex`).
     the destination's shortfall must each be at least half the margin: a quiet role is never moved for share, and no
     move overshoots so far that a move back would pay. Nor does a share move leave its destination more than 25% over
     that account's own share (`accounts.SHARE_OVERRUN`): an account with little of its week left has a small share, and
-    a busy role moved there would spend it out and be moved back as near its limit. A move back to the account the role
+    a busy role moved there would spend it out and be moved back as near its limit. Nor does it go to an account with
+    less than `share_min_room_pct` (10) percent of its long windows left above the reserve (`accounts.room`, the
+    amount left, where the share follows `headroom`, a rate): on 2026-12-14 an account at 97% of its week with 9 h to
+    its reset read a 42M/day share, took both Claude roles for share, and lost them 5 min later as near its limit. A move back to the account the role
     left within 24 h needs twice the margin. The shares are over the whole pool; a pinned role (below) takes destinations on its own provider only,
     and rebalance takes them on the role's provider only.
   - **Holds** (`health.balance_hold`). At most one quota move per quorum run. A share move also waits out the role's
