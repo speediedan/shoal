@@ -582,7 +582,8 @@ GPU_WATCH_DEFAULTS = {"model": "opencode-go/muse-spark-1.3-contributor", "free_m
                       "free_fallbacks": [], "free_until": {"opencode-go/muse-ember-1.1-free": "2026-12-15"},
                       "paid_budget_usd_day": 0.5, "paid_budget_calls_day": 10, "model_calls_day": 8,
                       "role_msgs_day": 3, "wakes_day": 2, "model_min": 20.0, "wake_grace_min": 30.0,
-                      "escalate_grace_min": 30.0, "recheck_min": 120.0, "timeout_s": 300.0}
+                      "escalate_grace_min": 30.0, "recheck_min": 120.0, "plan_soon_min": 60.0,
+                      "timeout_s": 300.0}
 
 
 def gpu_watch() -> dict:
@@ -592,8 +593,9 @@ def gpu_watch() -> dict:
     is checked to be still free (matcher.free_replacement); `free_fallbacks` is the order a replacement is picked in,
     and `free_until` maps a model id to the date (YYYY-MM-DD) its free period ends (not free from 00:00Z that day).
     Caps per armed set per UTC day: `model_calls_day`, `role_msgs_day`, `wakes_day`. Ladder defaults (an armed set
-    may override them): `model_min`, `wake_grace_min`, `escalate_grace_min`, `recheck_min`. `timeout_s`: one model
-    call. A value of the wrong type keeps its default."""
+    may override them): `model_min`, `wake_grace_min`, `escalate_grace_min`, `recheck_min`. `plan_soon_min`: a
+    request waiting on this host for the idle GPUs that starts (or has waited) within this long makes them spoken for,
+    a `none` with no model call. `timeout_s`: one model call. A value of the wrong type keeps its default."""
     v = file_values().get("gpu_watch") or {}
     v = v if isinstance(v, dict) else {}
     out = dict(GPU_WATCH_DEFAULTS)
