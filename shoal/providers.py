@@ -226,6 +226,16 @@ def job(ref: str, slug: str, sid: str) -> Result:
         with open(rc_file) as fh:
             return False, f"unit {unit} exited rc={fh.read().strip()}"
     if st.get("LoadState") == "not-found":
+        # started on another pool host by ssh to its own `job run`: its unit and rc file are only there
+        there = jobs.find_elsewhere(sid, unit) if sid else None
+        if there:
+            host, rst = there
+            ract = rst.get("ActiveState", "")
+            if ract in ("active", "activating", "deactivating", "reloading"):
+                return True, f"unit {unit} {ract} on {host}"
+            if rst.get("rc"):
+                return False, f"unit {unit} exited rc={rst['rc']} on {host}"
+            return False, f"unit {unit} {ract or 'gone'} on {host}"
         return None, f"unit {unit} not found and no rc file (unknown, not resolved)"
     return False, f"unit {unit} {active or 'gone'}"
 

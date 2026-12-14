@@ -751,6 +751,12 @@ route (`jobs.remote_state_cached`: one ssh read per host and unit per minute in 
 included). Active there is pending, an rc there is resolved, and only a host that cannot be reached (or a unit missing
 there with no rc file) is unknown. Measured 2026-11-25: a role waiting on a job it placed on the other host, in both
 directions, read `WAIT TARGET UNVERIFIABLE (unit ... not found and no rc file)` while the unit was active there.
+A job with no record here at all (started by ssh to the other host's own `shoal job run`, so its meta, unit and rc
+file are all there) is looked up on the other pool hosts when the unit is missing here: `jobs.find_elsewhere` runs
+`shoal job state --shoal <id> --unit <unit>` on each route (that host's own systemd and status files as JSON,
+`jobs.own_state`) and takes the first that knows the unit, cached a minute per unit. Measured 2026-12-14: a capture
+started that way on one host, waited on from the other, read `not found and no rc file`, and the quorum kept asking
+the role to re-verify a wait that its own background ssh wait covered.
 
 Watchers stay small and idempotent: re-arming
 never duplicates a side effect. A

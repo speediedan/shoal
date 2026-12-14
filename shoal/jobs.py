@@ -878,6 +878,58 @@ def reboot_detail(host: str) -> str:
     return "; ".join(b for b in bits if b)
 
 
+def own_state(sid: str, unit: str) -> dict[str, str]:
+    """{LoadState, ActiveState, rc} of a unit as this host reads it from its own systemd and status files (the
+    shoal's data dir, or `~/shoal-jobs` for one started here over ssh): what `job state` prints for another host."""
+    st = unit_state(unit)
+    out = {"LoadState": st.get("LoadState", ""), "ActiveState": st.get("ActiveState", ""), "rc": ""}
+    try:
+        with open(host_paths(unit, paths(sid, unit))["rc"]) as fh:
+            out["rc"] = fh.read().strip()
+    except OSError:
+        pass
+    return out
+
+
+ELSEWHERE_TTL_S = 60.0  # one cross-host lookup serves the quorum's re-reads of the same wait this long
+_ELSEWHERE: dict[tuple[str, str], tuple[float, tuple[str, dict] | None]] = {}
+
+
+def find_elsewhere(sid: str, unit: str, timeout: float = 20) -> tuple[str, dict] | None:
+    """(host, own_state there) for the first other pool host that knows `unit` (loaded, or its rc file), None when
+    none does or none answers. A job started on another host by ssh to its own `shoal job run` has its unit, meta and
+    rc file there only, so a `job:` wait on it here read `unit not found and no rc file` (2026-12-14: a capture run on
+    one host, waited on from the other, kept the quorum asking the role to re-verify a covered wait)."""
+    import routes
+    import pool_cli
+    k = (sid, unit)
+    hit = _ELSEWHERE.get(k)
+    if hit is not None and time.monotonic() - hit[0] < ELSEWHERE_TTL_S:
+        return hit[1]
+    found = None
+    for host in pool_cli.pool_names():
+        r = routes.route(host)
+        if host == config.server() or r is None:
+            continue
+        try:
+            p = subprocess.run(routes.ssh_argv(r) + [routes.remote_cmd(r, "job", "state", "--shoal", sid,
+                                                                       "--unit", unit)],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            d = json.loads(p.stdout) if p.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            d = None
+        if isinstance(d, dict) and (d.get("rc") or d.get("LoadState") not in ("", "not-found")):
+            found = (host, {k2: str(d.get(k2) or "") for k2 in ("LoadState", "ActiveState", "rc")})
+            break
+    _ELSEWHERE[k] = (time.monotonic(), found)
+    return found
+
+
+def cmd_state(a) -> int:
+    print(json.dumps(own_state(a.sid, a.unit)))
+    return 0
+
+
 def unit_state(unit: str) -> dict[str, str]:
     r = _systemctl("show", f"{unit}.service", "-p", "LoadState,ActiveState,SubState,Result,ExecMainStatus,ControlGroup")
     d = {}
@@ -1946,6 +1998,11 @@ def add_parsers(sub) -> None:
     config.add_id_arg(q, required=True)
     q.add_argument("--slug", default="")
     q.set_defaults(func=cmd_status)
+
+    q = jsub.add_parser("state", help="one unit's state on this host as JSON (for a `job:` wait on another host)")
+    config.add_id_arg(q, required=True)
+    q.add_argument("--unit", required=True)
+    q.set_defaults(func=cmd_state)
 
     q = jsub.add_parser("stop", help="stop a job unit")
     config.add_id_arg(q, required=True)
