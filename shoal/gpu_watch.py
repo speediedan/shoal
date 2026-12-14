@@ -16,8 +16,10 @@ The ladder, by how long the set has been idle (each threshold configurable, `[gp
   L2  idle >= model_min: one model evaluation (paid `model` until today's `paid_budget_*`, then `free_model`) over
       the facts (the free model is checked to be still free before each call, and replaced when it is not:
       ensure_free); a `nudge`, `wake` (a nudge naming runnable GPU work) or `ask_lead` verdict is one async mail, never a
-      wake. The model is called again only when the facts' fingerprint changes or `recheck_min` passes: a `none`
-      (legitimately blocked) costs nothing more until something changes.
+      wake. The model is called again only when the facts' fingerprint (lane states and GPU holders, nothing that
+      changes every turn) changes or `recheck_min` passes: a `none` (legitimately blocked) costs nothing more until
+      something changes. A queued plan that will take the idle GPUs soon (a request waiting for them on this host)
+      is a `none` without a model call.
   L3  a WAKE only after a model evaluation: the role the model said has runnable GPU work was mailed, has had
       `wake_grace_min` and written nothing to the ledger since, the GPUs are still idle and it is not mid-turn. At
       most one wake per role per episode and `wakes_day` per set per day; `--no-wake` turns L3 off.
@@ -62,7 +64,9 @@ PROMPT = """You watch GPUs for a group of agent roles that coordinate through a 
 `idle` have been idle (no utilization, no VRAM in use) since `idle_since` while GPU work was expected; `holder` names
 a lease or reservation holding one. Decide whether one short message would get them used. A message is cheap: the
 role reads it at its next boundary. Be conservative: a role waiting on something real (an ask to the maintainer, CI,
-its own job, a review) is legitimately blocked and must not be nudged. Choose:
+its own job, a review) is legitimately blocked and must not be nudged. `queued_plans` lists GPU work already queued
+for these GPUs (a request waiting in line for them, with its role and when it started waiting): a GPU a plan will take
+is spoken for, not unowned, even when every lane looks blocked. Choose:
   none      nobody should be told (legitimately blocked, or no GPU work exists);
   nudge     one named role has GPU work it could pick up, but it is not clearly runnable now;
   wake      one named role has GPU work it can run NOW (its active or next item needs a GPU, or it holds an idle GPU);
@@ -229,7 +233,7 @@ def pool_facts() -> list[dict]:
         hosts = pool_cli.capacities(pool_cli.gather(), time.time())
     except Exception as exc:  # noqa: BLE001 - facts are best effort; the idle finding stands without them
         return [{"error": str(exc)[:160]}]
-    keep = ("id", "for", "state", "want", "waiting", "waiting_since", "until")
+    keep = ("id", "for", "state", "want", "waiting", "waiting_since", "until", "position")
     return [{"name": h.get("name"), "fresh": h.get("fresh"),
              "gpus": [{k: g.get(k) for k in ("uuid", "vendor", "name", "vram_gib")} for g in h.get("gpus") or []],
              "reservations": [{k: r.get(k) for k in keep} | {"devices": [d.get("uuid") for d in r.get("devices") or []
@@ -260,15 +264,91 @@ def role_facts(spec, view) -> dict:
     return out
 
 
+def lane(r: dict) -> list:
+    """A role's lane state as the fingerprint reads it: working, waiting or idle, the kind of wait, the kind of
+    target (`gh-run`, `lease`, ...: not its id, which is new every CI run), what it is blocked on, and parked. Never
+    heartbeat times, counters, the active item's text or anything else that changes every turn."""
+    target = str(r.get("target") or "")
+    return [r.get("state") or "", r.get("sub") or "", target.split(":", 1)[0], r.get("blocked_on") or "",
+            bool(r.get("parked"))]
+
+
 def fingerprint(facts: dict) -> str:
-    """What a re-evaluation would be about: the set's holders, waiting reservations anywhere, and each role's state,
-    wait target, blocker and active item. The same fingerprint means the same facts: no new model call."""
-    waiting = sorted((h.get("name"), r.get("id"), r.get("for"), r.get("state")) for h in facts.get("pool") or []
-                     for r in h.get("reservations") or [] if (r.get("state") or "held") == "waiting")
-    roles = {s: [r.get(k) for k in ("state", "sub", "target", "blocked_on", "active", "parked")]
-             for s, r in sorted((facts.get("roles") or {}).items())}
-    blob = json.dumps({"holders": facts.get("holders"), "waiting": waiting, "roles": roles}, sort_keys=True, default=str)
+    """What a re-evaluation would be about: which unit or role holds which GPU of the set, and each role's lane state
+    (`lane`). Nothing else: a fingerprint that moved with every heartbeat spent the day's model calls by 03:00Z and
+    left two idle cards unwatched for the rest of the day. The same fingerprint means no new model call."""
+    roles = {s: lane(r) for s, r in sorted((facts.get("roles") or {}).items())}
+    blob = json.dumps({"holders": facts.get("holders") or {}, "roles": roles}, sort_keys=True, default=str)
     return hashlib.sha1(blob.encode()).hexdigest()[:16]
+
+
+def _wants(want, gpus: list[str]) -> tuple[list[str], int]:
+    """(the set's GPUs a request names, its count of any GPU): `gpu@<uuid>,gpus:N,cpu-heavy` text for a pool request,
+    or a lease queue row's list of uuids (`all` is every GPU, so every GPU of the set)."""
+    named, count = [], 0
+    for t in (str(x).strip() for x in (want if isinstance(want, list) else str(want or "").split(","))):
+        if t == "all":
+            named += gpus
+        elif t.startswith("gpus:") and t[5:].isdigit():
+            count += int(t[5:])
+        elif t and t != "cpu-heavy":
+            named.append(t[4:] if t.startswith("gpu@") else t)
+    return [u for u in dict.fromkeys(named) if u in gpus], count
+
+
+def queued_plans(pool: list[dict], host: str, gpus: list[str], lease_queue: list, sid: str) -> list[dict]:
+    """GPU work queued for later on this set's GPUs: pool requests waiting in line on this host, and the lease
+    provider's own queue here, each with its role (`<shoal>/<role>` for a pool request), the GPUs it wants, its place
+    in line, since when it waits and why, and its expected start when the record carries one (a waiting request
+    usually has none: it starts when what it waits on frees)."""
+    out = []
+    for h in pool or []:
+        if h.get("name") != host:
+            continue
+        for r in h.get("reservations") or []:
+            if (r.get("state") or "held") != "waiting":
+                continue
+            mine, count = _wants(r.get("want"), gpus)
+            if not mine and not count:
+                continue
+            owner_sid, _, role = str(r.get("for") or "").partition("/")
+            out.append({"source": "pool request", "id": r.get("id"), "for": r.get("for"),
+                        "role": role if owner_sid == sid else "", "gpus": mine or f"any {count}", "count": count,
+                        "named": mine,
+                        "position": r.get("position"), "waiting_since": r.get("waiting_since"),
+                        "waiting": r.get("waiting"), "expected_start": r.get("expected_start")})
+    for i, q in enumerate(lease_queue or []):
+        if not isinstance(q, dict) or str(q.get("key") or "") != "gpu":
+            continue
+        mine, count = _wants(q.get("want") or ["all"], gpus)
+        if not mine and not count:
+            continue
+        since = q.get("since")
+        out.append({"source": "lease queue", "id": f"ticket {i + 1}", "for": q.get("waiter"), "role": "",
+                    "gpus": mine or f"any {count}", "count": count, "named": mine, "position": i + 1,
+                    "waiting_since": now_utc(since) if isinstance(since, (int, float)) else since,
+                    "waiting": "", "expected_start": None})
+    return out
+
+
+def plans_cover(plans: list[dict], idle: list[dict], now: float, soon_s: float) -> list[dict]:
+    """The pool requests that will take every idle GPU soon, or [] when some idle GPU is not spoken for. A request is
+    soon when its expected start is within `soon_s`, or, with none known, when it has waited less than `soon_s` (a
+    live request retries every few seconds; one waiting longer with the card it wants idle is a finding for the
+    model, not a reason to stay quiet). A held idle GPU is never covered: its holder is the one to act."""
+    if not idle or any(g.get("holder") for g in idle):
+        return []
+    soon = []
+    for p in plans:
+        if p.get("source") != "pool request":
+            continue
+        start = _epoch(p.get("expected_start") or "") if p.get("expected_start") else None
+        since = _epoch(p.get("waiting_since") or "")
+        if (start is not None and start - now <= soon_s) or (start is None and since is not None
+                                                              and now - since < soon_s):
+            soon.append(p)
+    left = [g["uuid"] for g in idle if not any(g["uuid"] in p["named"] for p in soon)]
+    return soon if soon and len(left) <= sum(p["count"] for p in soon) else []
 
 
 def _gpu_row(g: dict) -> dict:
@@ -729,7 +809,7 @@ def step(name: str, rec: dict, host: str, now: float, cfg: dict, dry: bool, out)
         ep = rec["episode"] = {"id": now_utc(now), "since_ts": since, "since": now_utc(since), "detected": now_utc(now),
                                "holders": {u: obs["holders"][u] for u in obs["idle"]}, "steps": [], "sent": [],
                                "l1": False, "model_ts": 0.0, "model_fp": "", "facts_ts": 0.0, "verdict": None,
-                               "wake": None, "woken": {}, "escalated": False, "acted_ts": 0.0}
+                               "wake": None, "woken": {}, "escalated": False, "acted_ts": 0.0, "plan_skip": ""}
         if not dry:
             log(name, "episode-start", episode=ep["id"], since=ep["since"],
                 gpus=obs["idle"], held={u: h for u, h in ep["holders"].items() if h})
@@ -779,12 +859,17 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
                  "holders": {u: h for u, h in obs["holders"].items() if u in gpus},
                  "lease_queue_here": obs["latest"].get("queue") or [], "pool": pool_facts(), "shoal": spec.sid,
                  "maintainer_offline": view.user_offline() is not None, "roles": role_facts(spec, view)}
+        facts["queued_plans"] = queued_plans(facts["pool"], host, obs["gpus"], facts["lease_queue_here"], spec.sid)
         ep["facts_ts"] = now
 
     # L1: deterministic facts, factual notes, no model
     if not ep["l1"]:
         ep["l1"] = True
         found = [f"{len(gpus)} GPU(s) idle since {ep['since']} ({names})"]
+        if facts["queued_plans"]:
+            found.append("queued for them: " + ", ".join(
+                f"{p['id']} for {p['for']} ({p['gpus'] if isinstance(p['gpus'], str) else ','.join(p['gpus'])}, "
+                f"waiting since {p['waiting_since'] or '?'})" for p in facts["queued_plans"]))
         for u, g in gpus.items():
             if not g["holder"]:
                 continue
@@ -811,11 +896,20 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
     if idle_for >= model_due_at and facts is not None:
         fp = fingerprint(facts)
         recheck = float(rec.get("recheck_min", cfg["recheck_min"])) * 60
-        if not ep["model_ts"] or fp != ep["model_fp"] or now - ep["model_ts"] >= recheck:
+        cover = plans_cover(facts["queued_plans"], list(gpus.values()), now,
+                            float(rec.get("plan_soon_min", cfg["plan_soon_min"])) * 60)
+        plan_key = ",".join(str(p["id"]) for p in cover)
+        if not ep["model_ts"] or fp != ep["model_fp"] or now - ep["model_ts"] >= recheck \
+                or plan_key != ep.get("plan_skip", ""):
             live = [s for s, r in facts["roles"].items() if not r["parked"]]
             calls: list = []
+            ep["plan_skip"] = plan_key
             if not live:
                 v, why = {"verdict": "none", "role": "", "reason": "no unparked role in the shoal", "tier": 1}, ""
+            elif cover:
+                v, why = {"verdict": "none", "role": "", "tier": "1 (queued plan)",
+                          "reason": "spoken for: " + ", ".join(f"{p['id']} for {p['for']} waiting since "
+                                                               f"{p['waiting_since'] or '?'}" for p in cover)}, ""
             elif dry:
                 v, why = {"verdict": "(dry-run: no model call)", "role": "", "reason": "", "tier": 2}, ""
             else:

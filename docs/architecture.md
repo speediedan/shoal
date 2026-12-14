@@ -1133,8 +1133,8 @@ changed. Thresholds are `[gpu_watch]` defaults that `on` flags override per set.
 
 | step | when | what | model | wakes |
 | --- | --- | --- | --- | --- |
-| L1 | idle >= `idle_min` (10) | facts: pool reservations on every pool host (`pool_cli.gather`, cached 20 s), the armed shoal's role table (state, wait target, blocker, active and next items, asks, parked, last ledger event), offline mode. A factual mail where tier 1 can say something specific: the role holding an idle GPU (a reservation on this host naming the device, or a job unit `shoal-<id>-<role>-...`), the owner of a reservation WAITING on another host that the unheld idle GPUs fit (count, vendor, VRAM) | no | no |
-| L2 | idle >= `model_min` (20) | one model evaluation over the facts; `nudge`, `wake` (or a nudge with `"runnable": true`) or `ask_lead` is one async mail to the named role or the `--notify` lead | yes | no |
+| L1 | idle >= `idle_min` (10) | facts: pool reservations on every pool host (`pool_cli.gather`, cached 20 s), the armed shoal's role table (state, wait target, blocker, active and next items, asks, parked, last ledger event), offline mode. A factual mail where tier 1 can say something specific: the role holding an idle GPU (a reservation on this host naming the device, or a job unit `shoal-<id>-<role>-...`), the owner of a reservation WAITING on another host that the unheld idle GPUs fit (count, vendor, VRAM). The operator's note also lists the plans queued for the idle GPUs | no | no |
+| L2 | idle >= `model_min` (20) | one model evaluation over the facts, which include `queued_plans`: GPU work already queued for the set's GPUs (pool requests waiting on this host, and the lease provider's queue here, each with its role, GPUs, place in line, waiting since and expected start when known), so a card spoken for does not read as every lane blocked; `nudge`, `wake` (or a nudge with `"runnable": true`) or `ask_lead` is one async mail to the named role or the `--notify` lead. When pool requests waiting here will take every idle GPU soon (expected start, or with none known time waited, within `plan_soon_min`, 60), the verdict is `none` (tier `1 (queued plan)`) with no model call | yes, unless a queued plan covers the GPUs | no |
 | L3 | `wake_grace_min` (30) after an L2 `wake` verdict was mailed | wake that role (`health.request_wake`, condition `gpu-idle`) if it wrote nothing to the ledger since the mail, the GPUs are still idle and its session is not proven mid-turn (`health.session_between_turns`) | no | one per role per episode, `wakes_day` (2) per set |
 | L4 | `escalate_grace_min` (30) after the wake, or after an L2 verdict other than `none` when no wake applies | one `GPU-WATCH ESCALATE:` request to the operator | no | the operator, once per episode |
 
@@ -1143,10 +1143,15 @@ mailed and given the grace, and it did nothing: never on idle time alone. A role
 working); past the wake and escalation graces together the wake is dropped and the escalation goes ahead.
 `--no-wake` turns L3 off.
 
-**Re-evaluation by fingerprint.** After L1 the facts are re-read at most every 10 minutes. Their fingerprint (the
-set's holders, waiting reservations on every host, each role's state, wait target, blocker, active item and parked
-flag) decides whether L2 runs again: the same fingerprint means no new model call, until `recheck_min` (120) passes.
-So a `none` verdict (the roles are legitimately blocked) costs nothing more until something changes. Mail is keyed by
+**Re-evaluation by fingerprint.** After L1 the facts are re-read at most every 10 minutes. Their fingerprint decides
+whether L2 runs again, and it is deliberately coarse: the set's GPU holders (which unit or role holds which GPU) and
+each role's lane state (working, waiting or idle, the kind of wait, the kind of wait target such as `gh-run` or
+`lease` but not its id, the blocker, and the parked flag). Heartbeat times, last-event times, counters, the active and
+next items' text and the pool's reservations elsewhere are left out: a fingerprint that moved with every turn spent a
+day's model-call cap by 03:00Z and left two idle cards unwatched for the rest of that day. The same fingerprint means
+no new model call, until `recheck_min` (120) passes or the queued plans that cover the idle GPUs change (a plan
+cancelled or granted elsewhere sends the next facts read to the model). So a `none` verdict (the roles are
+legitimately blocked, or the cards are spoken for) costs nothing more until something changes. Mail is keyed by
 (role, fingerprint) within an episode, so one role never gets the same finding twice.
 
 **The model and its spend.** `matcher.call_opencode` (one session on the OpenChamber-run opencode server, deleted

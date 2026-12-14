@@ -177,6 +177,9 @@
 # wake_grace_min = 30
 # escalate_grace_min = 30
 # recheck_min = 120
+# A request waiting on this host for the idle GPUs that starts, or has waited, within this many minutes makes
+# them spoken for: no model call.
+# plan_soon_min = 60
 
 # Repositories whose .shoal/lifecycle.toml [hooks] this host runs (docs/lifecycle.md). Hooks are code
 # execution from repository content, so they are ignored for any repository not listed. Default: []

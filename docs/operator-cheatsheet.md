@@ -451,7 +451,8 @@ shoal gpu-watch off --name <set>                 # or --all; the timer goes when
 - `gpu-watch` climbs a ladder while this host's GPUs stay idle, held by a lease or not: at `--idle-min` (10) the
   facts and a factual mail to the role holding an idle GPU or owning a reservation waiting elsewhere that these fit;
   at `--model-min` (20) one model evaluation (paid model within `[gpu_watch] paid_budget_*`, then `free_model`) that
-  may mail one role or the `--notify` lead; a wake only when that evaluation found runnable work and the mailed role
+  may mail one role or the `--notify` lead, skipped when a request waiting here will take the idle GPUs soon, and
+  repeated only when a lane state or a GPU holder changes (or after `--recheck-min`); a wake only when that evaluation found runnable work and the mailed role
   did nothing for `--wake-grace-min` (30); then one `GPU-WATCH ESCALATE:` request to you. Every other note to you is
   async info prefixed `GPU-WATCH:`, including a free model that stopped being free and what replaced it (then
   update `[gpu_watch] free_model`). Roles are mailed only in a `workwake` shoal. Details: architecture section 6,

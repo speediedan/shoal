@@ -2,7 +2,8 @@
 """`shoal gpu-watch` (shoal/gpu_watch.py): the opt-in idle-GPU watch and its measured ladder, on synthetic resource
 samples, a scratch ledger and stubbed facts. Covers idle detection, the per-GPU busy reset (one busy card never hides
 an idle one; a one-sample blip is not one), held-but-idle GPUs going through the ladder with their holder role first, a new lease restarting the count,
-the waiting-reservation note, L2 only at model_min and again only on new facts or after recheck_min, the verdict
+the waiting-reservation note, L2 only at model_min and again only on new facts or after recheck_min (the fingerprint:
+lane states and GPU holders, never heartbeats), queued plans in the facts and a soon one skipping the model, the verdict
 paths (valid, wake, invalid JSON, no route, ask_lead), the paid budget switching to the free model, L3 wakes only
 after a runnable verdict and its grace (not when the role acted, is mid-turn, with --no-wake, or past the daily cap),
 the L4 escalation as the only request to the operator, the daily caps, dedupe, no role mail without
@@ -619,6 +620,139 @@ class FreeModel(Base):
         self.assertEqual((r["free"], r["replacement"]), (False, "opencode/a-free"))
         self.assertEqual(len(self.fetches), 1)
         self.assertEqual(len(self.listings), 1)
+
+
+# A fixed clock for the fingerprint and queued-plan tests: mid-morning UTC, so no timeline here crosses midnight
+# whatever time the suite runs.
+FIX = datetime.datetime(2026, 3, 10, 8, 0, tzinfo=datetime.timezone.utc).timestamp()
+FL2 = FIX + 600
+
+
+def role_row(**kw):
+    r = {"state": "waiting", "sub": "remote-ci", "target": "gh-run:org/repo:1001", "blocked_on": None,
+         "active": "item A: step 3 of 9", "next": ["item B"], "asks": 0, "parked": False, "host": HOST,
+         "last_event_utc": "2026-03-10T07:58:00Z"}
+    r.update(kw)
+    return r
+
+
+class Fingerprint(unittest.TestCase):
+    """The fingerprint is lane states and GPU holders only (the live defect: one that moved with every heartbeat
+    spent the day's model calls by 03:00Z)."""
+
+    def facts(self, roles=None, holders=None, pool=None):
+        return {"holders": holders if holders is not None else {G0: "", G1: ""},
+                "roles": roles if roles is not None else {"train": role_row(), "evalr": role_row(state="working")},
+                "pool": pool or [], "idle": [], "queued_plans": []}
+
+    def test_heartbeat_only_changes_keep_it(self):
+        base = gw.fingerprint(self.facts())
+        churn = self.facts(roles={"train": role_row(last_event_utc="2026-03-10T08:04:00Z", active="item A: step 4 of 9",
+                                                    next=["item C", "item B"], asks=2,
+                                                    target="gh-run:org/repo:1002"),
+                                  "evalr": role_row(state="working", last_event_utc="2026-03-10T08:05:00Z")},
+                           pool=[{"name": "host-b", "reservations": [{"id": "r9", "state": "waiting", "for": "x/y"}]}])
+        self.assertEqual(gw.fingerprint(churn), base)
+
+    def test_a_lane_state_change_changes_it(self):
+        base = gw.fingerprint(self.facts())
+        for change in ({"state": "working"}, {"sub": "local-ci"}, {"target": "gh-pr:org/repo#7"},
+                       {"blocked_on": "lead:item Z"}, {"parked": True}):
+            f = self.facts(roles={"train": role_row(**change), "evalr": role_row(state="working")})
+            self.assertNotEqual(gw.fingerprint(f), base, change)
+
+    def test_a_holder_change_changes_it(self):
+        base = gw.fingerprint(self.facts())
+        self.assertNotEqual(gw.fingerprint(self.facts(holders={G0: f"shoal-{SID}-train-sweep", G1: ""})), base)
+
+
+class QueuedPlans(Base):
+    """Queued later GPU plans for the set's GPUs: in the facts the model reads, and, when one will take the idle
+    GPUs soon, a `none` without a model call. Fixed timestamps (FIX)."""
+
+    def setUp(self):
+        super().setUp()
+        self.arm("--notify", "lead")
+
+    def at(self, t):
+        write_samples(FIX - 12 * 60, t)
+        lines = []
+        gw.tick(now=t, out=lines.append)
+        return "\n".join(lines)
+
+    def plan(self, want, since, rid="rq1", role="evalr", host=HOST):
+        self.pool = [{"name": HOST, "gpus": [], "reservations": []},
+                     {"name": "host-b", "gpus": [], "reservations": []}]
+        self.pool[0 if host == HOST else 1]["reservations"].append(
+            {"id": rid, "for": f"{SID}/{role}", "state": "waiting", "want": want, "position": 1,
+             "waiting": "behind the request ahead of it", "waiting_since": gw.now_utc(since)})
+
+    def test_queued_plans_are_in_the_facts(self):
+        self.plan(f"gpu@{G1}", FIX - 5 * 3600)  # waited hours: not soon, so the model reads it
+        self.pool[0]["reservations"].append({"id": "rh", "for": f"{SID}/train", "state": "held", "devices": ["x"]})
+        self.at(FIX)
+        self.assertIn(f"rq1 for {SID}/evalr ({G1}", self.msgs("user")[0]["text"])
+        self.at(FL2)
+        self.assertEqual(len(self.model_calls), 1)
+        facts = json.loads(self.model_calls[0][1].split("Facts:\n", 1)[1])
+        self.assertEqual([(p["id"], p["role"], p["gpus"]) for p in facts["queued_plans"]], [("rq1", "evalr", [G1])])
+        self.assertIn("queued_plans", gw.PROMPT)
+
+    def test_lease_queue_rows_for_the_set_are_plans_too(self):
+        plans = gw.queued_plans([], HOST, [G0, G1], [{"key": "gpu", "waiter": "ci-job", "since": "2026-03-10T07:00:00Z",
+                                                       "want": [G0]}, {"key": "cpu-heavy", "waiter": "build"}], SID)
+        self.assertEqual([(p["for"], p["named"]) for p in plans], [("ci-job", [G0])])
+
+    def test_a_plan_elsewhere_is_not_queued_here(self):
+        self.plan("gpus:1", FIX - 600, host="host-b")
+        self.assertEqual(gw.queued_plans(self.pool, HOST, [G0, G1], [], SID), [])
+
+    def test_a_soon_plan_covering_every_idle_gpu_skips_the_model(self):
+        self.plan("gpus:2", FIX - 300)
+        self.at(FIX)
+        out = self.at(FL2)
+        self.assertEqual(self.model_calls, [])
+        v = self.rec()["last_verdict"]
+        self.assertEqual((v["verdict"], v["tier"]), ("none", "1 (queued plan)"))
+        self.assertIn("spoken for: rq1", out)
+        self.assertEqual(self.role_msgs(), [])
+        # the plan is gone (cancelled) and nothing else changed: the next facts read asks the model
+        self.pool[0]["reservations"] = []
+        self.at(FL2 + 660)
+        self.assertEqual(len(self.model_calls), 1)
+
+    def test_a_plan_for_one_of_two_idle_gpus_does_not_skip(self):
+        self.plan(f"gpu@{G0}", FIX - 300)
+        self.at(FIX)
+        self.at(FL2)
+        self.assertEqual(len(self.model_calls), 1)
+
+    def test_a_plan_waiting_past_the_horizon_does_not_skip(self):
+        self.plan("gpus:2", FIX - 2 * 3600)
+        self.at(FIX)
+        self.at(FL2)
+        self.assertEqual(len(self.model_calls), 1)
+
+    def beat(self, i, **kw):
+        """One turn's state and queue writes by train: the same lane, a new CI run id, note and active text."""
+        led = Ledger(SID, root=self.root, sync=False)
+        led.append("train", "state", **dict({"state": "waiting", "sub": "remote-ci",
+                                             "target": f"gh-run:org/repo:{1000 + i}", "note": f"turn {i}"}, **kw))
+        led.append("train", "queue", version=i + 1, active=[f"item A: step {i} of 9"], next=["item B"],
+                   status="waiting")
+
+    def test_heartbeats_alone_call_no_model_but_a_lane_change_does(self):
+        self.at(FIX)
+        self.beat(0)
+        self.at(FL2)
+        self.assertEqual(len(self.model_calls), 1)
+        for i in range(1, 4):  # the same lane state turn after turn: no new call
+            self.beat(i)
+            self.at(FL2 + i * 700)
+        self.assertEqual(len(self.model_calls), 1)
+        self.beat(5, state="working", sub="")
+        self.at(FL2 + 5 * 700)
+        self.assertEqual(len(self.model_calls), 2)
 
 
 class NoWake(Base):
