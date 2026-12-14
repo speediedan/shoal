@@ -64,6 +64,18 @@ then skips a host whose slice lacks N GiB of headroom, and a job without `--plac
 (`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming the jobs that hold it) when N does not fit beside them.
 Wait for one of those jobs to end, or place it; do not drop `--memory-gib` to get past the check.
 
+**Size a GPU job's CPU offload from the jobs slice, not the host's RAM.** Layers offloaded to CPU live in your unit's
+memory, under the slice's MemoryHigh (`shoal job status` and the `(jobs slice: ...)` note show it), however much RAM
+the host has. A GPU job (`--needs gpu...`) that declares more than 60% of the target slice's MemoryHigh
+(`[jobs] gpu_job_slice_frac`), or that the guard stopped at a larger peak last time, is refused (`JOB-REFUSED: this
+GPU job declares ...`): offload less, use a smaller model or batch, or run it on a host with a larger slice. Only a
+job that must run on that host (a numerics parity run on its GPUs) passes `--admit-over-slice "<reason>"`; the reason
+is recorded and the operator is told. The memory guard STOPS a job that sits at its own memory cap with its GPUs idle
+and its log silent for 10 minutes while the host's memory pressure stays high (`result=guard-stop`, the verdict says
+STALLED and why): relaunch it from its last resume-safe checkpoint with a smaller footprint. A healthy offloaded job
+also reads near 0% GPU, so print a progress line to the job's log at least every few minutes, also through a long
+quiet phase (loading, a capture), or it reads as silent.
+
 **CI jobs that hold a lease have a runtime budget** (90 min by default, from the lease grant). Past it
 you are told once (`JOB-OVERRUN`) while the job progresses. A job with no progress for 20 min (idle CPU,
 log unchanged), or still running at twice the budget, is stopped to free its lease, and you are woken

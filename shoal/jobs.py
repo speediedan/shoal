@@ -601,12 +601,18 @@ def _slice_meta(a, high: str, mx: str, swap: bool) -> dict:
 
 def _fit_meta(a) -> dict:
     """The meta's record of fitting the job in the slice: the ceilings it asked for when a cap changed them, and
-    the usage check's verdict when one ran."""
+    the usage checks' verdicts when they ran, and the GPU count it asked for (--needs; the memory guard reads it to
+    know a GPU job whose devices it cannot see, slice_guard.unit_gpus)."""
     out = {}
     if getattr(a, "memory_requested", None):
         out["memory_requested"] = a.memory_requested
     if getattr(a, "slice_admission", None):
         out["slice_admission"] = a.slice_admission
+    if getattr(a, "gpu_share", None):
+        out["gpu_share"] = a.gpu_share
+    gpus = needs_gpus(getattr(a, "needs", "cpu"))
+    if gpus:
+        out["gpus"] = gpus
     return out
 
 
@@ -1148,7 +1154,19 @@ def guard_of_run(rec: dict, meta: dict | None = None) -> dict:
 
 def guard_detail(rec: dict) -> str:
     """What the guard measured and what the owner should do: the verdict's explanation, the role's mail and the page."""
-    how = (f"it had the most reclaim in the slice ({rec['pgscan_delta']} pages scanned over the window)"
+    if rec.get("stall"):
+        mins = round(float(rec.get("window_s") or 0) / 60)
+        return (f"stopped by the {JOBS_SLICE} memory guard at {rec.get('ts', '?')} as STALLED: it sat at its own "
+                f"memory cap ({gib(rec.get('current_bytes'))} of a {gib(rec.get('unit_high_bytes'))} MemoryHigh), its "
+                f"GPUs ({', '.join(rec.get('gpus') or []) or '?'}) read idle (at most {rec.get('gpu_util_max', '?')}% "
+                f"busy) and its log was silent for {round(float(rec.get('log_silent_s') or 0) / 60)} min, while the "
+                f"host's memory pressure (full avg300) stayed above {rec.get('threshold', '?')}% for {mins} min (peak "
+                f"{rec.get('host_full300_max', '?')}%). A GPU job paging CPU-offloaded layers through a capped slice "
+                f"makes no progress and stalls every other job. Relaunch it from its last resume-safe checkpoint "
+                f"with less CPU offload (size it from the jobs slice's "
+                f"MemoryHigh, not the host's RAM), a smaller model or batch, or on a host whose jobs slice holds it, "
+                f"and declare --memory-gib N so `job run` can judge it")
+    how =(f"it had the most reclaim in the slice ({rec['pgscan_delta']} pages scanned over the window)"
            if rec.get("picked_by") == "pgscan" else "it held the most memory in the slice")
     peak = rec.get("peak_bytes") or rec.get("current_bytes")
     return (f"stopped by the {JOBS_SLICE} memory guard at {rec.get('ts', '?')}: the slice's full memory pressure "
@@ -1449,21 +1467,114 @@ def adopt_target_slice(a, host: str) -> None:
     fit_in_slice(a)
 
 
+def learned_peak_bytes(a) -> int:
+    """What this job (same group, role and name) was last seen to need here: the memory peak in the guard's record
+    of its previous run, when the jobs-slice guard stopped that run (slice_guard.py; a run that starts clears the
+    record). 0 when there is none."""
+    try:
+        rec = parse_guard(_read_raw(paths(a.sid, unit_name(a.sid, a.slug, a.name))["guard"]))
+    except Exception:  # noqa: BLE001 - a missing or unreadable record is no record
+        return 0
+    v = rec.get("peak_bytes") or rec.get("current_bytes")
+    return int(v) if isinstance(v, (int, float)) and v > 0 else 0
+
+
+def gpu_share_refusal(usage: dict, demand_gib: float, learned_bytes: int, high_cfg: str, gpus: int,
+                      where: str = "", frac: float | None = None) -> dict:
+    """The GPU-job share check: a job that asks for GPUs and declares (--memory-gib), or last showed (learned_bytes),
+    more than `frac` ([jobs] gpu_job_slice_frac, 0.6) of the target slice's MemoryHigh is refused, whatever else the
+    slice holds. A GPU job that big offloads model layers to CPU RAM, sits at its own cap with its GPUs idle and
+    holds the slice and the host in reclaim (measured 2026-12-14: two such jobs at 25 to 31 GiB in a 32G slice, GPUs
+    at 0% and no log output for 20 to 100 minutes, host full avg300 near 22% for an hour). A declared demand wins over
+    a learned one, so a job whose footprint shrank can say so. {"checked", "refuse", "text", ...}; an unreadable or
+    unlimited slice, or no footprint to judge, is not checked."""
+    frac = config.jobs_gpu_slice_frac() if frac is None else frac
+    on = f" on {where}" if where else ""
+    if gpus <= 0:
+        return {"checked": False, "refuse": False, "text": "not a GPU job"}
+    declared = bool(demand_gib and demand_gib > 0)
+    want = int(demand_gib * (1 << 30)) if declared else int(learned_bytes or 0)
+    if want <= 0:
+        return {"checked": False, "refuse": False, "text": "no declared or learned memory: GPU share not checked"}
+    if not usage.get("ok"):
+        return {"checked": False, "refuse": False, "text": f"{JOBS_SLICE}{on} unreadable: GPU share not checked"}
+    high = slice_high_bytes(usage, high_cfg)
+    if high is None:
+        return {"checked": False, "refuse": False, "text": f"{JOBS_SLICE}{on} has no MemoryHigh: GPU share not checked"}
+    cap = int(frac * high)
+    out = {"checked": True, "refuse": want > cap, "high_bytes": high, "want_bytes": want, "frac": frac,
+           "source": "declared" if declared else "learned"}
+    src = "declares (--memory-gib)" if declared else "peaked at in its last run (stopped by the memory guard)"
+    if out["refuse"]:
+        out["text"] = (f"this GPU job {src} {gib(want)}, more than {frac:g} of {JOBS_SLICE}{on}'s MemoryHigh "
+                       f"{gib(high)} ({gib(cap)}). A GPU job that big offloads model layers to CPU RAM, sits at its "
+                       f"own memory cap with its GPUs idle and stalls every other job on the host. Run it on a host "
+                       f"whose jobs slice is larger (--on or --place another host), or cut its footprint (less CPU "
+                       f"offload, a smaller model or batch) and declare the smaller --memory-gib. The share is "
+                       f"[jobs] gpu_job_slice_frac in the launching host's config; a job that must run on this host "
+                       f"(a numerics parity run on its GPUs) passes --admit-over-slice \"<reason>\", which the job "
+                       f"record keeps and the operator is told")
+    else:
+        out["text"] = f"GPU share: {gib(want)} is within {frac:g} of {gib(high)}"
+    return out
+
+
+def override_notice(a, text: str) -> None:
+    """Record a waived admission rule where the operator reads it: a ledger msg from the role to `user`, and a
+    `gpu-share-waived` event. A ledger that cannot be written (tests, ad-hoc use) only loses the msg."""
+    _emit(a.sid, a.slug or "?", "gpu-share-waived", text[:200])
+    try:
+        from ledger import Ledger
+        from roles import ShoalSpec, find_spec
+        spec = ShoalSpec.load(find_spec(a.sid, getattr(a, "spec", "") or ""))
+        Ledger(a.sid, root=spec.ledger_dir).append(a.slug or "user", "msg", to="user", kind="info", text=text[:500])
+    except Exception as exc:  # noqa: BLE001 - the meta still records the waiver
+        print(f"(ledger notice of the waiver not written: {str(exc)[:160]})", file=sys.stderr)
+
+
 def admit(a, host: str = "") -> bool:
     """The slice usage check for a job started here or with --on (slice_admission): False after printing JOB-REFUSED
-    when its declared demand does not fit beside the slice's occupants. Under --dry-run it reports the verdict and
-    refuses nothing. The verdict goes to the meta as `slice_admission`. On another host the check reads that host's
-    live slice and its own MemoryHigh (adopt_target_slice), never the launcher's configured one."""
+    when its declared demand does not fit beside the slice's occupants, or when a job that asks for GPUs (--needs
+    gpu...) declares, or last showed, more than [jobs] gpu_job_slice_frac of the slice's MemoryHigh
+    (gpu_share_refusal). Under --dry-run it reports the verdicts and refuses nothing. The verdicts go to the meta as
+    `slice_admission` and `gpu_share`. On another host the check reads that host's live slice and its own MemoryHigh
+    (adopt_target_slice), never the launcher's configured one."""
     demand = float(getattr(a, "memory_gib", 0) or 0)
     high, mx = _slice_limits(a)
-    if demand <= 0 or not (high or mx):
-        return True  # no declared demand, or a job outside the slice: caps only
+    if not (high or mx):
+        return True  # a job outside the slice: caps only
+    gpus = needs_gpus(getattr(a, "needs", "cpu"))
+    learned = learned_peak_bytes(a) if gpus and demand <= 0 and not host else 0
+    if demand <= 0 and not learned:
+        return True  # no declared or learned demand: caps only
     if host:
         u = target_slice(a, host)
         adopt_target_slice(a, host)
-        v = slice_admission(u, demand, "" if u.get("live_high_bytes") else high, host)
+        high_cfg = "" if u.get("live_high_bytes") else high
     else:
-        v = slice_admission(slice_usage(host), demand, high, host)
+        u, high_cfg = slice_usage(host), high
+    g = gpu_share_refusal(u, demand, learned, high_cfg, gpus, host)
+    if g["checked"]:
+        a.gpu_share = {k: g[k] for k in ("refuse", "high_bytes", "want_bytes", "frac", "source")}
+    over = str(getattr(a, "admit_over_slice", "") or "").strip()
+    if g["refuse"] and over:
+        a.gpu_share["override"] = over
+        text = (f"GPU-SHARE-WAIVED {unit_name(a.sid, a.slug, a.name)}{' on ' + host if host else ''}: "
+                f"a GPU job at {gib(g['want_bytes'])} ({g['source']}), over {g['frac']:g} of the jobs slice's "
+                f"MemoryHigh {gib(g['high_bytes'])}, admitted by --admit-over-slice: {over}. The memory guard still "
+                f"stops it if it stalls at its cap with idle GPUs under host pressure")
+        print(f"({text})", file=sys.stderr)
+        if not a.dry_run:
+            override_notice(a, text)
+    elif g["refuse"]:
+        if a.dry_run:
+            print(f"[dry-run] GPU share check: would refuse: {g['text']}")
+        else:
+            print(f"JOB-REFUSED: {g['text']}")
+            return False
+    if demand <= 0:
+        return True
+    v = slice_admission(u, demand, high_cfg, host)
     a.slice_admission = {k: v[k] for k in ("checked", "refuse", "high_bytes", "current_bytes", "demand_bytes")
                          if k in v}
     if a.dry_run:
@@ -1965,6 +2076,11 @@ def add_parsers(sub) -> None:
                    help="memory the job needs: placement wants that much host memory available and that much "
                         "headroom in the host's shoal-jobs.slice; without --place the job is refused (exit 5) when "
                         "the slice's current use plus this would pass its MemoryHigh")
+    g.add_argument("--admit-over-slice", default="", metavar="REASON",
+                   help="admit a GPU job (--needs gpu...) whose --memory-gib, or last guard-stopped peak, is over [jobs] "
+                        "gpu_job_slice_frac (0.6) of the target slice's MemoryHigh, which is refused otherwise (it "
+                        "would offload to CPU RAM and stall at its cap). The reason goes into the job record and a "
+                        "ledger msg to the operator; use it for a job that must run on that host")
     g.add_argument("--ci-env", default="", metavar="NAME", help="a named CI environment ([ci_envs.NAME] on the host)")
     g.add_argument("--repo", default="", metavar="PATH", help="the local checkout whose pushed SHA is staged elsewhere")
     g.add_argument("--ref", default="", metavar="SHA", help="the commit to run (default: the checkout's HEAD)")

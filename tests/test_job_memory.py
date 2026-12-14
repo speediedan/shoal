@@ -16,6 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shoal"))
+import config  # noqa: E402
 import jobs  # noqa: E402
 import pool  # noqa: E402
 
@@ -513,6 +514,74 @@ class Admission(RunCase):
         self.assertEqual(rc, 5, out)
         su.assert_called_once_with("fakehost")
         self.assertIn("JOB-REFUSED: shoal-jobs.slice on fakehost holds 14.0 GiB", out)
+
+
+class GpuShare(RunCase):
+    """A GPU job (--needs gpu) whose declared or last guard-stopped memory is over [jobs] gpu_job_slice_frac (0.6) of
+    the slice's MemoryHigh is refused at `job run`, however empty the slice is (it would offload to CPU RAM and stall
+    at its own cap); a CPU job, or one under the share, is not. A 32G slice here: the share is 19.2 GiB."""
+
+    def setUp(self):
+        super().setUp()
+        self.host_config('[jobs]\nslice_memory_high = "32G"\nslice_memory_max = "38G"\n')
+        self.notices = []
+        p = mock.patch.object(jobs, "override_notice", lambda a, text: self.notices.append(text))
+        p.start()
+        self.patches.append(p)
+
+    def run_with(self, **kw):
+        with mock.patch.object(jobs, "slice_usage", return_value=usage(0.5, live_high_gib=32)):
+            return self.start(run_args(**kw))
+
+    def meta(self, name="suite"):
+        return json.loads(Path(jobs.paths("memtest", jobs.unit_name("memtest", "tl", name))["meta"]).read_text())
+
+    def test_over_the_share_with_gpus_is_refused(self):
+        rc, calls, out = self.run_with(needs="gpu", memory_gib=25)
+        self.assertEqual(rc, 5, out)
+        self.assertEqual(calls, [])
+        self.assertIn("JOB-REFUSED: this GPU job declares (--memory-gib) 25.0 GiB, more than 0.6 of "
+                      "shoal-jobs.slice's MemoryHigh 32.0 GiB (19.2 GiB)", out)
+        for want in ("offloads model layers to CPU RAM", "another host", "smaller --memory-gib",
+                     "--admit-over-slice"):
+            self.assertIn(want, out)
+
+    def test_without_gpus_or_under_the_share_it_runs(self):
+        rc, calls, out = self.run_with(needs="cpu", memory_gib=25)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("gpu_share", self.meta())
+        rc, calls, out = self.run_with(needs="gpu", memory_gib=18, name="small")
+        self.assertEqual(rc, 0, out)
+        m = self.meta("small")
+        self.assertEqual((m["gpu_share"]["refuse"], m["gpu_share"]["want_bytes"], m["gpus"]), (False, 18 * GIB, 1))
+
+    def test_the_share_is_a_config_key(self):
+        self.host_config('[jobs]\nslice_memory_high = "32G"\nslice_memory_max = "38G"\ngpu_job_slice_frac = 0.9\n')
+        rc, _calls, out = self.run_with(needs="gpu", memory_gib=25)
+        self.assertEqual(rc, 0, out)
+        self.host_config('[jobs]\nslice_memory_high = "32G"\nslice_memory_max = "38G"\ngpu_job_slice_frac = 3\n')
+        self.assertEqual(config.jobs_gpu_slice_frac(), 0.6)  # out of (0, 1]: the default
+
+    def test_a_learned_peak_refuses_until_a_smaller_demand_is_declared(self):
+        unit = jobs.unit_name("memtest", "tl", "suite")
+        p = jobs.paths("memtest", unit)
+        os.makedirs(os.path.dirname(p["guard"]), exist_ok=True)
+        Path(p["guard"]).write_text(json.dumps({"unit": unit, "ts": "2026-01-01T00:00:00Z", "stall": True,
+                                                "peak_bytes": 30 * GIB}))
+        rc, _calls, out = self.run_with(needs="gpu")
+        self.assertEqual(rc, 5, out)
+        self.assertIn("peaked at in its last run (stopped by the memory guard) 30.0 GiB", out)
+        rc, _calls, out = self.run_with(needs="gpu", memory_gib=12)
+        self.assertEqual(rc, 0, out)
+
+    def test_admit_over_slice_waives_it_on_the_record(self):
+        rc, calls, out = self.run_with(needs="gpu", memory_gib=25, admit_over_slice="NVIDIA numerics parity run")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(calls[-1][0], "systemd-run")
+        self.assertEqual(self.meta()["gpu_share"]["override"], "NVIDIA numerics parity run")
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("GPU-SHARE-WAIVED", self.notices[0])
+        self.assertIn("admitted by --admit-over-slice: NVIDIA numerics parity run", self.notices[0])
 
 
 def live(cur_gib, high_gib, max_gib):

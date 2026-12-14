@@ -684,6 +684,10 @@ def run_placed(a, cmd: list[str], unit: str, p: dict) -> int:
     dem = pool.demand(a.needs, _vendor_default(hosts, home), a.cpu_heavy, a.memory_gib, a.ci_env,
                       src["identity"], src["sha"], pin, src["block"], a.job_class,
                       cpu_light=getattr(a, "cpu_light", False))
+    if dem.get("gpus"):
+        dem["gpu_slice_frac"] = config.jobs_gpu_slice_frac()  # pool.compatible: a GPU job's share of a host's slice
+        if str(getattr(a, "admit_over_slice", "") or "").strip():
+            dem["gpu_slice_override"] = a.admit_over_slice.strip()  # waived: recorded in the meta's demand
     if a.job_class == "research":
         return _run_research(a, cmd, unit, p, src, hosts, dem, now, home)
     prior_s = a.est * 60 if a.est else None
@@ -701,6 +705,14 @@ def run_placed(a, cmd: list[str], unit: str, p: dict) -> int:
               + (f" (pinned to {pin})" if pin else ""))
         return 3
     target = next(h for h in hosts if h["name"] == res["host"])
+    s_high = target.get("slice_high_gib")
+    if (dem.get("gpu_slice_override") and dem.get("memory_gib") and s_high
+            and dem["memory_gib"] > dem["gpu_slice_frac"] * s_high and not a.dry_run):
+        jobs.override_notice(a, f"GPU-SHARE-WAIVED {unit} on {res['host']}: a GPU job declaring "
+                                f"{dem['memory_gib']:g} GiB, over {dem['gpu_slice_frac']:g} of the jobs slice's "
+                                f"MemoryHigh {s_high:.1f} GiB, admitted by --admit-over-slice: "
+                                f"{dem['gpu_slice_override']}. The memory guard still stops it if it stalls at "
+                                f"its cap with idle GPUs under host pressure")
     req = {"sid": a.sid, "slug": a.slug, "name": a.name, "cmd": list(cmd), "env": list(a.env or []),
            "memory_high": a.memory_high, "memory_max": a.memory_max, "job_slice": getattr(a, "job_slice", None),
            "memory_requested": getattr(a, "memory_requested", None),

@@ -25,6 +25,20 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   root's memory.pressure) is below the threshold, and one or more jobs' memory.events `high` count rose over the window,
   those jobs are told "unit cap too small" (role msg plus operator page, at most once per cooldown per job, record
   `self_throttled`) and none is stopped. When any of the three cannot be read, the guard stops as before;
+- it STOPS a job that is stalled at its own cap under host pressure (2026-12-14: two GPU jobs that offloaded model
+  layers to CPU RAM sat at their own MemoryHigh for 20 to 100 minutes with their GPUs at 0% and no log output, the
+  host's memory PSI full avg300 near 22% for an hour, and the rule above never fired because the slice's avg10 stayed
+  under 60%). All must hold: the host's `full avg300` (the cgroup root's memory.pressure) above
+  `psi_guard_stall_full` (15%) for `psi_guard_stall_min` (10 min) without a dip; the job's memory.events `high`
+  count rose over that window and its memory.current is at least OWN_CAP_FRAC of its own memory.high; every GPU it
+  holds (unit_gpus) read under gpu_watch.IDLE_UTIL_PCT in every `resources watch` sample over the window, with the
+  samples covering it; and its log has not been written for `psi_guard_stall_log_min` (10 min). Idle GPUs and a
+  quiet log alone prove nothing (a healthy CPU-offloaded job is PCIe-bound and reads near 0% GPU, and a healthy
+  capture can print nothing for an hour), so the host's sustained pressure is the discriminator and all three are
+  ANDed; a job with a long quiet phase should print a progress line every few minutes. Anything it cannot read (no
+  samples, no GPUs it can tie to the job, no log) stops nothing. These checks run at most every STALL_CHECK_S, the stop shares
+  the cooldown above, and the record (`stall`: true) says why, so the job's `wait`, its role and the operator read
+  that the guard stopped it as stalled and what to relaunch with;
 - it tells the job's role (a ledger msg) and the operator (a health page), and emits a `job-guard-stop` event.
 
 Only a direct child of the slice whose name is a job unit (`shoal-*.service`) is ever stopped: never the slice itself,
@@ -43,6 +57,9 @@ import jobs  # noqa: E402
 
 SLICE_LOOKUP_S = 300.0  # how long a looked-up slice cgroup path is trusted before systemd is asked again
 SLICE_RETRY_S = 60.0    # how often systemd is asked while the slice is not found (not running yet, or restarted)
+STALL_CHECK_S = 30.0    # how often a sustained host-pressure spell re-reads the jobs (samples, logs, /proc)
+OWN_CAP_FRAC = 0.9      # a job at or above this share of its own memory.high is at its cap
+GPU_SELECTORS = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 
 
 def _read(path: str) -> str:
@@ -87,6 +104,60 @@ def is_job_unit(name: str) -> bool:
             and "/" not in name and name != jobs.JOBS_SLICE)
 
 
+def cgroup_pids(cdir: str) -> set[int]:
+    """Every pid in the cgroup and the cgroups below it (cgroup.procs)."""
+    out: set[int] = set()
+    for dirpath, _dirs, _files in os.walk(cdir):
+        out.update(int(x) for x in _read(os.path.join(dirpath, "cgroup.procs")).split() if x.isdigit())
+    return out
+
+
+def pid_selectors(proc: str, pid: int) -> dict[str, str]:
+    """The GPU device selectors set in a process's environment ({} when unreadable or none is set)."""
+    try:
+        with open(os.path.join(proc, str(pid), "environ"), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return {}
+    out = {}
+    for item in raw.split(b"\0"):
+        k, _, v = item.decode("utf-8", "replace").partition("=")
+        if k in GPU_SELECTORS:
+            out[k] = v
+    return out
+
+
+def unit_gpus(cdir: str, meta: dict, sample: dict, proc: str = "/proc") -> list[str]:
+    """The GPU uuids the job in `cdir` holds, from the newest `resources watch` sample: the devices of each GPU lease
+    whose pid is in the job's cgroup, and the uuids its processes' device selectors name. A job known to use GPUs
+    whose devices cannot be told apart (index selectors, or the meta's `gpus` or placement demand and nothing else)
+    holds every GPU in the sample: its GPUs are idle only when all are. [] for a job with no sign of a GPU, or one
+    whose selectors hide every device (CPU-only work)."""
+    known = [str(g.get("uuid")) for g in sample.get("gpus") or [] if g.get("uuid")]
+    pids = cgroup_pids(cdir)
+    held: set[str] = set()
+    for lease in sample.get("leases") or []:
+        if lease.get("gpu_reserved") and isinstance(lease.get("pid"), int) and lease["pid"] in pids:
+            held.update(str(d) for d in lease.get("devices") or [])
+    opaque = False
+    for pid in sorted(pids)[:64]:
+        for v in pid_selectors(proc, pid).values():
+            for tok in (t.strip() for t in v.split(",")):
+                if not tok:
+                    continue
+                match = [u for u in known if u.lower() == tok.lower() or u.lower() == f"gpu-{tok.lower()}"]
+                if match:
+                    held.update(match)
+                else:
+                    opaque = True
+    if held:
+        return sorted(u for u in held if u in known) or sorted(held)
+    demand = ((meta.get("placement") or {}).get("demand") or {}) if isinstance(meta, dict) else {}
+    if opaque or (meta or {}).get("gpus") or demand.get("gpus"):
+        return known
+    return []
+
+
 def stop_unit(unit: str) -> tuple[bool, str]:
     """`systemctl --user stop <unit>`: (stopped, error text)."""
     try:
@@ -102,8 +173,11 @@ class SliceGuard:
     (tests); by default the stop is systemctl and the notice runs in a background thread so a slow ledger push never
     delays the next sample."""
 
-    def __init__(self, root: str | None = None, settings=None, stop=None, notify=None, lookup=None):
+    def __init__(self, root: str | None = None, settings=None, stop=None, notify=None, lookup=None, samples=None,
+                 proc: str = "/proc"):
         self.root = (root or jobs.cgroup_root()).rstrip("/")
+        self._samples = samples or default_samples
+        self.proc = proc
         self._settings = settings or config.jobs_psi_guard
         self._stop = stop or stop_unit
         self._notify = notify or (lambda rec: threading.Thread(target=notify_owner, args=(rec,), daemon=True,
@@ -114,6 +188,13 @@ class SliceGuard:
         self.stops = 0
         self.told_at: dict[str, float] = {}  # unit -> when its owner was last told "unit cap too small"
         self.reset()
+        self.stall_reset()
+
+    def stall_reset(self):
+        self.stall_since = None          # when the host's full avg300 rose above psi_guard_stall_full
+        self.stall_max = 0.0
+        self.stall_checked = None        # when the jobs were last read for a stall
+        self.stall_seen: dict[str, tuple[float, int | None]] = {}  # child -> (first read in the spell, high count)
 
     def reset(self):
         self.above_since = None
@@ -146,14 +227,19 @@ class SliceGuard:
         s = self._settings()
         if not s.get("enabled", True):
             self.reset()
+            self.stall_reset()
             return {}
         d = self.slice_dir(now)
+        stalled = self.stall_tick(d, s, now) if d else None
         psi = jobs.parse_pressure(_read(os.path.join(d, "memory.pressure"))) if d else {}
         full = (psi.get("full") or {}).get("avg10")
         if full is None:
             self.reset()
-            return {}
+            return {"stop": stalled} if stalled else {}
         out = {"psi": {"some10": (psi.get("some") or {}).get("avg10"), "full10": full}}
+        if stalled:
+            out["stop"] = stalled
+            return out
         if full < s["full"]:
             self.reset()
             return out
@@ -185,6 +271,82 @@ class SliceGuard:
             return out
         out["stop"] = self.act(d, pick, s, now, held)
         return out
+
+    def stall_tick(self, d: str, s: dict, now: float):
+        """The stalled-job rule (module doc): the stop record when it stopped a job this tick, else None. One file
+        read per tick while the host is calm; the jobs are read at most every STALL_CHECK_S while it is not."""
+        host = jobs.parse_pressure(_read(os.path.join(self.root, "memory.pressure")))
+        f300 = (host.get("full") or {}).get("avg300")
+        if f300 is None or f300 <= s["stall_full"]:
+            self.stall_reset()
+            return None
+        if self.stall_since is None:
+            self.stall_since = now
+        self.stall_max = max(self.stall_max, f300)
+        if self.stall_checked is not None and now - self.stall_checked < STALL_CHECK_S:
+            return None
+        self.stall_checked = now
+        kids = self.children(d)
+        for k in kids:
+            if k not in self.stall_seen:
+                self.stall_seen[k] = (now, high_events(os.path.join(d, k)))
+        win = s["stall_min"] * 60
+        held = now - self.stall_since
+        if held < win or (self.last_stop is not None and now - self.last_stop < s["cooldown_s"]):
+            return None
+        samples = None
+        for k in kids:
+            if samples is None:
+                try:
+                    samples = self._samples(now - win - STALL_CHECK_S)
+                except Exception:  # noqa: BLE001 - no samples: nothing is shown idle
+                    samples = []
+            why = self.stalled(d, k, s, now, win, samples)
+            if why:
+                why.update(threshold=s["stall_full"], window_s=round(win), host_full300=f300,
+                           host_full300_max=round(self.stall_max, 1))
+                self.stall_seen.pop(k, None)
+                return self.act(d, (k, "stall", 0), s, now, held, why)
+        return None
+
+    def stalled(self, d: str, child: str, s: dict, now: float, win: float, samples: list[dict]) -> dict | None:
+        """The evidence that `child` is stalled at its own cap ({"gpus", "gpu_util_max", "log_silent_s",
+        "unit_high_bytes"}), or None when any part is missing or fails."""
+        from gpu_watch import COVER_S, IDLE_UTIL_PCT, STALE_S
+        cdir = os.path.join(d, child)
+        seen_at, base = self.stall_seen.get(child, (now, None))
+        high, cur, ev = limit(os.path.join(cdir, "memory.high")), _int(_read(os.path.join(cdir, "memory.current"))), \
+            high_events(cdir)
+        if (not high or cur is None or cur < OWN_CAP_FRAC * high or ev is None or base is None or ev <= base
+                or now - seen_at < win):
+            return None
+        unit = child[:-len(".service")]
+        owner = jobs.unit_owner(unit)
+        meta = owner.get("meta") or {}
+        log = meta.get("log") or jobs.remote_paths(unit, os.path.expanduser("~"))["log"]
+        try:
+            silent = now - os.stat(log).st_mtime
+        except OSError:
+            return None
+        if silent < s.get("stall_log_min", s["stall_min"]) * 60:
+            return None
+        win_samples = [x for x in samples if float(x.get("ts") or 0) >= now - win]
+        if (not win_samples or now - float(win_samples[-1]["ts"]) > STALE_S
+                or float(win_samples[0]["ts"]) > now - win + COVER_S):
+            return None
+        gpus = unit_gpus(cdir, meta, win_samples[-1], self.proc)
+        if not gpus:
+            return None
+        util = []
+        for x in win_samples:
+            by = {str(g.get("uuid")): g for g in x.get("gpus") or []}
+            for u in gpus:
+                v = (by.get(u) or {}).get("utilization_pct")
+                if not isinstance(v, (int, float)) or v >= IDLE_UTIL_PCT:
+                    return None  # busy, or not measured: a missing metric is never read as idle
+                util.append(v)
+        return {"gpus": gpus, "gpu_util_max": max(util), "log_silent_s": round(silent), "unit_high_bytes": high,
+                "high_events_delta": ev - base}
 
     def own_cap(self, d: str, kids: list[str], s: dict) -> list[str]:
         """The job children throttled at their OWN memory.high over the window, when that (not the slice or the host)
@@ -250,7 +412,9 @@ class SliceGuard:
                 best = (k, "memory", cur)
         return best
 
-    def act(self, d: str, pick, s: dict, now: float, held: float) -> dict:
+    def act(self, d: str, pick, s: dict, now: float, held: float, why: dict | None = None) -> dict:
+        """Record why, stop the unit and tell its owner. `why` is a stall's evidence (stall_tick): the record then
+        carries `stall` and that evidence in place of the slice's pressure."""
         child, how, n = pick
         unit = child[:-len(".service")]
         cdir = os.path.join(d, child)
@@ -264,6 +428,9 @@ class SliceGuard:
                "name": owner.get("name", "")}
         if how == "pgscan":
             rec["pgscan_delta"] = n
+        if why:
+            rec.update(why, stall=True)
+            rec.pop("full10_max", None)  # the slice's avg10 played no part
         path = jobs.guard_path(unit, owner)
         try:
             jobs.write_guard(path, rec)  # before the stop: a waiter that sees the unit end reads why
@@ -289,6 +456,13 @@ class SliceGuard:
         except Exception as exc:  # noqa: BLE001 - telling never stops the sampler
             rec["notify_error"] = str(exc)[:160]
         return rec
+
+
+def default_samples(since: float, host: str = "", directory: str = "") -> list[dict]:
+    """This host's `resources watch` samples since `since` (gpu_watch.recent_samples: GPU utilization and leases),
+    from the sampler's own directory when given."""
+    import gpu_watch
+    return gpu_watch.recent_samples(host or config.server(), since, directory)
 
 
 def notice_text(rec: dict) -> str:
