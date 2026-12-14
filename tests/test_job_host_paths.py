@@ -191,5 +191,64 @@ class WriterAndReaderAgree(Base):
             self.assertIs(providers.job(NAME, SLUG, SID)[0], False)
 
 
+class Elsewhere(Base):
+    """A job started on another pool host by ssh to that host's own `shoal job run` has its unit, meta and rc file
+    only there: a `job:` wait on it from here asks the other pool hosts (`job state`) instead of reading `unit not
+    found and no rc file` forever (2026-12-14)."""
+
+    def setUp(self):
+        super().setUp()
+        jobs._ELSEWHERE.clear()
+        self.calls = []
+        self.answers = {}
+        route = {"ssh": "other", "cli": "shoal"}
+        for p in (mock.patch.object(pool_cli, "pool_names", lambda: ["here", "hostb", "hostc"]),
+                  mock.patch.object(jobs.config, "server", lambda: "here"),
+                  mock.patch("routes.route", lambda h: dict(route, ssh=h) if h in ("hostb", "hostc") else None),
+                  mock.patch("routes.ssh_argv", lambda r, tty=False: ["ssh", r["ssh"]])):
+            p.start()
+            self.patches.append(p)
+
+    def run_stub(self, argv, **kw):
+        host = next(h for h in ("hostb", "hostc") if h in argv)
+        self.calls.append(host)
+        self.assertIn("job state --shoal " + SID + " --unit " + UNIT, argv[-1])
+        a = self.answers.get(host)
+        return ok(json.dumps(a)) if a is not None else subprocess.CompletedProcess([], 255, "", "unreachable")
+
+    def wait(self):
+        with mock.patch.object(jobs, "unit_state", return_value=GONE), \
+                mock.patch.object(jobs.subprocess, "run", side_effect=self.run_stub):
+            return providers.job(NAME, SLUG, SID)
+
+    def test_running_on_another_host_is_pending(self):
+        self.answers = {"hostb": {"LoadState": "not-found", "ActiveState": "inactive", "rc": ""},
+                        "hostc": {"LoadState": "loaded", "ActiveState": "active", "rc": ""}}
+        pending, why = self.wait()
+        self.assertIs(pending, True)
+        self.assertIn("active on hostc", why)
+
+    def test_finished_on_another_host_resolves_with_its_rc(self):
+        self.answers = {"hostb": {"LoadState": "not-found", "ActiveState": "inactive", "rc": "0"}}
+        pending, why = self.wait()
+        self.assertIs(pending, False)
+        self.assertIn("rc=0 on hostb", why)
+
+    def test_no_host_knows_it_stays_unknown_and_is_cached(self):
+        pending, why = self.wait()
+        self.assertIsNone(pending)
+        self.assertIn("not found and no rc file", why)
+        self.assertEqual(self.calls, ["hostb", "hostc"])
+        self.wait()  # within the TTL: no second round of ssh
+        self.assertEqual(self.calls, ["hostb", "hostc"])
+
+    def test_job_state_reads_this_hosts_own_files(self):
+        self.host_files(rc="3")
+        out = io.StringIO()
+        with mock.patch.object(jobs, "unit_state", return_value=GONE), redirect_stdout(out):
+            self.assertEqual(jobs.cmd_state(argparse.Namespace(sid=SID, unit=UNIT)), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"LoadState": "not-found", "ActiveState": "inactive", "rc": "3"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
