@@ -321,6 +321,23 @@ def operator_seats() -> list[str]:
     return [str(x).strip() for x in seats if str(x).strip()]
 
 
+CLAUDE_COMPACT_K = 600
+
+
+def claude_compact_k() -> int:
+    """`[handover] claude_compact_k` in the host config: the auto-compact window, in thousands of tokens, that every Claude
+    session shoal starts gets (`claude --autocompact`). 0 leaves Claude Code's own default. That default went from 1M to
+    400k on 2026-12-14 with a client update, so sessions compacted near 367k and a 400k handover limit never fired: the
+    window is a safety net for one very long turn and belongs well above the limit. Claude Code takes 100k or more."""
+    v = file_values().get("handover")
+    v = v.get("claude_compact_k") if isinstance(v, dict) else None
+    try:
+        k = CLAUDE_COMPACT_K if v is None or v == "" or isinstance(v, bool) else int(v)
+    except (TypeError, ValueError):
+        k = CLAUDE_COMPACT_K
+    return max(k, 100) if k > 0 else 0
+
+
 def lease_cmd() -> str:
     return _path(_get("lease_cmd", names("LEASE_CMD") + ("GPU_LEASE_CMD",), ""))
 

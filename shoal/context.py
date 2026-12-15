@@ -59,6 +59,27 @@ def limit_k(spec, slug: str) -> int:
         return DEFAULT_K
 
 
+# Claude Code compacts a session by itself this far below its auto-compact window (measured 2026-12-15 over 50 compactions:
+# near 367k with a 400k window)
+COMPACT_MARGIN_K = 33
+
+
+def compaction_k() -> int:
+    """The context size (thousands of tokens) near which Claude Code compacts a session shoal starts on this host; 0 when
+    the window is left to the client (`[handover] claude_compact_k = 0`), so not known."""
+    import config
+    w = config.claude_compact_k()
+    return w - COMPACT_MARGIN_K if w else 0
+
+
+def above_compaction(spec) -> list[str]:
+    """`<slug> <limit>k` for each Claude role whose handover limit is at or above the compaction point: its handover never
+    fires, since every compaction takes the context back below the limit."""
+    at = compaction_k()
+    return [f"{r.slug} {limit_k(spec, r.slug)}k" for r in spec.roles
+            if at and r.ecosystem == "claude" and limit_k(spec, r.slug) >= at]
+
+
 def mode(spec, slug: str = "") -> str:
     """'page' (the operator restarts a restart-ready role) or 'auto' (the quorum does). A dict sets it per role, with
     "*" as the shoal default: {"*": "page", "<slug>": "auto"}."""

@@ -1509,11 +1509,19 @@ class ClaudeBackend(Backend):
             argv += ["--model", model]
         if effort:
             argv += ["--effort", effort]
-        argv += [brief]
+        # The job records its launch options and every later wake reuses them, so the window is set here only: a resume
+        # that names an option starts a copy of the session instead (measured 2026-12-15).
+        k = config.claude_compact_k()
+        compact = ["--autocompact", str(k * 1000)] if k else []
         claude_daemon.ensure(self.account)
+
+        def launch(opts: list[str]) -> subprocess.CompletedProcess:
+            return run_harness("claude", [*argv, *opts, brief], wrap=detached, capture_output=True, text=True, timeout=120,
+                               cwd=repo_dir, env=claude_env(self.account))
         try:  # resolved at this launch, waiting out an update that has the binary missing (harness_exe)
-            r = run_harness("claude", argv, wrap=detached, capture_output=True, text=True, timeout=120,
-                            cwd=repo_dir, env=claude_env(self.account))
+            r = launch(compact)
+            if compact and r.returncode != 0 and re.search(r"unknown option\W+--autocompact", r.stdout + r.stderr):
+                r = launch([])  # a client older than the option
         except OSError as exc:
             raise RuntimeError(f"claude --bg failed for {title!r}: {exc}") from exc
         m = parse_bg_id(r.stdout + r.stderr)

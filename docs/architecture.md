@@ -1750,6 +1750,16 @@ nothing. Without this, a role whose fresh sessions already started past `context
 `time:` target was handed over by each new session in turn (measured 2026-12-15: starts of 185k to 258k, five restarts of
 one role in an hour). Until a first turn has been measured, `context_sleep_k` applies alone.
 
+**Compaction window** (`config.claude_compact_k`, `context.compaction_k`). Claude Code compacts a conversation by itself
+about 33k below its auto-compact window. A client update on 2026-12-14 took the default window from 1M to 400k, so
+sessions compacted near 367k: a 400k handover limit never fired, and a start doc was not refreshed for as long as its
+role ran (measured: 15 compactions of one session in a day, none in the three weeks before). `ClaudeBackend.create` now
+passes `--autocompact` with `[handover] claude_compact_k` (600k), so compaction is the safety net for one very long turn
+and the handover comes first. Claude records the option with the job and every wake reuses it. A resume that names an
+option starts a copy of the session instead, so a session that is already running gets the window only at its next
+restart. A client too old for the option is started without it. `shoal doctor --spec` warns about a Claude role whose limit is
+at or above the compaction point. A deferral may still run past that point (`context_defer_k`), and is then compacted.
+
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on
 2026-12-03 by a research role whose handover at its fixed limit could land inside a decide-and-submit window, and
@@ -1856,6 +1866,7 @@ generic default.
 | `[accounts.<name>]` | (file only) | none: another account of a provider (`provider`, `env`, optional `badge`); see below |
 | `[offline] operator_seats` | (file only) | none: saved standalone seats (`<label>` here, or `<label>@<host>`) that `offline on` records as acting for the maintainer when it has no `--proxy`, and `offline off` tells of the return (section 4) |
 | `[handover] standalone_k`, `operator_k` | (file only) | 300 each: a saved standalone seat's context handover limit in thousands of tokens, and an operator seat's (a label in `[offline] operator_seats`); a seat's own `ui handover --k` wins ([`handover.md`](handover.md)) |
+| `[handover] claude_compact_k` | (file only) | 600: the auto-compact window, in thousands of tokens, of every Claude session shoal starts (`claude --autocompact`); 0 leaves Claude Code's own (section 7, "Compaction window") |
 
 **Provider accounts** (`shoal/accounts.py`). An account is a way to run one provider's CLI: the same CLI with an
 environment overlay (`[accounts.claude-2] provider = "claude"`, `env = { CLAUDE_CONFIG_DIR = "~/.claude-2" }`). Every
