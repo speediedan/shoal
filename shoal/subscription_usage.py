@@ -501,6 +501,9 @@ def collect(providers, *, force=False, fetcher=None, now=None, bridge=None, peer
                                error="", failures=0, next_poll_at=now + POLL_S)
                 except Exception:
                     row["error"] += "; fallback quota reader unavailable"
+        for provider in dict.fromkeys(providers):
+            if provider in doc["accounts"]:
+                keep_sample(doc["accounts"][provider])
         tmp = str(path) + f".{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -522,6 +525,31 @@ def known_resets(prev, rows):
                 known[f"{r.get('bucket')}/{w['name']}"] = {"resets_at": w["resets_at"], "minutes": w.get("minutes") or FIXED_WINDOWS[w["name"]],
                                                           "used_percent": w.get("used_percent")}
     return known
+
+
+SAMPLE_MIN_MINUTES = 1440  # the windows sampled: a day or more
+SAMPLE_EVERY_S = 600
+SAMPLE_KEEP_S = 26 * 3600
+
+
+def keep_sample(row):
+    """Append the row's reading to its `samples` ([{t, w: {"<bucket>/<window>": [used percent, resets at]}}]), at most
+    one per SAMPLE_EVERY_S over the last SAMPLE_KEEP_S: how fast an account is being spent (quota_fallback.burn)."""
+    t = number(row.get("observed_at"))
+    if t is None or row.get("error"):
+        return
+    kept = [s for s in row.get("samples") or [] if isinstance(s, dict) and s.get("t", 0) > t - SAMPLE_KEEP_S]
+    if kept and t - kept[-1]["t"] < SAMPLE_EVERY_S:
+        return
+    w = {f"{r.get('bucket')}/{x.get('name')}": [x["used_percent"], x.get("resets_at")] for r in row.get("rows") or []
+         for x in r.get("windows") or [] if (x.get("minutes") or 0) >= SAMPLE_MIN_MINUTES and x.get("used_percent") is not None}
+    if w:
+        row["samples"] = kept + [{"t": t, "w": w}]
+
+
+def samples(provider):
+    """The kept readings of one account, oldest first."""
+    return list((load_cache()["accounts"].get(provider) or {}).get("samples") or [])
 
 
 def projected(row, now):
@@ -583,6 +611,7 @@ def snapshot(providers, *, now=None):
         if not known(provider):
             continue
         row = projected(dict(accounts.get(provider) or {}, provider=provider), now)
+        row.pop("samples", None)  # read with samples(): no reader of a snapshot shows them
         observed = row.get("observed_at")
         row["age_s"] = max(0, now - observed) if observed is not None else None
         row["stale"] = bool(row.get("error")) or observed is None or now - observed > STALE_S

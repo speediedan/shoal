@@ -3031,6 +3031,8 @@ echo "== 42a accounts login: the link mailed, the code on stdin only, success by
 python3 "$TESTD/test_account_login.py" || fail "accounts login (tests/test_account_login.py)"
 echo "== 42b balancing: one pick for restarts and quota moves, hysteresis, weighed by each role's spend"
 python3 "$TESTD/test_balance.py" || fail "quota balancing (tests/test_balance.py)"
+echo "== 42c fallback: a role with a model set leaves a provider that will not last until its next reset, and comes back"
+python3 "$TESTD/test_quota_fallback.py" || fail "quota fallback (tests/test_quota_fallback.py)"
 
 echo "== 43 a watcher holding wakes for an attached client: recorded, paged once, never counted as a wake without effect"
 # measured 2026-11-22: a client opened from a role's card (`codex resume <thread>`) held a user offer for 6 h; the

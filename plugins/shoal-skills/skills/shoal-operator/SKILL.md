@@ -64,7 +64,10 @@ is named after its provider (`--account claude`). A role never chooses its own a
 another provider (`handoff --ecosystem <provider>`, or the Handoff dialog's provider) pins it there: automatic
 balancing (quota handoffs) keeps it on that provider until a later explicit handoff moves it, and `shoal show`
 prints the pin. Add `--no-pin` to move it without one (it also clears a pin); `[accounts] pin = [<slugs>]` in the
-host config pins by slug without a handoff. SHOAL does not
+host config pins by slug without a handoff. `[accounts.models] <slug> = ["claude", "codex"]` instead lets a role
+fall back to the next provider when its own will not last until its next reset, and come back after; `shoal accounts`
+prints each provider's outlook. While you are online it moves nothing unless `[accounts] fallback_online = true`. An
+explicit handoff to a provider that is not the role's first keeps it there. SHOAL does not
 check a provider's account limits: a launch on an account that is not signed in fails with the
 provider's message, so read `accounts --check` first. A meter that reads `HTTP 401: login rejected` for an
 account no session runs on is usually a lapsed access token, not a lost sign-in: `shoal accounts --keepalive`

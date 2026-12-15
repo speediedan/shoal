@@ -50,7 +50,9 @@ export S=<id> SPEC=<path to the group's spec>
   moves for share only when its account is over by `share_margin_pct` (10) percent of the pool's spend
   for `share_hold_min` (30) minutes and the move cuts that much, onto an account with at least
   `share_min_room_pct` (10) percent of its week left above the reserve; then it stays `quota_cooldown_min`
-  (360) minutes. A context restart (`rebalance`) uses the same pick:
+  (360) minutes. A context restart (`rebalance`) uses the same pick. A role with a model set
+  (`[accounts.models]`) also falls back to its next provider when its own will not last until its next
+  reset; the `fallback` lines give that outlook (architecture doc, "Quota fallback"):
 
     ```bash
     shoal accounts [--check] [--json]
