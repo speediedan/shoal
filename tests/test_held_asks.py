@@ -83,7 +83,7 @@ class Fixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = self.tmp.name
-        self.sid = f"held-asks-{os.getpid()}-{id(self) % 10000}"
+        self.sid = f"held-asks-{os.getpid()}-{os.urandom(4).hex()}"
         self.addCleanup(shutil.rmtree, state_dir(self.sid), True)
         env = patch.dict(os.environ, {"SHOAL_FAKE_SESSIONS": json.dumps({"claude": [], "opencode": {}})})
         env.start()

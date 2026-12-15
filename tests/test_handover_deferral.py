@@ -80,7 +80,7 @@ class Fixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = self.tmp.name
-        self.sid = f"defer-{os.getpid()}-{id(self) % 10000}"
+        self.sid = f"defer-{os.getpid()}-{os.urandom(4).hex()}"
         self.addCleanup(shutil.rmtree, state_dir(self.sid), True)
         self.ctx = 400000
         self.jobs = {"fit": True}  # name -> pending
