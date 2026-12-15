@@ -353,6 +353,43 @@ class SleepHandover(Fixture):
         self.spec.features["health"]["context_sleep_k"] = 0
         self.assertIsNone(context.sleep_over(self.spec, self.role, st, at(90)), "0 turns the rule off")
 
+    def restarted(self, session: str, start: int) -> None:
+        """The quorum restarted the role, and its new session's first queue write lands at `start` tokens."""
+        context.note_restart(self.spec, self.role, "restarting on a fresh session")
+        self.role.session, self.ctx = session, start
+        context.note_first_turn(self.spec, self.role)
+
+    def test_a_fresh_session_past_the_sleep_limit_is_not_handed_over_again(self):
+        """Measured 2026-12-15: fresh sessions started at 185k to 258k, past the 200k sleep limit, so a role waiting on a
+        far `time:` target was handed over by each new session in turn, five times in an hour."""
+        t0 = now()
+        st = {"state": "waiting", "target": "time:" + iso(t0 + datetime.timedelta(hours=2)), "ts": iso(t0)}
+        at = lambda: context.sleep_over(self.spec, self.role, st, t0.timestamp())  # noqa: E731
+        self.ctx = 220000
+        self.assertEqual(at()[:2], (220, 200), "no start measured yet: the plain limit")
+        self.restarted("beef0000-0001", 220000)
+        self.assertIsNone(at(), "handing over again would only pay the same start twice")
+        self.assertEqual(context.sleep_limit_k(self.spec, "r"), 440)
+        # the measure is the role's, not one phase's or one session's: it outlives every other write of the state
+        spec2 = ShoalSpec.load(self.spec_path)
+        context.mark_advised(spec2, self.role)
+        context.note_ready(spec2, self.role)
+        context.note_restart(spec2, self.role, "FAILED (the old session did not stop)")
+        self.assertIsNone(at())
+        self.ctx = 450000
+        self.assertEqual(at()[:2], (450, 440), "twice a fresh start: now it saves")
+        # a role whose fresh sessions start small keeps the configured limit
+        self.restarted("beef0000-0002", 60000)
+        self.ctx = 210000
+        self.assertEqual(at()[:2], (210, 200))
+        # an unread start keeps the last measure; 0 still turns the rule off
+        context.note_restart(self.spec, self.role, "restarting on a fresh session")
+        self.role.session, self.ctx = "beef0000-0003", None
+        context.note_first_turn(self.spec, self.role)
+        self.assertEqual(context._load_handover(self.sid, "r")["fresh_k"], 60)
+        self.spec.features["health"]["context_sleep_k"] = 0
+        self.assertEqual(context.sleep_limit_k(self.spec, "r"), 0)
+
     def test_the_quorum_hands_a_long_sleeper_over_under_its_own_key(self):
         self.ctx = 250000
         self.assertNotIn("context-restart", self.conds(), "a job wait that just began: left alone")

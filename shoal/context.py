@@ -35,6 +35,11 @@ DEFER_KINDS = ("job", "time")
 # Measured on 2026-12-08: 35 cold wakes cost 24M cost-eq, 16% of both hosts' spend, at contexts of 280k to 450k.
 SLEEP_K = 200
 SLEEP_MIN = 60
+# A fresh session is not small: its brief, skills and start doc can already pass SLEEP_K (185k to 258k measured on
+# 2026-12-15), and a role waiting on a far `time:` target was then handed over again by every fresh session, 5 times in an
+# hour. The handover pays the new session's start and that session's own cold wake, so it saves nothing below twice the
+# size this role's last fresh session started at (`fresh_k`, kept in the handover state).
+SLEEP_FRESH_X = 2
 
 
 def _cfg(spec) -> dict:
@@ -122,12 +127,11 @@ def _load_handover(sid: str, slug: str) -> dict:
 
 
 def _save_handover(sid: str, slug: str, d: dict) -> None:
-    """Write the role's handover state. A deferral (`deferral`) belongs to the role, not to one phase of one session's
-    handover: a rewrite that does not name it keeps it, so `show` and a successor still see the last one."""
-    if "deferral" not in d:
-        old = _load_handover(sid, slug).get("deferral")
-        if old:
-            d = dict(d, deferral=old)
+    """Write the role's handover state. A deferral (`deferral`) and the size its last fresh session started at (`fresh_k`)
+    belong to the role, not to one phase of one session's handover: a rewrite that does not name them keeps them, so
+    `show`, a successor and the sleep handover still see the last ones."""
+    old = _load_handover(sid, slug)
+    d = dict({k: old[k] for k in ("deferral", "fresh_k") if old.get(k)}, **d)
     try:
         p = handover_path(sid, slug)
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -184,8 +188,10 @@ def note_first_turn(spec, role) -> None:
     if not h.get("restart") or h.get("first_turn") or not role.session or h.get("old") == role.session:
         return
     h["first_turn"] = _now()
-    _save_handover(spec.sid, role.slug, h)
     t = tokens(role)
+    if t is not None:
+        h["fresh_k"] = t // 1000
+    _save_handover(spec.sid, role.slug, h)
     emit_handover(spec, role, "first-turn", old_session=h.get("old", ""), new_session=role.session,
                   since_restart_s=_age_s(h["restart"]), fresh_context_k=t // 1000 if t is not None else "")
     try:  # features.prune: the new incarnation took a turn, so its earlier incarnations go (detached)
@@ -254,14 +260,27 @@ def over(spec, role) -> tuple[int, int] | None:
     return t // 1000, lim
 
 
+def sleep_limit_k(spec, slug: str) -> int:
+    """The size (thousands of tokens) past which a sleeping role is handed over; 0 is off. `context_sleep_k`, raised to
+    SLEEP_FRESH_X times the size the role's last fresh session started at, when that was measured."""
+    k = int(_num_cfg(spec, slug, "context_sleep_k", SLEEP_K))
+    if k <= 0:
+        return 0
+    try:
+        fresh = int(_load_handover(spec.sid, slug).get("fresh_k") or 0)
+    except (TypeError, ValueError):
+        fresh = 0
+    return max(k, SLEEP_FRESH_X * fresh)
+
+
 def sleep_over(spec, role, st: dict | None, now: float | None = None) -> tuple[int, int, str] | None:
-    """(context k, sleep limit k, why) when a waiting role's next wake will be cold and its context is past
-    `context_sleep_k`: its last write (the end of its last turn) is at least `context_sleep_min` old, or it waits on a
+    """(context k, sleep limit k, why) when a waiting role's next wake will be cold and its context is past its sleep
+    limit (`sleep_limit_k`): its last write (the end of its last turn) is at least `context_sleep_min` old, or it waits on a
     `time:` target at least that far ahead. A job or other wait with no known end counts only once the hour has passed,
     since it may end, and wake the role warm, sooner. None otherwise, or when the rule is off (`context_sleep_k = 0`)."""
     import datetime as _dt
     import time as _time
-    k = int(_num_cfg(spec, role.slug, "context_sleep_k", SLEEP_K))
+    k = sleep_limit_k(spec, role.slug)
     if k <= 0 or not st or st.get("state") != "waiting":
         return None
     t = tokens(role)
