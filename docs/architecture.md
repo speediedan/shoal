@@ -1721,7 +1721,9 @@ session at a quiet boundary rather than carried forward (`shoal/context.py`).
 1. Past the limit, `next` and every wake carry a `CONTEXT <n>k (limit <m>k)` line (`next` records when the session was first
    shown it). No extra wake is spent on it. In `auto` it says the handover comes at the next quiet boundary on the start
    doc as it stands, so the role brings the doc up to date before its turn ends. In `page` it asks the role to refresh the
-   doc and end with `queue --idle --restart-ready`, or with its wait plus `--restart-ready`.
+   doc and end with `queue --idle --restart-ready`, or with its wait plus `--restart-ready`. Between a restart and the spec
+   naming the new session, no line is printed (`context.replaced`): the size on record is the old session's, and the fresh
+   session is already reading its first `next`.
 2. `auto`: a role past its limit at a quiet boundary (idle or waiting, between turns) raises `context-restart` and is
    restarted, with no restart-ready round trip (maintainer, 2026-11-11: the advise-then-refresh gap was one more step
    that could stall a handover). Its start doc must meet the contract: one that does not raises `context-doc`, which wakes

@@ -390,6 +390,25 @@ class SleepHandover(Fixture):
         self.spec.features["health"]["context_sleep_k"] = 0
         self.assertEqual(context.sleep_limit_k(self.spec, "r"), 0)
 
+    def test_a_fresh_session_is_not_shown_the_old_sessions_size(self):
+        """Measured 2026-12-15: a restart launches the new session before the spec names it, so its first `next` read the
+        old session's size, told it to hand over, and dropped the restart record its first turn is measured by."""
+        def first_next():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                worker.cmd_next(argparse.Namespace(sid=self.sid, slug="r", peek=False, spec=self.spec_path, no_sync=True))
+            return out.getvalue()
+        self.ctx = 310000
+        context.note_restart(self.spec, self.role, "FAILED (the old session did not stop)")
+        self.assertIn("CONTEXT 310k", first_next(), "a failed restart leaves the old session in charge")
+        context.note_restart(self.spec, self.role, "restarting on a fresh session")
+        self.assertNotIn("CONTEXT 310k", first_next(), "the spec still names the old session; this is the new one")
+        self.role.session, self.ctx = "beef0000-0001", 180000
+        self.spec.save(self.spec_path)
+        context.note_first_turn(self.spec, self.role)
+        self.assertEqual(context._load_handover(self.sid, "r").get("fresh_k"), 180)
+        self.ctx = 320000
+        self.assertIn("CONTEXT 320k", first_next(), "its own size, once it has grown")
+
     def test_the_quorum_hands_a_long_sleeper_over_under_its_own_key(self):
         self.ctx = 250000
         self.assertNotIn("context-restart", self.conds(), "a job wait that just began: left alone")
