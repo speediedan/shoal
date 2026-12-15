@@ -304,10 +304,20 @@ def sleep_over(spec, role, st: dict | None, now: float | None = None) -> tuple[i
     return None
 
 
+def replaced(spec, role) -> bool:
+    """The session the spec still names was restarted, and its replacement has not written yet. A restart launches the new
+    session before the spec names it, so the new session's first `next` would read the old session's size as its own: told
+    to hand over at once, and its `advised` mark dropped the restart record its own first turn is measured by (2 of 3
+    restarts on 2026-12-15). A restart that failed leaves the old session in charge: False."""
+    h = _load_handover(spec.sid, role.slug)
+    return bool(h.get("restart") and h.get("outcome") == "ok" and not h.get("first_turn")
+                and role.session and h.get("old") == role.session)
+
+
 def advisory(spec, role) -> str:
     """The line a role reads in `next` and in every wake while its context is past its limit."""
     o = over(spec, role)
-    if o is None:
+    if o is None or replaced(spec, role):
         return ""
     k, lim = o
     try:
