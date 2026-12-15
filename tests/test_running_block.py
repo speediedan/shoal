@@ -211,7 +211,7 @@ after = open(doc, newline="").read()
 assert r["ok"] and r["action"] == "refreshed" and "RUNNING block refreshed: watcher running, 2 jobs running" in r["note"], r
 assert after.split("<!-- shoal:running begin -->")[0] == DOC.split("<!-- shoal:running begin -->")[0]
 assert after.split("<!-- shoal:running end -->")[1] == DOC.split("<!-- shoal:running end -->")[1]
-assert "pid 99" not in after and "fit-gone" not in after and "- `job:fit-a`: running" in after, after
+assert "a stale line" not in after and "fit-gone" not in after and "- `job:fit-a`: running" in after, after
 with open(doc, "w") as fh:
     fh.write(plain)
 r = runblock.refresh(doc, SID, SLUG, now=NOW, timeout=0.1)
