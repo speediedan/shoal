@@ -584,8 +584,9 @@ def jobs_psi_guard() -> dict:
     {"enabled": `psi_guard` (default true; false, 0, no or off turns it off), "full": `psi_guard_full` (the slice's
     `full` avg10 memory pressure, percent, default 60), "seconds": `psi_guard_seconds` (how long it must stay there,
     default 30), "cooldown_s": `psi_guard_cooldown_s` (at most one stop per this many seconds, default 300),
-    "slice_frac": `psi_guard_slice_frac` (below this share of the slice's ceiling, pressure from a job at its own cap
-    is told, not stopped; default 0.9, at most 1), "stall_full": `psi_guard_stall_full` (the host's `full` avg300
+    "slice_frac": `psi_guard_slice_frac` (below this share of the slice's ceiling in effective use, that is
+    memory.current less inactive file cache, pressure from a job at its own cap is told, not stopped; default 0.9,
+    at most 1), "stall_full": `psi_guard_stall_full` (the host's `full` avg300
     memory pressure, percent, above which a job stalled at its own cap is stopped; default 15), "stall_min":
     `psi_guard_stall_min` (how long that pressure, the job's idle GPUs and its silent log must all hold, minutes;
     default 10), "stall_log_min": `psi_guard_stall_log_min` (how long the job's log must have been silent, minutes;

@@ -96,6 +96,16 @@ class GuardCase(unittest.TestCase):
         d = self.slice / f"{name}.service"
         (d / "memory.stat").write_text(f"anon 1\nfile 0\npgscan {n}\n")
 
+    def child_pressure(self, name, full):
+        (self.slice / f"{name}.service" / "memory.pressure").write_text(psi(full))
+
+    def slice_stat(self, cur, high, inactive=0, anon=None, file=0):
+        (self.slice / "memory.current").write_text(f"{cur}\n")
+        (self.slice / "memory.high").write_text(f"{high}\n" if high else "max\n")
+        (self.slice / "memory.max").write_text("max\n")
+        (self.slice / "memory.stat").write_text(
+            f"anon {cur if anon is None else anon}\nfile {file}\ninactive_file {inactive}\n")
+
     def guard(self):
         return slice_guard.SliceGuard(notify=self.told.append)
 
@@ -243,6 +253,79 @@ class Guard(GuardCase):
         self.own_cap_setup()
         made = self.run_for(self.guard(), 0, 34, full=74, during=lambda t: self.scan(TRAIN, 1000 + int(t) * 5000))
         self.assertEqual([m["unit"] for m in made], [TRAIN])  # no memory.events: nothing shows its own cap, stop
+
+    # ---- issue #347: file cache is not use, a stalled child explains itself, and a near-zero child is never picked ----
+
+    def test_effective_slice_use_ignores_inactive_file_cache(self):
+        # Ceiling 80, current 85 of which 60 is inactive file: effective use 25 is far below the ceiling share,
+        # so TRAIN at its own cap is told even though the raw current is over the ceiling. No child pressure
+        # files here: this isolates the effective-use comparison from own_cap_explained.
+        self.slice_stat(85 * GIB, 80 * GIB, inactive=60 * GIB, anon=25 * GIB, file=60 * GIB)
+        Path(ENV["SHOAL_CGROUP_ROOT"], "memory.pressure").write_text(psi(2))
+        (self.slice / f"{TRAIN}.service" / "memory.high").write_text(f"{6 * GIB}\n")
+        g, told = self.guard(), []
+        t = 0.0
+        while t <= 40:
+            self.set_psi(85)
+            self.throttle(t)
+            r = g.tick(T0 + t)
+            told += r.get("self_throttled") or []
+            self.assertNotIn("stop", r)
+            t += 2
+        self.assertEqual(self.stops(), [])
+        self.assertEqual([x["unit"] for x in told], [TRAIN])
+
+    def test_a_stalled_child_at_its_own_cap_is_told_whatever_the_slice_holds(self):
+        # The #347 synthetic tree: ceiling 80, use 85 (60 inactive file); CAPTURE healthy at 20 with no own
+        # pressure and the most reclaim, TRAIN at its own 12G high with full 85%. Expect TRAIN told, CAPTURE
+        # not stopped, even with the host pressure unreadable (which blocks the older own-cap rule).
+        self.slice_stat(85 * GIB, 80 * GIB, inactive=60 * GIB, anon=25 * GIB, file=60 * GIB)
+        self.job(CAPTURE, cur=20 * GIB, pgscan=1000)
+        self.job(TRAIN, cur=12 * GIB, pgscan=1000)
+        (self.slice / f"{TRAIN}.service" / "memory.high").write_text(f"{12 * GIB}\n")
+        self.child_pressure(CAPTURE, 0)
+        self.child_pressure(TRAIN, 85)
+
+        def grow(t):
+            self.throttle(t)
+            self.scan(CAPTURE, 1000 + int(t) * 9000)
+
+        g, told = self.guard(), []
+        t = 0.0
+        while t <= 40:
+            self.set_psi(85)
+            grow(t)
+            r = g.tick(T0 + t)
+            told += r.get("self_throttled") or []
+            self.assertNotIn("stop", r)
+            t += 2
+        self.assertEqual(self.stops(), [])
+        self.assertEqual([(x["unit"], x["own_cap"], x["child_full10"]) for x in told], [(TRAIN, True, 85.0)])
+
+    def test_the_guard_never_stops_a_job_whose_own_pressure_is_near_zero(self):
+        # The slice is genuinely at its ceiling share, so no own-cap tell: the stop must take the stalled
+        # TRAIN (own full 80, little reclaim), never the healthy CAPTURE (own full 0, most reclaim).
+        self.slice_stat(37 * GIB, 40 * GIB)
+        Path(ENV["SHOAL_CGROUP_ROOT"], "memory.pressure").write_text(psi(2))
+        self.child_pressure(CAPTURE, 0)
+        self.child_pressure(TRAIN, 80)
+        grow = lambda t: (self.scan(CAPTURE, 1000 + int(t) * 9000), self.scan(TRAIN, 1000 + int(t) * 10))  # noqa: E731
+        made = self.run_for(self.guard(), 0, 34, full=90, during=grow)
+        self.assertEqual([m["unit"] for m in made], [TRAIN])
+        self.assertEqual(self.stops(), [f"--user stop {TRAIN}.service"])
+        rec = made[0]  # the stop record carries the slice's own accounting (#347 point 4)
+        self.assertEqual((rec["slice_current_bytes"], rec["slice_ceiling_bytes"], rec["slice_inactive_file_bytes"],
+                          rec["slice_anon_bytes"], rec["slice_file_bytes"], rec["child_full10"]),
+                         (37 * GIB, 40 * GIB, 0, 37 * GIB, 0, 80.0))
+
+    def test_every_child_near_zero_stops_nothing(self):
+        self.slice_stat(37 * GIB, 40 * GIB)
+        Path(ENV["SHOAL_CGROUP_ROOT"], "memory.pressure").write_text(psi(2))
+        self.child_pressure(CAPTURE, 0)
+        self.child_pressure(TRAIN, 0.5)
+        grow = lambda t: (self.scan(CAPTURE, 1000 + int(t) * 9000), self.scan(TRAIN, 1000 + int(t) * 5000))  # noqa: E731
+        self.assertEqual(self.run_for(self.guard(), 0, 60, full=90, during=grow), [])
+        self.assertEqual(self.stops(), [])
 
     def test_units_outside_the_slice_are_never_touched(self):
         g = self.guard()

@@ -13,18 +13,28 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   at most every SLICE_LOOKUP_S, under SHOAL_CGROUP_ROOT or /sys/fs/cgroup);
 - when the slice's `full avg10` stays at or above `[jobs] psi_guard_full` (60%) for `psi_guard_seconds` (30 s)
   without a dip, it picks the job unit in the slice with the most reclaim over that window (the child cgroup's
-  memory.stat `pgscan` delta), or, with no reclaim count to read, the one with the largest memory.current;
+  memory.stat `pgscan` delta), or, with no reclaim count to read, the one with the largest memory.current; never a
+  child whose own `memory.pressure` full avg10 reads near zero (below CHILD_STALL_MIN_PCT) when pressures are
+  readable: a healthy job beside the stalled one reads near zero itself, and picking it frees the wrong memory
+  (2026-12-15, issue #347). When every readable child is near zero it stops nothing; a child whose pressure
+  cannot be read is excluded only when a readable stalled child exists;
 - it writes why to `<unit>.guard` (jobs.guard_path), so the job's `wait` reads `JOB-VERDICT ... result=guard-stop`
   with the measured pressure, the job's memory peak and what to do, then runs `systemctl --user stop <unit>`;
 - at most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must stay high for a fresh
   window before the next one;
 - it does NOT stop anything when the pressure is a job throttled at its OWN unit MemoryHigh, not the slice's or the
   host's: a child's throttling shows in the slice's PSI too (2026-12-13: a CPU fit at its own 6G cap read as 74% slice
-  pressure while the slice held 9G of 40G, and was stopped). When the slice's memory.current is below
+  pressure while the slice held 9G of 40G, and was stopped). When the slice's use is below
   `psi_guard_slice_frac` (0.9) of its own ceiling (memory.high, else memory.max), the host's `full avg10` (the cgroup
   root's memory.pressure) is below the threshold, and one or more jobs' memory.events `high` count rose over the window,
   those jobs are told "unit cap too small" (role msg plus operator page, at most once per cooldown per job, record
-  `self_throttled`) and none is stopped. When any of the three cannot be read, the guard stops as before;
+  `self_throttled`) and none is stopped. The slice's use here excludes reclaimable file cache (`memory.current` less
+  `inactive_file` from its memory.stat, clamped at 0; the plain current when stat is unreadable), so file cache
+  counted toward the ceiling cannot block the rule; and whatever the slice or the host holds, a child whose own
+  full avg10 is at the threshold while its memory.current is at least OWN_CAP_FRAC of its own memory.high explains
+  the slice pressure by itself and is told the same way (the stall rule below may still stop it later on its own
+  evidence). When any of the three (the slice share, the host check, a rising high count) cannot be read, that
+  first rule stops as before;
 - it STOPS a job that is stalled at its own cap under host pressure (2026-12-14: two GPU jobs that offloaded model
   layers to CPU RAM sat at their own MemoryHigh for 20 to 100 minutes with their GPUs at 0% and no log output, the
   host's memory PSI full avg300 near 22% for an hour, and the rule above never fired because the slice's avg10 stayed
@@ -59,6 +69,7 @@ SLICE_LOOKUP_S = 300.0  # how long a looked-up slice cgroup path is trusted befo
 SLICE_RETRY_S = 60.0    # how often systemd is asked while the slice is not found (not running yet, or restarted)
 STALL_CHECK_S = 30.0    # how often a sustained host-pressure spell re-reads the jobs (samples, logs, /proc)
 OWN_CAP_FRAC = 0.9      # a job at or above this share of its own memory.high is at its cap
+CHILD_STALL_MIN_PCT = 1.0  # a child's own full avg10 below this reads as not stalled (never picked, issue #347)
 GPU_SELECTORS = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 
 
@@ -91,6 +102,36 @@ def high_events(child: str):
         if k == "high":
             return _int(v)
     return None
+
+
+def memory_stat(cdir: str) -> dict:
+    """The cgroup's memory.stat as {key: bytes} for the keys reported, {} when unreadable."""
+    out = {}
+    for line in _read(os.path.join(cdir, "memory.stat")).splitlines():
+        k, _, v = line.partition(" ")
+        n = _int(v)
+        if n is not None:
+            out[k] = n
+    return out
+
+
+def child_full10(cdir: str):
+    """The cgroup's own memory.pressure full avg10 (percent), or None when not reported."""
+    psi = jobs.parse_pressure(_read(os.path.join(cdir, "memory.pressure")))
+    return (psi.get("full") or {}).get("avg10")
+
+
+def slice_use(d: str):
+    """(effective use, ceiling) for the slice at `d`: memory.current less the reclaimable `inactive_file`
+    (clamped at 0; the plain current when memory.stat reports no inactive_file), and memory.high else
+    memory.max. Effective use is None when memory.current is unreadable. File cache counted in the raw
+    current once blocked the own-cap rule on a slice whose pressure came from one throttled job (#347)."""
+    ceiling = limit(os.path.join(d, "memory.high")) or limit(os.path.join(d, "memory.max"))
+    cur = _int(_read(os.path.join(d, "memory.current")))
+    if cur is None:
+        return None, ceiling
+    inactive = memory_stat(d).get("inactive_file")
+    return (max(0, cur - inactive) if inactive is not None else cur), ceiling
 
 
 def limit(path: str):
@@ -258,6 +299,9 @@ class SliceGuard:
         if held < s["seconds"]:
             return out
         own = self.own_cap(d, kids, s)
+        for k in self.own_cap_explained(d, kids, s):
+            if k not in own:
+                own.append(k)
         if own:
             told = self.tell_own_cap(d, own, s, now, held)
             if told:
@@ -350,12 +394,12 @@ class SliceGuard:
 
     def own_cap(self, d: str, kids: list[str], s: dict) -> list[str]:
         """The job children throttled at their OWN memory.high over the window, when that (not the slice or the host)
-        is what the pressure is: the slice below `slice_frac` of its ceiling, the host's full avg10 below the
-        threshold, and each listed child's memory.events `high` count risen. [] when any of it cannot be shown (the
-        guard then stops as before)."""
-        cur = _int(_read(os.path.join(d, "memory.current")))
-        ceiling = limit(os.path.join(d, "memory.high")) or limit(os.path.join(d, "memory.max"))
-        if cur is None or not ceiling or cur >= s.get("slice_frac", 0.9) * ceiling:
+        is what the pressure is: the slice's effective use (slice_use: current less inactive file cache) below
+        `slice_frac` of its ceiling, the host's full avg10 below the threshold, and each listed child's
+        memory.events `high` count risen. [] when any of it cannot be shown (the guard then stops as before,
+        unless own_cap_explained shows a child explaining the pressure by itself)."""
+        use, ceiling = slice_use(d)
+        if use is None or not ceiling or use >= s.get("slice_frac", 0.9) * ceiling:
             return []
         host = jobs.parse_pressure(_read(os.path.join(self.root, "memory.pressure")))
         hfull = (host.get("full") or {}).get("avg10")
@@ -365,6 +409,23 @@ class SliceGuard:
         for k in kids:
             v = high_events(os.path.join(d, k))
             if v is not None and k in self.high_base and v > self.high_base[k]:
+                out.append(k)
+        return out
+
+    def own_cap_explained(self, d: str, kids: list[str], s: dict) -> list[str]:
+        """Children that explain the slice pressure by themselves, whatever the slice or the host holds: their
+        own full avg10 is at the threshold and their memory.current is at least OWN_CAP_FRAC of their own
+        memory.high (issue #347: a 12 GiB job at its cap reading 85% full inside a slice whose raw current,
+        mostly file cache, was over its ceiling). A child whose pressure or cap cannot be read is not listed."""
+        out = []
+        for k in kids:
+            cdir = os.path.join(d, k)
+            full = child_full10(cdir)
+            if full is None or full < s["full"]:
+                continue
+            high = limit(os.path.join(cdir, "memory.high"))
+            cur = _int(_read(os.path.join(cdir, "memory.current")))
+            if high and cur is not None and cur >= OWN_CAP_FRAC * high:
                 out.append(k)
         return out
 
@@ -383,6 +444,7 @@ class SliceGuard:
                    "host": config.server(), "slice": jobs.JOBS_SLICE, "threshold": s["full"],
                    "sustained_s": round(held), "full10_max": round(self.full_max, 1), "own_cap": True,
                    "current_bytes": _int(_read(os.path.join(cdir, "memory.current"))),
+                   "child_full10": child_full10(cdir),
                    "unit_high_bytes": limit(os.path.join(cdir, "memory.high")),
                    "sid": owner.get("sid", ""), "slug": owner.get("slug", ""), "name": owner.get("name", "")}
             self.told_at[unit] = now
@@ -395,7 +457,16 @@ class SliceGuard:
 
     def pick(self, d: str, kids: list[str]):
         """(child, "pgscan", delta) for the job with the most reclaim since the window opened, else (child,
-        "memory", current bytes) for the largest; None when the slice holds no job unit."""
+        "memory", current bytes) for the largest; None when the slice holds no job unit. A child whose own
+        full pressure is readable and near zero is never a candidate (#347): where any child reads stalled
+        (>= CHILD_STALL_MIN_PCT) only those are candidates, and where every readable child is near zero there
+        is no candidate. With no pressure readable anywhere (an older kernel, a synthetic tree) every child
+        is a candidate, as before."""
+        known = {k: v for k in kids if (v := child_full10(os.path.join(d, k))) is not None}
+        if known:
+            kids = [k for k, v in known.items() if v >= CHILD_STALL_MIN_PCT]
+            if not kids:
+                return None
         best = None
         for k in kids:
             v = pgscan(os.path.join(d, k))
@@ -426,6 +497,12 @@ class SliceGuard:
                "sustained_s": round(held), "full10_max": round(self.full_max, 1), "picked_by": how,
                "current_bytes": cur, "peak_bytes": peak, "sid": owner.get("sid", ""), "slug": owner.get("slug", ""),
                "name": owner.get("name", "")}
+        stat = memory_stat(d)  # the slice's own accounting (#347): the next reader must see whether file cache posed as use
+        rec.update({"slice_current_bytes": _int(_read(os.path.join(d, "memory.current"))),
+                    "slice_anon_bytes": stat.get("anon"), "slice_file_bytes": stat.get("file"),
+                    "slice_inactive_file_bytes": stat.get("inactive_file"),
+                    "slice_ceiling_bytes": limit(os.path.join(d, "memory.high")) or limit(os.path.join(d, "memory.max")),
+                    "child_full10": child_full10(cdir)})
         if how == "pgscan":
             rec["pgscan_delta"] = n
         if why:
