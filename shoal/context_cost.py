@@ -17,7 +17,12 @@ per session, the figures a limit is set from:
   turns (a prompt from the maintainer, a peer or a task notification starts one), calls per turn and context growth per
   turn, and for each candidate limit (`--limits`, default 300,400,500k) a replay of the window with a handover at that
   limit: how many would have fired, and how many turns and hours apart, with the turns a fresh session would take to
-  reach the limit at this window's growth.
+  reach the limit at this window's growth;
+  compactions: how often Claude Code compacted the conversation itself, and at what size. A handover limit above that size
+  never fires.
+
+A fresh session's size is measured, not assumed: the context each role's latest fresh session had at its first turn
+(`measured_fresh`), their median for any other session, and 75k only on a host with no measurement.
 
 Snapshots (one per host per UTC day, written by the first health run after midnight; `--snapshot` by hand) go to
 <data_root>/_context/<server>-<YYYY-MM-DD>.json, so limits can be tuned on a few days of data, roles included.
@@ -46,7 +51,8 @@ import config  # noqa: E402
 WEIGHTS = {"read": 0.1, "w1h": 2.0, "w5m": 1.25, "in": 1.0, "out": 5.0}
 CACHE_TTL_S = 3600
 COLD_MIN_CTX = 20000
-FRESH_CTX = 75000  # a fresh session's first context (brief plus start doc), for the payback estimate
+FRESH_CTX = 75000  # a fresh session's first context (brief plus start doc) where none was measured (`measured_fresh`)
+FRESH_DAYS = 7  # how far back a measured start still counts
 LIMITS_K = (300, 400, 500)  # candidate handover limits the replay tries
 
 
@@ -149,12 +155,26 @@ def _turn_start(d: dict) -> bool:
         isinstance(b, dict) and b.get("type") == "text" for b in (c or [])))  # older records carry no origin
 
 
-def read_session(path: str, since: dt.datetime, until: dt.datetime) -> tuple[list[tuple], list[dt.datetime]]:
+def _compaction(line: str, since: dt.datetime, until: dt.datetime, out: list) -> None:
+    try:
+        d = json.loads(line)
+        if d.get("type") != "system" or d.get("subtype") != "compact_boundary" or d.get("isSidechain"):
+            return
+        t = dt.datetime.fromisoformat(str(d.get("timestamp", "")).replace("Z", "+00:00"))
+        if since <= t < until:
+            out.append((t, int((d.get("compactMetadata") or {}).get("preTokens") or 0)))
+    except (AttributeError, TypeError, ValueError):
+        pass
+
+
+def read_session(path: str, since: dt.datetime, until: dt.datetime,
+                 compactions: list | None = None) -> tuple[list[tuple], list[dt.datetime]]:
     """(calls as calls_of gives them, turn start times) in the window, from one pass over the transcript. Claude Code
     writes one record per content block of a reply, each repeating the reply's usage: a call is one message id (its
     first record's time, the largest output any of its records gives), so a reply of thinking, text and two tool uses
     counts once, not four times (counted per record before 2026-12, snapshots from then read about 2x high). A record
-    with no message id counts once."""
+    with no message id counts once. `compactions`, when given, collects (time, context before) for each time Claude Code
+    compacted the conversation in the window."""
     out, turns = [], []
     seen: dict[str, int] = {}
     try:
@@ -163,6 +183,9 @@ def read_session(path: str, since: dt.datetime, until: dt.datetime) -> tuple[lis
         return out, turns
     with fh:
         for line in fh:
+            if compactions is not None and '"compact_boundary"' in line and '"system"' in line:
+                _compaction(line, since, until, compactions)
+                continue
             call = '"usage"' in line and '"assistant"' in line
             if not call and ('"user"' not in line or '"isSidechain":true' in line):
                 continue
@@ -224,9 +247,9 @@ def growth_per_turn(calls: list[tuple], turns: list[dt.datetime]) -> float:
     return sum(g) / len(g) if g else 0.0
 
 
-def replay(calls: list[tuple], turns: list[dt.datetime], limit_k: float) -> dict:
+def replay(calls: list[tuple], turns: list[dt.datetime], limit_k: float, fresh: int = FRESH_CTX) -> dict:
     """The window again with a handover at `limit_k`: the simulated context follows the real one's growth, and at a
-    turn's start past the limit it hands over to a fresh session (FRESH_CTX). A real shrink (compaction, clear) caps it.
+    turn's start past the limit it hands over to a fresh session (`fresh` tokens). A real shrink (compaction, clear) caps it.
     The first crossing comes from the window's starting context, so `first_after_turns` is partial; `turns_between`
     and `hours_between` are the full spans from one handover to the next."""
     lim = limit_k * 1000
@@ -244,7 +267,7 @@ def replay(calls: list[tuple], turns: list[dt.datetime], limit_k: float) -> dict
                 else:
                     between.append(since_turns)
                     hours.append(round((t - since_t).total_seconds() / 3600, 1))
-                sim, since_turns, since_t = FRESH_CTX, 0, t
+                sim, since_turns, since_t = fresh, 0, t
             since_turns += 1
         if sim is None:
             sim = prev = c[1]
@@ -254,11 +277,11 @@ def replay(calls: list[tuple], turns: list[dt.datetime], limit_k: float) -> dict
         prev = c[1]
     g = growth_per_turn(calls, turns)
     return {"handovers": n, "first_after_turns": first, "turns_between": between, "hours_between": hours,
-            "turns_from_fresh": round((lim - FRESH_CTX) / g) if g > 0 and lim > FRESH_CTX else None}
+            "turns_from_fresh": round((lim - fresh) / g) if g > 0 and lim > fresh else None}
 
 
 def summarize(calls: list[tuple], days: float, turns: list[dt.datetime] | None = None,
-              limits: tuple = LIMITS_K) -> dict:
+              limits: tuple = LIMITS_K, fresh: int = FRESH_CTX) -> dict:
     W = WEIGHTS
     read = sum(c[2] for c in calls)
     w1h, w5m = sum(c[3] for c in calls), sum(c[4] for c in calls)
@@ -271,9 +294,9 @@ def summarize(calls: list[tuple], days: float, turns: list[dt.datetime] | None =
     ctx_now = calls[-1][1] if calls else 0
     avg = sum(c[1] for c in calls) / len(calls) if calls else 0
     # a handover costs about one refresh turn at the current context plus the fresh session's first write; it saves the
-    # difference in context on every later call
-    h = 0.5 * ctx_now + W["w1h"] * FRESH_CTX
-    gain = max(ctx_now - FRESH_CTX, 1)
+    # difference in context on every later call, so a session no larger than a fresh one has no payback
+    h = 0.5 * ctx_now + W["w1h"] * fresh
+    gain = ctx_now - fresh
     return {
         "calls": len(calls), "calls_per_day": round(len(calls) / max(days, 1 / 24), 1),
         "cold_calls": len(cold), "cold_wakes": gaps,
@@ -283,13 +306,35 @@ def summarize(calls: list[tuple], days: float, turns: list[dt.datetime] | None =
         "cost_eq_m": round(cost / 1e6, 2),
         "share": {k: (round(v / cost, 3) if cost else 0) for k, v in
                   (("warm_reads", cost_read), ("writes", cost_write), ("cold_writes", cost_cold), ("output", W["out"] * outp))},
-        "payback": {"warm_calls": round(h / (W["read"] * gain), 1), "cold_wakes": round(h / (W["w1h"] * gain), 2)},
+        "fresh_k": round(fresh / 1000),
+        "payback": {"warm_calls": round(h / (W["read"] * gain), 1), "cold_wakes": round(h / (W["w1h"] * gain), 2)}
+        if gain > 0 else {"warm_calls": None, "cold_wakes": None},
         "model": calls[-1][7] if calls else "",
         "turns": len(turns or []),
         "calls_per_turn": round(len(calls) / len(turns), 1) if turns else None,
         "growth_per_turn_k": round(growth_per_turn(calls, turns or []) / 1000, 1),
-        "handover": {f"{k:g}": replay(calls, turns or [], k) for k in limits},
+        "handover": {f"{k:g}": replay(calls, turns or [], k, fresh) for k in limits},
     }
+
+
+def measured_fresh(until: dt.datetime | None = None) -> tuple[dict[str, int], int]:
+    """({role slug: tokens}, tokens for any other session): the size each role's latest fresh session had at its first turn,
+    from the last FRESH_DAYS of `handover` telemetry on this host, and their median (FRESH_CTX with none measured)."""
+    until = until or dt.datetime.now(dt.timezone.utc)
+    last: dict[str, tuple] = {}
+    for e in handover_events(until - dt.timedelta(days=FRESH_DAYS), until):
+        k = _num(e.get("fresh_context_k")) if e.get("phase") == "first-turn" else None
+        if k and e.get("slug") and (e.get("ts_utc", "") >= last.get(e["slug"], ("", 0))[0]):
+            last[e["slug"]] = (e.get("ts_utc", ""), int(k * 1000))
+    by = {s: v for s, (_, v) in last.items()}
+    vals = sorted(by.values())
+    return by, (vals[len(vals) // 2] if vals else FRESH_CTX)
+
+
+def _slug(name: str) -> str:
+    """The role slug in a session's name: `<slug>@<shoal>`, `<slug>-r<seq>@<shoal>` or `<slug>-r<seq>`."""
+    import re
+    return re.sub(r"-r\d+$", "", name.partition("@")[0])
 
 
 def report(days: float = 1.0, until: dt.datetime | None = None, everything: bool = False,
@@ -299,21 +344,25 @@ def report(days: float = 1.0, until: dt.datetime | None = None, everything: bool
     until = until or dt.datetime.now(dt.timezone.utc)
     since = until - dt.timedelta(days=days)
     nm = names()
+    by, other = measured_fresh(until)
     rows = []
     for f in [f for d in claude_dirs() for f in glob.glob(os.path.join(d, "projects", "*", "*.jsonl"))]:
         if os.path.getmtime(f) < since.timestamp():
             continue
-        calls, turns = read_session(f, since, until)
+        compacted: list = []
+        calls, turns = read_session(f, since, until, compacted)
         if not calls or (len(calls) < 3 and not everything):
             continue
         sid = os.path.basename(f)[:-6]
         n = nm.get(sid) or nm.get(sid[:8], {})
-        rows.append({"id": sid, "name": n.get("name") or sid[:8], "kind": n.get("kind") or "unknown",
-                     "job": n.get("job") or "", **summarize(calls, days, turns, limits)})
+        name, pre = n.get("name") or sid[:8], sorted(k for _, k in compacted)
+        rows.append({"id": sid, "name": name, "kind": n.get("kind") or "unknown", "job": n.get("job") or "",
+                     **summarize(calls, days, turns, limits, by.get(_slug(name), other)),
+                     "compactions": len(pre), "compacted_at_k": round(pre[len(pre) // 2] / 1000) if pre else None})
     rows.sort(key=lambda r: -r["cost_eq_m"])
     return {"v": 2, "host": config.server() or os.uname().nodename, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "until": until.strftime("%Y-%m-%dT%H:%M:%SZ"), "days": days, "weights": WEIGHTS,
-            "limits_k": list(limits), "fresh_k": FRESH_CTX // 1000, "sessions": rows}
+            "limits_k": list(limits), "fresh_k": other // 1000, "fresh_measured": bool(by), "sessions": rows}
 
 
 def snapshot_path(day: dt.date) -> str:
@@ -358,13 +407,19 @@ def render(doc: dict) -> str:
         nm = r["name"] if seen[r["name"]] == 1 else f"{r['name'][:20]} ({r['id'][:8]})"  # one session, two conversations
         lines.append(f"{nm[:30]:<30} {r['kind']:<10} {r['calls']:>5} {r['calls_per_day']:>6g} {r['cold_calls']:>4} "
                      f"{r['cold_wakes']:>5} {r['context_avg_k']:>4}k {r['context_now_k']:>4}k {100 * s['warm_reads']:>5.0f} "
-                     f"{100 * s['cold_writes']:>5.0f} {r['cost_eq_m']:>7.1f}  {r['payback']['warm_calls']:g} / "
-                     f"{r['payback']['cold_wakes']:g}")
+                     f"{100 * s['cold_writes']:>5.0f} {r['cost_eq_m']:>7.1f}  " +
+                     ("-" if r["payback"]["warm_calls"] is None else
+                      f"{r['payback']['warm_calls']:g} / {r['payback']['cold_wakes']:g}"))
     lines.append(f"total {sum(r['cost_eq_m'] for r in doc['sessions']):.1f}M over {len(doc['sessions'])} sessions")
+    comp = [r for r in doc["sessions"] if r.get("compactions")]
+    if comp:
+        lines += ["", "compacted by Claude Code itself (a handover limit above this size never fires): " + ", ".join(
+            f"{r['name']} {r['compactions']}x at ~{r['compacted_at_k']}k" for r in comp)]
     limits = doc.get("limits_k") or []
     if limits:
         lines += ["", f"handover at a limit, replayed over this window: handovers fired (median turns and hours between); "
-                      f"turns from a fresh {doc.get('fresh_k', FRESH_CTX // 1000)}k at this window's growth per turn",
+                      f"turns from a fresh session (its role's last measured start, else "
+                      f"{doc.get('fresh_k', FRESH_CTX // 1000)}k) at this window's growth per turn",
                   f"{'session':<30} {'turns':>5} {'calls/t':>7} {'k/turn':>6}  " +
                   "  ".join(f"{f'{k:g}k':<24}" for k in limits)]
         for r in doc["sessions"]:
@@ -465,6 +520,7 @@ def handovers(days: float = 1.0, until: dt.datetime | None = None) -> dict:
             h["condition_min"] = _num(e.get("duration_min"))
         elif ph == "deferral-ended":
             h["deferral_end"] = e.get("reason", "")
+    by, other = measured_fresh(until)
     rows = []
     for h in hs.values():
         if not {"advised", "doc-refreshed", "restart", "first-turn", "condition-open", "condition-close"} & set(h):
@@ -474,7 +530,8 @@ def handovers(days: float = 1.0, until: dt.datetime | None = None) -> dict:
         h["day"] = (h.get("restart") or h.get("advised") or h.get("condition-open") or "")[:10]
         if h.get("context_k"):
             h["fresh_measured"] = bool(h.get("fresh_k"))
-            h.update(handover_cost(h["context_k"], h.get("fresh_k") or FRESH_CTX // 1000))
+            h["fresh_assumed_k"] = None if h["fresh_measured"] else by.get(h["slug"], other) // 1000
+            h.update(handover_cost(h["context_k"], h.get("fresh_k") or h["fresh_assumed_k"]))
         rows.append(h)
     rows.sort(key=lambda h: (h["day"], h["shoal"], h["slug"]))
     roles: dict[tuple, dict] = {}
@@ -486,7 +543,7 @@ def handovers(days: float = 1.0, until: dt.datetime | None = None) -> dict:
         r["failed"] += h["status"] == "failed"
         r["cost_m"] = round(r["cost_m"] + (h.get("cost_m") or 0), 2)
     return {"v": 1, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"), "until": until.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "days": days, "weights": WEIGHTS, "fresh_k_default": FRESH_CTX // 1000, "handovers": rows,
+            "days": days, "weights": WEIGHTS, "fresh_k_default": other // 1000, "handovers": rows,
             "roles": list(roles.values())}
 
 
@@ -498,12 +555,12 @@ def render_handovers(doc: dict) -> str:
     def tag(sid):  # the id without its mint stamp, as the viewer shows it
         return re.sub(r"-\d{8}-\d{6}$", "", sid)
     lines = [f"handovers, {doc['since']} to {doc['until']} ({doc['days']:g} d; cost in M base-input tokens: refresh turn at "
-             f"half the context plus the fresh first write at 2.0x; fresh {doc['fresh_k_default']}k assumed where unmeasured, "
-             f"marked ~)",
+             f"half the context plus the fresh first write at 2.0x; fresh the role's last measured start, else {doc['fresh_k_default']}k, assumed "
+             f"where unmeasured, marked ~)",
              f"{'shoal':<16} {'role':<18} {'day':<10} {'status':<9} {'ctx':>5} {'fresh':>6} {'adv>rdy':>8} {'rdy>rst':>8} "
              f"{'rst>1st':>8} {'cond':>6} {'cost':>5}  payback (warm calls / cold wakes)"]
     for h in doc["handovers"]:
-        fresh = h.get("fresh_k") or (doc["fresh_k_default"] if h.get("context_k") else None)
+        fresh = h.get("fresh_k") or h.get("fresh_assumed_k")
         ftxt = ("" if h.get("fresh_measured", True) else "~") + s(fresh, "k")
         pay = f"{h['payback_warm_calls']:g} / {h['payback_cold_wakes']:g}" if "cost_m" in h else "-"
         lines.append(f"{tag(h['shoal'])[:16]:<16} {h['slug'][:18]:<18} {h['day']:<10} {h['status']:<9} "

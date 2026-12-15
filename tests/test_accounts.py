@@ -189,10 +189,10 @@ check(calls() == [f"{D2}|stop bbbb2222", "default|stop aaaa1111"], f"each stop r
 open(LOG, "w").close()
 os.environ["FAKE_NEW_ID"] = "c0ffee22"
 new = backends.get("claude", "claude-2").create("t", T, brief="hello", name="role-c")
-check(new == "c0ffee22" and calls() == [f"{D2}|--bg -n role-c hello"], f"a new job starts in its account: {calls()}")
+check(new == "c0ffee22" and calls() == [f"{D2}|--bg -n role-c --autocompact 600000 hello"], f"a new job starts in its account: {calls()}")
 open(LOG, "w").close()
 backends.get("claude").create("t", T, brief="hi", name="role-d")
-check(calls() == ["default|--bg -n role-d hi"], f"the default account's new job drops the variable: {calls()}")
+check(calls() == ["default|--bg -n role-d --autocompact 600000 hi"], f"the default account's new job drops the variable: {calls()}")
 
 argv, extra = backends.ClaudeBackend().view_argv("bbbb2222")
 check(argv[-1] == "bbbb2222" and extra.get("CLAUDE_CONFIG_DIR") == D2, f"an attach runs in the job's account: {extra}")

@@ -87,6 +87,7 @@ python3 "$TESTD/test_move_role.py" || fail "move-role: a role changes shoals wit
 python3 "$TESTD/test_netwait.py" || fail "the first unit runs after a boot wait for the network, no other run does (tests/test_netwait.py)"
 python3 "$TESTD/test_wakes_deferred.py" || fail "wakes held for a session's own background work: an artifact watch is none, proven-over work delivers, a long hold is paged once (tests/test_wakes_deferred.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"
+python3 "$TESTD/test_compaction_window.py" || fail "a Claude session is started with a compaction window above its handover limit, and context-report uses measured starts and counts compactions (tests/test_compaction_window.py)"
 
 echo "== 1 working context: scope derives, migrate converts and removes scope"
 check '"tl-4-migration": 3.0' $H context show --shoal $SID --spec "$SPEC" --slug tl

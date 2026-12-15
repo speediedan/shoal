@@ -225,7 +225,13 @@ written; snapshots since carry `"v": 2`. Per session it reports:
 - turns (each prompt from the maintainer, a peer or a task notification starts one), calls per turn, and the context
   growth per turn;
 - for each candidate limit (`--limits`, default 300,400,500), a replay of the window with a handover at that limit: how many
-  would have fired, the turns and hours between them, and the turns a fresh session takes to reach the limit at that growth.
+  would have fired, the turns and hours between them, and the turns a fresh session takes to reach the limit at that growth;
+- the sessions Claude Code compacted by itself, how often and at what size. A limit above that size never fires: the window
+  is `[handover] claude_compact_k` (600k, so compaction near 567k), set when shoal starts a session.
+
+The payback and the replay start a fresh session at its measured size: the context each role's latest fresh session had at its
+first turn (the last 7 days of `handover` telemetry), the median of those for any other session, and 75k only where nothing
+was measured. The constant alone read far too low once starts grew (165k to 259k measured 2026-12-15).
 
 The turn count is what a limit means to the session: how often it would be asked to refresh its start doc. Measured
 2026-10-24 over three days on one host: the busiest standalone seat grew about 19k per turn, so a 500k limit would have

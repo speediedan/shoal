@@ -264,3 +264,10 @@
 # Each entry is `<label>` (a seat saved on this host) or `<label>@<server>`. Default: none.
 # [offline]
 # operator_seats = ["<seat label>", "<seat label>@<server>"]
+
+# Context handover. `standalone_k` and `operator_k`: the limit of a saved standalone seat and of an operator seat, in
+# thousands of tokens (default 300 each). `claude_compact_k`: the auto-compact window of every Claude session shoal starts
+# (default 600; 0 leaves Claude Code's own). Claude Code compacts about 33k below it, so keep it well above every handover
+# limit: a role whose limit is above the compaction point is never handed over.
+# [handover]
+# claude_compact_k = 600

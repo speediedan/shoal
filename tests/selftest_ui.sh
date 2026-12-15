@@ -2102,12 +2102,14 @@ assert rl["status"] == "complete" and rl["new_session"] == "bbbb" and rl["fresh_
 assert (rl["context_k"], rl["fresh_k"], rl["advised_to_ready_s"], rl["ready_to_restart_s"], rl["restart_to_first_turn_s"],
         rl["condition_min"]) == (534, 80, 600, 2, 45, 2.5), rl
 assert (rl["cost_m"], rl["payback_warm_calls"], rl["payback_cold_wakes"]) == (0.43, 9.4, 0.47), rl
-assert hs["r2"]["status"] == "advised" and not hs["r2"]["fresh_measured"] and hs["r2"]["cost_m"] == 0.35, hs["r2"]
+# r2's fresh session was never measured: the median of the measured roles (rl's 80k) stands in, not the 75k constant
+assert hs["r2"]["status"] == "advised" and not hs["r2"]["fresh_measured"] and hs["r2"]["fresh_assumed_k"] == 80, hs["r2"]
+assert hs["r2"]["cost_m"] == round((0.5 * 410 + 2 * 80) / 1000, 2), hs["r2"]
 assert hs["r3"]["status"] == "failed" and "cost_m" not in hs["r3"], hs["r3"]
 assert {(r["slug"], r["handovers"], r["complete"], r["failed"]) for r in doc["roles"]} == \
     {("rl", 1, 1, 0), ("r2", 1, 0, 0), ("r3", 1, 0, 1)}, doc["roles"]
 out = context_cost.render_handovers(doc)
-assert "complete" in out and "~75k" in out and "total t1 rl" in out, out
+assert "complete" in out and "~80k" in out and "total t1 rl" in out, out
 assert "no handover events" in context_cost.render_handovers(context_cost.handovers(1.0, now - dt.timedelta(days=5)))
 print("context-report ok")
 PY2

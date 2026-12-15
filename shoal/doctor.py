@@ -384,6 +384,12 @@ def group_checks(d: Doc, spec: ShoalSpec, spec_path: str, threshold_min: float) 
         text = open(r.doc).read().lower()
         missing = [s for s in ("grants-needed", "current state") if s not in text]
         (d.ok if not missing else d.fail)(f"doc {r.slug}", os.path.basename(r.doc) if not missing else f"missing sections {missing}")
+    import context
+    over = context.above_compaction(spec)
+    if over:
+        d.warn("compaction window", f"Claude Code compacts sessions started on this host near {context.compaction_k()}k, so "
+                                    f"these handover limits never fire: {', '.join(over)}; raise `[handover] claude_compact_k` "
+                                    f"in the host config or lower the limit")
     live = [r for r in spec.roles if r.session]
     if not live:
         d.warn("sessions", "no live session ids recorded (pre-launch, or start ran --dry-run)")
