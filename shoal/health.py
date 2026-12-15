@@ -673,8 +673,9 @@ def deliver_page(spec: ShoalSpec, text: str) -> str:
     return "".join(out)
 
 
-def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False) -> str:
-    """A maintainer page is one ledger msg to `user`; deferred while the maintainer is offline."""
+def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, limit: int = 500, outside: str = "") -> str:
+    """A maintainer page is one ledger msg to `user`, cut at `limit`; deferred while the maintainer is offline. `outside`
+    is what the page channels (an issue, a push service) get instead, for a text that must not leave the ledger."""
     from ledger import Ledger, View
     led = Ledger(spec.sid, root=spec.ledger_dir)
     view = View(led, spec)
@@ -683,8 +684,8 @@ def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False) ->
         return "deferred (user offline)"
     if dry_run:
         return "page (dry-run)"
-    led.append(SYSTEM_WRITER, "msg", to="user", kind="health", text=text[:500])
-    return "page" + deliver_page(spec, text)
+    led.append(SYSTEM_WRITER, "msg", to="user", kind="health", text=text[:limit])
+    return "page" + deliver_page(spec, outside or text)
 
 
 # ---- wait-target heuristics ------------------------------------------------------
@@ -1982,11 +1983,51 @@ def signout_hold(spec: ShoalSpec, role, extra: tuple[str, ...], state: dict, dry
     return line + "; " + page_user(spec, f"{role.slug}: {line}", state, dry_run)
 
 
-def signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool = False) -> list[str]:
+SAME_LIMIT_S = 3600.0  # a token refresh can write the same sign-in's limit some seconds off; a new login moves it by days
+
+
+def user_away(spec: ShoalSpec) -> bool:
+    from ledger import Ledger, View
+    return View(Ledger(spec.sid, root=spec.ledger_dir), spec).user_offline() is not None
+
+
+def login_at_page(spec: ShoalSpec, eco: str, acct: str, spec_path: str = "") -> tuple[str, bool]:
+    """(what a sign-in limit page says of the login it started, whether one was started) under `[accounts]
+    login_at_page`: its link and how to finish it, or why there is none."""
+    import account_login
+    try:
+        return account_login.how(eco, acct, account_login.start(eco, acct, spec.sid, spec_path)), True
+    except account_login.LoginRunning:
+        return "A login for it is already running: its link was sent when it started", False
+    except Exception as exc:  # noqa: BLE001 - the page goes out with the command to run by hand
+        return f"Starting its login failed ({str(exc)[:160] or exc.__class__.__name__})", False
+
+
+def signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool = False, spec_path: str = "") -> list[str]:
     """Page the operator once when a Claude account on this host comes within each of accounts.SIGNIN_WARN_DAYS of its
     sign-in limit (accounts.signin_limit), with the command that signs it in again. One record per host
     (`signin_limit_paged.json` beside the sign-in record), so every shoal's quorum on the host pages it once; a new
-    login (a new limit) starts over. Returns what it paged."""
+    login (a new limit) starts over. Returns what it paged.
+
+    Under `[accounts] login_at_page` the first page of a limit also starts the account's login (account_login.start),
+    once per account and limit, and carries its link, with the command that makes a fresh one. Not while the maintainer
+    is offline: the page waits for the return, and the link would be dead by then; the next page starts it instead."""
+    out = []
+    folder = os.path.dirname(accounts.signin_path())
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        lock = open(os.path.join(folder, "signin_limit_paged.lock"), "w")
+    except OSError:
+        return out
+    with lock:  # a login takes a while to print its link: another shoal's quorum must not page the same limit meanwhile
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return out
+        return _signin_limit_pages(spec, state, dry_run, spec_path)
+
+
+def _signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: str) -> list[str]:
     import time
     out = []
     try:
@@ -2000,30 +2041,49 @@ def signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool = False) -> l
         doc = doc if isinstance(doc, dict) else {}
     except (OSError, ValueError):
         doc = {}
+
+    def save() -> bool:
+        try:
+            with open(path + ".tmp", "w") as fh:
+                json.dump(doc, fh)
+            os.replace(path + ".tmp", path)
+            return True
+        except OSError:
+            return False
     now, changed = time.time(), False
     for eco, acct in names:
         lim = accounts.signin_limit(eco, acct)
         if lim is None or lim <= now:
             continue  # none kept, or already passed: signed out, which the restart hold pages
         k = f"{eco}/{acct}"
-        rec = doc.get(k) if isinstance(doc.get(k), dict) and doc[k].get("limit") == lim else {"limit": lim, "sent": []}
+        rec = doc.get(k) if isinstance(doc.get(k), dict) else {}
+        if abs(float(rec.get("limit") or 0) - lim) > SAME_LIMIT_S:
+            rec = {"limit": lim, "sent": []}
+        doc[k] = rec
         due = [d for d in accounts.SIGNIN_WARN_DAYS if lim - now <= d * 86400 and d not in rec["sent"]]
         if not due:
             continue
         text = (f"account {accounts.name(eco, acct)} on {config.server()}: {accounts.signin_limit_text(lim, now)}; "
-                f"after it every session on it dies at start. Sign in again before then: "
-                f"`{accounts.signin_remedy(eco, acct)}`")
-        out.append(page_user(spec, text, state, dry_run))
+                f"after it every session on it dies at start. ")
+        by_hand = f"`{accounts.signin_remedy(eco, acct)}`"
+        fresh = f"`shoal accounts login --account {accounts.name(eco, acct)}`"
+        said, started = "", False
+        if accounts.login_at_page_on() and not dry_run and not rec.get("login") and not user_away(spec):
+            rec["login"] = iso()
+            if save():  # on the record first: a run that dies here never starts a second one
+                said, started = login_at_page(spec, eco, acct, spec_path)
+        if started:  # whole: a link cut short is no link
+            # the link carries one-time sign-in state: the channels hear only that it waits in the ledger
+            out.append(page_user(spec, f"{text}{said}; or by hand: {by_hand}", state, dry_run, limit=4000,
+                                 outside=f"{text}A sign-in link is in your messages in {spec.sid}; a fresh one: {fresh}, "
+                                         f"or by hand: {by_hand}"))
+        else:
+            out.append(page_user(spec, f"{text}Sign in again before then, there: {fresh} (it mails you the link), or {by_hand}"
+                                 + (f". {said}" if said else ""), state, dry_run))
         rec["sent"] = sorted(set(rec["sent"]) | set(due))
-        doc[k], changed = rec, True
+        changed = True
     if changed and not dry_run:
-        try:
-            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            with open(path + ".tmp", "w") as fh:
-                json.dump(doc, fh)
-            os.replace(path + ".tmp", path)
-        except OSError:
-            pass
+        save()
     return out
 
 
@@ -3065,7 +3125,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         acts.append(("user", "user-waits digest", page_user(spec, "roles waiting on you: " + "; ".join(waits), state, dry_run)))
         state["digest_day"] = today
     try:
-        for ch in signin_limit_pages(spec, state, dry_run):
+        for ch in signin_limit_pages(spec, state, dry_run, spec_path):
             acts.append(("user", "sign-in limit", ch))
     except Exception as exc:  # noqa: BLE001 - never breaks a health run
         acts.append(("health", "sign-in limit", f"skipped ({str(exc)[:80]})"))

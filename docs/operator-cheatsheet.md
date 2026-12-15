@@ -60,7 +60,18 @@ export S=<id> SPEC=<path to the group's spec>
 
 - A Claude login has a hard end about 28 days after it (`sign-in limit <time> (<days> d)` in `shoal accounts`;
   `SIGN IN AGAIN SOON` within 3 days). The keepalive cannot extend it. You are paged at 3 days and at 1 day with the
-  command (`CLAUDE_CONFIG_DIR=<dir> claude auth login` on that host). Past it the account is signed out: roles move to
+  command. Renew it on the account's host (over ssh is fine; `claude` names the default account):
+
+    ```bash
+    shoal accounts login --account <name>            # prints the sign-in link and mails it to you; --dry-run first
+    shoal accounts login --account <name> --code -   # then paste the code the page shows (stdin only, never as an argument)
+    ```
+
+  The login runs detached and is watched for 30 minutes (`--timeout-min`); the new limit, or that it was not completed,
+  is mailed to you. Until it completes the old sign-in stays as it was. One runs per account at a time. The link works
+  only while its login is watched: run the first command again for a fresh one. With `[accounts] login_at_page = true`
+  in the host config the page itself starts the login, once per limit, and carries the link. By hand it is
+  `CLAUDE_CONFIG_DIR=<dir> claude auth login` on that host; a provider other than Claude is by hand only. Past it the account is signed out: roles move to
   another account of the provider, and a role with none left is not relaunched (`restart held: ...`, paged once)
   until you sign in.
 

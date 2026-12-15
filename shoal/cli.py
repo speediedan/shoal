@@ -23,6 +23,8 @@ Subcommands:
                 session listing (prune.py; --dry-run first).
   detach        end the interactive client attached to a role's session on its
                 own host (detach.py; never the session, its watcher or a view).
+  accounts login  renew an account's sign-in: start its login detached and mail
+                the link to the maintainer (account_login.py).
   transition   THE session-side state primitive: heartbeat + wait proof +
                 telemetry in one command (state.py).
   status        one line per role: session state, heartbeat/wait status,
@@ -1671,6 +1673,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-hours", type=float, default=0.1, help="with --keepalive: act on a token with less left (default 0.1)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=lambda a: _accounts.cmd_accounts(a))
+    import account_login
+    account_login.add_parser(p)
 
     p = sub.add_parser("status", help="restart preconditions + live status at a glance")
     p.add_argument("--spec", required=True)
