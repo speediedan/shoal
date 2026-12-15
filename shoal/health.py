@@ -673,8 +673,9 @@ def deliver_page(spec: ShoalSpec, text: str) -> str:
     return "".join(out)
 
 
-def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, limit: int = 500) -> str:
-    """A maintainer page is one ledger msg to `user`, cut at `limit`; deferred while the maintainer is offline."""
+def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, limit: int = 500, outside: str = "") -> str:
+    """A maintainer page is one ledger msg to `user`, cut at `limit`; deferred while the maintainer is offline. `outside`
+    is what the page channels (an issue, a push service) get instead, for a text that must not leave the ledger."""
     from ledger import Ledger, View
     led = Ledger(spec.sid, root=spec.ledger_dir)
     view = View(led, spec)
@@ -684,7 +685,7 @@ def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, li
     if dry_run:
         return "page (dry-run)"
     led.append(SYSTEM_WRITER, "msg", to="user", kind="health", text=text[:limit])
-    return "page" + deliver_page(spec, text)
+    return "page" + deliver_page(spec, outside or text)
 
 
 # ---- wait-target heuristics ------------------------------------------------------
@@ -2072,7 +2073,10 @@ def _signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: 
             if save():  # on the record first: a run that dies here never starts a second one
                 said, started = login_at_page(spec, eco, acct, spec_path)
         if started:  # whole: a link cut short is no link
-            out.append(page_user(spec, f"{text}{said}; or by hand: {by_hand}", state, dry_run, limit=4000))
+            # the link carries one-time sign-in state: the channels hear only that it waits in the ledger
+            out.append(page_user(spec, f"{text}{said}; or by hand: {by_hand}", state, dry_run, limit=4000,
+                                 outside=f"{text}A sign-in link is in your messages in {spec.sid}; a fresh one: {fresh}, "
+                                         f"or by hand: {by_hand}"))
         else:
             out.append(page_user(spec, f"{text}Sign in again before then, there: {fresh} (it mails you the link), or {by_hand}"
                                  + (f". {said}" if said else ""), state, dry_run))

@@ -386,7 +386,9 @@ class PageOptedIn(Page):
         health.signin_limit_pages(self.spec, {}, False, str(SPEC))
         self.assertEqual((len(LAUNCHED), len(self.pages), len(mails())), (1, 1, 1))
         text = mails()[0]["text"]
-        self.assertEqual((text, mails()[0]["kind"]), (self.pages[0], "health"))
+        self.assertEqual(mails()[0]["kind"], "health")
+        self.assertNotIn("https://", self.pages[0], "the page channels never get the link")
+        self.assertIn("A sign-in link is in your messages in ", self.pages[0])
         for want in ("account claude-2 on testhost", "(2.5 d)", PASTE + " ", "`shoal accounts login --account claude-2 --code -`",
                      "for a fresh one, on testhost: `shoal accounts login --account claude-2`",
                      f"by hand: `CLAUDE_CONFIG_DIR={D2} claude auth login`"):

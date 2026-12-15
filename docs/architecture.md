@@ -1937,9 +1937,9 @@ default `~/.codex`).
   maintainer's message (the link only), and the log beside it (mode 0600) holds the CLI's words only for a failure,
   redacted. `[accounts] login_at_page = true` (off by default) has the sign-in limit page start the login, once per
   account and limit, and carry its link, the command that makes a fresh one (a link lives only as long as its login) and
-  the one to run by hand; when starting fails the page gives those commands and the reason. The page is the maintainer's
-  message, so its configured channels (`features.health.page`) get the link too: turn this on only where those are
-  private. It starts nothing while the maintainer is offline: the page waits for the return, and the next one may start
+  the one to run by hand; when starting fails the page gives those commands and the reason. The link stays in
+  the maintainer's ledger message: the page channels (`features.health.page`) are told only that it is there. It starts
+  nothing while the maintainer is offline: the page waits for the return, and the next one may start
   it.
 - **Balance (spend down).** As a window nears its limit its remaining quota is used, not avoided: an account leaves
   service only at the reserve (`[accounts] reserve_pct`, default 2: enough to restart a role on another account,
