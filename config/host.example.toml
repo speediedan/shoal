@@ -215,6 +215,8 @@
 # select = "balance"       # the suggested account: the most quota to use before its reset (default), or "default"
 # exclude = ["opencode"]   # providers kept out of balancing (`--ecosystem auto` never picks them)
 # keepalive = true         # the usage meter refreshes a lapsing Claude sign-in through the CLI (a tiny call, ~3/day)
+# login_at_page = true     # the page 3 days before a Claude sign-in's 28 day limit starts its login and carries the link
+#                          # (once per account and limit; default false: the page names the command, `accounts login`)
 # rebalance = true         # the quorum's automatic context restart takes the quota handoff's pick within its provider
 # quota_handoff = true     # a quiet role moves off an account near a limit, or clearly over its share, to one under
 # reserve_pct = 2          # percent of a window kept back to restart elsewhere: a role leaves an account only then

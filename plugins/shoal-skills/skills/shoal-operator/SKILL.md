@@ -70,6 +70,14 @@ provider's message, so read `accounts --check` first. A meter that reads `HTTP 4
 account no session runs on is usually a lapsed access token, not a lost sign-in: `shoal accounts --keepalive`
 refreshes it through the CLI (and `[accounts] keepalive = true` lets the meter do it itself).
 
+A Claude sign-in ends about 28 days after its login whatever the keepalive does, and only the maintainer can renew it, in
+a browser; health pages 3 days and 1 day before. On the account's host run `shoal accounts login --account <name>`
+(`--dry-run` first): it starts the login detached, and prints and mails the maintainer the link. They sign in there and
+hand in the code the page shows themselves, with `shoal accounts login --account <name> --code -` on that host, which reads
+it from stdin. Never ask for a password, an MFA code or that code in mail or chat, and never put the code in a command's
+arguments. The login is watched for 30 minutes and its outcome is mailed; until it completes the old sign-in stands. The
+link dies with its login: the first command makes a fresh one. `[accounts] login_at_page = true` lets the page start it.
+
 ## Upgrade
 
 `shoal upgrade --spec <spec> --dry-run` first. It names each change's rollout class (live, re-arm,

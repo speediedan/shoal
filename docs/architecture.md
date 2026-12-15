@@ -1914,8 +1914,33 @@ default `~/.codex`).
   once when an account on its host comes within 3 days of its limit and once within 1 day
   (`accounts.SIGNIN_WARN_DAYS`, `health.signin_limit_pages`), with the login command; the record
   (`signin_limit_paged.json` beside `signin.json`) is the host's, so every shoal's quorum there pages it once, and a new
-  login starts it over. `shoal accounts` prints each Claude account's `sign-in limit <time> (<days> d)`, marked `SIGN IN
-  AGAIN SOON` within 3 days.
+  login starts it over (a limit that moved by under an hour is the same login: the stored time is computed from a relative
+  expiry, so a token refresh can write it seconds off). `shoal accounts` prints each Claude account's `sign-in limit
+  <time> (<days> d)`, marked `SIGN IN AGAIN SOON` within 3 days.
+- **Renewing a sign-in** (`shoal accounts login --account <name>`, `account_login.py`). Only a person can renew it, in a
+  browser; what kept failing was the rest: which config directory, which command, which host, and whether it worked. The
+  command starts the provider's own login (`claude auth login`) with the account's environment, without any other
+  sign-in or session variable the caller has, in a transient user unit (`shoal-login-<provider>-<account>`) that
+  outlives the caller. It reads the sign-in link the CLI prints, prints it, and mails it to the maintainer (one ledger
+  message to `user`, uncut) with the account and host. The CLI (read from 2.1.345's help, messages and changelog) both
+  listens on localhost for the browser's callback and takes the code the page shows, pasted at its prompt, and it ends
+  when its input closes; so it runs on a pseudo-terminal the unit holds, and `--code -` reads the code from stdin and
+  hands it in (a code as an argument is refused). When a link only comes back to localhost, the message names the port
+  and the port forward instead. The unit watches for 30 minutes (`--timeout-min`, at most 120). Success is only a stored
+  limit later than the one before by more than a minute: then the recorded sign-in failure is cleared (`note_signin`,
+  source `login`) and the new limit is mailed. A timeout, a refused code or an early end stops the login process and is
+  mailed too; shoal never writes the credentials file and reads nothing from it but the limit, so the old sign-in
+  stands. One login runs per account (a lock the unit holds; a second call prints the running one's link and starts
+  nothing). Another provider is refused with its command. The link carries one-time OAuth state and the code is a
+  credential: both pass between caller and unit over a socket in a directory only the user can enter (`shoal-login/`
+  under the runtime directory), neither is on a command line shoal starts for the login or in any file but the
+  maintainer's message (the link only), and the log beside it (mode 0600) holds the CLI's words only for a failure,
+  redacted. `[accounts] login_at_page = true` (off by default) has the sign-in limit page start the login, once per
+  account and limit, and carry its link, the command that makes a fresh one (a link lives only as long as its login) and
+  the one to run by hand; when starting fails the page gives those commands and the reason. The page is the maintainer's
+  message, so its configured channels (`features.health.page`) get the link too: turn this on only where those are
+  private. It starts nothing while the maintainer is offline: the page waits for the return, and the next one may start
+  it.
 - **Balance (spend down).** As a window nears its limit its remaining quota is used, not avoided: an account leaves
   service only at the reserve (`[accounts] reserve_pct`, default 2: enough to restart a role on another account,
   erring towards now and then reaching the limit and taking the restart-ready handover). An account's headroom in a

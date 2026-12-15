@@ -305,6 +305,13 @@ def keepalive_on() -> bool:
     return isinstance(t, dict) and t.get("keepalive") is True
 
 
+def login_at_page_on() -> bool:
+    """`[accounts] login_at_page = true`: the sign-in limit page starts the account's login and carries its link
+    (health.signin_limit_pages, account_login.py); off by default."""
+    t = config.file_values().get("accounts")
+    return isinstance(t, dict) and t.get("login_at_page") is True
+
+
 def rebalance_on() -> bool:
     """`[accounts] rebalance = true`: the health quorum's automatic restart of a role (past its context limit, at a quiet
     boundary) starts the new session on the account `balance_pick` moves it to, within the role's provider (the same
@@ -412,7 +419,7 @@ SIGNED_OUT = re.compile(r"not (?:signed|logged) in|(?:signed|logged) out|cannot 
                         r"failed to authenticate|please run /login|invalid (?:api key|bearer token|credentials)|"
                         r"(?:oauth )?token (?:has )?(?:expired|been revoked)|login (?:has )?expired|"
                         r"(?:http|status|error)[ :]*401\b|\b401 unauthorized", re.I)  # never a bare 401 (#401 is an issue)
-STRONG_SOURCES = ("keepalive", "restart")  # a real call or launch; the sign-in report reads the stored sign-in only
+STRONG_SOURCES = ("keepalive", "restart", "login")  # a real call, launch or login; the sign-in report reads the stored one only
 CRED_FILES = {"claude": ".credentials.json", "codex": "auth.json"}
 LOGIN_CMD = {"claude": "claude auth login", "codex": "codex login"}
 
