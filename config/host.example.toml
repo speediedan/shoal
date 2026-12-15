@@ -226,11 +226,16 @@
 # spend_window_h = 24      # a role's spend (its share weight) is its cost-equivalent per day over these hours
 # quota_cooldown_min = 360 # a role moved for share is not moved for share again sooner (default 360, was 60)
 # pin = ["<role-slug>"]    # roles balancing keeps on their own provider
+# fallback_online = true   # [accounts.models] moves run while you are online too (default: only while offline)
+# fallback = ["codex"]     # offline, a role with no set may go here when its provider is within 6 h of empty
 # [accounts.capacity]      # what each plan buys, in units where a Claude Max plan is 100 (Codex Plus 18, Pro 125)
 # claude = "max"           # a default account by its provider's name; a plan, a number, or { plan = "plus", units = 20 }
 # codex = "plus"
 # [accounts.prefer]        # optional: the roles balancing may move onto a provider (default: any role)
 # codex = ["<role-slug>"]
+# [accounts.models]        # optional: where a role may run, its home first; it moves only when its provider will not last
+# <role-slug> = ["claude:<model>@xhigh", "codex:<model>@high"]   # until its next reset, and comes back when it will
+# <lead-slug> = ["claude"] # a set of one never leaves its provider (use this or `pin`, not both)
 # [accounts.claude-2]
 # provider = "claude"
 # env = { CLAUDE_CONFIG_DIR = "~/.claude-2" }

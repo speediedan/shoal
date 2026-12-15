@@ -1466,7 +1466,7 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                             "detail": f"context {o[0]}k past its {o[1]}k limit at a quiet boundary (nothing mid-flight): "
                                       f"`shoal restart --spec <spec> --only {slug}` hands it to a fresh session"})
             else:
-                qh = quota_condition(spec, role, q, auto)
+                qh = quota_condition(spec, role, q, auto, view.user_offline() is not None)
                 if qh is not None:
                     out.append(qh)
         # continuation: a turn that ended while the status says active (architecture doc §3.2)
@@ -1767,23 +1767,31 @@ def stale_worker_upkeep(spec: ShoalSpec, acts: list, dry_run: bool = False, stat
                                                 + be.respawn(job, dry_run) + " (no turn)"))
 
 
-def quota_condition(spec: ShoalSpec, role, q: dict, auto: bool) -> dict | None:
+def quota_condition(spec: ShoalSpec, role, q: dict, auto: bool, offline: bool = False) -> dict | None:
     """`[accounts] quota_handoff`: the quota-handoff condition for a local role at a quiet boundary, or None. The role is
     handed over as a context restart is: in `auto` context mode at any quiet boundary once its start doc meets its
     contract, else only when it marked itself restart-ready. The target is `accounts.quota_pick` over the balancing pool
     (its own provider only when `[accounts] pin` names it or the role carries a provider pin: accounts.pin_of), never a
-    provider this host will not run or a Claude account that has not trusted the shoal's folder."""
+    provider this host will not run or a Claude account that has not trusted the shoal's folder. A move between providers
+    for a role with a model set comes first (`fallback_pick`)."""
     import accounts
     if role is None or not role.session or not accounts.quota_handoff_on() or not is_local(role, spec):
         return None
     if not (q.get("restart_ready") or auto):
         return None
+    import quota_fallback
+    model = effort = ""
     try:
-        pick = balance_pick(spec, role, bool(accounts.pin_of(role)))
+        fb = fallback_pick(role, offline)
+        # a role with a set changes provider only as a fallback: for share it moves among its provider's accounts
+        pick = (fb["provider"], fb["account"], fb["why"], fb["kind"]) if fb else \
+            balance_pick(spec, role, bool(accounts.pin_of(role)) or role.slug in quota_fallback.sets())
     except Exception:  # noqa: BLE001 - no usage cache or specs: the role stays
         return None
     if pick is None:
         return None
+    if fb:
+        model, effort = fb["model"], fb["effort"]
     p, acct, why, kind = pick
     import park
     new_eco = p if p != role.ecosystem else ""
@@ -1797,7 +1805,7 @@ def quota_condition(spec: ShoalSpec, role, q: dict, auto: bool) -> dict | None:
         import startdoc as _sd
         if not _sd.check(role.doc)["ok"]:
             return None  # no blind handover: the role's own boundary (context-doc) gets its doc fixed first
-    extra = park.move_args(role, new_eco, acct)[0]
+    extra = park.move_args(role, new_eco, acct, model, effort)[0]
     return {"slug": role.slug, "condition": "quota-handoff", "key": f"session:{role.session}:{p}/{acct}",
             "since": q.get("ts") or iso(), "first_seen": True, "extra": extra, "kind": kind,
             "from": f"{role.ecosystem}/{role.account or ''}",
@@ -1818,12 +1826,53 @@ def balance_observe(state: dict) -> str:
     if not (accounts.quota_handoff_on() or accounts.rebalance_on()):
         state.pop("balance_over", None)
         return ""
-    load, counts, per, unit = accounts.balance_load()
+    specs = accounts.live_specs()
+    load, counts, per, unit = accounts.balance_load(specs)
     prev = state.get("balance_over") or {}
     over = {f"{p}/{a}": prev.get(f"{p}/{a}") or iso() for p, a in accounts.over_accounts(load)}
     state["balance_over"] = over
     _BALANCE.update(load=load, counts=counts, per=per, unit=unit, state=state)
+    try:
+        fallback_observe(state, specs)
+    except Exception:  # noqa: BLE001 - no readings: no role changes provider this run
+        _BALANCE.pop("specs", None)
     return (f"{', '.join(f'{k} since {v}' for k, v in sorted(over.items()))} over its share" if over else "")
+
+
+def fallback_outlook(provider: str, extra: float = 0.0) -> dict:
+    """quota_fallback.outlook for this run: measured since a role last moved onto or off the provider."""
+    import quota_fallback as qf
+    return qf.outlook(provider, since=qf.changed_at(provider, _BALANCE.get("specs") or []), extra=extra)
+
+
+def fallback_observe(state: dict, specs: list) -> None:
+    """Once per run: since when each provider some role can fall back from has been short (state["fallback_short"]),
+    which a fallback needs for quota_fallback.HOLD_MIN."""
+    import quota_fallback as qf
+    _BALANCE["specs"] = specs
+    prev, now_short = state.get("fallback_short") or {}, {}
+    watch = {e["provider"] for es in qf.sets().values() for e in es[:-1]}
+    if qf.default_set():  # a role with no set may fall back too, offline under extreme pressure
+        watch |= {r.ecosystem for s in specs for r in s.roles if r.session}
+    for p in watch - {"opencode"}:
+        if fallback_outlook(p)["short"]:
+            now_short[p] = prev.get(p) or iso()
+    state["fallback_short"] = now_short
+
+
+def fallback_pick(role, offline: bool) -> dict | None:
+    """quota_fallback.pick with this run's inputs; None outside a run (no record of how long a provider was short)."""
+    import quota_fallback as qf
+    if "specs" not in _BALANCE or _BALANCE.get("off"):
+        return None
+    short, counts = _BALANCE["state"].get("fallback_short") or {}, _BALANCE["counts"]
+    home = (qf.sets().get(role.slug) or [{}])[0].get("provider")
+    extra = 0.0
+    if home and home not in (role.ecosystem, "opencode"):  # away: what it would add to its home's burn, as a role there now
+        n = sum(v for (p, _a), v in counts.items() if p == home)
+        extra = fallback_outlook(home)["high"] / max(n, 1)
+    return qf.pick(role, offline, fallback_outlook, lambda p: (age_min(short[p]) or 0.0) if short.get(p) else -1.0,
+                   role_burn=extra)
 
 
 def balance_pick(spec: ShoalSpec, role, pinned: bool) -> tuple[str, str, str, str] | None:
