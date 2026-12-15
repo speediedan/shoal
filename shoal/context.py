@@ -310,7 +310,8 @@ def replaced(spec, role) -> bool:
     to hand over at once, and its `advised` mark dropped the restart record its own first turn is measured by (2 of 3
     restarts on 2026-12-15). A restart that failed leaves the old session in charge: False."""
     h = _load_handover(spec.sid, role.slug)
-    return bool(h.get("restart") and h.get("outcome") == "ok" and role.session and h.get("old") == role.session)
+    return bool(h.get("restart") and h.get("outcome") == "ok" and not h.get("first_turn")
+                and role.session and h.get("old") == role.session)
 
 
 def advisory(spec, role) -> str:
