@@ -56,7 +56,7 @@ class Fixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = os.path.join(self.tmp.name, "ledger")
-        self.sid = f"parked-{os.getpid()}-{id(self) % 10000}"
+        self.sid = f"parked-{os.getpid()}-{os.urandom(4).hex()}"
         self.addCleanup(shutil.rmtree, state_dir(self.sid), True)
         self.path = os.path.join(self.root, "shoals", self.sid, "shoal.json")
         os.makedirs(os.path.dirname(self.path))

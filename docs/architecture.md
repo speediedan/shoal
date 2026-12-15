@@ -2013,6 +2013,33 @@ default `~/.codex`).
   `shoal handoff` builds a move, so a role taken to another provider gets that provider's `[provider_defaults]` model
   and effort. `[accounts] pin` lists roles kept on their own provider, as a role's provider pin keeps it (above).
   `shoal accounts` prints each account's units and plan, and each account's roles and spend against its share.
+- **Quota fallback** (`[accounts.models]`, `quota_fallback.py`, opt-in beside `quota_handoff`). Balancing shares roles
+  out among accounts; this asks whether a role's provider will last at all. `<slug> = ["<provider>[:<model>[@<effort>]]",
+  ...]` is a role's set, its home first, and a set of one never moves. It is no balancing rule: a provider that lasts
+  keeps its roles however uneven the spend is, and a role with a set changes provider in no other way (for share it
+  moves among its own provider's accounts).
+  - **Will it last** (`outlook`). The usage meter keeps each account's readings of its windows of a day or more for 26 h
+    (`subscription_usage.keep_sample`, at most one per 10 min). The burn is the sum of their rises per day over the
+    provider's signed-in accounts, in percent times units, as a low and a high end, since a reading is a whole percent.
+    Relief is the first reset that gives back at least half an account; smaller ones on the way add to what is left. The
+    provider is short when the LOW end of the burn passes what is left by 10% before relief. It needs 3 h of readings,
+    and one account nobody could read means no verdict. The case it was built for (2026-12-15): one account 6% into its
+    week and burning about 40% a day, the other at 97% with 3.4 days to its reset.
+  - **The move** (`pick`, through the quota handoff's path and quiet boundaries, at most one per quorum run). A provider
+    short for 60 min (`fallback_short` in the health state), or with nothing left, sends the role to the first other
+    entry of its set that can take it (`share_min_room_pct` of room), with that entry's model and effort. A spent 5 h
+    window alone moves no role off its home; it does send a role away from the provider it fell back to. The role
+    returns once its home, at the HIGH end of the burn and with the role's own added, would reach relief with a quarter
+    to spare, and not within `quota_cooldown_min` of its last move.
+  - **One role at a time, on every host.** Each change of provider, by hand or automatic, is recorded on the role
+    (`provider_moved` {from, to, at}), and the spec travels with the ledger. The burn is measured from the newest such
+    move onto or off the provider, so a second role waits about 4 h for a rate that shows what the first move did.
+  - **Who it may move.** Nothing while the maintainer is online unless `[accounts] fallback_online = true`. An explicit
+    handoff to a provider other than the set's home keeps the role there. An `opencode` entry names its model and counts
+    only while that model is free (`gpu_watch.free_check`); a role on one that stopped being free leaves it. With
+    `[accounts] fallback = ["<provider>"]`, a role with no set may go there too, only while the maintainer is offline and
+    its provider is within 6 h of empty, never one `[accounts] pin` names. A slug in both `pin` and `models`, an unknown
+    provider or one named twice is ignored, and `shoal accounts` says so beside each outlook and set.
 - **Readings on every host.** Balancing reads only the host's cached usage readings, which the UI feeder filled, and
   the feeder runs only on the operator's machine: measured 2026-11-25, a second host running five roles had no reading
   for a week, so its quorum never moved a role off an account near its limit, an automatic restart there could only

@@ -180,7 +180,7 @@ class Watcher(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = self.tmp.name
-        self.sid = f"wake-economy-{os.getpid()}-{id(self) % 10000}"
+        self.sid = f"wake-economy-{os.getpid()}-{os.urandom(4).hex()}"
         self.addCleanup(shutil.rmtree, state_dir(self.sid), True)
         os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
         self.role = Role(slug="r", ecosystem="claude", title="r", doc="/x/r.md", fill="assigned", session="cafe0000-0000")
@@ -269,7 +269,7 @@ class HolderMail(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = self.tmp.name
-        self.sid = f"holder-mail-{os.getpid()}-{id(self) % 10000}"
+        self.sid = f"holder-mail-{os.getpid()}-{os.urandom(4).hex()}"
         self.addCleanup(shutil.rmtree, state_dir(self.sid), True)
         roles = [Role(slug=s, ecosystem="claude", title=s, doc=f"/x/{s}.md", fill="assigned", session=f"{s}000000-0000")
                  for s in ("r", "h", "x")]

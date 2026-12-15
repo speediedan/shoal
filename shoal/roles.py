@@ -137,6 +137,8 @@ class Role:
     provider_pin: dict = dataclasses.field(default_factory=dict)  # {provider, by, at, via}: an explicit
         # `handoff --ecosystem` move, kept by automatic balancing (rebalance, quota handoffs) as `[accounts] pin` keeps
         # a slug, until a later explicit handoff changes it or `--no-pin` clears it (accounts.pin_of)
+    provider_moved: dict = dataclasses.field(default_factory=dict)  # {from, to, at}: its last move between providers,
+        # by hand or automatic; the quota fallback measures a provider's burn from there (quota_fallback.changed_at)
     parked: dict = dataclasses.field(default_factory=dict)  # `shoal park` (park.py): {at, by, note, until,
         # session}; set while the role has no session on purpose, cleared by the restart that relaunches it
     aux: bool = False            # residual lane (architecture doc §4.1): no brief of its own;

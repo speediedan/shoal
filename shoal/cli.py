@@ -978,6 +978,7 @@ def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
         print(f"{slug}: recorded provider {r.ecosystem} -> {eco}" + (f"; effort {r.effort} cleared" if r.effort else "")
               + (f"; account {r.account} cleared" if r.account else ""))
         # an effort value means what its provider says it means, and an account is one provider's: back to the defaults
+        r.provider_moved = {"from": r.ecosystem, "to": eco, "at": utcnow_iso()}
         r.ecosystem, r.effort, r.account = eco, "", ""
     for kv in (getattr(args, "set_account", None) or []):
         slug, _, acct = kv.partition(":")

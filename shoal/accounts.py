@@ -1212,4 +1212,10 @@ def cmd_accounts(a) -> int:
               f"{quota_cooldown_min():g} min")
     except Exception:  # noqa: BLE001 - no specs or usage cache: the share lines are a convenience
         pass
+    try:
+        import quota_fallback
+        for ln in quota_fallback.lines():
+            print(ln)
+    except Exception:  # noqa: BLE001 - no specs or usage cache: the fallback lines are a convenience
+        pass
     return 0
