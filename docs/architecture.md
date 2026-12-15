@@ -712,15 +712,25 @@ the slice named like a job unit (`shoal-*.service`) is a candidate: never the sl
 anything outside it. At most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must hold
 for a fresh window before the next. A job throttled at its OWN unit `MemoryHigh` shows in the slice's pressure too
 (2026-12-13: a CPU fit at its own 6G cap read as 74% slice pressure while the slice held 9 GiB of 40, and was stopped).
-So when the slice's `memory.current` is below `[jobs] psi_guard_slice_frac` (0.9) of its own ceiling (`memory.high`,
+So when the slice's use is below `[jobs] psi_guard_slice_frac` (0.9) of its own ceiling (`memory.high`,
 else `memory.max`), the host's `full` avg10 (the cgroup root's `memory.pressure`) is below the threshold, and one or
 more job units' `memory.events` `high` count rose over the window, the guard stops nothing: each such job's role and
 the operator get `UNIT-CAP <unit> on <host>: the job is throttled at its OWN memory cap ... NOT stopped ...` (at most
-once per cooldown per job, a `jobs_slice_guard_own_cap` journal line) and the window starts over. When any of the three
-cannot be read the guard stops as before. Before the stop it writes why to `<unit>.guard` beside the job's rc file (under
+once per cooldown per job, a `jobs_slice_guard_own_cap` journal line) and the window starts over. The slice comparison
+uses its effective use, `memory.current` less the reclaimable `inactive_file` in its `memory.stat` (clamped at 0; the
+plain current when stat reports none), because raw current counts file cache that costs nothing to drop (2026-12-15,
+#347: 85 GiB of an 80 GiB ceiling, 60 of it inactive file, blocked this rule while the guard went on to stop a healthy
+job). Independently, whatever the slice or the host holds, a child whose own `memory.pressure` full avg10 is at the
+threshold and whose `memory.current` is at least 90% of its own `memory.high` is told the same way and nothing is
+stopped, because that child explains the slice pressure by itself (the stall rule below may still stop it later on
+its own evidence). When any of the first rule's three inputs cannot be read it stops as before, and a stop never
+takes a child whose own full avg10 reads near zero (under 1%): when any child reads stalled only those are
+candidates, and when every readable child is near zero the guard stops nothing (a child whose pressure cannot be
+read is excluded only when a readable stalled child exists; with no pressure readable anywhere it picks as before).
+Before the stop it writes why to `<unit>.guard` beside the job's rc file (under
 `~/shoal-jobs` for a job started there from another host, which `remote_state` and `host_paths` read): the slice's
-pressure, the window, how the job was picked and its memory peak (`memory.peak`, else the largest `memory.current`
-seen). `job wait` then prints `JOB-VERDICT <unit> result=guard-stop exit=<rc|-> (stopped by the shoal-jobs.slice
+pressure, the window, how the job was picked, its memory peak (`memory.peak`, else the largest `memory.current`
+seen), its own full avg10, and the slice's own `memory.current`, `anon`, `file`, `inactive_file` and ceiling. `job wait` then prints `JOB-VERDICT <unit> result=guard-stop exit=<rc|-> (stopped by the shoal-jobs.slice
 memory guard ...: re-run it on a host with a larger slice or cut its resident memory, and declare --memory-gib N)`
 and exits 1, and `job status` shows `GUARD-STOPPED` for it; a record older than the run's start is ignored. The
 owner is found from the unit's name (`jobs.unit_owner`: the shoal whose state dir holds the job's record, else the
