@@ -260,6 +260,9 @@ waited for the role's next boundary (measured 2026-12-02: a role waiting on one 
 GPU another had freed, its peer's mail saying so unread). `msg` keeps plain mail plain, and prints a one-line hint
 (`ledger_cli._gpu_wait_hint`) when a role's `info` mail goes to a role in a research wait. Health wakes such a role
 itself when GPUs free on the pool (`capacity-freed`, §7).
+A message hands no item over, whatever it wakes: `ledger_cli._item_mail_note` says so when a role's msg names one. For
+plain mail it adds that the target is not woken; for a request with an ack, or a msg to a role whose session-blocked
+wait names the sender, it does not (both wake), and it stays silent when that target could claim the item itself.
 
 **User-offline mode.** `offline on` is a `system` event from `user`. `next` then tells every role
 never to wait on the maintainer, to record each blocking ask with `queue --ask`, to stack PRs where
