@@ -1233,7 +1233,10 @@ tick, and pages the maintainer once if the peer is silent past 15 minutes. It re
 heartbeat daemon.
 
 A condition instance is keyed by its evidence (offer id, dead pid, target, last boundary). Each
-run takes at most one step per instance, and a cleared condition resets its ladder.
+run takes at most one step per instance, and a cleared condition resets its ladder. While a
+restart of a role runs (it holds `context-restart-<slug>.lock`), `request_wake` wakes nothing: the spec still names the
+old session, and a wake would resume it beside the new one (measured 2026-12-16: one run started a context restart and
+sent an `unacked-work` wake 2 s later, and two sessions held the role). The new session reads the ledger at its start.
 
 | condition | evidence | ladder (minutes) |
 | --- | --- | --- |

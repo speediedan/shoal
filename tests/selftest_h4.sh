@@ -1904,6 +1904,17 @@ assert "tl wait-expired step1:wake -> " in out, out
 COND[:] = [pw("y#2"), {"slug": "tl", "condition": "wait-expired", "key": "rescan:w", "since": ago(1), "detail": "expired"}]
 out, st = run(spec, {"ladders": {"tl|parked-work|parked:y#2": {"since": ago(200), "step": 0}}})
 assert "merged into the parked-work wake" in out and out.count("wake-file") + out.count("resume") <= 1, out
+# a restart of the role is running (one started earlier in the same run holds the lock too): no wake, which would resume the
+# session the restart has just stopped; once the restart has ended the next wake goes out
+import fcntl
+COND[:] = [pw("r#7")]
+with open(os.path.join(health.state_dir(spec.sid), "context-restart-tl.lock"), "a") as lk:
+    fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    out, st = run(spec, {"ladders": {"tl|parked-work|parked:r#7": {"since": ago(200), "step": 0}}})
+assert "tl parked-work step1:wake -> skipped (a restart of tl is running" in out and "tl" not in st.get("last_wake", {}), out
+assert out.count("wake-file") + out.count("resume") == 0, out
+out = health.request_wake(spec, "tl", "x", "parked-work", dry_run=True)
+assert not out.startswith("skipped"), out
 # wake_off: parked-work only pages
 spec = spec_with(wake_off=["parked-work"])
 COND[:] = [pw("v#3")]
