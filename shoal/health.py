@@ -601,13 +601,18 @@ def wake_text(spec: ShoalSpec, slug: str, reason: str, condition: str = "", bann
 def request_wake(spec: ShoalSpec, slug: str, reason: str, condition: str = "", dry_run: bool = False,
                  banner: str | None = None) -> str:
     """Wake one role through its ecosystem's direct session wake (backends.Backend.wake);
-    returns the channel used. `banner`: the offline banner as already read (wake_text)."""
+    returns the channel used. `banner`: the offline banner as already read (wake_text). While a restart of the role runs
+    (`restart_lock_held`) nothing is woken."""
     role = spec.role(slug)
     if role is None:
         return "no-such-role"
     if not is_local(role, spec):
         # the role's own host delivers its wakes (its watcher reads the ledger; its quorum runs there)
         return f"remote (skipped: {slug} runs on {role.server or spec.home}, whose watcher and quorum wake it)"
+    if restart_lock_held(spec.sid, slug):
+        # the spec names the old session until the restart ends: a wake now resumes the session the restart has just
+        # stopped, beside the new one, which reads the ledger at its start anyway
+        return f"skipped (a restart of {slug} is running; its new session reads the ledger at its start)"
     text = wake_text(spec, slug, reason, condition, banner)
     from backends import get as get_backend
     try:
@@ -3072,7 +3077,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         ch = request_wake(spec, slug_, detail, conds_, dry_run)
         if ch.startswith("no-adapter"):
             ch += "; " + page_user(spec, f"{slug_}: {detail} (and no wake adapter: {ch})", state, dry_run)
-        elif not ch.startswith("remote"):
+        elif not ch.startswith(("remote", "skipped")):
             last_wake[slug_] = iso()
         for n_, (_, _, i_) in enumerate(items):
             acts[i_] = (acts[i_][0], acts[i_][1], ch if n_ == 0 else f"merged into the {items[0][0]} wake")
