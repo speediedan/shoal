@@ -185,6 +185,9 @@ export S=<id> SPEC=<path to the group's spec>
     shoal offline on --shoal $S --until "<when>" --proxy <seat label>              # a seat on this host
     shoal offline on --all --proxy <seat label> --proxy <other label>@<host>       # repeatable; any host
     # host.toml, used when `on` has no --proxy:  [offline] operator_seats = ["<seat label>"]
+    # the same seats get health pages first, online too; the maintainer gets what a seat leaves open for 60 min
+    # (spec: features.health.operator_page_min, 0 = every page to the maintainer). To leave one on purpose, answer it:
+    shoal msg --shoal <id> --by ext:<seat label> --to <role> --re <page id> --text "<why>"
     ```
 
   The seats are recorded in the ledger, so `offline off` from any host (the laptop app included) tells each one once,

@@ -566,7 +566,7 @@ def announce_switch(spec: ShoalSpec, prev: dict, new: dict, notes: list[str], st
     if st.get("last_page_day") != day:  # the caller saves st
         try:
             import health
-            health.page_user(spec, f"[matcher] {text}", {})
+            health.page_operator(spec, f"[matcher] {text}", {})
             st["last_page_day"] = day
         except Exception as exc:  # noqa: BLE001
             notes.append(f"(page failed: {exc})")

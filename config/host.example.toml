@@ -267,6 +267,7 @@
 # each one of the return once (a seat on another host is told by that host, over its `[hosts.<server>]` route).
 # Each entry is `<label>` (a seat saved on this host) or `<label>@<server>`. Default: none.
 # [offline]
+# They also get every health page first, online or offline (features.health.operator_page_min in the spec).
 # operator_seats = ["<seat label>", "<seat label>@<server>"]
 
 # Context handover. `standalone_k` and `operator_k`: the limit of a saved standalone seat and of an operator seat, in

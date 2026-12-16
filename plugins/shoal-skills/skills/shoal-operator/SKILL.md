@@ -167,9 +167,12 @@ stopped being free and names its replacement.
 
 ## Inbox
 
-Health pages are ledger messages to `user`, and, when the spec sets
-`features.health.page = "gh-issue:<owner/repo>#<n>"`, comments on that issue. Watch it. For each
-page: read `shoal show --shoal <id>` and the named role's `shoal next --shoal <id> --slug <role>
+Health pages come to the operator seat first, as mail to `ext:<label>` (the host's `[offline] operator_seats`), online and
+offline alike. The maintainer gets only what they alone can act on, and what the seat leaves: a page whose condition still
+holds an hour later (`features.health.operator_page_min`) goes to them as a message to `user` and on the spec's
+`features.health.page` channels (an issue, a phone push). So act on each page within the hour; when the right action is to
+leave it, say why in a linked answer (`shoal msg --shoal <id> --by ext:<label> --to <role> --re <page id> --text "<why>"`),
+which closes it. With no seat configured every page is the maintainer's. For each page: read `shoal show --shoal <id>` and the named role's `shoal next --shoal <id> --slug <role>
 --peek`, then act (offer, withdraw, `msg --wake`, restart the role) or record why not. A page that
 repeats means the ladder ran out: the role could not recover by itself. A `wakes-held` page ("an
 interactive client (pid N, ...) has held N wake(s)") means a native client you or someone opened on

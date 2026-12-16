@@ -1847,7 +1847,23 @@ a start doc names is kept (a role being removed: its own doc does not count), an
 names one still on this host and notes one that is not. Each removal is a
 `pruned` telemetry event. The matcher deletes its own session after every run.
 
-**Pages.** A page is always a ledger `msg` to `user`. `features.health.page` names where else it
+**Pages.** A page has one of two readers. (Measured 2026-12-16: nine pushes reached the maintainer's phone in two hours,
+and one of them needed them.)
+
+- **The operator seat first** (`health.page_operator`): mail to `ext:<label>` for each of this host's `[offline]
+  operator_seats` (while the maintainer is offline, the seats `offline on` recorded), and no page channel. The seat's own
+  mail watch wakes it, with the seat watchdog behind that. It is the same online and offline: nothing waits for the
+  return. Every page not listed next takes this path: a ladder's last step, a job the slice guard stopped, a failing restart.
+- **The maintainer** (`health.page_user`): what only they can act on, which is the daily digest of roles waiting on them, a
+  wait on them that expired or is held long, a sign-in about to end or ended, a silent host and a dead health peer; and
+  what the seat leaves (`escalate_operator_pages`, each run): a page whose ladder still holds
+  `features.health.operator_page_min` (60) minutes after it was mailed, with no linked answer from the seat (`msg --re
+  <page id>`), once; and, on the seat's own host, a seat with no activity since a page that old reached it, once a
+  silence, which also covers pages with no ladder and pages from other hosts.
+
+With no seat configured, or `operator_page_min` 0, every page is the maintainer's.
+
+A maintainer page is always a ledger `msg` to `user`. `features.health.page` names where else it
 lands, as one channel string or a list of them: `"gh-issue:<owner/repo>#<n>"` also comments on
 that issue (the inbox, reaching the maintainer through GitHub notifications), and
 `"ntfy:<target>"` also publishes to an ntfy topic (a full URL, a `<host>/<topic>`, or a bare
@@ -2612,7 +2628,7 @@ pointer to `--plan` (`--plain` overrides). Afterwards run `--verify --fix`.
 ## 11. Feature flags
 
 A spec's `features` object switches components on per group: `workwake` (`true`, or an object
-with `next_max`), `health` (`validity_wake_min`, `page`, `direct_wake`), `continuation` (`after_min`),
+with `next_max`), `health` (`validity_wake_min`, `page`, `operator_page_min`, `direct_wake`), `continuation` (`after_min`),
 `waitdiscipline` (`rescan_cap_min`), `jobs`, `digest`, and
 `matcher` (`live`, `model`, `free_recheck_min`, `stale_hours`, `go_fallbacks`, `paid_fallback`,
 `private_repos`), `placement` (`true`, or an object with `margin_s`, `staging_s`, `max_moves`, `interval_s`,

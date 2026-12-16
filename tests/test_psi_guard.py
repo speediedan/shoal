@@ -553,7 +553,7 @@ class Guard(GuardCase):
                "sid": SID, "slug": "up", "name": "train"}
         with mock.patch.object(roles, "find_spec", return_value="spec.json"), \
                 mock.patch.object(roles.ShoalSpec, "load", return_value=Spec()), mock.patch.object(ledger, "Ledger", Led), \
-                mock.patch.object(health, "page_user", side_effect=lambda spec, text, state: pages.append(text) or "page"):
+                mock.patch.object(health, "page_operator", side_effect=lambda spec, text, state: pages.append(text) or "page"):
             told = slice_guard.notify_owner(rec)
         self.assertEqual([(a[0], a[2], a[3]) for a in appended], [("shoal", "up", "health")])
         self.assertTrue(appended[0][4].startswith(f"GUARD-STOP {TRAIN} on <host>: "))
@@ -561,12 +561,16 @@ class Guard(GuardCase):
         self.assertIn("30.0 GiB", appended[0][4])
         self.assertEqual(pages, [appended[0][4]])
         self.assertIn("user (page)", told)
+        with mock.patch.object(roles, "find_spec", return_value="spec.json"), \
+                mock.patch.object(roles.ShoalSpec, "load", return_value=Spec()), mock.patch.object(ledger, "Ledger", Led), \
+                mock.patch.object(health, "page_operator", return_value="page seat ops"):
+            self.assertEqual(slice_guard.notify_owner(rec), "told up, page seat ops")
         # a raise is done and reported to its role: no page
         appended.clear()
         pages.clear()
         with mock.patch.object(roles, "find_spec", return_value="spec.json"), \
                 mock.patch.object(roles.ShoalSpec, "load", return_value=Spec()), mock.patch.object(ledger, "Ledger", Led), \
-                mock.patch.object(health, "page_user", side_effect=lambda spec, text, state: pages.append(text) or "page"):
+                mock.patch.object(health, "page_operator", side_effect=lambda spec, text, state: pages.append(text) or "page"):
             told = slice_guard.notify_owner(dict(rec, own_cap=True, raised={
                 "from_bytes": 14 * GIB, "high_bytes": 21 * GIB, "max_bytes": None}))
         self.assertEqual(([a[2] for a in appended], pages, told), (["up"], [], "told up"))
@@ -575,7 +579,7 @@ class Guard(GuardCase):
         appended.clear()
         with mock.patch.object(roles, "find_spec", return_value="spec.json"), \
                 mock.patch.object(roles.ShoalSpec, "load", return_value=Spec()), mock.patch.object(ledger, "Ledger", Led), \
-                mock.patch.object(health, "page_user",
+                mock.patch.object(health, "page_operator",
                                   side_effect=lambda spec, text, state: state.setdefault("deferred_pages", [1]) and "d"):
             slice_guard.notify_owner(rec)
         self.assertEqual([a[2] for a in appended], ["up", "user"])

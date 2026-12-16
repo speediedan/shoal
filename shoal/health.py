@@ -248,6 +248,15 @@ HOST_BEAT_MIN = 15
 HOST_SILENT_MIN = 60
 CI_WAITS = ("remote-ci", "local-ci")
 USER_WAITS = ("user-auth", "user-design", "user-feedback")
+# Health pages go to the operator seat first (page_operator, `[offline] operator_seats`), and to the maintainer only when
+# the seat leaves one open this long, or has itself been silent this long (2026-12-16, the maintainer: far more pushes
+# than anyone reads; of that day's nine, one needed them).
+OPERATOR_PAGE_MIN = 60
+OPERATOR_PAGE_KEEP_H = 24  # how far back a silent seat's unread pages are counted
+# What only the maintainer can act on is never sent to the seat first: a host that went silent (its seat may be on it).
+# The others page through page_user directly: the waits digest, a sign-in about to end or ended, a dead health peer.
+PERSONAL_CONDITIONS = ("host-silent",)
+USER_WAIT_CONDITIONS = ("wait-expired", "hold-long")  # the maintainer's own when the wait is on them (USER_WAITS)
 
 
 def utcnow() -> datetime.datetime:
@@ -694,6 +703,119 @@ def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, li
         return "page (dry-run)"
     led.append(SYSTEM_WRITER, "msg", to="user", kind="health", text=text[:limit])
     return "page" + deliver_page(spec, outside or text)
+
+
+def operator_page_min(spec: ShoalSpec) -> float:
+    """features.health.operator_page_min (default OPERATOR_PAGE_MIN): how long the operator seat has a page before the
+    maintainer gets it; 0 or false sends every page straight to the maintainer."""
+    v = health_cfg(spec).get("operator_page_min", OPERATOR_PAGE_MIN)
+    try:
+        return max(0.0, float(v))
+    except (TypeError, ValueError):
+        return float(OPERATOR_PAGE_MIN)
+
+
+def page_seat_list(view) -> list[dict]:
+    """The operator seats a page goes to first: those acting for the offline maintainer (`offline on --proxy`), else
+    this host's `[offline] operator_seats`."""
+    import worker
+    here = config.server()
+    texts = list((view.user_offline() or {}).get("proxy") or []) or config.operator_seats()
+    return [s for s in (worker.parse_seat(x, here) for x in texts) if s]
+
+
+def page_operator(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, ladder: str = "") -> str:
+    """A page for whoever operates the group: mail to each operator seat (`ext:<label>`), whose own mail watch wakes it
+    (and the seat watchdog behind that), online or offline, on no page channel. With no seat configured, or
+    `operator_page_min` 0, it is a maintainer page. `ladder` is the key of the ladder that pages: the page is kept in
+    `state["operator_pages"]` and goes to the maintainer if that still holds, with no linked answer, after
+    `operator_page_min` (escalate_operator_pages)."""
+    from ledger import Ledger, View
+    import worker
+    kw = {"ladder": ladder} if ladder else {}
+    led = Ledger(spec.sid, root=spec.ledger_dir)
+    seats = page_seat_list(View(led, spec)) if operator_page_min(spec) else []
+    if not seats:
+        return page_user(spec, text, state, dry_run, **kw) if dry_run or kw else page_user(spec, text, state)
+    names = ", ".join(worker.seat_name(s, config.server()) for s in seats)
+    if dry_run:
+        return f"page seat {names} (dry-run)"
+    ids, failed = [], ""
+    for s in seats:
+        try:
+            ids.append(led.append(SYSTEM_WRITER, "msg", to=f"ext:{s['label']}", kind="health", text=text[:500])["id"])
+        except Exception as exc:  # noqa: BLE001 - one seat's record never stops the others
+            failed = str(exc)[:60]
+    if not ids:
+        return page_user(spec, text, state, dry_run, **kw) + f" (mail to seat {names} FAILED: {failed})"
+    if ladder:
+        state.setdefault("operator_pages", []).append({"ts": iso(), "ids": ids, "text": text[:400], "ladder": ladder,
+                                                       "seats": names})
+    return f"page seat {names}"
+
+
+def seat_activity(label: str) -> float | None:
+    """Epoch seconds of a saved seat's last activity on this host; None when it is not saved here or cannot be read."""
+    try:
+        ui = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
+        if ui not in sys.path:
+            sys.path.insert(0, ui)
+        import handoff_flow
+        import seat_watchdog
+        return seat_watchdog.last_activity(handoff_flow.standalone_entry(label))
+    except Exception:  # noqa: BLE001 - HandoffError (not saved here) or an unreadable registry
+        return None
+
+
+def escalate_operator_pages(spec: ShoalSpec, view, state: dict, live_keys: set, dry_run: bool = False) -> list[str]:
+    """What the operator seat left: a page whose condition still holds `operator_page_min` after it was mailed, with no
+    linked answer (`msg --re <page id>`), goes to the maintainer, once. So does, on the seat's own host, a seat with no
+    activity since a page that old reached it, once per silence: that covers pages with no ladder (a stopped job) and
+    pages from other hosts. Returns what was paged."""
+    out, wait = [], operator_page_min(spec)
+    if not wait:
+        return out
+    answered = {m.get("re") for m in view.msgs if m.get("re") and
+                (m.get("by") == "user" or str(m.get("by") or "").startswith("ext:"))}
+    keep = []
+    for p in state.get("operator_pages") or []:
+        lad = p.get("ladder") or ""
+        if lad.startswith("restart|"):
+            rec = restart_record(spec.sid, lad.split("|", 1)[1])
+            open_ = rec.get("state") == "failed" and bool(rec.get("paged"))
+        else:
+            open_ = lad in live_keys
+        if not open_ or answered & set(p.get("ids") or []):
+            continue
+        if (age_min(p["ts"]) or 0.0) < wait:
+            keep.append(p)
+            continue
+        out.append(page_user(spec, f"{p['text'][:380]} (open {age_min(p['ts']):.0f} min after it was mailed to the operator "
+                             f"seat {p['seats']}, unanswered)", state, dry_run, **(
+                                 {} if lad.startswith("restart|") else {"ladder": lad})))
+    if keep or state.get("operator_pages"):
+        state["operator_pages"] = keep
+    silent = state.setdefault("seat_silent", {})
+    here = config.server()
+    for s in page_seat_list(view):
+        if s["host"] != here:
+            continue
+        old = [m for m in view.msgs_to(f"ext:{s['label']}") if m.get("to") == f"ext:{s['label']}"
+               and m.get("by") == SYSTEM_WRITER and m.get("kind") == "health" and m.get("id") not in answered
+               and wait <= (age_min(m["ts"]) or 0.0) <= OPERATOR_PAGE_KEEP_H * 60]
+        act = seat_activity(s["label"]) if old else None
+        unread = [m for m in old if act is None or parse(m["ts"]).timestamp() > act]
+        if not unread:
+            silent.pop(s["label"], None)
+            continue
+        if silent.get(s["label"]):
+            continue  # paged for this silence
+        silent[s["label"]] = iso()
+        since = iso(datetime.datetime.fromtimestamp(act, datetime.timezone.utc)) if act else "unknown"
+        out.append(page_user(spec, f"the operator seat {s['label']} on {here} has not been active since {since}: "
+                             f"{len(unread)} health page(s) wait for it, the first: {str(unread[0].get('text'))[:250]}",
+                             state, dry_run))
+    return out
 
 
 # ---- wait-target heuristics ------------------------------------------------------
@@ -2352,7 +2474,7 @@ def restart_page(spec: ShoalSpec, role, rec: dict, detail: str, state: dict, dry
     text = (f"{role.slug}: its restart has failed {n} times in a row since {rec.get('first', '?')}; last error: "
             f"{rec.get('error', '?')}. The quorum keeps trying every {restart_backoff_min(n):g} min"
             + (f" ({detail})" if detail else "") + f". Restart log: {rec.get('log') or 'none (it failed before launch)'}")
-    out = "; " + page_user(spec, text, state, dry_run)
+    out = "; " + page_operator(spec, text, state, dry_run, ladder=f"restart|{role.slug}")
     if not dry_run:
         rec["paged"] = iso()
         save_restart_record(spec.sid, role.slug, rec)
@@ -2906,11 +3028,11 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                             fh["paged"] = iso()
                             ends = (f"; a card's client is ended for it {CARD_DETACH_FAR_MIN} min after this page"
                                     if detach_cfg(spec) is not None else "")
-                            acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:page", page_user(
+                            acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:page", page_operator(
                                 spec, f"{c['slug']}: context {ov[0]}k is past {CARD_DETACH_FAR_X:g}x its {ov[1]}k limit "
                                 f"and its context restart is pending, held by an attached client: {client}. Every turn "
                                 f"re-reads that context. Detach the client (its card or terminal) and it restarts at its "
-                                f"next quiet boundary{ends}", state, dry_run)))
+                                f"next quiet boundary{ends}", state, dry_run, ladder=lad_key)))
                         since_ = fh["paged"]
                 if card_detach(spec, role_, lambda: claude_clients(role_), since_, what, lad, acts,
                                f"{c['condition']}:detach", offline, dry_run, far, online=far):
@@ -2919,9 +3041,9 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                     break  # paged once above, for the whole hold
                 if (age_min(held) or 0.0) >= ATTACHED_PAGE_MIN and not lad.get("attached_paged"):
                     lad["attached_paged"] = iso()
-                    acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:page", page_user(
+                    acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:page", page_operator(
                         spec, f"{c['slug']}: restart-ready, but its automatic restart is held: {client}. Detach the "
-                        "client (its card or terminal) to let it restart", state, dry_run)))
+                        "client (its card or terminal) to let it restart", state, dry_run, ladder=lad_key)))
                 break
             for k in ("attached", "attached_said", "attached_paged") + (
                     ("detached", "detach_failed", "not_card") if action == "restart" else ()):
@@ -3045,11 +3167,13 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 if not dry_run:
                     defer_paged[c["slug"]] = c["since"]
                 text = f"{c['slug']}: {c['detail']}"
-                ch = page_seats(spec, view, text, state, dry_run) if offline else page_user(spec, text, state, dry_run)
+                ch = page_seats(spec, view, text, state, dry_run) if offline \
+                    else page_operator(spec, text, state, dry_run, ladder=lad_key)
             elif c["condition"] in ("host-silent", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
                                     "parked-live"):
-                ch = page_user(spec, f"{c['slug']}: {c['detail']}", state, dry_run, ladder=lad_key)
+                send = page_user if c["condition"] in PERSONAL_CONDITIONS else page_operator
+                ch = send(spec, f"{c['slug']}: {c['detail']}", state, dry_run, ladder=lad_key)
             else:
                 hold = hold_of(c["slug"])
                 try:
@@ -3066,7 +3190,10 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                        else f"woken {lad['step']}x, but its watcher has held its wakes undelivered since {work['since']}: "
                        f"its session has background work in flight" if work
                        else f"woken {lad['step']}x without effect")
-                ch = page_user(spec, f"{c['slug']}: {c['detail']} ({how})", state, dry_run, ladder=lad_key)
+                theirs = c["condition"] in USER_WAIT_CONDITIONS and \
+                    (view.states.get(c["slug"]) or {}).get("sub") in USER_WAITS
+                send = page_user if theirs else page_operator
+                ch = send(spec, f"{c['slug']}: {c['detail']} ({how})", state, dry_run, ladder=lad_key)
             if action == "restart" and ch.startswith("FAILED") and role_ is not None and not dry_run:
                 # it stays due: the ladder keeps this step, tried again after its backoff (restart_gate); paged with
                 # the error after RESTART_FAIL_PAGE failures in a row
@@ -3082,7 +3209,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         detail = items[0][1] if len(items) == 1 else " | ".join(f"[{x[0]}] {x[1]}" for x in items)
         ch = request_wake(spec, slug_, detail, conds_, dry_run)
         if ch.startswith("no-adapter"):
-            ch += "; " + page_user(spec, f"{slug_}: {detail} (and no wake adapter: {ch})", state, dry_run)
+            ch += "; " + page_operator(spec, f"{slug_}: {detail} (and no wake adapter: {ch})", state, dry_run)
         elif not ch.startswith(("remote", "skipped")):
             last_wake[slug_] = iso()
         for n_, (_, _, i_) in enumerate(items):
@@ -3140,6 +3267,11 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             acts.append(("user", "sign-in limit", ch))
     except Exception as exc:  # noqa: BLE001 - never breaks a health run
         acts.append(("health", "sign-in limit", f"skipped ({str(exc)[:80]})"))
+    try:
+        for ch in escalate_operator_pages(spec, view, state, live_keys, dry_run):
+            acts.append(("user", "operator pages", ch))
+    except Exception as exc:  # noqa: BLE001 - never breaks a health run
+        acts.append(("health", "operator pages", f"skipped ({str(exc)[:80]})"))
     if view.user_offline() is None and state.get("deferred_pages"):
         dp = state.pop("deferred_pages")
         # a page whose condition has cleared since is news of nothing (2026-12-16: five pages sent at a return named

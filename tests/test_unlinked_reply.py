@@ -92,7 +92,9 @@ class Answered(Fixture):
         self.assertFalse(self.view().answered_unlinked(r))
 
 
-class Health(Fixture):
+class HealthFixture(Fixture):
+    """Health runs over that ledger, with everything but the `unacked-work` ladder stubbed out."""
+
     def setUp(self):
         super().setUp()
         self.wakes = []
@@ -126,6 +128,8 @@ class Health(Fixture):
     def offline(self, state):
         self.led.append("user", "system", _commit=False, mode="user-offline", state=state)
 
+
+class Health(HealthFixture):
     def test_an_unanswered_request_pages_and_an_unlinked_answer_only_wakes(self):
         r = self.request()
         self.run_health(4)

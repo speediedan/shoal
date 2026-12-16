@@ -638,8 +638,9 @@ def notice_text(rec: dict) -> str:
 
 
 def notify_owner(rec: dict) -> str:
-    """Mail the job's role and page the operator through the owning shoal's ledger (health.page_user; while the
-    operator is offline the page is a plain ledger msg to `user`, read on return). Returns what was done."""
+    """Mail the job's role and page the operator through the owning shoal's ledger (health.page_operator: the operator
+    seat, else the maintainer; a maintainer page while they are offline is a plain ledger msg to `user`, read on return).
+    Returns what was done."""
     sid, slug = rec.get("sid"), rec.get("slug")
     if not sid:
         return "nobody told (no shoal owns the unit here)"
@@ -656,9 +657,9 @@ def notify_owner(rec: dict) -> str:
     if rec.get("raised") and told:  # done and reported to its role: no page
         return "told " + ", ".join(told)
     state: dict = {}
-    how = health.page_user(spec, text, state)
+    how = health.page_operator(spec, text, state)
     if state.get("deferred_pages"):
         led.append(SYSTEM_WRITER, "msg", to="user", kind="health", text=text[:500])
         how = "ledger msg (user offline)"
-    told.append(f"user ({how})")
+    told.append(how if how.startswith("page seat") else f"user ({how})")
     return "told " + ", ".join(told)

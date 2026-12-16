@@ -1117,7 +1117,7 @@ def budget_check(a, unit: str, meta: dict, granted: str) -> None:
             try:
                 import health
                 from roles import ShoalSpec, find_spec
-                health.page_user(ShoalSpec.load(find_spec(a.sid, "")), f"job {name} ({unit}{where}) could not be "
+                health.page_operator(ShoalSpec.load(find_spec(a.sid, "")), f"job {name} ({unit}{where}) could not be "
                                  f"stopped ({reason}) and still holds its lease", {})
             except Exception as exc:  # noqa: BLE001 - a page that cannot be delivered never stops the waiter
                 print(f"(stop-failed page not delivered: {str(exc)[:160]})")

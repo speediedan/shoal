@@ -292,11 +292,13 @@ ladders.
 
 - **What goes wrong:** pages delivered only to the ledger sit unread overnight, so an escalation
   ladder ends in silence.
-- **Guard:** with `health.page = "gh-issue:<owner/repo>#<n>"`, every page is also a comment on that
-  issue, which the maintainer's notifications deliver. Pages are deferred while the maintainer is
-  offline and arrive as one summary on return.
-- **Signature:** page comments on the inbox issue; with no channel configured, pages exist only as
-  ledger messages to `user`.
+  The other way round, a push for every page teaches its reader to ignore them all.
+- **Guard:** with an operator seat configured, a page is mail to that seat first; the maintainer gets only what they alone
+  can act on, and what the seat leaves open for an hour (`health.operator_page_min`). With `health.page =
+  "gh-issue:<owner/repo>#<n>"`, every maintainer page is also a comment on that issue, which the maintainer's
+  notifications deliver. Maintainer pages are deferred while they are offline and arrive as one summary on return.
+- **Signature:** `page seat <label>` in the health run's lines; page comments on the inbox issue; with no channel
+  configured, maintainer pages exist only as ledger messages to `user`.
 
 ## Harness server restart kills in-flight turns
 
