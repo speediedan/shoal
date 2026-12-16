@@ -542,8 +542,10 @@ shoal gpu-watch off --name <set>                 # or --all; the timer goes when
   slice. You get a page (`GUARD-STOP <unit> on <host>: ...`, with the pressure and the job's memory peak), its role a
   ledger msg, and its `job wait` reads `JOB-VERDICT ... result=guard-stop`. A job throttled only at its own unit cap,
   with the slice below 90% of its ceiling in effective use (current less inactive file cache) and the host calm, is
-  not stopped: you and its role get `UNIT-CAP <unit> on <host>: ...` (relaunch it with a larger `--memory-gib` if its
-  speed matters). The same tell fires whatever the slice holds when that one job's own pressure is at the threshold
+  not stopped: the guard raises that cap by half until the unit ends, within 90% of the slice (60% for a GPU job) and
+  leaving 10% of the host's RAM, and its role gets `UNIT-CAP <unit> on <host>: ... raised it from ... to ...` (no page).
+  Where there is no room, or with `psi_guard_raise = false`, you and its role get `UNIT-CAP ... not raised: <why>`
+  (relaunch it smaller, or with a larger `--memory-gib` where that fits). The same handling fires whatever the slice holds when that one job's own pressure is at the threshold
   and it sits at its own cap; and a stop never takes a job whose own pressure reads near zero. Tune or turn it off under `[jobs]` in the
   host config: `psi_guard = false`, `psi_guard_full = 60`, `psi_guard_seconds = 30`, `psi_guard_cooldown_s = 300`,
   `psi_guard_slice_frac = 0.9` (read each tick; no restart). The journal lines are `jobs_slice_guard_stop` and

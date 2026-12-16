@@ -106,12 +106,16 @@ class GuardCase(unittest.TestCase):
         (self.slice / "memory.stat").write_text(
             f"anon {cur if anon is None else anon}\nfile {file}\ninactive_file {inactive}\n")
 
-    def guard(self):
-        return slice_guard.SliceGuard(notify=self.told.append)
+    def guard(self, total=64 * GIB, avail=40 * GIB):
+        return slice_guard.SliceGuard(notify=self.told.append, proc=str(T / "proc"),
+                                      memory=lambda: {"total_bytes": total, "available_bytes": avail})
 
     def calls(self):
         p = Path(ENV["STUB_LOG"])
         return [ln for ln in p.read_text().splitlines()] if p.exists() else []
+
+    def raises(self):
+        return [c for c in self.calls() if "set-property" in c]
 
     def stops(self):
         return [c for c in self.calls() if c.startswith("--user stop")]
@@ -211,6 +215,7 @@ class Guard(GuardCase):
         (self.slice / f"{TRAIN}.service" / "memory.events").write_text(f"low 0\nhigh {100 + int(t) * 40}\nmax 0\n")
 
     def test_a_job_at_its_own_cap_is_told_not_stopped(self):
+        self.config("[jobs]\npsi_guard_raise = false\n")
         self.own_cap_setup()
         g, told = self.guard(), []
         t = 0.0
@@ -228,6 +233,8 @@ class Guard(GuardCase):
         self.assertTrue(text.startswith(f"UNIT-CAP {TRAIN} on "), text)
         self.assertIn("NOT stopped", text)
         self.assertIn("of a 6.0 GiB MemoryHigh", text)
+        self.assertIn("not raised: [jobs] psi_guard_raise = false", text)
+        self.assertEqual(self.raises(), [])
         # still throttled: told again only after the cooldown, never stopped
         t = 42.0
         while t <= 400:
@@ -239,6 +246,91 @@ class Guard(GuardCase):
         self.assertEqual(self.stops(), [])
         self.assertEqual(len(told), 2)
         self.assertGreaterEqual(told[1]["ts"], told[0]["ts"])
+
+    def raise_run(self, g, start=0.0, end=32.0):
+        """Tick a job throttled at its own cap over one window; returns the records it was told with."""
+        told, t = [], start
+        while t <= end:
+            self.set_psi(74)
+            self.throttle(t)
+            r = g.tick(T0 + t)
+            self.assertNotIn("stop", r)
+            told += r.get("self_throttled") or []
+            t += 2
+        return told
+
+    def unit_high(self, gib_, mx=None, name=TRAIN):
+        d = self.slice / f"{name}.service"
+        (d / "memory.current").write_text(f"{int(gib_ * GIB)}\n")
+        (d / "memory.high").write_text(f"{int(gib_ * GIB)}\n")
+        (d / "memory.max").write_text(f"{int(mx * GIB)}\n" if mx else "max\n")
+
+    def test_a_job_at_its_own_cap_is_raised_while_there_is_room(self):
+        # the 2026-12-16 case: 14G declared, 16 of a 32G slice in use, 40 GiB of the host available
+        self.own_cap_setup(slice_cur=16 * GIB, slice_high=32 * GIB)
+        self.unit_high(14, 18)
+        self.record(TRAIN, "up", "train")
+        g = self.guard()
+        told = self.raise_run(g)
+        self.assertEqual(self.raises(), [f"--user set-property --runtime {TRAIN}.service "
+                                         f"MemoryHigh={21 * GIB} MemoryMax={25 * GIB}"])
+        self.assertEqual(self.stops(), [])
+        self.assertEqual([(x["unit_high_bytes"], x["raised"]["high_bytes"]) for x in told], [(14 * GIB, 21 * GIB)])
+        text = slice_guard.notice_text(told[0])
+        self.assertIn("raised it from 14.0 GiB to 21.0 GiB", text)
+        self.assertIn("--memory-gib 21", text)
+        meta = json.loads(Path(jobs.paths(SID, TRAIN)["meta"]).read_text())
+        self.assertEqual((meta["memory_high"], meta["memory_max"], meta["memory_raised"][0]["from"]),
+                         ("21G", "25G", "14G"))
+        # still throttled at the new cap: raised again without waiting for the cooldown, to 90% of the slice less the
+        # neighbours' 2 GiB
+        self.unit_high(21, 25)
+        (self.slice / "memory.current").write_text(f"{23 * GIB}\n")
+        told = self.raise_run(g, 34, 66)
+        self.assertEqual([x["raised"]["high_bytes"] for x in told], [(int(0.9 * 32 * GIB) - 2 * GIB) >> 20 << 20])
+        # and at that cap there is nothing left to give: told with the reason, not raised
+        self.unit_high(26.79, 30.8)
+        (self.slice / "memory.current").write_text(f"{int(28.79 * GIB)}\n")
+        told = self.raise_run(g, 368, 400)
+        self.assertEqual(len(self.raises()), 2)
+        self.assertIn("shoal-jobs.slice has no more room", slice_guard.notice_text(told[0]))
+
+    def test_a_gpu_job_is_raised_to_the_gpu_share_only(self):
+        self.own_cap_setup(slice_cur=16 * GIB, slice_high=32 * GIB)
+        self.unit_high(14, 18)
+        meta = self.record(TRAIN, "up", "train")
+        path = Path(jobs.paths(SID, TRAIN)["meta"])
+        path.write_text(json.dumps(dict(meta, gpus=1)))
+        told = self.raise_run(self.guard())
+        self.assertEqual([x["raised"]["high_bytes"] for x in told], [int(0.6 * 32 * GIB) >> 20 << 20])
+        # admitted over the share by --admit-over-slice: the slice's room is the limit
+        path.write_text(json.dumps(dict(meta, gpus=1, gpu_share={"override": "parity run"})))
+        self.assertEqual([x["raised"]["high_bytes"] for x in self.raise_run(self.guard())], [21 * GIB])
+        # already at the share: told with the reason
+        path.write_text(json.dumps(dict(meta, gpus=1)))
+        self.unit_high(19.2)
+        told = self.raise_run(self.guard())
+        self.assertIn("a GPU job may hold 0.6", told[0]["not_raised"])
+
+    def test_no_raise_into_the_hosts_last_memory_or_on_unreadable_inputs(self):
+        self.own_cap_setup(slice_cur=16 * GIB, slice_high=32 * GIB)
+        self.unit_high(14, 18)
+        told = self.raise_run(self.guard(avail=7 * GIB))  # 6.4 GiB stay free
+        self.assertIn("the host has no more memory to spare", told[0]["not_raised"])
+        told = self.raise_run(self.guard(avail=None))
+        self.assertIn("could not be read", told[0]["not_raised"])
+        self.assertEqual(self.raises(), [])
+        told = self.raise_run(self.guard(avail=10 * GIB))  # 3.6 GiB to give: a smaller raise
+        self.assertEqual([x["raised"]["high_bytes"] for x in told], [int(17.6 * GIB) >> 20 << 20])
+
+    def test_a_refused_raise_is_told_to_both(self):
+        self.own_cap_setup(slice_cur=16 * GIB, slice_high=32 * GIB)
+        self.unit_high(14, 18)
+        g = self.guard()
+        g._set_memory = lambda *a: (False, "no such unit")
+        told = self.raise_run(g)
+        self.assertNotIn("raised", told[0])
+        self.assertIn("systemd refused the raise (no such unit)", slice_guard.notice_text(told[0]))
 
     def test_own_cap_still_stops_when_the_slice_or_host_is_the_pressure(self):
         for kw in ({"slice_cur": 37 * GIB}, {"host_full": 80.0}, {"host_full": None}, {"slice_high": 0}):
@@ -357,13 +449,15 @@ class Guard(GuardCase):
         self.assertEqual(g.tick(T0 + 602), {})
 
     def test_config_keys(self):
-        self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0,
+        self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "raise": True, "full": 60.0, "seconds": 30.0,
+                                                   "cooldown_s": 300.0,
                                                    "slice_frac": 0.9, "stall_full": 15.0, "stall_min": 10.0,
                                                    "stall_log_min": 10.0})
         self.config("[jobs]\npsi_guard_full = 40\npsi_guard_seconds = 10\n"
                     "psi_guard_cooldown_s = 60\npsi_guard_slice_frac = 0.8\npsi_guard_stall_full = 20\n"
                     "psi_guard_stall_min = 5\npsi_guard_stall_log_min = 30\n")
-        self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "full": 40.0, "seconds": 10.0, "cooldown_s": 60.0,
+        self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "raise": True, "full": 40.0, "seconds": 10.0,
+                                                   "cooldown_s": 60.0,
                                                    "slice_frac": 0.8, "stall_full": 20.0, "stall_min": 5.0,
                                                    "stall_log_min": 30.0})
         g = self.guard()
@@ -467,6 +561,16 @@ class Guard(GuardCase):
         self.assertIn("30.0 GiB", appended[0][4])
         self.assertEqual(pages, [appended[0][4]])
         self.assertIn("user (page)", told)
+        # a raise is done and reported to its role: no page
+        appended.clear()
+        pages.clear()
+        with mock.patch.object(roles, "find_spec", return_value="spec.json"), \
+                mock.patch.object(roles.ShoalSpec, "load", return_value=Spec()), mock.patch.object(ledger, "Ledger", Led), \
+                mock.patch.object(health, "page_user", side_effect=lambda spec, text, state: pages.append(text) or "page"):
+            told = slice_guard.notify_owner(dict(rec, own_cap=True, raised={
+                "from_bytes": 14 * GIB, "high_bytes": 21 * GIB, "max_bytes": None}))
+        self.assertEqual(([a[2] for a in appended], pages, told), (["up"], [], "told up"))
+        appended.clear()
         # the operator offline: the page is deferred, so it goes to the ledger as a msg to user
         appended.clear()
         with mock.patch.object(roles, "find_spec", return_value="spec.json"), \

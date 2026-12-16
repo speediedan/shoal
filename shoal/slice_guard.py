@@ -35,6 +35,15 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   the slice pressure by itself and is told the same way (the stall rule below may still stop it later on its own
   evidence). When any of the three (the slice share, the host check, a rising high count) cannot be read, that
   first rule stops as before;
+- it RAISES that job's own cap first, when the slice and the host have the room (raise_cap): MemoryHigh to
+  RAISE_STEP (1.5) times its own, for as long as the unit runs (`systemctl --user set-property --runtime`), again after
+  each further window it is still throttled. Never past `slice_frac` of the slice's ceiling less what its neighbours
+  use, nor, for a GPU job, past `[jobs] gpu_job_slice_frac` of it (unless `--admit-over-slice` waived that), nor into
+  the last HOST_KEEP_FRAC of the host's RAM; MemoryMax keeps its distance above MemoryHigh, below the slice's own
+  MemoryMax. Its role is told the new size and to declare it next time; the operator is not paged, since nothing is left
+  to do (2026-12-16: the third research GPU job in two days to stall at the size it had declared, its GPU idle, beside
+  half a slice free, until the operator raised it by hand). Without the room, or with `[jobs] psi_guard_raise = false`,
+  the role and the operator are told as above, with the reason;
 - it STOPS a job that is stalled at its own cap under host pressure (2026-12-14: two GPU jobs that offloaded model
   layers to CPU RAM sat at their own MemoryHigh for 20 to 100 minutes with their GPUs at 0% and no log output, the
   host's memory PSI full avg300 near 22% for an hour, and the rule above never fired because the slice's avg10 stayed
@@ -70,6 +79,9 @@ SLICE_RETRY_S = 60.0    # how often systemd is asked while the slice is not foun
 STALL_CHECK_S = 30.0    # how often a sustained host-pressure spell re-reads the jobs (samples, logs, /proc)
 OWN_CAP_FRAC = 0.9      # a job at or above this share of its own memory.high is at its cap
 CHILD_STALL_MIN_PCT = 1.0  # a child's own full avg10 below this reads as not stalled (never picked, issue #347)
+RAISE_STEP = 1.5        # how far one raise lifts a throttled job's own memory.high
+RAISE_MIN = 1 << 30     # a raise smaller than this frees nothing worth a mail: told as before
+HOST_KEEP_FRAC = 0.1    # the share of the host's RAM a raise leaves available
 GPU_SELECTORS = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 
 
@@ -208,6 +220,21 @@ def stop_unit(unit: str) -> tuple[bool, str]:
     return r.returncode == 0, (r.stderr or r.stdout or "").strip()[-200:]
 
 
+def set_unit_memory(unit: str, high: int, mx: int | None) -> tuple[bool, str]:
+    """Set a running unit's MemoryHigh (and MemoryMax, when given) until it ends: (done, error text)."""
+    props = [f"MemoryHigh={high}"] + ([f"MemoryMax={mx}"] if mx else [])
+    try:
+        r = jobs._systemctl("set-property", "--runtime", f"{unit}.service", *props)
+    except (OSError, Exception) as exc:  # noqa: BLE001 - a failed raise is reported, never raised into the sampler
+        return False, str(exc)[:200]
+    return r.returncode == 0, (r.stderr or r.stdout or "").strip()[-200:]
+
+
+def host_memory() -> dict:
+    import resource_usage
+    return resource_usage.memory_observation()
+
+
 class SliceGuard:
     """The guard's state across fast-path ticks. `tick(now)` returns {"psi": {...}} each tick the slice is readable
     (for the fast record), plus "stop": the record of a stop made this tick. `stop` and `notify` are injectable
@@ -215,7 +242,7 @@ class SliceGuard:
     delays the next sample."""
 
     def __init__(self, root: str | None = None, settings=None, stop=None, notify=None, lookup=None, samples=None,
-                 proc: str = "/proc"):
+                 proc: str = "/proc", set_memory=None, memory=None):
         self.root = (root or jobs.cgroup_root()).rstrip("/")
         self._samples = samples or default_samples
         self.proc = proc
@@ -224,6 +251,8 @@ class SliceGuard:
         self._notify = notify or (lambda rec: threading.Thread(target=notify_owner, args=(rec,), daemon=True,
                                                                name="slice-guard-notify").start())
         self._lookup = lookup or jobs.slice_cgroup
+        self._set_memory = set_memory or set_unit_memory
+        self._memory = memory or host_memory
         self.cg, self.cg_at = "", None
         self.last_stop = None
         self.stops = 0
@@ -430,16 +459,18 @@ class SliceGuard:
         return out
 
     def tell_own_cap(self, d: str, own: list[str], s: dict, now: float, held: float) -> list[dict]:
-        """Tell each self-throttled job's role and the operator that its unit cap is too small (no stop), at most
-        once per cooldown per job. Returns the records sent."""
+        """Raise each self-throttled job's own cap (raise_cap) and tell its role, or, where there is no room, tell the
+        role and the operator that the cap is too small (no stop), at most once per cooldown per job. Returns the
+        records sent."""
         sent = []
         for child in own:
             unit = child[:-len(".service")]
-            last = self.told_at.get(unit)
-            if last is not None and now - last < s["cooldown_s"]:
-                continue
             cdir = os.path.join(d, child)
             owner = jobs.unit_owner(unit)
+            raised = self.raise_cap(d, child, owner.get("meta") or {}, s)
+            last = self.told_at.get(unit)
+            if not raised.get("high_bytes") and last is not None and now - last < s["cooldown_s"]:
+                continue
             rec = {"unit": unit, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                    "host": config.server(), "slice": jobs.JOBS_SLICE, "threshold": s["full"],
                    "sustained_s": round(held), "full10_max": round(self.full_max, 1), "own_cap": True,
@@ -447,6 +478,15 @@ class SliceGuard:
                    "child_full10": child_full10(cdir),
                    "unit_high_bytes": limit(os.path.join(cdir, "memory.high")),
                    "sid": owner.get("sid", ""), "slug": owner.get("slug", ""), "name": owner.get("name", "")}
+            if raised.get("high_bytes"):
+                rec.update(unit_high_bytes=raised["from_bytes"], raised=raised)
+                if owner.get("sid"):
+                    jobs.record_raise(owner, unit, raised)
+                    jobs._emit(owner["sid"], owner.get("slug") or "?", "job-cap-raised",
+                               f"{unit}: MemoryHigh {jobs.gib(raised['from_bytes'])} -> "
+                               f"{jobs.gib(raised['high_bytes'])}"[:200])
+            else:
+                rec["not_raised"] = raised.get("why", "")
             self.told_at[unit] = now
             try:
                 self._notify(rec)
@@ -454,6 +494,43 @@ class SliceGuard:
                 rec["notify_error"] = str(exc)[:160]
             sent.append(rec)
         return sent
+
+    def raise_cap(self, d: str, child: str, meta: dict, s: dict) -> dict:
+        """Lift `child`'s own memory.high by RAISE_STEP, as far as there is room (module doc): {"from_bytes",
+        "high_bytes", "max_bytes"} when systemd took it, else {"why"}. Any input that cannot be read raises nothing."""
+        if not s.get("raise", True):
+            return {"why": "[jobs] psi_guard_raise = false"}
+        cdir = os.path.join(d, child)
+        high, cur = limit(os.path.join(cdir, "memory.high")), _int(_read(os.path.join(cdir, "memory.current")))
+        if not high or cur is None or cur < OWN_CAP_FRAC * high:
+            return {"why": "the job is not at a memory cap of its own"}
+        use, ceiling = slice_use(d)
+        mem = self._memory()
+        total, avail = mem.get("total_bytes"), mem.get("available_bytes")
+        if use is None or not ceiling or not total or avail is None:
+            return {"why": "the slice's or the host's memory could not be read"}
+        mine = max(0, cur - (memory_stat(cdir).get("inactive_file") or 0))
+        rooms = [(int(s.get("slice_frac", 0.9) * ceiling) - max(0, use - mine), f"{jobs.JOBS_SLICE} has no more room"),
+                 (cur + avail - int(HOST_KEEP_FRAC * total), "the host has no more memory to spare")]
+        waived = (meta.get("gpu_share") or {}).get("override")
+        if not waived and unit_gpus(cdir, meta, {"gpus": [{"uuid": "any"}]}, self.proc):
+            frac = config.jobs_gpu_slice_frac()
+            rooms.append((int(frac * ceiling), f"a GPU job may hold {frac:g} of {jobs.JOBS_SLICE}'s MemoryHigh"))
+        room, why = min(rooms)
+        new = min(int(RAISE_STEP * high), room) >> 20 << 20  # whole MiB
+        if new < high + RAISE_MIN:
+            return {"why": f"{why}: {jobs.gib(max(room, 0))} is the most this job could get"}
+        old_max, smax = limit(os.path.join(cdir, "memory.max")), limit(os.path.join(d, "memory.max"))
+        mx = None
+        if old_max:
+            mx = new + max(0, old_max - high)
+            if smax:
+                mx = min(mx, smax)
+            mx = max(mx, old_max, new)
+        ok, err = self._set_memory(child[:-len(".service")], new, mx)
+        if not ok:
+            return {"why": f"systemd refused the raise ({err})"}
+        return {"from_bytes": high, "high_bytes": new, "max_bytes": mx}
 
     def pick(self, d: str, kids: list[str]):
         """(child, "pgscan", delta) for the job with the most reclaim since the window opened, else (child,
@@ -545,11 +622,18 @@ def default_samples(since: float, host: str = "", directory: str = "") -> list[d
 def notice_text(rec: dict) -> str:
     if rec.get("own_cap"):
         gib = lambda b: f"{b / (1 << 30):.1f} GiB" if b else "?"  # noqa: E731
+        if rec.get("raised"):
+            up = rec["raised"]
+            return (f"UNIT-CAP {rec['unit']} on {rec.get('host') or 'this host'}: the job was throttled at its OWN memory "
+                    f"cap, so the jobs-slice guard raised it from {gib(up['from_bytes'])} to {gib(up['high_bytes'])} "
+                    "(MemoryHigh, until the unit ends). Nothing was stopped or restarted and there is nothing to do now; "
+                    f"next time declare about --memory-gib {max(1, up['high_bytes'] >> 30)}")
         return (f"UNIT-CAP {rec['unit']} on {rec.get('host') or 'this host'}: the job is throttled at its OWN memory "
                 f"cap ({gib(rec.get('current_bytes'))} of a {gib(rec.get('unit_high_bytes'))} MemoryHigh), which "
                 f"reads as {rec.get('full10_max')}% memory pressure in shoal-jobs.slice for {rec.get('sustained_s')} s; "
-                "the slice and the host have room, so it was NOT stopped. It runs slowly: relaunch it at a resume-safe "
-                "boundary with a larger --memory-gib N (or --memory-high/--memory-max) if its speed matters")
+                f"it was NOT stopped, and its cap was not raised: {rec.get('not_raised') or 'no reason recorded'}. It "
+                "runs slowly: if its speed matters, relaunch it at a resume-safe boundary with a smaller footprint, or "
+                "with a larger --memory-gib N where that fits")
     return f"GUARD-STOP {rec['unit']} on {rec.get('host') or 'this host'}: {jobs.guard_detail(rec)}"
 
 
@@ -569,6 +653,8 @@ def notify_owner(rec: dict) -> str:
     if slug and spec.role(slug) is not None:
         led.append(SYSTEM_WRITER, "msg", to=slug, kind="health", text=text[:500])
         told.append(slug)
+    if rec.get("raised") and told:  # done and reported to its role: no page
+        return "told " + ", ".join(told)
     state: dict = {}
     how = health.page_user(spec, text, state)
     if state.get("deferred_pages"):
