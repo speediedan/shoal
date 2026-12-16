@@ -132,14 +132,16 @@ def now_iso() -> str:
 
 
 _RESOLVED_SEEN: set[str] = set()  # wait keys seen resolved on an earlier tick (the waittargets grace)
-_ALERTS_SEEN: set[str] = set()  # job-alert keys seen on an earlier tick (the same grace)
+_ALERTS_SEEN: set[str] = set()  # runs with unreported job alerts on an earlier tick (the same grace)
 
 
 def job_alert_wakes(sid: str, slug: str, target: str, sub: str) -> list[tuple[str, str]]:
     """A wake for alerts of the job a role waits on (`job run --alert-re/--stall-min`, jobs.py) that no waiter has
     reported, while the job still runs. Emitted on the second tick that sees them, like a resolved wait, so a session's
     own `job wait` reports first; a delivered wake marks them reported (mark_alert_wakes), so the role's re-armed
-    `job wait` continues after them."""
+    `job wait` continues after them. The grace runs from the last alert reported, not the newest one: a job that keeps
+    failing writes a new alert every tick, and a grace restarted by each one never ended (measured 2026-12-16: six
+    alerts in nine minutes, no wake)."""
     import json as _json
     import jobs
     ref = target[len("job:"):]
@@ -156,10 +158,12 @@ def job_alert_wakes(sid: str, slug: str, target: str, sub: str) -> list[tuple[st
     new = jobs.new_alerts(sid, unit, meta, alerts)
     if not new:
         return []
-    key = f"jobalert:{unit}@{meta.get('started_utc', '')}#{new[-1]['n']}"
-    if key not in _ALERTS_SEEN:
-        _ALERTS_SEEN.add(key)
+    started = meta.get("started_utc", "")
+    grace = f"{unit}@{started}>{jobs.alert_seen(sid, unit, started)}"
+    if grace not in _ALERTS_SEEN:
+        _ALERTS_SEEN.add(grace)
         return []
+    key = f"jobalert:{unit}@{started}#{new[-1]['n']}"
     return [(key, f"JOB-ALERT {target} ({len(new)} new; the job is still running): {short(jobs.alert_text(new[-1]), 300)}"
                   f": your {sub} wait still holds; act on it (stop the job, fix and re-run, or keep waiting), "
                   f"then write one `queue`")]

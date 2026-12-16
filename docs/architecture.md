@@ -789,7 +789,8 @@ clock starts at its lease grant). The wrapper stops the scanner when the command
 fault printed in the final seconds is still recorded. `job wait` prints `JOB-ALERT <unit> ...` and exits 7 for a record
 it has not reported, recording the highest reported number for that run in `<unit>.alert-seen`, so a re-armed wait
 continues after it; the verdict notes records nobody reported. The ledger watcher of a role whose wait targets the job
-emits a `JOB-ALERT` wake for unreported records on its second tick (a session's own waiter reports first), and a
+emits a `JOB-ALERT` wake for unreported records on its second tick (a session's own waiter reports first; records
+added meanwhile do not restart that grace, or a job that keeps failing would never wake its role), and a
 delivered wake marks them reported. The remote state read carries the newest records for a job on another host.
 
 **A `job:` wait is verified where the job runs.** `providers.job` reads the job's record on this host (`jobs.job_host`:

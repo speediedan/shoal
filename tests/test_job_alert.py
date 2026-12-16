@@ -395,6 +395,27 @@ class WatcherWakes(Base):
         rc, out = self.wait([ACTIVE, GONE])
         self.assertNotIn("JOB-ALERT", out)
 
+    def test_a_new_alert_on_every_tick_does_not_restart_the_grace(self):
+        self.add_alert(1)
+        self.assertEqual(self.wakes(), [])
+        self.add_alert(2)
+        w = self.wakes()
+        self.assertEqual(len(w), 1)
+        self.assertTrue(w[0][0].endswith("#2"))
+        self.assertIn("2 new", w[0][1])
+        ledger_watch.mark_alert_wakes(SID, [w[0][0]])
+        self.assertEqual(jobs.alert_seen(SID, UNIT, self.meta["started_utc"]), 2)
+        self.add_alert(3)
+        self.assertEqual(self.wakes(), [])  # after a report, the session's own waiter goes first again
+        self.add_alert(4)
+        self.assertEqual(len(self.wakes()), 1)
+
+    def test_the_grace_holds_when_the_oldest_alert_leaves_the_tail_read_from_another_host(self):
+        with mock.patch.object(jobs, "job_alerts", side_effect=[[{"n": n, "kind": "match", "line": "x"} for n in r]
+                                                                for r in ((1, 2, 3), (2, 3, 4))]):
+            self.assertEqual(self.wakes(), [])
+            self.assertEqual(len(self.wakes()), 1)
+
     def test_no_alert_options_no_wake(self):
         del self.meta["alert"]
         self.save_meta()
