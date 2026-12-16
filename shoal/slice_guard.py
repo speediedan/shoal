@@ -637,10 +637,26 @@ def notice_text(rec: dict) -> str:
     return f"GUARD-STOP {rec['unit']} on {rec.get('host') or 'this host'}: {jobs.guard_detail(rec)}"
 
 
+NOTICE_REPEAT_MIN = 120  # a second notice about one role's jobs within this long is a page, the first only a note
+
+
+def noticed_before(led, spec, slug: str, word: str) -> bool:
+    """Whether `slug` already got a notice starting with `word` (GUARD-STOP, UNIT-CAP) in the last NOTICE_REPEAT_MIN.
+    Unreadable counts as yes, so the notice is a page."""
+    import health
+    from ledger import View
+    try:
+        return any(m.get("to") == slug and m.get("kind") == "health" and str(m.get("text") or "").startswith(word)
+                   and (health.age_min(m.get("ts", "")) or 0.0) <= NOTICE_REPEAT_MIN for m in View(led, spec).msgs)
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def notify_owner(rec: dict) -> str:
     """Mail the job's role and page the operator through the owning shoal's ledger (health.page_operator: the operator
     seat, else the maintainer; a maintainer page while they are offline is a plain ledger msg to `user`, read on return).
-    Returns what was done."""
+    The role re-runs its own job, so one notice is a note to the seat, which wakes nobody; a second one for that role
+    within NOTICE_REPEAT_MIN is a page. Returns what was done."""
     sid, slug = rec.get("sid"), rec.get("slug")
     if not sid:
         return "nobody told (no shoal owns the unit here)"
@@ -651,15 +667,16 @@ def notify_owner(rec: dict) -> str:
     spec = ShoalSpec.load(find_spec(sid))
     led = Ledger(sid, root=spec.ledger_dir)
     told = []
+    first = bool(slug) and spec.role(slug) is not None and not noticed_before(led, spec, slug, text.split(" ", 1)[0])
     if slug and spec.role(slug) is not None:
         led.append(SYSTEM_WRITER, "msg", to=slug, kind="health", text=text[:500])
         told.append(slug)
     if rec.get("raised") and told:  # done and reported to its role: no page
         return "told " + ", ".join(told)
     state: dict = {}
-    how = health.page_operator(spec, text, state)
+    how = health.page_operator(spec, text, state, **({"note": True} if first else {}))
     if state.get("deferred_pages"):
         led.append(SYSTEM_WRITER, "msg", to="user", kind="health", text=text[:500])
         how = "ledger msg (user offline)"
-    told.append(how if how.startswith("page seat") else f"user ({how})")
+    told.append(how if how.startswith(("page seat", "note to seat")) else f"user ({how})")
     return "told " + ", ".join(told)

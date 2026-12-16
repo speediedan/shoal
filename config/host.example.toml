@@ -262,6 +262,12 @@
 # baseline = ["2026-01-05", "2026-01-11"]   # a fixed window every review compares against (default: none)
 # review_seat = "<seat label>"           # wake this saved standalone seat after a review (default: none, off)
 
+# Harnesses whose own client notifies the maintainer when a session waits on them (a phone or desktop notification). The
+# daily digest of roles waiting on the maintainer, and a wait on them that expired, then leave those roles out of the
+# maintainer's pages. Default: none.
+# [pages]
+# self_notify = ["claude", "opencode"]
+
 # Operator seats: saved standalone seats (`shoal/standalone.py`) that act for the maintainer while they are offline.
 # `offline on` without `--proxy` records these in its ledger event, so every host sees them, and `offline off` tells
 # each one of the return once (a seat on another host is told by that host, over its `[hosts.<server>]` route).

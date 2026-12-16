@@ -1854,8 +1854,12 @@ and one of them needed them.)
   operator_seats` (while the maintainer is offline, the seats `offline on` recorded), and no page channel. The seat's own
   mail watch wakes it, with the seat watchdog behind that. It is the same online and offline: nothing waits for the
   return. Every page not listed next takes this path: a ladder's last step, a job the slice guard stopped, a failing restart.
+  So that a seat is woken only for what needs it: news with nothing to do about it yet is mail of kind `note`, which
+  wakes nobody and is read at the next wake (the first notice in two hours about one role's jobs, since that role re-runs
+  them itself, and the matcher's model changes); and an unacked request's page waits, up to 3 h, while its recipient is mid-turn.
 - **The maintainer** (`health.page_user`): what only they can act on, which is the daily digest of roles waiting on them, a
-  wait on them that expired or is held long, a sign-in about to end or ended, a silent host and a dead health peer; and
+  wait on them that expired or is held long (neither for a role whose harness is in the host's `[pages] self_notify`: its
+  own client has told them), a sign-in about to end or ended, a silent host and a dead health peer; and
   what the seat leaves (`escalate_operator_pages`, each run): a page whose ladder still holds
   `features.health.operator_page_min` (60) minutes after it was mailed, with no linked answer from the seat (`msg --re
   <page id>`), once; and, on the seat's own host, a seat with no activity since a page that old reached it, once a
@@ -1921,6 +1925,7 @@ generic default.
 | `skill_homes` | `SHOAL_SKILL_HOMES` (path-separated) | the existing standard homes: `~/.claude/skills`, `~/.agents/skills`, `~/.config/opencode/skills` |
 | `[tool_env]` | an exported variable of the same name wins | none: extra variables for every tool call and generated systemd unit (e.g. `OPENCHAMBER_DATA_DIR` for a server kept apart from a desktop app) |
 | `[accounts.<name>]` | (file only) | none: another account of a provider (`provider`, `env`, optional `badge`); see below |
+| `[pages] self_notify` | (file only) | none: harnesses whose own client notifies the maintainer that a session waits on them (`config.self_notify`, section 8 "Pages") |
 | `[offline] operator_seats` | (file only) | none: saved standalone seats (`<label>` here, or `<label>@<host>`) that `offline on` records as acting for the maintainer when it has no `--proxy`, and `offline off` tells of the return (section 4) |
 | `[handover] standalone_k`, `operator_k` | (file only) | 300 each: a saved standalone seat's context handover limit in thousands of tokens, and an operator seat's (a label in `[offline] operator_seats`); a seat's own `ui handover --k` wins ([`handover.md`](handover.md)) |
 | `[handover] claude_compact_k` | (file only) | 600: the auto-compact window, in thousands of tokens, of every Claude session shoal starts (`claude --autocompact`); 0 leaves Claude Code's own (section 7, "Compaction window") |

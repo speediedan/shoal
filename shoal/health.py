@@ -252,6 +252,7 @@ USER_WAITS = ("user-auth", "user-design", "user-feedback")
 # the seat leaves one open this long, or has itself been silent this long (2026-12-16, the maintainer: far more pushes
 # than anyone reads; of that day's nine, one needed them).
 OPERATOR_PAGE_MIN = 60
+UNACKED_TURN_MAX_MIN = 180  # an unacked request's page waits this long at most for its recipient's running turn to end
 OPERATOR_PAGE_KEEP_H = 24  # how far back a silent seat's unread pages are counted
 # What only the maintainer can act on is never sent to the seat first: a host that went silent (its seat may be on it).
 # The others page through page_user directly: the waits digest, a sign-in about to end or ended, a dead health peer.
@@ -724,12 +725,14 @@ def page_seat_list(view) -> list[dict]:
     return [s for s in (worker.parse_seat(x, here) for x in texts) if s]
 
 
-def page_operator(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, ladder: str = "") -> str:
+def page_operator(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, ladder: str = "",
+                  note: bool = False) -> str:
     """A page for whoever operates the group: mail to each operator seat (`ext:<label>`), whose own mail watch wakes it
     (and the seat watchdog behind that), online or offline, on no page channel. With no seat configured, or
     `operator_page_min` 0, it is a maintainer page. `ladder` is the key of the ladder that pages: the page is kept in
     `state["operator_pages"]` and goes to the maintainer if that still holds, with no linked answer, after
-    `operator_page_min` (escalate_operator_pages)."""
+    `operator_page_min` (escalate_operator_pages). `note` is for news with nothing to do about it yet: mail of kind
+    `note`, which wakes no seat by itself (it is read at the next wake) and is never escalated."""
     from ledger import Ledger, View
     import worker
     kw = {"ladder": ladder} if ladder else {}
@@ -743,15 +746,16 @@ def page_operator(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False
     ids, failed = [], ""
     for s in seats:
         try:
-            ids.append(led.append(SYSTEM_WRITER, "msg", to=f"ext:{s['label']}", kind="health", text=text[:500])["id"])
+            ids.append(led.append(SYSTEM_WRITER, "msg", to=f"ext:{s['label']}", kind="note" if note else "health",
+                                  text=text[:500])["id"])
         except Exception as exc:  # noqa: BLE001 - one seat's record never stops the others
             failed = str(exc)[:60]
     if not ids:
         return page_user(spec, text, state, dry_run, **kw) + f" (mail to seat {names} FAILED: {failed})"
-    if ladder:
+    if ladder and not note:
         state.setdefault("operator_pages", []).append({"ts": iso(), "ids": ids, "text": text[:400], "ladder": ladder,
                                                        "seats": names})
-    return f"page seat {names}"
+    return f"{'note to' if note else 'page'} seat {names}"
 
 
 def seat_activity(label: str) -> float | None:
@@ -2784,14 +2788,16 @@ def emit_conditions(sid: str, opened: dict[str, str], closed: dict[str, str]) ->
                        condition=condition, key=key, since=since, **extra)
 
 
-def user_waits(spec: ShoalSpec, view) -> list[str]:
+def user_waits(spec: ShoalSpec, view, skip: list[str] | None = None) -> list[str]:
     """The roles whose last state waits on the maintainer, as the daily digest lists them with their asks. One that moved to
-    another shoal, or was removed, is in no `states` (View)."""
+    another shoal, or was removed, is in no `states` (View). `skip`: harnesses to leave out (config.self_notify)."""
     waits = []
     for s, st in view.states.items():
         role = spec.role(s)
         if role is not None and not role.session:
             continue  # parked: its ask left with its session
+        if role is not None and role.ecosystem in (skip or ()):
+            continue  # its own client has told the maintainer
         if st.get("state") == "waiting" and st.get("sub") in USER_WAITS:
             asks = (view.current_queue(s) or {}).get("asks") or []
             waits.append(f"{role.label if role else s}: {st.get('sub')} ({str(st.get('holder', ''))[:80]})"
@@ -3045,6 +3051,14 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                         spec, f"{c['slug']}: restart-ready, but its automatic restart is held: {client}. Detach the "
                         "client (its card or terminal) to let it restart", state, dry_run, ladder=lad_key)))
                 break
+            if action == "page" and c["condition"] == "unacked-work" and a < UNACKED_TURN_MAX_MIN and role_ is not None \
+                    and role_.session and session_between_turns(role_, cbusy, spec.dir) is False:
+                # its recipient is working and reads it at its next boundary: nothing for anyone else to do yet
+                # (2026-12-06 to 12-16: 8 of 18 such pages were answered within 40 min with nobody's help)
+                if lad.get("quiet") != "mid-turn":
+                    lad["quiet"] = "mid-turn"
+                    acts.append((c["slug"], f"{c['condition']} step{lad['step'] + 1}:page", "held (mid-turn)"))
+                break
             for k in ("attached", "attached_said", "attached_paged") + (
                     ("detached", "detach_failed", "not_card") if action == "restart" else ()):
                 lad.pop(k, None)  # a restart no longer held: a client attached later is a new hold
@@ -3191,7 +3205,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                        f"its session has background work in flight" if work
                        else f"woken {lad['step']}x without effect")
                 theirs = c["condition"] in USER_WAIT_CONDITIONS and \
-                    (view.states.get(c["slug"]) or {}).get("sub") in USER_WAITS
+                    (view.states.get(c["slug"]) or {}).get("sub") in USER_WAITS and \
+                    getattr(role_, "ecosystem", "") not in config.self_notify()
                 send = page_user if theirs else page_operator
                 ch = send(spec, f"{c['slug']}: {c['detail']} ({how})", state, dry_run, ladder=lad_key)
             if action == "restart" and ch.startswith("FAILED") and role_ is not None and not dry_run:
@@ -3257,7 +3272,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         emit_conditions(spec.sid, {k: ladders[k].get("since", "") for k in live_keys - prev_keys}, closed)
     # daily digest of maintainer waits; deferred pages once the maintainer is back
     today = iso()[:10]
-    waits = user_waits(spec, view)
+    waits = user_waits(spec, view, config.self_notify())
     if waits and state.get("digest_day") != today and view.user_offline() is None and is_home(spec):
         # a group duty: every host's quorum sees the same ledger, so only home sends it
         acts.append(("user", "user-waits digest", page_user(spec, "roles waiting on you: " + "; ".join(waits), state, dry_run)))

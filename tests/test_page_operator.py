@@ -131,6 +131,61 @@ class Seat(HealthFixture):
         with patch.object(health, "restart_record", lambda sid, slug: {}):
             self.assertEqual(health.escalate_operator_pages(self.spec, self.view(), st, set()), [])
 
+    def test_a_harness_that_notifies_the_maintainer_itself_is_not_paged_again(self):
+        self.led.append("lead", "state", _commit=False, state="waiting", sub="user-auth", holder="maintainer: merge?")
+        conds = [dict(slug="lead", condition="wait-expired", key="k", since=ago(130), detail="its wait expired")]
+        with patch.object(config, "self_notify", lambda: ["claude"]), \
+                patch.object(health, "evaluate", lambda *a: [dict(c) for c in conds]):
+            self.run_health(4)
+        self.assertEqual(self.pushed, [], "neither the digest nor the expired wait")
+        self.assertEqual(len(self.seat_mail()), 1, "woken twice with no effect: the seat's")
+        with patch.object(config, "self_notify", lambda: ["opencode"]):
+            self.run_health()
+        self.assertEqual(len(self.pushed), 1, self.pushed)
+        self.assertTrue(self.pushed[0].startswith("roles waiting on you: "))
+
+    def test_an_unacked_request_waits_for_its_recipients_turn(self):
+        self.request()
+        with patch.object(health, "session_between_turns", lambda *a: False):
+            self.assertIn("held (mid-turn)", self.run_health(5))
+            self.assertEqual(self.seat_mail(), [])
+            self.request(age=200)
+            self.run_health(4)
+            self.assertEqual(len(self.seat_mail()), 1, "not past UNACKED_TURN_MAX_MIN")
+
+    def test_a_note_wakes_nobody_and_is_never_escalated(self):
+        st = {}
+        self.assertEqual(health.page_operator(self.spec, "news", st, ladder="k", note=True), "note to seat ops")
+        self.assertEqual((st, [m["kind"] for m in self.view().msgs]), ({}, ["note"]))
+        self.msg("shoal", "ext:ops", 70, kind="note", text="old news")
+        self.active = 90
+        self.run_health()
+        self.assertEqual(self.pushed, [])
+
+    def test_the_watchdog_delivers_a_note_only_with_other_mail(self):
+        import seat_watchdog
+        note = {"ts": ago(60), "id": "n", "by": "shoal", "text": "news", "sid": "s", "kind": "note"}
+        page = dict(note, id="p", kind="health", text="a page")
+        woke = []
+        with patch.object(seat_watchdog, "probe", lambda *a: "idle"), \
+                patch.object(seat_watchdog, "last_activity", lambda e: 0.0):
+            for mail in ([note], [note, page]):
+                seat_watchdog.step({"label": "ops", "harness": "claude"}, rows=[], mail=lambda label: mail,
+                                   wake=lambda label, text: woke.append(text) or "woken")
+        self.assertEqual(len(woke), 1)
+        self.assertIn("news", woke[0])
+        self.assertIn("a page", woke[0])
+
+    def test_the_second_notice_about_one_roles_jobs_is_the_page(self):
+        import slice_guard
+        self.assertFalse(slice_guard.noticed_before(self.led, self.spec, "lead", "GUARD-STOP"))
+        self.msg("shoal", "lead", 130, kind="health", text="GUARD-STOP a")
+        self.msg("shoal", "asker", 5, kind="health", text="GUARD-STOP b")
+        self.msg("shoal", "lead", 5, kind="health", text="UNIT-CAP c")
+        self.assertFalse(slice_guard.noticed_before(self.led, self.spec, "lead", "GUARD-STOP"))
+        self.msg("shoal", "lead", 30, kind="health", text="GUARD-STOP d")
+        self.assertTrue(slice_guard.noticed_before(self.led, self.spec, "lead", "GUARD-STOP"))
+
 
 if __name__ == "__main__":
     unittest.main()

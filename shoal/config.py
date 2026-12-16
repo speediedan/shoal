@@ -322,6 +322,15 @@ def operator_seats() -> list[str]:
     return [str(x).strip() for x in seats if str(x).strip()]
 
 
+def self_notify() -> list[str]:
+    """`[pages] self_notify` in the host config: the harnesses whose own client tells the maintainer that a session waits
+    on them (a phone or desktop notification), so no page repeats it (health.run's waits digest). Default: none."""
+    v = file_values().get("pages") or {}
+    ecos = v.get("self_notify") if isinstance(v, dict) else None
+    ecos = [ecos] if isinstance(ecos, str) else ecos if isinstance(ecos, list) else []
+    return [str(x).strip().lower() for x in ecos if str(x).strip()]
+
+
 CLAUDE_COMPACT_K = 600
 
 
