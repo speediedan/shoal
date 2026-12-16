@@ -52,6 +52,11 @@ when neither is importable the file is skipped with one warning on stderr.
   jobs.psi_guard_stall_log_min (none)
                                                              15, 10, 10 (the guard also stops a job stalled at its own cap
                                                                  with idle GPUs and a silent log under host pressure)
+  jobs.host_guard, jobs.host_guard_avail_frac,
+  jobs.host_guard_stall_pct (none)
+                                                             true, 0.25, 10 (the guard stops the largest job when the host
+                                                                 itself runs out of memory because of it)
+  jobs.session_units (none)                                  the units that hold agent sessions: see session_units()
   jobs.gpu_job_slice_frac (none)                             0.6 (`job run` refuses a GPU job whose memory is above this
                                                                  share of the target slice's MemoryHigh)
 
@@ -598,7 +603,20 @@ def jobs_research_gpu_no_swap() -> bool:
 
 
 PSI_GUARD_DEFAULTS = {"enabled": True, "raise": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0, "slice_frac": 0.9,
-                      "stall_full": 15.0, "stall_min": 10.0, "stall_log_min": 10.0}
+                      "stall_full": 15.0, "stall_min": 10.0, "stall_log_min": 10.0,
+                      "host": True, "host_avail": 0.25, "host_stall": 10.0}
+
+
+SESSION_UNITS = ("shoal-claude.slice", "openchamber.service")
+
+
+def session_units() -> tuple[str, ...]:
+    """`[jobs] session_units` in the host config: this user's systemd units that hold agent sessions and every command they
+    run inline, which `resources watch` reads against their own memory limits (host_memory.Sessions). Default: the slice
+    of the Claude daemons and the OpenChamber service; a unit that does not run here is skipped."""
+    v = file_values().get("jobs") or {}
+    v = v.get("session_units") if isinstance(v, dict) else None
+    return tuple(str(x) for x in v if x) if isinstance(v, (list, tuple)) else SESSION_UNITS
 
 
 def jobs_psi_guard() -> dict:
@@ -614,23 +632,26 @@ def jobs_psi_guard() -> dict:
     `psi_guard_stall_min` (how long that pressure, the job's idle GPUs and its silent log must all hold, minutes;
     default 10), "stall_log_min": `psi_guard_stall_log_min` (how long the job's log must have been silent, minutes;
     default 10, the PSI window: a healthy CPU-offloaded job also reads near 0% GPU, so host pressure is what tells
-    them apart, and a job with a long quiet phase should print a progress line every few minutes)}. A value that is
-    not a positive number keeps its default."""
+    them apart, and a job with a long quiet phase should print a progress line every few minutes), "host": `host_guard` (the host rule,
+    default true), "host_avail": `host_guard_avail_frac` (it needs MemAvailable below this share of RAM, default 0.25, at
+    most 1) and "host_stall": `host_guard_stall_pct` (and every task stalled on memory for this percent of the time since
+    the last tick, default 10)}. A value that is not a positive number keeps its default."""
     v = file_values().get("jobs") or {}
     v = v if isinstance(v, dict) else {}
     out = dict(PSI_GUARD_DEFAULTS)
-    for key, name in (("enabled", "psi_guard"), ("raise", "psi_guard_raise")):
+    for key, name in (("enabled", "psi_guard"), ("raise", "psi_guard_raise"), ("host", "host_guard")):
         on = v.get(name, True)
         out[key] = on if isinstance(on, bool) else str(on).strip().lower() not in ("0", "false", "no", "off")
     for key, name in (("full", "psi_guard_full"), ("seconds", "psi_guard_seconds"),
                       ("cooldown_s", "psi_guard_cooldown_s"), ("slice_frac", "psi_guard_slice_frac"),
                       ("stall_full", "psi_guard_stall_full"), ("stall_min", "psi_guard_stall_min"),
-                      ("stall_log_min", "psi_guard_stall_log_min")):
+                      ("stall_log_min", "psi_guard_stall_log_min"),
+                      ("host_avail", "host_guard_avail_frac"), ("host_stall", "host_guard_stall_pct")):
         try:
             n = float(v[name])
         except (KeyError, TypeError, ValueError):
             continue
-        if 0 < n < float("inf") and not isinstance(v[name], bool) and (key != "slice_frac" or n <= 1):
+        if 0 < n < float("inf") and not isinstance(v[name], bool) and (key not in ("slice_frac", "host_avail") or n <= 1):
             out[key] = n
     return out
 

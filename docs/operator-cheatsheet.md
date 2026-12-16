@@ -555,6 +555,12 @@ shoal gpu-watch off --name <set>                 # or --all; the timer goes when
   `jobs_slice_guard_own_cap`. It also stops a job STALLED at its own cap: the host's memory pressure (full avg300)
   above `psi_guard_stall_full = 15` for `psi_guard_stall_min = 10` minutes, the job's GPUs idle over that window and
   its log silent for `psi_guard_stall_log_min = 10` minutes, all at once (`GUARD-STOP ... as STALLED`).
+- When the HOST runs out of memory the same guard stops the largest job at once if that job is what fills it (`GUARD-STOP
+  ... because the HOST ran out of memory`). If something else holds more, nothing is stopped and you get a `host-memory`
+  page naming it: find that command's owner and have it run as a job unit. The same page says when the host stalled so
+  hard that the sampler could not write, or that the sampler stopped. A note (no wake) tells you when a command neared or
+  was killed at the memory limit the sessions share. `[jobs] host_guard`, `host_guard_avail_frac`, `host_guard_stall_pct`
+  and `session_units` in the host config.
 - `job run` refuses a GPU job (`--needs gpu...`) whose `--memory-gib`, or last guard-stopped peak, is over
   `[jobs] gpu_job_slice_frac = 0.6` of the target slice's MemoryHigh. A role that must run one there passes
   `--admit-over-slice "<reason>"`; you get a ledger msg `GPU-SHARE-WAIVED <unit> ...` with the reason.

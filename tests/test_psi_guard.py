@@ -452,14 +452,17 @@ class Guard(GuardCase):
         self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "raise": True, "full": 60.0, "seconds": 30.0,
                                                    "cooldown_s": 300.0,
                                                    "slice_frac": 0.9, "stall_full": 15.0, "stall_min": 10.0,
-                                                   "stall_log_min": 10.0})
+                                                   "stall_log_min": 10.0,
+                                                   "host": True, "host_avail": 0.25, "host_stall": 10.0})
         self.config("[jobs]\npsi_guard_full = 40\npsi_guard_seconds = 10\n"
                     "psi_guard_cooldown_s = 60\npsi_guard_slice_frac = 0.8\npsi_guard_stall_full = 20\n"
-                    "psi_guard_stall_min = 5\npsi_guard_stall_log_min = 30\n")
+                    "psi_guard_stall_min = 5\npsi_guard_stall_log_min = 30\n"
+                    "host_guard_avail_frac = 0.4\nhost_guard_stall_pct = 25\n")
         self.assertEqual(config.jobs_psi_guard(), {"enabled": True, "raise": True, "full": 40.0, "seconds": 10.0,
                                                    "cooldown_s": 60.0,
                                                    "slice_frac": 0.8, "stall_full": 20.0, "stall_min": 5.0,
-                                                   "stall_log_min": 30.0})
+                                                   "stall_log_min": 30.0,
+                                                   "host": True, "host_avail": 0.4, "host_stall": 25.0})
         g = self.guard()
         self.run_for(g, 0, 12, full=45)
         self.assertEqual(len(self.stops()), 1)

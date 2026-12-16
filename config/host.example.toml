@@ -153,6 +153,16 @@
 # psi_guard_stall_full = 15
 # psi_guard_stall_min = 10
 # psi_guard_stall_log_min = 10
+# And it stops the largest job at once when the HOST runs out of memory because of it: MemAvailable under
+# host_guard_avail_frac of RAM while every task stalled on memory for host_guard_stall_pct percent of the last tick, the
+# job holding at least a tenth of RAM and more than anything else on the host. When something else holds more (a
+# command in a session, a container), nothing is stopped and the operator is paged. Default: true, 0.25, 10
+# host_guard = true
+# host_guard_avail_frac = 0.25
+# host_guard_stall_pct = 10
+# The systemd user units that hold agent sessions and what they run inline: read against their own MemoryMax, with a note
+# naming the largest process near the limit or killed at it. Default: the two below; one that does not run is skipped
+# session_units = ["shoal-claude.slice", "openchamber.service"]
 # `job run` refuses a job asking for GPUs whose --memory-gib (or last guard-stopped peak) is over this share of the
 # target host's jobs slice MemoryHigh (`--admit-over-slice "<reason>"` waives it per job, on the record). Default: 0.6
 # gpu_job_slice_frac = 0.6

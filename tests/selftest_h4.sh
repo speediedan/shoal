@@ -297,6 +297,7 @@ import providers; print(providers.resolve('lease:gpu', 'tl', 'x')[0])")
 echo "== 6c pool placement: job run --place over two fake hosts (probe over an ssh stub, dry-run, live, transfer)"
 python3 "$TESTD/test_pool.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_pool.py"; fail "pool planner unit tests (tests/test_pool.py)"; }
 python3 "$TESTD/test_job_memory.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_memory.py"; fail "job memory ceilings (tests/test_job_memory.py)"; }
+python3 "$TESTD/test_host_memory.py" || fail "the host out of memory: the job that fills it is stopped, no other, and health says the rest (tests/test_host_memory.py)"
 python3 "$TESTD/test_psi_guard.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_psi_guard.py"; fail "the jobs-slice memory guard stops the thrashing job (tests/test_psi_guard.py)"; }
 python3 "$TESTD/test_gpu_watch.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_gpu_watch.py"; fail "the opt-in idle-GPU watch: tiers, backoff, caps, no wakes by default (tests/test_gpu_watch.py)"; }
 python3 "$TESTD/test_job_host_paths.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_host_paths.py"; fail "a job's status files on its own host (tests/test_job_host_paths.py)"; }

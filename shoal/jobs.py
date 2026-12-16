@@ -1186,7 +1186,13 @@ def guard_detail(rec: dict) -> str:
                 f"with less CPU offload (size it from the jobs slice's "
                 f"MemoryHigh, not the host's RAM), a smaller model or batch, or on a host whose jobs slice holds it, "
                 f"and declare --memory-gib N so `job run` can judge it")
-    how =(f"it had the most reclaim in the slice ({rec['pgscan_delta']} pages scanned over the window)"
+    if rec.get("host_short"):
+        return (f"stopped by the memory guard at {rec.get('ts', '?')} because the HOST ran out of memory: "
+                f"{gib(rec.get('avail_bytes'))} of {gib(rec.get('total_bytes'))} available, every task stalled "
+                f"{rec.get('stall_pct', '?')}% of the time, and this job held the most ({gib(rec.get('held_bytes'))}). "
+                f"It was killed at once, with no time to save. Relaunch it from its last resume-safe checkpoint with a "
+                f"smaller footprint or on a host with more memory, and declare --memory-gib N")
+    how = (f"it had the most reclaim in the slice ({rec['pgscan_delta']} pages scanned over the window)"
            if rec.get("picked_by") == "pgscan" else "it held the most memory in the slice")
     peak = rec.get("peak_bytes") or rec.get("current_bytes")
     return (f"stopped by the {JOBS_SLICE} memory guard at {rec.get('ts', '?')}: the slice's full memory pressure "
