@@ -2158,9 +2158,10 @@ from roles import ShoalSpec
 def evs():
     return [json.loads(ln) for f in sorted(glob.glob(sys.argv[3] + "/events-*.jsonl")) for ln in open(f)
             if '"handover"' in ln]
-ph = [e["phase"] for e in evs() if e.get("slug") == "tl"]
+tl = [e for e in evs() if e.get("slug") == "tl" and e["phase"] != "tidied"]   # an earlier relaunch of tl tidied its doc
+ph = [e["phase"] for e in tl]
 assert ph == ["advised", "doc-refreshed"], ph
-adv = evs()[0]
+adv = tl[0]
 assert adv["context_k"] == "412" and adv["limit_k"] == "300", adv
 spec = ShoalSpec.load(sys.argv[2]); r = spec.role("tl")
 context.note_restart(spec, r, "restarting on a fresh session (log x)")
