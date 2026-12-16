@@ -310,7 +310,7 @@ class Finding(Fixture):
                 health.run(self.spec, "a", dry_run=False, spec_path=self.spec_path)
             return out.getvalue()
         with patch.object(health, "watcher_alive", lambda sid, slug: (slug in side, dict(side.get(slug, {})))), \
-                patch.object(health, "page_user", lambda s, text, st, d=False: pages.append(text) or "page"), \
+                patch.object(health, "page_user", lambda s, text, st, d=False, **kw: pages.append(text) or "page"), \
                 patch.object(health, "tell_seat", lambda label, text: seats.append(label) or "woken: deliver"), \
                 patch.object(health, "claude_busy", lambda: {}), patch.object(accounts, "refresh_readings", lambda: None), \
                 patch.object(health, "stale_worker_upkeep", lambda *a, **k: None), \

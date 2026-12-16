@@ -531,7 +531,7 @@ check(accounts.signin_limit_text(_time.time() + 2.5 * 86400).endswith("(2.5 d)")
 creds_limit(D2, -0.1)
 pages = []
 _page = health.page_user
-health.page_user = lambda spec, text, state, dry_run=False: pages.append(text) or "paged"
+health.page_user = lambda spec, text, state, dry_run=False, **kw: pages.append(text) or "paged"
 role_x = Role(slug="x", ecosystem="claude", account="", session="s-2")
 st = {}
 held = health.signout_hold(RSPEC, role_x, (), st, False)

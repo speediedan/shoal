@@ -856,6 +856,18 @@ class View:
                    and (m.get("by") == request.get("to") or
                         (request.get("to") == "*" and m.get("by") != request["by"])) for m in self.msgs)
 
+    def answered_unlinked(self, request: dict) -> bool:
+        """Whether the recipient of one role's request has written to its sender since, in a message linked to nothing:
+        most likely the answer without its `--re` (measured 2026-12-16: both unacked-work pages of one hour were such
+        answers). Not an acknowledgment, so the request stays listed and its recipient is still woken for it; it is only
+        no reason to page the maintainer. Never for a request of the maintainer's side or of shoal itself, whose sender
+        waits for the link, nor for a `session-blocked` wait's request, whose sender still waits after the message."""
+        by, to = request.get("by"), request.get("to")
+        if by == "user" or by in SYSTEM_WRITERS or str(by or "").startswith("ext:") or request.get("blocked"):
+            return False
+        return any(m.get("by") == to and m.get("to") == by and not m.get("re") and m["ts"] > request["ts"]
+                   for m in self.msgs)
+
     @staticmethod
     def _to_sender(to, by) -> bool:
         """Whether a reply addressed `to` reaches a request's sender `by` (acknowledged)."""
