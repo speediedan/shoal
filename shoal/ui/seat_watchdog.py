@@ -11,7 +11,7 @@ every 5 minutes, with no model calls, for every local saved seat it covers (regi
 
   1. **mail**: messages to `ext:<label>` in this host's shoals that arrived after the seat's last recorded activity and
      have waited at least MAIL_GRACE_MIN: the seat's own mail watch did not deliver them. The seat is woken with them,
-     between its turns, once per message (`handoff_flow.wake_seat`).
+     between its turns, once per message (`handoff_flow.wake_seat`). A message of kind `note` wakes nobody by itself.
   2. **hung**: a turn that has run HANG_MIN with no activity in the seat's transcript or message store. The seat's row
      needs you (state `watchdog`) until the turn ends; nothing is stopped for it.
   3. **down**: the seat's harness has not answered a status probe for DOWN_MIN. Its row needs you until it answers;
@@ -139,7 +139,7 @@ def seat_mail(label: str) -> list[dict]:
             for m in view.msgs_to(f"ext:{label}"):
                 if m.get("to") == f"ext:{label}":  # not a broadcast to every role
                     out.append({"ts": m.get("ts", ""), "id": m.get("id", ""), "by": m.get("by", ""),
-                                "text": str(m.get("text") or ""), "sid": spec.sid})
+                                "text": str(m.get("text") or ""), "sid": spec.sid, "kind": m.get("kind", "")})
         except Exception:  # noqa: BLE001 - one unreadable shoal never stops the others
             continue
     return sorted(out, key=lambda m: m["ts"])
@@ -211,8 +211,8 @@ def step(e: dict, now: float | None = None, rows: list[dict] | None = None, mail
         if t is None or m["id"] in woke or t <= after or now - t < grace:
             continue
         pending.append(m)
-    if not pending:
-        return notes
+    if not [m for m in pending if m.get("kind") != "note"]:
+        return notes  # a note alone wakes nobody: it goes with the next message that does
     lines = "\n".join(f"{m['ts']} {m['by']} [{m['id']}] ({m['sid']}): {m['text'][:TEXT_MAX]}" for m in pending)
     text = WAKE.format(n=len(pending), label=label, grace=grace // 60, lines=lines)
     if dry_run:
