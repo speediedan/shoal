@@ -159,7 +159,13 @@ run the command. It archives only files past the age floor, refuses and lists an
 and commits through the repository's hook; if it refuses, fix what it names or keep the file with a reason, never
 force it.
 
-**The deep pass.** When the checkpoint notes `deep pass due`, run `shoal lifecycle deep-pass <start-doc>` and work
+**At an automatic handover** shoal does the model-free part for you: it trims the start doc before your successor reads it, then
+commits it and archives your unreferenced files in the background. What it cannot do is yours, and `next` says so: a
+`START DOC TRIMMED` line (bring anything still open in a moved block back into NEXT), `DEEP PASS DUE` (your first task, before new
+work, unless you are in a window you declared), and `START DOC OVER BUDGET` (after your first `queue` write, further ones are
+refused until the doc is under the budget: history to the log, detail into the files it points to, decisions in force stay).
+
+**The deep pass.** When `next` or the checkpoint says it is due, run `shoal lifecycle deep-pass <start-doc>` and work
 through its report: fold a concluded auxiliary file's result into the start doc, the design doc or, better, the
 repository-level home above; review each `keep:` reason and drop the ones no longer true; take the cold candidates it
 lists with their `shoal archive --cold` commands. Then append the marker line it prints to your log's snapshot. Weigh

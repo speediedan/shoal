@@ -2999,6 +2999,7 @@ echo "== 39 lifecycle: a repository's .shoal/lifecycle.toml (trusted hooks only)
 python3 "$TESTD/test_lifecycle.py" || fail "lifecycle (tests/test_lifecycle.py)"
 python3 "$TESTD/test_checkpoint.py" || fail "checkpoint (tests/test_checkpoint.py)"
 python3 "$TESTD/test_deep_pass.py" || fail "deep pass (tests/test_deep_pass.py)"
+python3 "$TESTD/test_tidy.py" || fail "tidying at a handover (tests/test_tidy.py)"
 python3 "$TESTD/test_retire_hooks.py" || fail "retirement hooks (tests/test_retire_hooks.py)"
 python3 "$TESTD/test_retire.py" || fail "staged retirement on two fake hosts: plan, steps killed anywhere, verify, grants, boards (tests/test_retire.py)"
 python3 "$TESTD/test_fill.py" || fail "capacious fill (tests/test_fill.py)"

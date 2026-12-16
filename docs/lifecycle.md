@@ -38,7 +38,7 @@ cross_owner = "notify"                 # notify | rewrite | keep: a candidate an
 
 [deep_pass]
 every_days = 3
-every_restarts = 3
+every_restarts = 3                     # 0: by days only
 read_and_superseded = ["point_in_time/already_read/*"]  # globs under the role directory: archive candidates at any age
 
 [cold]
@@ -59,7 +59,8 @@ data_max_bytes = 4194304               # a .csv or .tsv larger than this is not 
 ```
 
 A key that is unknown, of the wrong type, or outside its choices is reported by `shoal lifecycle show` and the default
-is kept; a bad file never stops a command. The same holds for a cap or cadence below 1 (or a negative `min_age_days`),
+is kept; a bad file never stops a command. The same holds for a cap or cadence below 1 (or a negative `min_age_days` or
+`every_restarts`),
 and for a `[layout]` template that is absolute, starts with `~`, or has a `..` segment: layout is read from any
 repository, and files are moved by it, so where files go never leaves the repository.
 
@@ -122,6 +123,37 @@ including beyond the context limit. Existing start-doc freshness, required
 sections and durable-job-reference checks still apply. No lifecycle enforcement gate is introduced in this release.
 Measure the model work separately on one or two roles before enabling routine distillation or automatic archival:
 record turn-token counters immediately before and after the pass, separating cached input and output where available.
+
+## At a handover
+
+A role the quorum hands over by itself (`features.health.context_restart` `auto`) never runs `queue --restart-ready`, so
+nothing above happens for it. On 2026-12-16, in a group whose roles restart every 1.5 to 2 h, no start doc was being
+trimmed, the largest was 44 KB, and one deep pass was on record. So the relaunch tidies the role's documents (`shoal/tidy.py`;
+`features.tidy`, default on, `false` turns all of it off):
+
+1. **Before the new session's brief**, `shoal doc-trim` runs on the start doc ([`start-doc.md`](start-doc.md)): seconds, no
+   model, nothing lost. A role that last wrote on another host is not trimmed (this checkout may lack its last edits), nor is
+   a repository whose `[hooks] commit` this host does not trust.
+2. **Once the session is launched**, a detached `shoal lifecycle tidy` commits the doc and its log through the commit hook.
+   Where the role's `[checkpoint] archive` mode is `auto`, it then archives the role's unreferenced files past the age
+   floor, with the checkpoint's own candidates, `cross_owner` policy and `--strict`. A file the archive refuses is left out
+   and the others go. The handover does not wait for either; the outcome is in `tidy-<slug>.log` and `tidy-<slug>.json` in the
+   group's state directory.
+3. **The new session's `next`** names the blocks that moved (until its first `queue` write), so it can bring open work back
+   into NEXT. When the deep pass is due it names it as the session's first task, until the log holds the marker. A fresh session
+   is the cheapest one to do it: its context is small. With no marker yet, the pass is due once the start doc is
+   `every_days` old.
+4. **A start doc over `[tiers] doc_max_bytes` at the launch**: the session's first `queue` write passes, and later ones are refused
+   until the doc is under the budget. Once it has been, the gate is open for the rest of that session. The handover itself is never
+   refused for size.
+
+Inside a window the role declared (an active `--defer-handover`, or a `research-window` wait on a `time:` target at most 90
+minutes ahead) the deep pass waits until after it and the gate refuses nothing; neither does it under a freeze.
+
+```bash
+shoal lifecycle tidy <start-doc> --dry-run   # what a handover would trim and archive now
+shoal lifecycle tidy <start-doc>             # do it: trim, commit, archive
+```
 
 ## Deep pass
 

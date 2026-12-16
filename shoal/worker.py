@@ -455,6 +455,11 @@ def cmd_next(a) -> int:
             out.append(_ctx.deferral_line(spec, me) + ". " + _ctx.DEFER_COST)
     except Exception:  # noqa: BLE001 - an advisory never breaks `next`
         pass
+    try:
+        import tidy as _tidy
+        out += _tidy.lines(spec, me, view)
+    except Exception:  # noqa: BLE001 - what the role's documents owe never breaks `next`
+        pass
     # the maintainer's queue order comes first: it changes what the role does next (a request, chased by unacked-work)
     for o in view.queue_orders(slug):
         if o["status"] == "pending":
@@ -708,6 +713,14 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
     if a.idle and a.active:
         print("ERROR: --idle and --active are exclusive")
         return 1
+    try:
+        import tidy as _tidy
+        owed = _tidy.gate(spec, role, view)
+    except Exception:  # noqa: BLE001 - a gate that cannot be read refuses nothing
+        owed = ""
+    if owed:
+        print(f"ERROR: {owed} (nothing written)")
+        return 3
     prev = view.current_queue(slug) or {}
     active = "" if a.idle else (a.active or (prev.get("active") or ""))
     nxt = _items(a.next) if a.next is not None else [x for x in (prev.get("next") or [])]

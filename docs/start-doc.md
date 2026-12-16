@@ -93,7 +93,7 @@ previous incarnation goes, verbatim, to the companion log, and one pointer line 
   byte for byte (the test checks this property over generated docs). The log is written before the doc, so a failure
   between the two leaves a second copy, never a lost block. Read one back with `shoal log-entry <log> r67 --any`.
 - **The log**: `<stem>_log.md` beside `<stem>_plan_state.md` or `<stem>_start*.md`; for a bare `plan_state.md` the
-  directory's only `*_log.md`; else a log the doc names (`Companion log: <name>_log.md`); else `--log <path>`.
+  directory's only `*_log.md`, else its `log.md`; else a log the doc names (`Companion log: <name>_log.md`); else `--log <path>`.
 
 ```bash
 shoal doc-trim <doc> --dry-run    # what would move, span by span; writes nothing
@@ -102,7 +102,8 @@ shoal doc-trim <doc> --json
 shoal doc-trim <doc> --bullets --dry-run    # also the fixed sections' old items, and each one it keeps, with why
 ```
 
-A role runs it at its restart-ready checkpoint, after `--dry-run`: anything still pending in a block it would move goes
+Shoal runs it itself when it relaunches a role ([`lifecycle.md`](lifecycle.md#at-a-handover)), and the new session's `next` names
+the blocks that moved. A role runs it at its restart-ready checkpoint, after `--dry-run`: anything still pending in a block it would move goes
 into NEXT first, in the present tense, without a tag.
 
 **doc-check's v2 warnings** are advisory, like the header cap: they print as notes and never fail the check.
@@ -116,7 +117,9 @@ into NEXT first, in the present tense, without a tag.
 
 **Staged enforcement.** The existing rule stands: advisory until measured. For one measured week the v2 checks only warn,
 with the weekly efficiency review's metrics (first-turn fresh tokens per handover, docs over the header cap). Then
-`--restart-ready` and the automatic handover may refuse an over-cap header or dead monitors; never total size alone.
+`--restart-ready` and the automatic handover may refuse an over-cap header or dead monitors; never total size alone. Total
+size is asked of the next session instead: one launched on a doc over the live-doc budget has its second and later `queue`
+writes refused until the doc is under it ([`lifecycle.md`](lifecycle.md#at-a-handover)).
 
 **The RUNNING block.** What runs for a role now, regenerated from shoal's own records so dead pids and finished jobs
 cannot accumulate in the doc. Shoal rewrites only the lines between its two markers:

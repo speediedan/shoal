@@ -95,6 +95,7 @@ import park as _park  # noqa: E402
 import move_role as _move_role  # noqa: E402
 import grants as _grants  # noqa: E402
 import startdoc as _startdoc  # noqa: E402
+import tidy as _tidy  # noqa: E402
 import doctrim as _doctrim  # noqa: E402
 import refs as _refs  # noqa: E402
 import logentry as _logentry  # noqa: E402
@@ -634,6 +635,19 @@ def default_effort(role: Role) -> str:
     return f"{role.slug}: no effort named: {eff}, its provider's default ([provider_defaults.{role.ecosystem}])"
 
 
+def tidy_at_launch(spec: ShoalSpec, role: Role, led) -> dict:
+    """The relaunched role's start doc, trimmed before its new session reads it (tidy.py). Never fails a launch."""
+    try:
+        from ledger import View
+        rec = _tidy.at_launch(spec, role, str((View(led, spec).role_state(role.slug) or {}).get("host") or ""))
+    except Exception as exc:  # noqa: BLE001
+        print(f"{role.slug}: start doc not tidied ({str(exc)[:160]})")
+        return {}
+    if rec:
+        print(f"{role.slug}: {_tidy.launch_text(rec)}")
+    return rec
+
+
 def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, str],
                   defer_consumers: bool, probe_claude: bool,
                   dry_run: bool, verify_consumers: bool = True,
@@ -684,6 +698,7 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
     consumers_launched: list[Role] = []
     launch_utc = utcnow_iso()
     launch_fail = 0
+    tidied: dict[str, dict] = {}
     for role in spec.roles:
         if role not in targets:
             continue
@@ -694,6 +709,8 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
         brief_path = os.path.join(home_dir(spec.sid), "briefs",
                                   f"{role.tag}.md")
         if not dry_run:
+            if role.seq > 1 and role.slug not in launched and not defer_consumers:
+                tidied[role.slug] = tidy_at_launch(spec, role, led)
             brief_path = write_brief(spec, role)
         tag = f"{role.slug} ({role.title}-r{role.seq}, {role.ecosystem})"
         if role.ecosystem == "opencode":
@@ -758,6 +775,13 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
                 created.append(role.slug)
                 print(f"  launched: {role.session} (backend: {be.ecosystem})")
                 consumers_launched.append(role)
+    for slug in created:  # detached: a commit hook can take minutes, and the launch does not wait for it
+        try:
+            did = _tidy.finish(spec, spec.role(slug)) if tidied.get(slug) else ""
+        except Exception as exc:  # noqa: BLE001 - tidying never fails a launch
+            did = f"tidying skipped ({str(exc)[:120]})"
+        if did:
+            print(f"  {slug}: {did}")
     if launch_fail and not created:
         return launch_fail
     if not dry_run:

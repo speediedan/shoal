@@ -349,8 +349,9 @@ export S=<id> SPEC=<path to the group's spec>
   `SHOAL_PRUNE_STANDALONE=0` turns that off.
 
 - Keep a long-running role's start doc small, so a handover reads the current state and not every incarnation's
-  ([`start-doc.md`](start-doc.md#contract-v2-a-doc-that-stays-small)). The role runs `doc-trim` at its restart-ready
-  checkpoint; run it yourself for a role that does not (the role's own directory, then commit both files by path):
+  ([`start-doc.md`](start-doc.md#contract-v2-a-doc-that-stays-small)). Every relaunch trims the doc, commits it,
+  archives what nothing names (archive mode `auto`) and gives the new session the deep pass when it is due
+  ([`lifecycle.md`](lifecycle.md#at-a-handover); `features.tidy`: false turns it off). By hand, for one role:
 
     ```bash
     shoal doc-check <doc> [--shoal <id>]            # advisory notes: old incarnation tags, dead monitor pids, finished
@@ -362,6 +363,7 @@ export S=<id> SPEC=<path to the group's spec>
     shoal doc-check <doc> --shoal <id> --slug <role> --refresh-running [--create-running]
                                                     # rewrite the doc's RUNNING block from the role's jobs, watcher
                                                     # and reservations (5 s a remote read; never edit inside it)
+    shoal lifecycle tidy <doc> [--dry-run]          # what a relaunch does: trim, commit, archive
     shoal lifecycle checkpoint <doc>                # bounded (15 s); a large directory reads "partial: N of M files"
     shoal lifecycle deep-pass <doc>                 # includes point_in_time/already_read/ files as archive candidates
     ```
