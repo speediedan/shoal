@@ -671,24 +671,32 @@ def _landed(plan: Plan, written: dict[str, str]) -> bool:
     return True
 
 
+def hook_commit(root: str, lc: dict, message: str, paths: list[str]) -> tuple[int, str]:
+    """Commit exactly `paths` through the repository's trusted hook, or `git commit --`: (exit code, both streams in
+    order). Raises subprocess.TimeoutExpired."""
+    hook = lc["values"]["hooks"]["commit"] if lc["trusted"] else ""
+    if hook:
+        # only the two placeholders are replaced, so any other brace in the hook (${VAR}, awk's {print}) is left as
+        # written; each expands already shell-quoted, so the template writes them unquoted
+        cmd = hook.replace("{message}", shlex.quote(message)).replace("{paths}", " ".join(shlex.quote(p) for p in paths))
+        argv = ["bash", "-c", cmd]
+    else:
+        argv = ["git", "-C", root, "commit", "-q", "-m", message, "--", *paths]
+    # both streams in one, in the order written: a pre-commit hook reports a failure on stdout and its notes on stderr
+    r = subprocess.run(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
+    return r.returncode, r.stdout
+
+
 def _commit(plan: Plan, message: str, written: dict[str, str]) -> str:
     """Commit exactly the plan's paths, through the trusted hook or `git commit --`; returns the new HEAD. A hook that
     fails after its commit landed (a push rejected after the commit, say) is a landed run with a note, not a refusal."""
     root, paths = plan.repo.root, plan.paths()
-    hook = plan.lc["values"]["hooks"]["commit"] if plan.lc["trusted"] else ""
+    what = "the commit hook exited" if plan.lc["trusted"] and plan.lc["values"]["hooks"]["commit"] else "git commit exited"
     why = ""
     try:
-        if hook:
-            # only the two placeholders are replaced, so any other brace in the hook (${VAR}, awk's {print}) is left as
-            # written; each expands already shell-quoted, so the template writes them unquoted
-            cmd = hook.replace("{message}", shlex.quote(message)).replace("{paths}", " ".join(shlex.quote(p) for p in paths))
-            argv, what = ["bash", "-c", cmd], "the commit hook exited"
-        else:
-            argv, what = ["git", "-C", root, "commit", "-q", "-m", message, "--", *paths], "git commit exited"
-        # both streams in one, in the order written: a pre-commit hook reports a failure on stdout and its notes on stderr
-        r = subprocess.run(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
-        if r.returncode:
-            why = f"{what} {r.returncode}: {_failure_excerpt(r.stdout)}{_keep_output(root, r.stdout)}"
+        rc, text = hook_commit(root, plan.lc, message, paths)
+        if rc:
+            why = f"{what} {rc}: {_failure_excerpt(text)}{_keep_output(root, text)}"
     except subprocess.TimeoutExpired:
         why = "the commit hook did not finish in 600 s"
     if not _landed(plan, written):

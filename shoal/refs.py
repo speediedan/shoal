@@ -426,7 +426,7 @@ COMPANION = re.compile(r"^(?P<stem>.+?)_(?:start(?:_[^/]*)?|plan_state)\.md$")
 
 def companion_log(root: str, tracked) -> str | None:
     """The companion log the start-doc contract recommends beside a start doc: `<stem>_log.md` for `<stem>_start*.md` or
-    `<stem>_plan_state.md`, and for a bare `plan_state.md` the directory's only `*_log.md`. Live by contract, linked or
+    `<stem>_plan_state.md`, and for a bare `plan_state.md` the directory's only `*_log.md`, else its `log.md`. Live by contract, linked or
     not: a role's own log is not an archive candidate while its start doc is a root."""
     d, b = posixpath.dirname(root), posixpath.basename(root)
     m = COMPANION.match(b)
@@ -435,7 +435,8 @@ def companion_log(root: str, tracked) -> str | None:
         return c if c in tracked else None
     if b == "plan_state.md":
         logs = [p for p in tracked if posixpath.dirname(p) == d and p.endswith("_log.md")]
-        return logs[0] if len(logs) == 1 else None
+        plain = posixpath.join(d, "log.md")
+        return logs[0] if len(logs) == 1 else plain if plain in tracked else None
     return None
 
 

@@ -400,7 +400,7 @@ def restore(doc_text: str, log_text: str, ids: list[str] | None = None) -> str:
 
 def log_path(doc: str) -> str | None:
     """The doc's companion log: `<stem>_log.md` beside `<stem>_plan_state.md` or `<stem>_start*.md`, for a bare
-    `plan_state.md` the directory's only `*_log.md`, else a log the doc declares (`Companion log: <name>_log.md`)."""
+    `plan_state.md` the directory's only `*_log.md`, else its `log.md`, else a log the doc declares (`Companion log: <name>_log.md`)."""
     d, b = os.path.dirname(doc), os.path.basename(doc)
     m = re.match(r"^(?P<stem>.+?)_(?:start(?:_[^/]*)?|plan_state)\.md$", b)
     if m and os.path.isfile(os.path.join(d, m.group("stem") + "_log.md")):
@@ -409,6 +409,8 @@ def log_path(doc: str) -> str | None:
         logs = sorted(f for f in os.listdir(d or ".") if f.endswith("_log.md"))
         if len(logs) == 1:
             return os.path.join(d, logs[0])
+        if os.path.isfile(os.path.join(d, "log.md")):
+            return os.path.join(d, "log.md")
     try:
         with open(doc, errors="replace") as fh:
             text = fh.read()

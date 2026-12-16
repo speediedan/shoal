@@ -4,7 +4,7 @@ whether that work is due. Advisory and read-only; it moves nothing, runs no hook
 
     shoal lifecycle deep-pass <start-doc> [--json]
 
-The pass is due every `[deep_pass] every_days` days or `every_restarts` restarts, whichever comes first. The last pass
+The pass is due every `[deep_pass] every_days` days or `every_restarts` restarts (0: days only), whichever comes first. The last pass
 is the last `Deep pass <UTC>:` line in the start doc's companion log (append-only, so the last marker is the last pass;
 one inside a fenced block, or with a time that does not parse, is skipped), and restarts since it are the log's
 `After ...` snapshot headings below that line. The report lists, for the role to
@@ -67,7 +67,7 @@ def due(log_text: str, every_days: float, every_restarts: int, now: float | None
     days = round((now - when) / 86400, 1)
     restarts = sum(1 for e in logentry.entries(log_text) if e["kind"] == "snapshot" and e["line"] > at + 1)
     why = [f"{days} days since (every {every_days})"] if days >= every_days else []
-    why += [f"{restarts} restarts since (every {every_restarts})"] if restarts >= every_restarts else []
+    why += [f"{restarts} restarts since (every {every_restarts})"] if every_restarts and restarts >= every_restarts else []
     out.update(last=m.group(1), days_since=days, restarts_since=restarts, previous_trend=m.group(2).strip(),
                due=bool(why), why="; ".join(why) or f"{days} days and {restarts} restarts since the last")
     return out

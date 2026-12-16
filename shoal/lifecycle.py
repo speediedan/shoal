@@ -51,7 +51,7 @@ KIND = {int: "a whole number", float: "a number", str: "a string", list: "a list
 # the least value each number may take: a cap or cadence of 0 makes every doc over its cap or every pass due at once, and
 # a negative age floor makes every file a candidate. min_age_days 0 means "now" and is a number of days, so a float.
 FLOORS = {("tiers", "header_max_lines"): 1, ("tiers", "header_max_bytes"): 1, ("tiers", "doc_max_bytes"): 1,
-          ("checkpoint", "min_age_days"): 0, ("deep_pass", "every_days"): 1, ("deep_pass", "every_restarts"): 1, ("cold", "warm_days"): 1,
+          ("checkpoint", "min_age_days"): 0, ("deep_pass", "every_days"): 1, ("deep_pass", "every_restarts"): 0, ("cold", "warm_days"): 1,
           ("cold", "after_checkpoints"): 1, ("instructions", "every_days"): 1, ("refs", "data_max_bytes"): 1}
 
 
@@ -195,6 +195,8 @@ def add_parser(sub) -> None:
     q.set_defaults(func=checkpoint.cmd_checkpoint)
     import deeppass
     deeppass.add_parser(s)
+    import tidy
+    tidy.add_parser(s)
     import retire_hooks
     retire_hooks.add_parser(s)
 
