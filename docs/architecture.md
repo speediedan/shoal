@@ -777,6 +777,39 @@ true, the GPUs, their peak utilization, the log's silence, the unit cap and the 
 was the guard, why, and to relaunch from the last resume-safe checkpoint with less CPU offload (sized from the jobs
 slice's MemoryHigh, not the host's RAM), a smaller model or batch, or on a host whose slice holds it.
 
+**The host out of memory.** The slice bounds shoal's jobs, not the host: what a session runs inline, a container or another
+user's build is in no job. `shoal/host_memory.py` covers the host as a whole, on the same fast path and from files only.
+The rule (`HostShort`): `MemAvailable` under `[jobs] host_guard_avail_frac` (25%) of RAM while every task stood still on
+memory (`/proc/pressure/memory`, the `full` running total) for at least `host_guard_stall_pct` (10%) of the time since the
+last tick. It uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
+The obvious rule, `full` avg10 at 40% or more for 4 s, fired in 47 spells over 188 hours of records from two hosts, nearly
+all of them one job reclaiming inside its own slice; this one fired only in the spells of that week that led to a global
+OOM kill or a host that stopped answering. Then:
+
+- the largest job is stopped when it is what fills the host: it holds at least a tenth of RAM and more than anything
+  outside the slice (`host_memory.others`: the sessions' units, containers, login scopes, other users). The kill is one
+  write to its `cgroup.kill` (`systemctl stop` only where that fails), since starting a process is what such a host cannot
+  do; the record, the job's verdict and the notices are those of a guard stop (`... because the HOST ran out of memory`).
+  The next stop waits 15 s for the memory to come back, not the cooldown;
+- otherwise nothing is stopped, and health pages `host-memory` naming what holds the memory. Four of that week's spells
+  were commands run inside a session; stopping the largest job would have cost a role its work and freed as little as 2.5
+  of 62 GiB.
+
+The sampler pins its own pages (`mlockall`, on fault only, where `RLIMIT_MEMLOCK` is 2 GiB or more), so that it does not
+wait for its own code to be read back from disk. It also reads the units that hold agent sessions (`[jobs] session_units`,
+default `shoal-claude.slice` and `openchamber.service`) against their own `memory.max`. What health reports goes to
+`<data_root>/_resources/<host>/memory-events.jsonl`, and the quorum turns the last hour of it into conditions, once each,
+from one shoal a host (`health.speaks_for_host`: the first live one by id):
+
+- `host-memory`, a page to the operator seat: the host short with no job to stop, a gap of more than 60 s between two of
+  the sampler's own records (the host stalled with it), or a sampler that has written nothing for 5 min;
+- `session-memory`, a note that wakes nobody: a session unit at 80% of its limit, or a process killed at it, with the
+  largest process, the role or session it works for (`priority.identify`) and its working directory. After a kill that
+  role gets a message too: the command belongs in a job unit.
+
+Low free swap is not a condition: the smaller of the two hosts spent 7.7% of that week under 5%, once for 5.8 hours,
+working normally. `[jobs] host_guard = false` turns the host rule off, `psi_guard = false` the whole guard.
+
 **A GPU job too large for the slice is refused at `job run`.** A job that asks for GPUs (`--needs gpu...`) and
 declares (`--memory-gib`), or last showed, more than `[jobs] gpu_job_slice_frac` (0.6, read on the launching host) of
 the target slice's MemoryHigh is refused (`JOB-REFUSED: this GPU job declares ... 25.0 GiB, more than 0.6 of

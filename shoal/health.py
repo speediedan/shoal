@@ -55,6 +55,9 @@ boundary), so a new instance restarts the ladder and one instance never escalate
   harness-missing    a harness CLI this host's roles need resolves nowhere                     page@30
   job-throttled      a job on this host whose cgroup's full memory pressure averages 50% or more over 60 s
                      (jobs.THROTTLE_FULL_PCT): a WARN line when first seen, a page if it stays so    page@30
+  host-memory        this host stalled or ran out of memory with no shoal job to stop, or its resource
+                     sampler stopped (host_memory.py); one shoal a host reports it                page@0
+  session-memory     the sessions' shared memory limit neared, or a command killed at it          note, and its role told
   claude-daemon      a Claude daemon or session a closing Herdr terminal would end (its HC_SCOPE)  page@10
   parked-live        a role recorded as parked has a running session, turn, client or ledger-watch   page@20
                      (park.live_while_parked): parked means none of them
@@ -193,6 +196,12 @@ LADDERS = {
     # a Claude daemon or session that carries a Herdr terminal's HC_SCOPE: closing that terminal ends it, and for the
     # daemon every session on the account (2026-11-25, twice). Nothing is wrong yet, so a page only after 10 min
     "claude-daemon": [(10, "page")],
+    # this host's memory as a whole (host_memory.py, written by `resources watch`): it stalled, ran out with no shoal job to
+    # stop, or the sampler that watches it stopped. One page each
+    "host-memory": [(0, "page")],
+    # an inline command near, or killed at, the memory limit the sessions share: a note to the operator seat, which wakes
+    # nobody, and for a kill a message to the role whose command it was
+    "session-memory": [(0, "page")],
     # parked means no session, so a parked role with one (resumed by hand, or its stop did not take) or with a watcher is
     # working out of everyone's sight. An unpark under way has a watcher before the spec says so: a page only after 20 min
     "parked-live": [(20, "page")],
@@ -206,7 +215,7 @@ RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
 HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "wakes-deferred", "watcher-dead", "host-silent",
                "host-name-clash", "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon",
-               "handover-deferred", "parked-live")
+               "handover-deferred", "parked-live", "host-memory", "session-memory")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -2679,6 +2688,47 @@ def throttled_jobs(spec: ShoalSpec, found: list | None = None) -> list[dict]:
     return out
 
 
+def speaks_for_host(spec: ShoalSpec) -> bool:
+    """Whether this shoal reports what concerns the host and no role of it: the first live shoal, by id, with a session
+    running here, so that several shoals on one host do not each page the same thing."""
+    import priority
+    for sid in sorted({r["sid"] for r in priority.known_roles()} | {spec.sid}):
+        try:
+            s = spec if sid == spec.sid else ShoalSpec.load(find_spec(sid))
+            if any(r.session and is_local(r, s) for r in s.roles):
+                return sid == spec.sid
+        except Exception:  # noqa: BLE001 - an unreadable spec speaks for nobody
+            continue
+    return False
+
+
+HOST_MEMORY_WINDOW_MIN = 60  # how far back the sampler's events are reported: health may have been stalled with the host
+SAMPLER_SILENT_MIN = 5
+
+
+def host_memory_checks(spec: ShoalSpec, directory: str = "", now: float | None = None) -> list[dict]:
+    """`host-memory` and `session-memory`: what `resources watch` recorded about this host in the last hour
+    (host_memory.events), one instance per event, and a sampler that wrote today or yesterday and has stopped."""
+    import host_memory
+    directory = directory or os.path.join(config.data_root(), "_resources")
+    now, host = time.time() if now is None else now, config.server()
+    evs = host_memory.events(directory, host, now - HOST_MEMORY_WINDOW_MIN * 60)
+    age = host_memory.last_record_age(directory, host, now)
+    if (not evs and (age is None or age < SAMPLER_SILENT_MIN * 60)) or not speaks_for_host(spec):
+        return []
+    def at(t): return iso(datetime.datetime.fromtimestamp(t, datetime.timezone.utc))
+    out = [{"slug": f"host:{host}", "key": f"{e['kind']}:{e.get('unit') or ''}:{e['ts']}", "since": at(float(e["ts"])),
+            "condition": "session-memory" if e["kind"].startswith("session-") else "host-memory",
+            "detail": f"{at(float(e['ts']))} {host_memory.event_text(e)}",
+            "owner": (e.get("top") or {}).get("owner", "") if e["kind"] == "session-oom" else ""} for e in evs]
+    if age is not None and age >= SAMPLER_SILENT_MIN * 60:
+        out.append({"slug": f"host:{host}", "condition": "host-memory", "key": f"silent:{at(now - age)}",
+                    "since": at(now - age),
+                    "detail": f"the resource sampler has written nothing for {round(age / 60)} min, so neither the jobs "
+                              f"guard nor the memory watch runs here: `systemctl --user status shoal-resources`"})
+    return out
+
+
 def host_beats(spec: ShoalSpec, led, state: dict, dry_run: bool = False) -> list[dict]:
     """Multi-host liveness of whole hosts. Every host with a live local role writes a `host-beat` system
     event at most every `host_beat_min` (its quorum is alive); home raises `host-silent` for another host
@@ -2857,6 +2907,10 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     conds += watched_checkouts(spec, dry_run)
     conds += orphaned_leases(spec)
     conds += throttled_jobs(spec)
+    try:
+        conds += host_memory_checks(spec)
+    except Exception as exc:  # noqa: BLE001 - the sampler's files never break a health run
+        acts.append(("health", "host-memory", f"skipped ({str(exc)[:80]})"))
     try:
         conds += capacity_freed(spec, view, state)
     except Exception as exc:  # noqa: BLE001 - a pool read never breaks a health run
@@ -3183,9 +3237,14 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 text = f"{c['slug']}: {c['detail']}"
                 ch = page_seats(spec, view, text, state, dry_run) if offline \
                     else page_operator(spec, text, state, dry_run, ladder=lad_key)
+            elif c["condition"] == "session-memory":
+                ch = page_operator(spec, f"{c['slug']}: {c['detail']}", state, dry_run, note=True)
+                if c.get("owner") and spec.role(c["owner"]) is not None and not dry_run:
+                    led.append(SYSTEM_WRITER, "msg", to=c["owner"], kind="health", text=c["detail"][:500])
+                    ch += f"; told {c['owner']}"
             elif c["condition"] in ("host-silent", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
-                                    "parked-live"):
+                                    "parked-live", "host-memory"):
                 send = page_user if c["condition"] in PERSONAL_CONDITIONS else page_operator
                 ch = send(spec, f"{c['slug']}: {c['detail']}", state, dry_run, ladder=lad_key)
             else:

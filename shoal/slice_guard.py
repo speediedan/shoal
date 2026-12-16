@@ -58,6 +58,14 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   samples, no GPUs it can tie to the job, no log) stops nothing. These checks run at most every STALL_CHECK_S, the stop shares
   the cooldown above, and the record (`stall`: true) says why, so the job's `wait`, its role and the operator read
   that the guard stopped it as stalled and what to relaunch with;
+- it STOPS the largest job when the HOST is about to stall and that job is what fills it (`host_tick`, the rule in
+  host_memory.HostShort; it reads no window, since the first seconds are all there are). Only a job holding at least
+  HOST_JOB_MIN_FRAC of RAM and more than anything outside the slice (host_memory.others: sessions' units, containers,
+  other users) is stopped, and through `cgroup.kill`, since starting a process is what such a host cannot do. Otherwise
+  nothing is stopped and the tick carries `host_short`, which health pages: on 2026-12-16 four of four spells came from
+  commands run inside a session, and the largest job (at one of them 2.5 GiB of 62) would have been stopped for nothing;
+  on 2026-12-12 a 35 GiB job was the cause, under three minutes before the host stopped answering for twenty. Its stops wait HOST_SETTLE_S
+  for the last one to free its memory, not the cooldown. `[jobs] host_guard = false` turns it off;
 - it tells the job's role (a ledger msg) and the operator (a health page), and emits a `job-guard-stop` event.
 
 Only a direct child of the slice whose name is a job unit (`shoal-*.service`) is ever stopped: never the slice itself,
@@ -72,6 +80,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config  # noqa: E402
+import host_memory  # noqa: E402
 import jobs  # noqa: E402
 
 SLICE_LOOKUP_S = 300.0  # how long a looked-up slice cgroup path is trusted before systemd is asked again
@@ -81,6 +90,8 @@ OWN_CAP_FRAC = 0.9      # a job at or above this share of its own memory.high is
 CHILD_STALL_MIN_PCT = 1.0  # a child's own full avg10 below this reads as not stalled (never picked, issue #347)
 RAISE_STEP = 1.5        # how far one raise lifts a throttled job's own memory.high
 RAISE_MIN = 1 << 30     # a raise smaller than this frees nothing worth a mail: told as before
+HOST_JOB_MIN_FRAC = 0.1  # a job holding less of the host's RAM than this is never why the host is short
+HOST_SETTLE_S = 15.0    # how long after a stop the host rule waits for the memory to come back
 HOST_KEEP_FRAC = 0.1    # the share of the host's RAM a raise leaves available
 GPU_SELECTORS = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 
@@ -230,7 +241,7 @@ def set_unit_memory(unit: str, high: int, mx: int | None) -> tuple[bool, str]:
     return r.returncode == 0, (r.stderr or r.stdout or "").strip()[-200:]
 
 
-def host_memory() -> dict:
+def host_memory_now() -> dict:
     import resource_usage
     return resource_usage.memory_observation()
 
@@ -242,7 +253,7 @@ class SliceGuard:
     delays the next sample."""
 
     def __init__(self, root: str | None = None, settings=None, stop=None, notify=None, lookup=None, samples=None,
-                 proc: str = "/proc", set_memory=None, memory=None):
+                 proc: str = "/proc", set_memory=None, memory=None, kill=None, uid: int | None = None):
         self.root = (root or jobs.cgroup_root()).rstrip("/")
         self._samples = samples or default_samples
         self.proc = proc
@@ -252,7 +263,10 @@ class SliceGuard:
                                                                name="slice-guard-notify").start())
         self._lookup = lookup or jobs.slice_cgroup
         self._set_memory = set_memory or set_unit_memory
-        self._memory = memory or host_memory
+        self._memory = memory or host_memory_now
+        self._kill = kill or host_memory.kill_cgroup
+        self.uid = uid
+        self.short = host_memory.HostShort(proc)
         self.cg, self.cg_at = "", None
         self.last_stop = None
         self.stops = 0
@@ -299,6 +313,9 @@ class SliceGuard:
             self.reset()
             self.stall_reset()
             return {}
+        acted = self.host_tick(s, now)  # before anything that asks systemd: it needs files only
+        if acted:
+            return acted
         d = self.slice_dir(now)
         stalled = self.stall_tick(d, s, now) if d else None
         psi = jobs.parse_pressure(_read(os.path.join(d, "memory.pressure"))) if d else {}
@@ -345,6 +362,29 @@ class SliceGuard:
         out["stop"] = self.act(d, pick, s, now, held)
         return out
 
+    def host_tick(self, s: dict, now: float) -> dict:
+        """The host rule (module doc): {"stop": record} when it stopped the job that fills the host, {"host_short": ...}
+        when the host is short and no job is why, else {}."""
+        short = self.short.tick(now, s)
+        if not short or not s.get("host", True) or (self.last_stop is not None and now - self.last_stop < HOST_SETTLE_S):
+            return {}
+        d = os.path.join(host_memory.user_base(self.root, self.uid), "shoal.slice", jobs.JOBS_SLICE)
+        mine = max(((host_memory.held(os.path.join(d, k)) or 0, k) for k in self.children(d)), default=(0, ""))
+        rest = host_memory.others(self.root, self.uid)
+        top, name = rest[0] if rest else (0, "")
+        ev = {"stall_pct": short["stall_pct"], "avail_bytes": short["avail_bytes"], "total_bytes": short["total_bytes"]}
+        if mine[1] and mine[0] >= HOST_JOB_MIN_FRAC * short["total_bytes"] and mine[0] >= top:
+            return {"stop": self.act(d, (mine[1], "host", 0), s, now, 0, dict(ev, host_short=True, held_bytes=mine[0]),
+                                     stop=lambda child: self.kill_job(d, child))}
+        why = f"{name} holds {jobs.gib(top)}" if top > mine[0] else "nothing here holds much of it"
+        if mine[1]:
+            why += f", the largest job {jobs.gib(mine[0])}"
+        return {"host_short": dict(ev, why=why)}
+
+    def kill_job(self, d: str, child: str) -> tuple[bool, str]:
+        ok, err = self._kill(os.path.join(d, child))
+        return (ok, err) if ok else self._stop(child)
+
     def stall_tick(self, d: str, s: dict, now: float):
         """The stalled-job rule (module doc): the stop record when it stopped a job this tick, else None. One file
         read per tick while the host is calm; the jobs are read at most every STALL_CHECK_S while it is not."""
@@ -376,7 +416,7 @@ class SliceGuard:
                     samples = []
             why = self.stalled(d, k, s, now, win, samples)
             if why:
-                why.update(threshold=s["stall_full"], window_s=round(win), host_full300=f300,
+                why.update(stall=True, threshold=s["stall_full"], window_s=round(win), host_full300=f300,
                            host_full300_max=round(self.stall_max, 1))
                 self.stall_seen.pop(k, None)
                 return self.act(d, (k, "stall", 0), s, now, held, why)
@@ -560,9 +600,10 @@ class SliceGuard:
                 best = (k, "memory", cur)
         return best
 
-    def act(self, d: str, pick, s: dict, now: float, held: float, why: dict | None = None) -> dict:
-        """Record why, stop the unit and tell its owner. `why` is a stall's evidence (stall_tick): the record then
-        carries `stall` and that evidence in place of the slice's pressure."""
+    def act(self, d: str, pick, s: dict, now: float, held: float, why: dict | None = None, stop=None) -> dict:
+        """Record why, stop the unit (`stop`, else self._stop) and tell its owner. `why` is the evidence of a stall
+        (stall_tick, with `stall`) or of a host out of memory (host_tick, with `host_short`): the record then carries it
+        in place of the slice's pressure."""
         child, how, n = pick
         unit = child[:-len(".service")]
         cdir = os.path.join(d, child)
@@ -583,14 +624,14 @@ class SliceGuard:
         if how == "pgscan":
             rec["pgscan_delta"] = n
         if why:
-            rec.update(why, stall=True)
+            rec.update(why)
             rec.pop("full10_max", None)  # the slice's avg10 played no part
         path = jobs.guard_path(unit, owner)
         try:
             jobs.write_guard(path, rec)  # before the stop: a waiter that sees the unit end reads why
         except OSError as exc:
             path, rec["record_error"] = "", str(exc)[:160]
-        ok, err = self._stop(child)
+        ok, err = (stop or self._stop)(child)
         self.last_stop = now
         self.reset()
         rec["stopped"] = ok

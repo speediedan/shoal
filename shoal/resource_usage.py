@@ -123,6 +123,7 @@ FAST_RETAIN_DAYS = 7    # compressed fast days kept (a busy host: about 100 MiB 
 FAST_MIN_MIB = 128      # an app.slice unit using less is folded into the record's `rest`
 SUMMARY_MIN = 15.0      # minutes between journal summaries
 TOP_PROCS = 5
+HOST_SHORT_REPEAT_S = 600.0  # quiet this long, the next tick short of memory is a new event
 DOCKER_RESCAN_S = 30.0  # how often the cgroup tree is walked for docker-*.scope cgroups
 
 
@@ -251,7 +252,10 @@ class FastSampler:
     With a `guard` (slice_guard.SliceGuard, which `watch` gives it on a host with the shoal package), each record also
     reads `shoal-jobs.slice`'s own memory pressure (`jobs_slice`, present while the slice runs; `above_s` while its
     full avg10 is at or above the guard's threshold), and the guard may stop the job thrashing it: the stop is logged
-    at once (`jobs_slice_guard_stop`) and counted in the summary (`guard_stops`)."""
+    at once (`jobs_slice_guard_stop`) and counted in the summary (`guard_stops`). It then also reads the units that hold
+    agent sessions (`sessions`: {"<unit>": {"use", "max", "oom", "top"}}, host_memory.Sessions), and appends what health
+    reports (host_memory.append_event): a unit near its limit or with a process killed there, the host out of memory with
+    no job to stop (`host_short` in the record), and a gap of more than host_memory.GAP_S between two of its own records."""
 
     def __init__(self, host, directory, proc="/proc", cgroup_root="/sys/fs/cgroup", retain_days=FAST_RETAIN_DAYS,
                  min_mib=FAST_MIN_MIB, guard=None):
@@ -262,6 +266,10 @@ class FastSampler:
         self._oom_prev = {}  # cgroup path -> the oom_kill count last read
         self.logged = set()
         self.guard, self.guard_stop, self.guard_told = guard, None, None
+        self.sessions, self.events, self._last_ts, self._short_at = None, [], None, None
+        if guard is not None:
+            import host_memory
+            self.sessions = host_memory.Sessions(cgroup_root, proc, getattr(guard, "uid", None))
         self.reset_window()
 
     def reset_window(self):
@@ -318,6 +326,7 @@ class FastSampler:
             errors.append(f"no cgroup memory readable under {self.root}")
         rec["top"] = top_processes(self.proc)
         self.guard_stop = self.guard_told = None
+        self.events = []
         if self.guard is not None:
             try:
                 g = self.guard.tick(now)
@@ -328,10 +337,28 @@ class FastSampler:
                 rec["jobs_slice"] = g["psi"]
             self.guard_stop = g.get("stop")
             self.guard_told = g.get("self_throttled")
+            try:
+                self._host_memory(rec, g.get("host_short"), now)
+            except Exception as exc:  # noqa: BLE001 - nor does what health reports
+                errors.append(f"host memory: {str(exc)[:160]}")
         if errors:
             rec["errors"] = errors
         self.new_ooms = self._fold(rec)
         return rec
+
+    def _host_memory(self, rec, short, now):
+        import host_memory
+        rec["sessions"], self.events = self.sessions.tick(config.session_units())
+        if self._last_ts is not None and now - self._last_ts > host_memory.GAP_S:
+            self.events.append({"kind": "gap", "seconds": round(now - self._last_ts), "from": round(self._last_ts, 1),
+                                "avail_mib": rec["mem"].get("avail_mib"), "full10": rec["psi"].get("full10")})
+        self._last_ts = now
+        if short:
+            rec["host_short"] = {"stall_pct": short["stall_pct"], "why": short["why"]}
+            if self._short_at is None or now - self._short_at > HOST_SHORT_REPEAT_S:  # one event a spell, not one a tick
+                self.events.append({"kind": "host-short", "stall_pct": short["stall_pct"], "why": short["why"],
+                                    "avail_mib": _mib(short["avail_bytes"])})
+            self._short_at = now
 
     def _fold(self, rec):
         w = self.win
@@ -383,6 +410,12 @@ class FastSampler:
             log({"oom_kill": {"ts": rec["ts"], "cgroups": self.new_ooms, "mem": rec["mem"], "psi": rec["psi"]}})
         if self.guard_stop:  # as decisive: the journal says which job the guard stopped, and why
             log({"jobs_slice_guard_stop": self.guard_stop})
+        for ev in self.events:
+            import host_memory
+            ev = {"ts": rec["ts"], **ev}
+            log({"host_memory": ev})
+            with contextlib.suppress(OSError):  # the journal line above has it
+                host_memory.append_event(self.dir.parent, self.host, ev)
         if self.guard_told:  # a job at its own cap: told, not stopped (slice_guard.own_cap)
             log({"jobs_slice_guard_own_cap": self.guard_told})
         return rec
@@ -853,7 +886,7 @@ REEXEC_TRIED_MAX = 32
 PREFLIGHT_TIMEOUT_S = 60
 # what the sampler imports, at once or lazily per sample: each must import cleanly before it re-executes onto them
 PREFLIGHT_MODULES = ("resource_usage", "config", "pool", "pool_cli", "pool_metrics", "pool_reserve", "agent_rotation",
-                     "jobs", "maintenance", "roles", "role_time_adapters", "slice_guard", "gpu_watch")
+                     "jobs", "maintenance", "roles", "role_time_adapters", "slice_guard", "host_memory", "gpu_watch")
 
 
 def code_files(directory=None):
@@ -988,8 +1021,13 @@ def watch(a, stop=None):
                         getattr(a, "cgroup_root", "/sys/fs/cgroup"), getattr(a, "fast_retain_days", FAST_RETAIN_DAYS),
                         getattr(a, "fast_min_mib", FAST_MIN_MIB), guard=slice_guard(a)) if fast_s > 0 else None)
     summary_s = float(getattr(a, "summary_min", SUMMARY_MIN) or 0) * 60
+    locked = ""
+    if fast is not None and fast.guard is not None:
+        import host_memory
+        locked = host_memory.lock_memory()
     log({"resources_watch_start": {"host": a.host, "directory": str(a.directory), "interval_s": a.interval,
-                                   "fast_interval_s": fast_s, "summary_min": summary_s / 60}})
+                                   "fast_interval_s": fast_s, "summary_min": summary_s / 60,
+                                   **({"memory": locked} if locked else {})}})
     failed, done, halt = [], threading.Event(), threading.Event()
     counts = {"full": 0}
     code = None if getattr(a, "no_reexec", False) else CodeWatch(time.monotonic())

@@ -64,6 +64,11 @@ Each fast record is one compact JSON line in `<data_root>/_resources/<host>/fast
 - `jobs_slice`: `shoal-jobs.slice`'s own `memory.pressure` (`some10`, `full10`, percent), present while the slice
   runs, with `above_s` while its `full` avg10 is at or above the memory guard's threshold (the jobs-slice memory
   guard, [architecture](architecture.md), "Job memory ceilings"). Absent on a copied standalone sampler.
+- `sessions`: with the guard, each unit that holds agent sessions: `use` (anon) against `max`, in MiB, `oom` (its
+  `oom_kill` count) and, from 80% of the limit, `top`, its largest process. `host_short` is there while the host is out
+  of memory and no job is why. Both, and a gap of more than 60 s between two records, go to `memory-events.jsonl` beside
+  these files and to the journal (`host_memory`), where health finds them ([architecture](architecture.md), "The host out
+  of memory").
 - `errors`: present only when a read failed. A value that could not be read is absent, never zero.
 
 The first record of a new UTC day gzips the closed days (`fast-YYYYMMDD.jsonl.gz`) and removes compressed days
