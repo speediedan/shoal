@@ -410,14 +410,38 @@ def cmd_msg(a) -> int:
     hint = _gpu_wait_hint(spec, led, target, by, a.kind)
     if hint:
         print(hint)
-    if target is not None and by not in ("user",) + SYSTEM_WRITERS and re.search(r"#\d+", a.text or ""):
-        # FM-4 (measured 2026-10-08): a lane delegated seven items to an assigned reviewer by mail
-        print(f"note: this is mail. {a.to} reads it at its next `next`; it is not woken by it"
-              + (" (workwake)" if (spec.features or {}).get("workwake") else "")
-              + (f", and as fill={target.fill} it can take only items offered or handed to it" if target.fill != "self" else "")
-              + f". To pass an item you hold: `release --item <repo#n> --kind handoff --to {a.to}` (wakes it, and it "
-              f"may claim). An item you do not hold needs a user offer: record an ask.")
+    note = _item_mail_note(spec, led, target, by, ev)
+    if note:
+        print(note)
     return 0
+
+
+def _item_mail_note(spec, led, target, by: str, ev: dict) -> str:
+    """What a role's msg that names an item does not do: hand that item over (FM-4, measured 2026-10-08: a lane
+    delegated seven items to an assigned reviewer by mail). Plain mail does not wake the target either. A request with
+    an ack does, and so does any msg to a role whose session-blocked wait names the sender: there the note is only for
+    a target that cannot claim the item itself, and it does not say "mail" (measured 2026-12-16: a lead was told that
+    its request woke no one while both roles started within two minutes). '' when there is nothing to say."""
+    if target is None or by in ("user",) + SYSTEM_WRITERS or not re.search(r"#\d+", ev.get("text") or ""):
+        return ""
+    wakes = ev.get("kind") == "request" and bool(ev.get("ack"))
+    if not wakes:
+        try:
+            from ledger_watch import holder_mail_wakes
+            wakes = holder_mail_wakes(View(led, spec), target.slug, ev)
+        except Exception:  # noqa: BLE001 - a note never fails a message
+            pass
+    if wakes and target.fill == "self":
+        return ""
+    takes = f"as fill={target.fill} it can take only items offered or handed to it"
+    if wakes:
+        head = f"note: this wakes {target.slug} between turns, but hands over no item: {takes}"
+    else:
+        head = (f"note: this is mail. {target.slug} reads it at its next `next`; it is not woken by it"
+                + (" (workwake)" if (spec.features or {}).get("workwake") else "")
+                + (f", and {takes}" if target.fill != "self" else ""))
+    return (head + f". To pass an item you hold: `release --item <repo#n> --kind handoff --to {target.slug}` (wakes it, "
+            f"and it may claim). An item you do not hold needs a user offer: record an ask.")
 
 
 def _gpu_wait_hint(spec, led, target, by: str, kind: str) -> str:

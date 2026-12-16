@@ -1514,6 +1514,12 @@ check "up is fill=assigned: it works only items offered or handed to it" $Q --sl
   --next app#9971 --blocked "app#9971=up:app#9971"
 OUT=$($H msg --shoal $SID --spec "$SPEC" --by tl --to up --no-sync --text "no item named here" 2>&1)
 ! grep -q "note: this is mail" <<<"$OUT" || fail "mail note printed for a msg naming no item :: $OUT"
+# a request with an ack does wake its target: the note never calls it mail, and to an assigned role it still says
+# that the item is not handed over (measured 2026-12-16: a lead was told its request woke no one)
+OUT=$($H msg --shoal $SID --spec "$SPEC" --by tl --to up --no-sync --kind request --ack --text "please review app#9971" 2>&1)
+! grep -q "this is mail" <<<"$OUT" || fail "a request with an ack was called mail :: $OUT"
+grep -q "note: this wakes up between turns, but hands over no item: as fill=assigned" <<<"$OUT" \
+  || fail "a request naming an item to an assigned role should say it hands nothing over :: $OUT"
 # once the maintainer offers it, the same blocker is accepted
 check "offered app#9971:review to up" $H offer --shoal $SID --spec "$SPEC" --to up --item app#9971:review --no-sync
 check "status=active" $Q --slug tl --active app#9970:fix --next app#9971 --blocked "app#9971=up:app#9971"
@@ -1527,6 +1533,9 @@ python3 - "$SPEC" <<'PY2'
 import json,sys; p=sys.argv[1]; d=json.load(open(p)); [r.update(fill="self") for r in d["roles"] if r["slug"]=="up"]
 json.dump(d,open(p,"w"),indent=1)
 PY2
+OUT=$($H msg --shoal $SID --spec "$SPEC" --by tl --to up --no-sync --kind request --ack --text "please take app#9972" 2>&1)
+! grep -q "^note:" <<<"$OUT" || fail "a request to a role that can claim the item needs no note :: $OUT"
+check "note: this is mail. up reads it" $H msg --shoal $SID --spec "$SPEC" --by tl --to up --no-sync --text "see app#9972"
 check "status=active" $Q --slug tl --active app#9970:fix --next app#9972 --blocked "app#9972=up:app#9972"
 python3 - "$SPEC" <<'PY2'
 import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["features"].pop("blockers",None); json.dump(d,open(p,"w"),indent=1)

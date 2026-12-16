@@ -133,7 +133,8 @@ export S=<id> SPEC=<path to the group's spec>
   waiting (between turns). A notice that a resource a waiting peer needs is free (a GPU, a released reservation)
   goes that way; as plain `info` mail it is read only at the peer's next boundary (measured 2026-12-02: a role
   slept about 4 h beside a free GPU a peer had mailed it about). `msg` prints a one-line hint when plain mail
-  goes to a role in a research wait. A role in a GPU wait is also woken by health itself when GPUs free on a pool
+  goes to a role in a research wait, and a note when a message names an item its target cannot take from it: a
+  message never hands an item over. A role in a GPU wait is also woken by health itself when GPUs free on a pool
   host (`capacity-freed`, below).
 
 - A role's recorded asks as the question sets it will raise (live PR labels):
