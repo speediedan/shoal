@@ -678,14 +678,17 @@ def deliver_page(spec: ShoalSpec, text: str) -> str:
     return "".join(out)
 
 
-def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, limit: int = 500, outside: str = "") -> str:
+def page_user(spec: ShoalSpec, text: str, state: dict, dry_run: bool = False, limit: int = 500, outside: str = "",
+              ladder: str = "") -> str:
     """A maintainer page is one ledger msg to `user`, cut at `limit`; deferred while the maintainer is offline. `outside`
-    is what the page channels (an issue, a push service) get instead, for a text that must not leave the ledger."""
+    is what the page channels (an issue, a push service) get instead, for a text that must not leave the ledger. `ladder`
+    is the key of the ladder that pages: kept with a deferred page, so the return sends it only if that still holds."""
     from ledger import Ledger, View
     led = Ledger(spec.sid, root=spec.ledger_dir)
     view = View(led, spec)
     if view.user_offline() is not None:
-        state.setdefault("deferred_pages", []).append({"ts": iso(), "text": text[:400]})
+        state.setdefault("deferred_pages", []).append({"ts": iso(), "text": text[:400],
+                                                       **({"ladder": ladder} if ladder else {})})
         return "deferred (user offline)"
     if dry_run:
         return "page (dry-run)"
@@ -1252,7 +1255,8 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
         for request in view.unacked_to(slug):
             out.append({"slug": slug, "condition": "unacked-work", "key": f"request:{request['id']}",
                         "since": request["ts"], "detail": f"operational request {request['id']} from "
-                        f"{request['by']} needs a linked acknowledgment (msg --re {request['id']})"})
+                        f"{request['by']} needs a linked acknowledgment (msg --re {request['id']})",
+                        "no_page": view.answered_unlinked(request)})
         for o in view.queue(slug):
             if o["ts"] < boundary:  # strictly older: a same-second offer cannot have been seen
                 continue
@@ -2803,7 +2807,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 holds[slug_] = {}
         return holds[slug_]
     for c in conds:
-        k = f"{c['slug']}|{c['condition']}|{c['key']}"
+        k = lad_key = f"{c['slug']}|{c['condition']}|{c['key']}"
         live_keys.add(k)
         lad = ladders.setdefault(k, {"since": c["since"] if not c.get("first_seen") else iso(), "step": 0})
         a = age_min(lad["since"]) or 0.0
@@ -2819,6 +2823,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             steps = LADDERS["quota-handoff"]
         else:
             steps = LADDERS[c["condition"]]
+        if c.get("no_page"):  # its recipient has written to the sender since: still woken to link it, nobody is paged
+            steps = [x for x in steps if x[1] != "page"]
         if c["condition"] in wake_off:  # features.health.wake_off: this condition pages, never wakes
             steps = [x for x in steps if x[1] != "wake"]
         hold = hold_of(c["slug"]) if c["condition"] not in HOLD_EXEMPT else {}
@@ -3043,7 +3049,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             elif c["condition"] in ("host-silent", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
                                     "parked-live"):
-                ch = page_user(spec, f"{c['slug']}: {c['detail']}", state, dry_run)
+                ch = page_user(spec, f"{c['slug']}: {c['detail']}", state, dry_run, ladder=lad_key)
             else:
                 hold = hold_of(c["slug"])
                 try:
@@ -3060,7 +3066,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                        else f"woken {lad['step']}x, but its watcher has held its wakes undelivered since {work['since']}: "
                        f"its session has background work in flight" if work
                        else f"woken {lad['step']}x without effect")
-                ch = page_user(spec, f"{c['slug']}: {c['detail']} ({how})", state, dry_run)
+                ch = page_user(spec, f"{c['slug']}: {c['detail']} ({how})", state, dry_run, ladder=lad_key)
             if action == "restart" and ch.startswith("FAILED") and role_ is not None and not dry_run:
                 # it stays due: the ladder keeps this step, tried again after its backoff (restart_gate); paged with
                 # the error after RESTART_FAIL_PAGE failures in a row
@@ -3136,8 +3142,13 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         acts.append(("health", "sign-in limit", f"skipped ({str(exc)[:80]})"))
     if view.user_offline() is None and state.get("deferred_pages"):
         dp = state.pop("deferred_pages")
-        acts.append(("user", "deferred pages", page_user(spec, f"{len(dp)} pages deferred while offline: "
-                                                          + " | ".join(p["text"][:120] for p in dp), state, dry_run)))
+        # a page whose condition has cleared since is news of nothing (2026-12-16: five pages sent at a return named
+        # requests that had all been answered, the last one nine hours before)
+        due = [p for p in dp if not p.get("ladder") or p["ladder"] in live_keys]
+        gone = f" ({len(dp) - len(due)} more settled meanwhile)" if len(due) < len(dp) else ""
+        acts.append(("user", "deferred pages", page_user(
+            spec, f"{len(due)} pages deferred while offline{gone}: " + " | ".join(p["text"][:120] for p in due),
+            state, dry_run) if due else f"none sent: {len(dp)} deferred, all settled meanwhile"))
     if view.freeze() is None:
         try:  # after the ladders: a condition raised this run keeps its role out, and nothing above acts on a stopped session
             import park

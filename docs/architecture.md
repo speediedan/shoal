@@ -1243,7 +1243,7 @@ sent an `unacked-work` wake 2 s later, and two sessions held the role). The new 
 
 | condition | evidence | ladder (minutes) |
 | --- | --- | --- |
-| `unacked-work` | an unacknowledged operational request in any status, an offer to an idle role, a `--now` offer, or an outstanding wake request | wake 10, wake 30, page 60 |
+| `unacked-work` | an unacknowledged operational request in any status, an offer to an idle role, a `--now` offer, or an outstanding wake request | wake 10, wake 30, page 60 (no page for a role's request whose recipient has written to its sender since, unlinked) |
 | `wait-resolved` | a checkable wait target is no longer pending, or every reservation a research wait on a `time:` target names in its holder has ended (`state.named_ended`); a `job:` wait whose job ended while the role's other jobs run here names them (`jobs.running_siblings`), so the role re-points its wait | wake 15, restart 60 |
 | `capacity-freed` | a role in a GPU wait, and a device another role's reservation, a lease holder or a queued ticket held at the last run is free now on a pool host where enough stand free for its need, counting only cards as large as those on the host its own request waits on (§6, "GPU capacity freed elsewhere"); not for a role whose named reservations are all its own and granted, nor for a holder this wait was already told of on that host; keyed by role and freeing event, live while a freed device stays free; not held by `wake_gap_min` | wake at sighting, once |
 | `wait-validity` | any CI, lease or job wait (not `upstream`, and under wait discipline not one whose target is confirmed pending), every `validity_wake_min` (default 90); the ladder is keyed by the target, so re-declaring the same wait keeps escalating | wake, wake, restart, one interval apart |
@@ -1843,7 +1843,8 @@ lands, as one channel string or a list of them: `"gh-issue:<owner/repo>#<n>"` al
 that issue (the inbox, reaching the maintainer through GitHub notifications), and
 `"ntfy:<target>"` also publishes to an ntfy topic (a full URL, a `<host>/<topic>`, or a bare
 topic on ntfy.sh; an access token rides `$SHOAL_NTFY_TOKEN`, never the spec), which reaches the
-maintainer's phone through the ntfy app. Pages are deferred while the maintainer is offline.
+maintainer's phone through the ntfy app. Pages are deferred while the maintainer is offline, and at the return a deferred
+page whose ladder has cleared since is counted, not sent.
 
 The lanes and pipeline sensors route through the same adapters: pipeline starvation wakes the
 roles waiting on remote CI, and a harness server respawn wakes every opencode role.
@@ -1858,7 +1859,10 @@ by `--re <request-id>` before returning to a long wait, including when the actio
 maintainer grant. Only a response from that recipient clears it: a mail cursor, queue write or
 third-party response cannot. The maintainer's side counts as one sender: a request signed `user` (the maintainer, or an
 operator seat signing for them) is cleared by the recipient's linked reply to `user` or to any seat's `ext:<label>`, and
-a seat's `ext:` request by one to `user` (`View.acknowledged`). No new timer, health condition or persistent flag is introduced. A role's `job wait` monitor, on any
+a seat's `ext:` request by one to `user` (`View.acknowledged`). A role's request whose recipient has since written to
+its sender in a message linked to nothing is most likely answered: it stays open and its recipient is still woken, but it
+does not page the maintainer (`View.answered_unlinked`; not for a request of the maintainer's side, nor for a
+`session-blocked` wait's). `msg` names the open requests such a message leaves unlinked. No new timer, health condition or persistent flag is introduced. A role's `job wait` monitor, on any
 job, also yields at the role's declared rescan deadline, with exit 75 and `RESCAN-DUE`; the job unit
 continues. This frees the session to read retained wakes, revalidate the wait and re-arm the monitor,
 instead of keeping a background task in flight indefinitely. Local and SSH job monitors share this

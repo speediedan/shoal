@@ -86,6 +86,7 @@ python3 "$TESTD/test_parked.py" || fail "parked means no session, and every unpa
 python3 "$TESTD/test_move_role.py" || fail "move-role: a role changes shoals with its open work, and any interruption is finished by a re-run (tests/test_move_role.py)"
 python3 "$TESTD/test_netwait.py" || fail "the first unit runs after a boot wait for the network, no other run does (tests/test_netwait.py)"
 python3 "$TESTD/test_wakes_deferred.py" || fail "wakes held for a session's own background work: an artifact watch is none, proven-over work delivers, a long hold is paged once (tests/test_wakes_deferred.py)"
+python3 "$TESTD/test_unlinked_reply.py" || fail "an answer without its link pages nobody, a return sends only the pages that still hold (tests/test_unlinked_reply.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"
 python3 "$TESTD/test_compaction_window.py" || fail "a Claude session is started with a compaction window above its handover limit, and context-report uses measured starts and counts compactions (tests/test_compaction_window.py)"
 
@@ -3139,7 +3140,7 @@ want = (f"an interactive client (pid {ME}, `codex resume <thread>`, opened from 
         "detach it (exit the client) so the watcher can deliver")
 assert conds[0]["detail"] == want, conds[0]["detail"]
 PAGES = []
-health.page_user = lambda spec, text, state, dry_run=False: PAGES.append(text) or "page"
+health.page_user = lambda spec, text, state, dry_run=False, **kw: PAGES.append(text) or "page"
 health.host_beats = lambda *a, **k: []
 health.claude_busy = lambda: {}
 COND = []
@@ -3238,7 +3239,7 @@ assert lw.card_client(ME, spec.sid, "up", (THREAD,)) == (0, "")
 KILLS, PAGES = [], []
 health.signal_client = lambda pid: KILLS.append(pid)
 health.client_gone = lambda pid: pid in KILLS
-health.page_user = lambda spec, text, state, dry_run=False: PAGES.append(text) or "page"
+health.page_user = lambda spec, text, state, dry_run=False, **kw: PAGES.append(text) or "page"
 health.host_beats = lambda *a, **k: []
 health.claude_busy = lambda: {}
 SIDE, COND = {}, []
@@ -3491,7 +3492,7 @@ SIDE["up"]["held_since"] = ago(20)
 assert "question-held" not in {c["condition"] for c in health.evaluate(spec, View(led, spec), {})}, "threshold"
 SIDE["up"] = WITH_CLIENT
 PAGES, SEATS = [], []
-health.page_user = lambda spec, text, state, dry_run=False: PAGES.append(text) or "page"
+health.page_user = lambda spec, text, state, dry_run=False, **kw: PAGES.append(text) or "page"
 health.tell_seat = lambda label, text: SEATS.append((label, text)) or "woken: deliver"
 health.host_beats = lambda *a, **k: []
 health.claude_busy = lambda: {}
@@ -3644,7 +3645,7 @@ while health.restart_lock_held(spec.sid, "up") and time.time() < end:
 with open(rec["log"], "a") as fh:
     fh.write("consumer up: brief -> x\n  FAIL: auto-launch failed: claude --bg failed for 'up': no claude executable\n")
 PAGES = []
-health.page_user = lambda spec_, text, state, dry_run=False: PAGES.append(text) or "page"
+health.page_user = lambda spec_, text, state, dry_run=False, **kw: PAGES.append(text) or "page"
 health.host_beats = lambda *a, **k: []
 health.claude_busy = lambda: {}  # the listing failed, or the session is stopped: not running either way
 health.evaluate = lambda spec_, view, cbusy: [dict(c) for c in COND]

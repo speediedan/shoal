@@ -410,10 +410,27 @@ def cmd_msg(a) -> int:
     hint = _gpu_wait_hint(spec, led, target, by, a.kind)
     if hint:
         print(hint)
-    note = _item_mail_note(spec, led, target, by, ev)
-    if note:
-        print(note)
+    for note in (_item_mail_note(spec, led, target, by, ev), _unlinked_note(spec, led, target, by, ev)):
+        if note:
+            print(note)
     return 0
+
+
+def _unlinked_note(spec, led, target, by: str, ev: dict) -> str:
+    """A role's message to another that is linked to nothing, while that role has requests open with it: if it answers
+    one, nothing says so, and the request is chased on (2026-12-16: a lead answered its peers' requests in plain messages,
+    and they stayed open). Names them, so that the link costs one short ack. '' when there is nothing to say."""
+    if target is None or ev.get("re") or by in ("user",) + SYSTEM_WRITERS:
+        return ""
+    try:
+        open_ = [m for m in View(led, spec).unacked_to(by) if m.get("by") == target.slug]
+    except Exception:  # noqa: BLE001 - a note never fails a message
+        return ""
+    if not open_:
+        return ""
+    ids = ", ".join(m["id"] for m in open_[-5:]) + (f" and {len(open_) - 5} older" if len(open_) > 5 else "")
+    return (f"note: {target.slug} still has {len(open_)} request(s) open with you ({ids}), and this message links to none. "
+            f"If it answers one, close it: `msg --to {target.slug} --kind ack --re <id> --text answered`.")
 
 
 def _item_mail_note(spec, led, target, by: str, ev: dict) -> str:
