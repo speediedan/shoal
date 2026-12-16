@@ -381,7 +381,7 @@ export S=<id> SPEC=<path to the group's spec>
     ```bash
     shoal claude-daemon status
     shoal claude-daemon install --dry-run
-    shoal claude-daemon install
+    shoal claude-daemon install                        # also sets the sessions' shared memory limit; run it again after changing it
     shoal claude-daemon takeover --account <account>   # move an on-demand daemon that is live now; sessions keep running
     ```
 
