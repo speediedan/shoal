@@ -271,3 +271,10 @@
 # limit: a role whose limit is above the compaction point is never handed over.
 # [handover]
 # claude_compact_k = 600
+
+# The memory limit shared by every Claude session of this host's daemon services and the commands they run inline
+# (`shoal-claude.slice`, written by `shoal claude-daemon install`; run it again after a change). At the limit the kernel
+# kills the largest process, so leave the sessions (about 0.25 GiB each) plenty of room. Default 25% of the host's
+# memory; 0 for no limit.
+# [claude_daemon]
+# slice_memory_max = "16G"

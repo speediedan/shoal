@@ -242,6 +242,9 @@ def claude_daemons(d: Doc) -> None:
         if os.path.isdir(os.path.join(home, "daemon")):
             level, line = claude_daemon.report(a)
             getattr(d, level)(f"claude daemon {accounts.name('claude', a)}", line)
+    level, line = claude_daemon.slice_report()
+    if level:
+        getattr(d, level)("claude session memory", line)
 
 
 def provider_failures(session_ids: list[str], hours: float = 24) -> dict:

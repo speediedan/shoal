@@ -338,6 +338,18 @@ def claude_compact_k() -> int:
     return max(k, 100) if k > 0 else 0
 
 
+CLAUDE_SLICE_MAX = "25%"
+
+
+def claude_slice_max():
+    """`[claude_daemon] slice_memory_max` in the host config: the MemoryMax of `shoal-claude.slice`, which holds every
+    Claude session of the host's daemon services and every command they run inline. As given (jobs.py and
+    claude_daemon.py read sizes with pool.memory_size); default 25% of the host's memory, 0 for no limit."""
+    v = file_values().get("claude_daemon")
+    v = v.get("slice_memory_max") if isinstance(v, dict) else None
+    return CLAUDE_SLICE_MAX if v is None else v
+
+
 def lease_cmd() -> str:
     return _path(_get("lease_cmd", names("LEASE_CMD") + ("GPU_LEASE_CMD",), ""))
 

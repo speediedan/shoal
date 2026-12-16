@@ -177,6 +177,8 @@ same turn. Headless Codex and Muse roles leave their detached watcher to SHOAL. 
 
 Run long local work such as test suites and renders in a job unit
 (`shoal job run --shoal <id> --slug <you> --name <n> -- <cmd>`). Record a `job:<n>` wait.
+Always use one for anything with a process pool, or that may pass about 2 GiB of memory, however short it is: a
+command run inline shares its memory limit with every session on the host, and without a limit it can take the host down.
 On a harness with a completion callback, a background `shoal job wait` can deliver the result.
 In a headless turn, leave delivery to SHOAL's watcher and collect the result on wake.
 Work needing a shared resource runs under the lease provider (`providers.md`).

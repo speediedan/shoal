@@ -1661,7 +1661,18 @@ service has held an account, `run` takes it back from an on-demand daemon by its
 `KillMode=process`: stopping, restarting or uninstalling it never stops a daemon or a session (`claude daemon stop --any`
 does), and `OOMPolicy=continue`, so one session's OOM kill does not stop the rest.
 
-`shoal claude-daemon status` and `doctor` print each account's daemon pid, origin and cgroup: `WARN` for one started on
+**The sessions share one memory limit.** A command a session runs inline (its Bash tool, not a job unit) lives in the
+daemon's cgroup, outside `shoal-jobs.slice` and its limits. On 2026-12-16 a six-worker pool run that way grew to about
+40 GiB in two minutes and stalled a 62 GiB host for nine, until it ended. `claude-daemon install` therefore writes
+`shoal-claude.slice` with `MemoryMax` from `[claude_daemon] slice_memory_max` in the host config (default 25% of the
+host's memory, 0 for none) and `MemorySwapMax=0`, and applies both to the running slice. At the limit the kernel reclaims
+page cache, then kills the largest process in the slice: measured on a throwaway slice with two stand-in sessions and a
+four-worker runaway, one worker was killed 1.5 s in, its pool ended with `BrokenProcessPool`, and neither session paused
+more than 0.21 s. There is no `MemoryHigh`: it would slow every session down with the command. The kernel goes by size, so
+many small processes can still cost a session; work with a process pool, or past about 2 GiB, belongs in a job unit.
+
+`shoal claude-daemon status` and `doctor` print what the slice holds against its limit (`WARN` with no limit, past 80%, or
+after a kill), and each account's daemon pid, origin and cgroup: `WARN` for one started on
 demand and for a daemon or session that carries a token. Health pages the second (`claude-daemon`).
 
 **A watcher's own scope.** A Claude role arms its `ledger-watch` from a Bash call in its own session, and `setsid` gives

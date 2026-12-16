@@ -271,9 +271,78 @@ def unit_text() -> str:
             f"[Install]\nWantedBy=default.target\n")
 
 
+def slice_max() -> str:
+    """The slice's MemoryMax as a systemd size, "" for no limit."""
+    import pool
+    size = pool.memory_size(config.claude_slice_max())
+    if size is None:
+        print(f"(host config [claude_daemon] slice_memory_max={config.claude_slice_max()!r} is not a size: "
+              f"kept {config.CLAUDE_SLICE_MAX})", file=sys.stderr)
+        return config.CLAUDE_SLICE_MAX
+    return size
+
+
+def slice_text(mx: str) -> str:
+    """The slice's unit file. Every session of the host and every command a session runs inline share this cgroup. With
+    no limit, one inline command took a 62 GiB host down for nine minutes (2026-12-16). At MemoryMax the kernel reclaims
+    page cache, then kills the largest process of the slice: the runaway command, not a session (about 0.25 GiB each).
+    No MemoryHigh, which would slow every session down with the command, and no swap, so the kill comes at once."""
+    return (f"{MARK}\n[Unit]\nDescription=shoal Claude sessions (shared memory limit)\n[Slice]\n"
+            + (f"MemoryMax={mx}\nMemorySwapMax=0\n" if mx else ""))
+
+
+def write_slice(dry_run: bool = False) -> int:
+    """Write the slice file and apply its limit to the running slice (a daemon-reload alone leaves a running slice's
+    cgroup at its old limits). A file without MARK is the operator's and is left alone. 1 when the limit did not take."""
+    import jobs
+    d, live = jobs.systemd_user_dir()
+    path, mx = os.path.join(d, SLICE), slice_max()
+    text, cur = slice_text(mx), _read(path)
+    if cur and not cur.startswith(MARK):
+        print(f"{path} was not written by shoal: left alone")
+        return 0
+    if dry_run:
+        print(f"[dry-run] {path}\n{text}", end="")
+        return 0
+    os.makedirs(d, exist_ok=True)
+    with open(path + ".tmp", "w") as fh:
+        fh.write(text)
+    os.replace(path + ".tmp", path)
+    print(f"wrote {path} (MemoryMax={mx or 'off'})")
+    if not live:
+        return 0
+    _systemctl("daemon-reload")
+    r = _systemctl("set-property", "--runtime", SLICE, f"MemoryMax={mx or 'infinity'}",
+                   f"MemorySwapMax={'0' if mx else 'infinity'}")
+    if r.returncode:
+        print(f"LIMIT NOT APPLIED to the running {SLICE}: {(r.stderr or '').strip()[-200:]}")
+    return 1 if r.returncode else 0
+
+
+def slice_report(root: str = "/sys/fs/cgroup") -> tuple[str, str]:
+    """(ok | info | warn, one line) about the memory the host's Claude sessions share; ("", "") when the slice is not
+    running."""
+    cg = _systemctl("show", "-p", "ControlGroup", "--value", SLICE).stdout.strip()
+    cur, mx = (_read(f"{root}{cg}/memory.{k}").strip() if cg else "" for k in ("current", "max"))
+    if not cur.isdigit():
+        return "", ""
+    stat, events = (dict(ln.split() for ln in _read(f"{root}{cg}/memory.{k}").splitlines() if len(ln.split()) == 2)
+                    for k in ("stat", "events"))
+    gib = lambda n: f"{int(n) / 2**30:.1f} GiB"  # noqa: E731
+    used, kills = stat.get("anon", "0"), int(events.get("oom_kill", "0"))
+    if not mx.isdigit():
+        return "warn", (f"sessions and their inline commands hold {gib(used)} with no limit: one inline command can stall "
+                        f"the host (`shoal claude-daemon install` sets one)")
+    line = f"sessions and their inline commands hold {gib(used)} of {gib(mx)}"
+    if kills:
+        return "warn", (f"{line}; {kills} process{'es' if kills != 1 else ''} killed at the limit since the slice started "
+                        f"(journalctl -k names them): that work belongs in a job unit")
+    return ("warn", f"{line}: near the limit") if int(used) > 0.8 * int(mx) else ("ok", line)
+
+
 def install(dry_run: bool = False) -> int:
-    """Write the template and enable one instance per account with a state directory. Starts no daemon where one already
-    runs (`run` waits for it), and stops nothing."""
+    """Write the template and the slice's memory limit, and enable one instance per account with a state directory. Starts
+    no daemon where one already runs (`run` waits for it), and stops nothing."""
     path, text, cur = unit_path(), unit_text(), _read(unit_path())
     if cur and not cur.startswith(MARK):
         print(f"{path} was not written by shoal: left alone")
@@ -281,16 +350,16 @@ def install(dry_run: bool = False) -> int:
     todo = [a for a, h in accounts.homes("claude") if os.path.isdir(h)]
     if dry_run:
         print(f"[dry-run] {path}\n{text}" + "".join(f"[dry-run] enable --now {unit(a)}\n" for a in todo if unit(a)), end="")
-        return 0
+        return write_slice(True)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path + ".tmp", "w") as fh:
         fh.write(text)
     os.replace(path + ".tmp", path)
     print(f"wrote {path}")
+    bad = write_slice()
     import jobs
     if not jobs.systemd_user_dir()[1]:  # a redirected unit dir (selftests) is not one the user manager reads
         return 0
-    bad = 0
     _systemctl("daemon-reload")
     for a in todo:
         if not unit(a):
@@ -353,6 +422,9 @@ def cmd(a) -> int:
         for acct, _ in accounts.homes("claude"):
             level, line = report(acct)
             print(f"{level.upper():4} {accounts.name('claude', acct)}: {line}")
+        level, line = slice_report()
+        if level:
+            print(f"{level.upper():4} {SLICE}: {line}")
         return 0
     if a.op == "install":
         return install(a.dry_run)

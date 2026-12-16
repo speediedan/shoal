@@ -312,6 +312,52 @@ class Install(Case):
             self.assertEqual((cd.install(), path.read_text()), (1, "[Service]\n"))
             self.assertEqual((cd.uninstall(), path.exists()), (0, True))
 
+    def test_install_writes_the_sessions_memory_limit(self):
+        path = self.units / cd.SLICE
+        for value, want in ((None, "MemoryMax=25%\nMemorySwapMax=0\n"), ("16G", "MemoryMax=16G\nMemorySwapMax=0\n"),
+                            (12, "MemoryMax=12G\nMemorySwapMax=0\n"), (0, "[Slice]\n"), ("lots", "MemoryMax=25%\nMemorySwapMax=0\n")):
+            values = {} if value is None else {"claude_daemon": {"slice_memory_max": value}}
+            with self.subTest(value=value), patch.object(config, "file_values", lambda v=values: v), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cd.install(), 0)
+                self.assertTrue(path.read_text().startswith(cd.MARK) and path.read_text().endswith(want))
+        path.write_text("[Slice]\nMemoryMax=1G\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cd.install()
+        self.assertEqual(path.read_text(), "[Slice]\nMemoryMax=1G\n")  # the operator's own file
+
+    def test_the_limit_is_applied_to_the_running_slice_and_a_refusal_is_reported(self):
+        import jobs
+        with patch.object(jobs, "systemd_user_dir", lambda: (str(self.units), True)), \
+                patch.object(config, "file_values", lambda: {"claude_daemon": {"slice_memory_max": "16G"}}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cd.write_slice(), 0)
+            self.assertEqual(self.ctl, [("daemon-reload",),
+                                        ("set-property", "--runtime", cd.SLICE, "MemoryMax=16G", "MemorySwapMax=0")])
+            bad = subprocess.CompletedProcess([], 1, "", "no")
+            with patch.object(cd, "_systemctl", lambda *a: bad), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cd.write_slice(), 1)
+            self.assertIn("LIMIT NOT APPLIED", out.getvalue())
+
+    def test_the_slice_report(self):
+        cg = self.tmp / "cg" / "s"
+        cg.mkdir(parents=True)
+
+        def report(mx, anon, kills=0):
+            (cg / "memory.current").write_text("9999999999\n")
+            (cg / "memory.max").write_text(f"{mx}\n")
+            (cg / "memory.stat").write_text(f"anon {anon}\nfile 5\n")
+            (cg / "memory.events").write_text(f"max 3\noom_kill {kills}\n")
+            with patch.object(cd, "_systemctl", lambda *a: subprocess.CompletedProcess([], 0, "/s\n", "")):
+                return cd.slice_report(str(self.tmp / "cg"))
+        g = 2**30
+        self.assertEqual(report(16 * g, 2 * g), ("ok", "sessions and their inline commands hold 2.0 GiB of 16.0 GiB"))
+        self.assertEqual(report("max", 2 * g)[0], "warn")
+        self.assertEqual(report(16 * g, 14 * g)[0], "warn")
+        level, line = report(16 * g, 2 * g, kills=1)
+        self.assertEqual((level, "1 process killed" in line), ("warn", True))
+        self.assertEqual(cd.slice_report(str(self.tmp / "cg")), ("", ""))  # no such slice
+
     def test_accounts_are_instances(self):
         self.assertEqual((cd.unit(""), cd.unit("claude-2")), (UNIT, "shoal-claude-daemon@claude-2.service"))
         self.assertEqual(cd.unit("a b"), "")
