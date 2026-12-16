@@ -1122,6 +1122,26 @@ def guard_path(unit: str, owner: dict | None = None) -> str:
     return remote_paths(unit, os.path.expanduser("~"))["guard"]
 
 
+def record_raise(owner: dict, unit: str, raised: dict) -> None:
+    """Keep the guard's raise of a job's own memory cap (slice_guard.raise_cap) in the job's record on this host, so
+    `job status` and an oom verdict name the ceilings it runs under. Best effort: the raise itself is already live."""
+    if not owner.get("meta"):
+        return  # started from another host, which holds the record
+    path = paths(owner["sid"], unit)["meta"]
+    try:
+        with open(path) as fh:
+            meta = json.load(fh)
+        meta.setdefault("memory_raised", []).append({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                                     "from": fmt_size(raised["from_bytes"]),
+                                                     "to": fmt_size(raised["high_bytes"])})
+        meta["memory_high"] = fmt_size(raised["high_bytes"])
+        if raised.get("max_bytes"):
+            meta["memory_max"] = fmt_size(raised["max_bytes"])
+        write_guard(path, meta)
+    except (OSError, ValueError):
+        return
+
+
 def write_guard(path: str, rec: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp"

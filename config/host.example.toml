@@ -143,6 +143,10 @@
 # psi_guard_full = 60
 # psi_guard_seconds = 30
 # psi_guard_cooldown_s = 300
+# A job throttled at its OWN MemoryHigh while the slice and the host have room is not stopped: the guard raises its cap
+# (1.5 times, until the unit ends, within psi_guard_slice_frac of the slice and, for a GPU job, gpu_job_slice_frac) and
+# tells its role. false only tells the role and the operator. Default: true
+# psi_guard_raise = true
 # It also stops a job stalled at its own unit cap: the host's memory pressure (full avg300) above psi_guard_stall_full
 # percent for psi_guard_stall_min minutes, the job's GPUs idle over that window and its log silent for
 # psi_guard_stall_log_min minutes, all at once. Default: 15, 10, 10

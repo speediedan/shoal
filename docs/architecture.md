@@ -717,9 +717,18 @@ for a fresh window before the next. A job throttled at its OWN unit `MemoryHigh`
 (2026-12-13: a CPU fit at its own 6G cap read as 74% slice pressure while the slice held 9 GiB of 40, and was stopped).
 So when the slice's use is below `[jobs] psi_guard_slice_frac` (0.9) of its own ceiling (`memory.high`,
 else `memory.max`), the host's `full` avg10 (the cgroup root's `memory.pressure`) is below the threshold, and one or
-more job units' `memory.events` `high` count rose over the window, the guard stops nothing: each such job's role and
-the operator get `UNIT-CAP <unit> on <host>: the job is throttled at its OWN memory cap ... NOT stopped ...` (at most
-once per cooldown per job, a `jobs_slice_guard_own_cap` journal line) and the window starts over. The slice comparison
+more job units' `memory.events` `high` count rose over the window, the guard stops nothing. It raises each such job's
+own cap instead (`SliceGuard.raise_cap`): MemoryHigh to 1.5 times its own with `systemctl --user set-property
+--runtime`, so until the unit ends, and again after each further window the job is still throttled. A raise stays within
+`psi_guard_slice_frac` of the slice's ceiling less what the neighbours use, for a GPU job also within `[jobs]
+gpu_job_slice_frac` (unless `--admit-over-slice` waived that), and leaves 10% of the host's RAM available; MemoryMax
+keeps its distance above MemoryHigh, at most the slice's MemoryMax. The job's record takes the new ceilings
+(`memory_raised`, `jobs.record_raise`), a `job-cap-raised` event is emitted, and its role, not the operator, gets
+`UNIT-CAP <unit> on <host>: ... raised it from ... to ...` with the size to declare next time (2026-12-16: the third
+research GPU job in two days sat at its declared size with its GPU idle, beside half a slice free, until the operator
+raised it by hand). Where less than 1 GiB more fits, an input cannot be read, or `[jobs] psi_guard_raise = false`, the
+role and the operator get `UNIT-CAP ... NOT stopped, and its cap was not raised: <why>` (at most once per cooldown per
+job). Both leave a `jobs_slice_guard_own_cap` journal line, and the window starts over. The slice comparison
 uses its effective use, `memory.current` less the reclaimable `inactive_file` in its `memory.stat` (clamped at 0; the
 plain current when stat reports none), because raw current counts file cache that costs nothing to drop (2026-12-15,
 #347: 85 GiB of an 80 GiB ceiling, 60 of it inactive file, blocked this rule while the guard went on to stop a healthy

@@ -44,8 +44,9 @@ when neither is importable the file is skipped with one warning on stderr.
                                                                  with MemorySwapMax=0 unless it passes --swap)
   gpu_watch.*    (none)                                      see gpu_watch() (`shoal gpu-watch`: the paid and free
                                                                  models, the paid budget, daily caps, ladder thresholds)
-  jobs.psi_guard, jobs.psi_guard_full, jobs.psi_guard_seconds, jobs.psi_guard_cooldown_s (none)
-                                                             true, 60, 30, 300 (`resources watch` stops the job thrashing
+  jobs.psi_guard, jobs.psi_guard_raise, jobs.psi_guard_full,
+  jobs.psi_guard_seconds, jobs.psi_guard_cooldown_s (none)
+                                                             true, true, 60, 30, 300 (`resources watch` stops the job thrashing
                                                                  shoal-jobs.slice: see jobs_psi_guard())
   jobs.psi_guard_stall_full, jobs.psi_guard_stall_min,
   jobs.psi_guard_stall_log_min (none)
@@ -587,13 +588,14 @@ def jobs_research_gpu_no_swap() -> bool:
     return str(v).strip().lower() not in ("0", "false", "no", "off")
 
 
-PSI_GUARD_DEFAULTS = {"enabled": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0, "slice_frac": 0.9,
+PSI_GUARD_DEFAULTS = {"enabled": True, "raise": True, "full": 60.0, "seconds": 30.0, "cooldown_s": 300.0, "slice_frac": 0.9,
                       "stall_full": 15.0, "stall_min": 10.0, "stall_log_min": 10.0}
 
 
 def jobs_psi_guard() -> dict:
     """`[jobs] psi_guard*` in the host config: the jobs-slice memory guard `resources watch` runs (slice_guard.py).
-    {"enabled": `psi_guard` (default true; false, 0, no or off turns it off), "full": `psi_guard_full` (the slice's
+    {"enabled": `psi_guard` (default true; false, 0, no or off turns it off), "raise": `psi_guard_raise` (whether it
+    raises the own cap of a job throttled there when the slice and the host have room; default true), "full": `psi_guard_full` (the slice's
     `full` avg10 memory pressure, percent, default 60), "seconds": `psi_guard_seconds` (how long it must stay there,
     default 30), "cooldown_s": `psi_guard_cooldown_s` (at most one stop per this many seconds, default 300),
     "slice_frac": `psi_guard_slice_frac` (below this share of the slice's ceiling in effective use, that is
@@ -608,8 +610,9 @@ def jobs_psi_guard() -> dict:
     v = file_values().get("jobs") or {}
     v = v if isinstance(v, dict) else {}
     out = dict(PSI_GUARD_DEFAULTS)
-    on = v.get("psi_guard", True)
-    out["enabled"] = on if isinstance(on, bool) else str(on).strip().lower() not in ("0", "false", "no", "off")
+    for key, name in (("enabled", "psi_guard"), ("raise", "psi_guard_raise")):
+        on = v.get(name, True)
+        out[key] = on if isinstance(on, bool) else str(on).strip().lower() not in ("0", "false", "no", "off")
     for key, name in (("full", "psi_guard_full"), ("seconds", "psi_guard_seconds"),
                       ("cooldown_s", "psi_guard_cooldown_s"), ("slice_frac", "psi_guard_slice_frac"),
                       ("stall_full", "psi_guard_stall_full"), ("stall_min", "psi_guard_stall_min"),
