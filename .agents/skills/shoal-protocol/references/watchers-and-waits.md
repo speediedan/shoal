@@ -61,7 +61,8 @@ path above. If the job moves to another host while queued (`JOB-MOVED`), the wai
 the slice (a `(jobs slice: ...)` note says so). Declare a large job's working set with `--memory-gib N`: it sizes the
 unit (MemoryHigh N, MemoryMax N plus a quarter) unless you give the ceilings yourself, placement
 then skips a host whose slice lacks N GiB of headroom, and a job without `--place` is refused
-(`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming the jobs that hold it) when N does not fit beside them.
+(`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming the jobs that hold it) when N does not fit beside them, or
+the host itself has less left. Right after another launch it first waits, up to 90 s, until that job has its size.
 Wait for one of those jobs to end, or place it; do not drop `--memory-gib` to get past the check.
 
 **Threads.** A job gets its share of the cores as `OMP_NUM_THREADS` unless you set it (`--threads N`, or in the command).

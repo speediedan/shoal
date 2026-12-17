@@ -669,7 +669,22 @@ slice holds in use is `memory.current` less that page cache, which the kernel re
 demand would exceed the slice's
 `MemoryHigh` (the smaller of the configured one and the cgroup's `memory.high`) the job is refused with
 `JOB-REFUSED: shoal-jobs.slice holds <c> GiB of its MemoryHigh <h> GiB ...; Occupants: <unit> <GiB>, ...` and exit 5,
-the convention of the freeze and maintenance refusals (`jobs.slice_admission`). A job with no declared demand gets only
+the convention of the freeze and maintenance refusals (`jobs.slice_admission`).
+
+Two things make that reading wrong, and both are checked (shoal#367). **A job that has just started** holds almost nothing
+yet: on 2026-12-17 three jobs with 43 GiB declared got into a 32 GiB slice, the third two seconds after the second, and one
+that had run for 37 minutes was stopped for it. So each unit carries its declared size (`SHOAL_MEMORY_GIB`), and when the new
+job fits only as long as jobs younger than 90 s (`SETTLE_S`) stay under theirs, `job run` says so, waits, and reads the slice
+again every 5 s until they have their size or are older (`jobs.settled`); it never waits longer than that, and refuses then
+if others keep starting. Counting declared sizes without waiting does not work: over 1,141 recorded admissions on two hosts
+(2026-12-10 to 12-17) it would have refused 84 at an age limit of 5 min, and the slice stayed below its limit in 79 of them,
+since most jobs take less than they declare. They take it fast, though: 80% of the peak within 12 s at the median and 4 min at the 90th
+percentile. What it does not catch is a job that outgrows its declaration later; that stays the guard's. **The host** can have
+less left than the slice, when commands outside every job hold memory: a job is refused when what is available less 4 GiB
+(`HOST_RESERVE`) is under its declared size (`JOB-REFUSED: the host has ...`). In the same records that refuses four
+admissions, all four just before available memory fell to 5 GiB. The headroom the pool places by is bounded the same way.
+
+A job with no declared demand gets only
 the caps; a slice with no `MemoryHigh`, or one that cannot be read, is not checked; `--dry-run` prints the verdict
 (`[dry-run] slice check: would refuse: ...`) and refuses nothing. The meta records the verdict as `slice_admission`.
 A placed job's check is the planner's (Pool placement: Demand), whose slice headroom leaves page cache out the same
@@ -802,7 +817,10 @@ The rule (`HostShort`): `MemAvailable` under `[jobs] host_guard_avail_frac` (25%
 memory (`/proc/pressure/memory`, the `full` running total) for at least `host_guard_stall_pct` (10%) of the time since the
 last tick. The time that jobs spent stalled at their own `memory.high` is taken off first (`slice_guard.OwnStalls`): the host's
 clock counts it, but it says nothing about the host. On 2026-12-17 a 13 GiB job loading at its own cap, with 15.7 GiB
-available, had the largest job beside it killed, and stalled on just the same. A job that itself holds 40% of RAM or more is
+available, had the largest job beside it killed, and stalled on just the same. So is the time the whole slice stood at ITS
+`memory.high`, while 15% of RAM is available (`HOST_LOW_FRAC`, shoal#377): that is the slice rule's to judge, over its window.
+On the same day a slice at 32.3 of 32 GiB, with 15.6 GiB available, had a job killed at once "because the HOST ran out of
+memory". Over that week's records the spells led by the slice never had less than 21% available unless something outside the jobs filled the host. A job that itself holds 40% of RAM or more is
 not excused: on 2026-12-12 a 35 GiB job did fill the host. The rule uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
 The obvious rule, `full` avg10 at 40% or more for 4 s, fired in 47 spells over 188 hours of records from two hosts, nearly
 all of them one job reclaiming inside its own slice; this one fired only in the spells of that week that led to a global
@@ -812,6 +830,7 @@ OOM kill or a host that stopped answering. Then:
   outside the slice (`host_memory.others`: the sessions' units, containers, login scopes, other users). The kill is one
   write to its `cgroup.kill` (`systemctl stop` only where that fails), since starting a process is what such a host cannot
   do; the record, the job's verdict and the notices are those of a guard stop (`... because the HOST ran out of memory`).
+  A stop for the slice's pressure names the other jobs that started in the 10 min before it.
   The next stop waits 15 s for the memory to come back, not the cooldown;
 - otherwise nothing is stopped, and health pages `host-memory` naming what holds the memory. Four of that week's spells
   were commands run inside a session; stopping the largest job would have cost a role its work and freed as little as 2.5

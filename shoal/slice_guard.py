@@ -67,8 +67,8 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   that the guard stopped it as stalled and what to relaunch with;
 - it STOPS the largest job when the HOST is about to stall and that job is what fills it (`host_tick`, the rule in
   host_memory.HostShort; it reads no window, since the first seconds are all there are). The time jobs spent stalled at
-  their OWN memory.high is no stall of the host (OwnStalls), unless such a job holds HOST_FILL_FRAC of RAM or more: then
-  it is what fills the host, cap or not. Only a job holding at least
+  their OWN memory.high, or the whole slice at its, is no stall of the host (OwnStalls), unless a job holds HOST_FILL_FRAC of RAM
+  or more: then it is what fills the host, cap or not. For the slice's limit the host must also have HOST_LOW_FRAC of RAM left. Only a job holding at least
   HOST_JOB_MIN_FRAC of RAM and more than anything outside the slice (host_memory.others: sessions' units, containers,
   other users) is stopped, and through `cgroup.kill`, since starting a process is what such a host cannot do. Otherwise
   nothing is stopped and the tick carries `host_short`, which health pages: on 2026-12-16 four of four spells came from
@@ -85,6 +85,7 @@ a session, a watcher or anything outside the slice. `[jobs] psi_guard = false` t
 """
 from __future__ import annotations
 
+import calendar
 import os
 import sys
 import threading
@@ -106,6 +107,8 @@ CHILD_RAISE_PCT = 25.0  # a job's own full avg10 from which it is raised whateve
 RAISE_MIN = 1 << 30     # a raise smaller than this frees nothing worth a mail: told as before
 HOST_JOB_MIN_FRAC = 0.1  # a job holding less of the host's RAM than this is never why the host is short
 HOST_FILL_FRAC = 0.4    # ... and one holding this much fills the host even while it is at its own cap
+HOST_LOW_FRAC = 0.15    # below this share of RAM available, time the jobs stood at the slice's own limit counts as the host's
+FRESH_S = 600.0         # a stop names the jobs that started this shortly before it
 HOST_SETTLE_S = 15.0    # how long after a stop the host rule waits for the memory to come back
 KILL_LOOKS = 3          # how often earlyoom's journal is read for one vanished job process ...
 KILL_LOOK_S = 2.0       # ... and how long between two looks
@@ -272,12 +275,31 @@ def host_memory_now() -> dict:
 class OwnStalls:
     """What jobs at their own memory.high add to the host's stall clock: `tick(d, kids, ram)` returns the microseconds they
     stood fully stalled since the last tick, summed. The running totals of all jobs are read each tick, so that the first
-    tick at a cap has a base; one whose files cannot be read, or that holds HOST_FILL_FRAC of RAM, explains nothing."""
+    tick at a cap has a base; one whose files cannot be read, or that holds HOST_FILL_FRAC of RAM, explains nothing.
+
+    The same holds for the slice at ITS memory.high (2026-12-17: three jobs declared 43 GiB in a 32 GiB slice, the host had
+    15.6 GiB left, and the largest job was killed at once "because the HOST ran out of memory"): its stalled time is the
+    slice rule's to judge, over its window, while the host has HOST_LOW_FRAC of RAM available and no job holds
+    HOST_FILL_FRAC."""
 
     def __init__(self):
         self.prev: dict[str, int] = {}
+        self.slice_prev: int | None = None
 
-    def tick(self, d: str, kids: list[str], ram: int | None) -> int:
+    def at_slice_limit(self, d: str, kids: list[str], ram: int | None, avail: int | None) -> int:
+        """The microseconds since the last tick the whole slice stood stalled at its own memory.high, else 0."""
+        total = host_memory.full_total(os.path.join(d, "memory.pressure"))
+        prev, self.slice_prev = self.slice_prev, total
+        if total is None or prev is None or total <= prev or not ram or avail is None or avail < HOST_LOW_FRAC * ram:
+            return 0
+        high, cur = limit(os.path.join(d, "memory.high")), _int(_read(os.path.join(d, "memory.current")))
+        if not high or cur is None or cur < OWN_CAP_FRAC * high:
+            return 0
+        held = [host_memory.held(os.path.join(d, k)) for k in kids]
+        return 0 if any(h is None or h >= HOST_FILL_FRAC * ram for h in held) else total - prev
+
+    def tick(self, d: str, kids: list[str], ram: int | None, avail: int | None = None) -> int:
+        whole = self.at_slice_limit(d, kids, ram, avail)
         prev, self.prev, us = self.prev, {}, 0
         for k in kids:
             cdir = os.path.join(d, k)
@@ -292,7 +314,7 @@ class OwnStalls:
             if high and cur is not None and cur >= OWN_CAP_FRAC * high and held is not None and ram \
                     and held < HOST_FILL_FRAC * ram:
                 us += total - prev[k]
-        return us
+        return max(us, whole)
 
 
 class SliceGuard:
@@ -423,7 +445,8 @@ class SliceGuard:
         when the host is short and no job is why, else {}."""
         d = os.path.join(host_memory.user_base(self.root, self.uid), "shoal.slice", jobs.JOBS_SLICE)
         kids = self.children(d) if s.get("host", True) else []
-        own_us = self.own_stalls.tick(d, kids, host_memory.available(self.proc)[1]) if kids else 0
+        avail, ram = host_memory.available(self.proc)
+        own_us = self.own_stalls.tick(d, kids, ram, avail) if kids else 0
         short = self.short.tick(now, s, own_us)
         if not short or not s.get("host", True) or (self.last_stop is not None and now - self.last_stop < HOST_SETTLE_S):
             return {}
@@ -736,6 +759,14 @@ class SliceGuard:
                     pass
             return rec
         self.stops += 1
+        fresh = self.fresh(d, child, now)  # after the stop, which waits for nothing
+        if fresh:
+            rec["fresh"] = fresh
+            if path:
+                try:
+                    jobs.write_guard(path, rec)
+                except OSError:
+                    pass
         if rec["sid"]:
             jobs._emit(rec["sid"], rec["slug"] or "?", "job-guard-stop", f"{unit}: {jobs.guard_detail(rec)}"[:200])
         try:
@@ -744,6 +775,22 @@ class SliceGuard:
             rec["notify_error"] = str(exc)[:160]
         return rec
 
+
+    def fresh(self, d: str, child: str, now: float) -> list[dict]:
+        """The other jobs that started in the FRESH_S before a stop, newest first: {"unit", "age_s", "held_bytes"}."""
+        out = []
+        for k in self.children(d):
+            if k == child:
+                continue
+            unit = k[:-len(".service")]
+            try:
+                began = calendar.timegm(time.strptime(str((jobs.unit_owner(unit).get("meta") or {}).get("started_utc")),
+                                                      "%Y-%m-%dT%H:%M:%SZ"))
+            except (OSError, ValueError):
+                continue
+            if 0 <= now - began <= FRESH_S:
+                out.append({"unit": unit, "age_s": round(now - began), "held_bytes": host_memory.held(os.path.join(d, k))})
+        return sorted(out, key=lambda o: o["age_s"])
 
     def explain_kill(self, job: dict) -> None:
         """Find out, beside the fast path, whether the host's killer ended this job process (host_memory.Outside), and say
