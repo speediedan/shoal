@@ -416,6 +416,36 @@ def candidate_items(spec: ShoalSpec, view: View, slug: str, exclude: set[str], l
         return []
 
 
+MAIL_FULL = 5    # the newest peer messages print up to 300 characters
+MAIL_LINES = 30  # ... and the ones before them one short line each, up to this many in all
+
+
+def mail_lines(mail: list[dict], unacked: set, slug: str, answers=lambda m: []) -> list[str]:
+    """The lines `next` prints for unread mail. Printing marks it ALL read, so nothing is left out unsaid: the
+    maintainer's mail and a request that waits for an ack (`unacked`: their ids) print in full, the newest five others
+    up to 300 characters, older ones in one short line, and past MAIL_LINES a count says how many are not listed.
+    Measured 2026-12-17: `next` printed the newest five of seven, marked seven read, and one of the two it dropped was
+    the lead's order for an idle GPU."""
+    out, peers = [], [m["id"] for m in mail if m.get("by") != "user" and m["id"] not in unacked]
+    listed, full = set(peers[-MAIL_LINES:]), set(peers[-MAIL_FULL:])
+    if len(peers) > MAIL_LINES:
+        out.append(f"  {len(peers) - MAIL_LINES} older message(s) NOT listed here, none of them an unanswered request: "
+                   f"`shoal show --slug {slug}`")
+    for m in mail:
+        text, tail = m.get("text", ""), ""
+        if m["id"] in unacked:
+            tail = f" (NEEDS AN ACK: `msg --re {m['id']}`)"
+        elif m.get("by") != "user":
+            if m["id"] not in listed:
+                continue
+            n = 300 if m["id"] in full else 120
+            text, tail = short(text, n), (f" (cut; id {m['id']})" if len(text) > n else "")
+        out.append(f"  {m['ts']} {m['by']}->{m['to']} [{m.get('kind', 'info')}] {text}{tail}")
+        if m.get("by") == "user" and m.get("to") == slug:  # which of its asks an answer names NOW, or none
+            out += answers(m)
+    return out
+
+
 def cmd_next(a) -> int:
     try:
         spec, led, view = _load(a)
@@ -483,13 +513,14 @@ def cmd_next(a) -> int:
                    + "mail never wakes you):")
         now_q = view.current_queue(slug) or {}
         now_asks, now_held = list(now_q.get("asks") or []), list(now_q.get("asks_held") or [])
-        for k, m in enumerate(mail):
-            if k < len(mail) - 5 and m.get("by") != "user":
-                continue  # the newest five, and every one of the maintainer's: this call marks them all read
-            text = m.get("text", "") if m.get("by") == "user" else short(m.get("text", ""), 300)
-            out.append(f"  {m['ts']} {m['by']}->{m['to']} [{m.get('kind', 'info')}] {text}")
-            if m.get("by") == "user" and m.get("to") == slug:  # which of its asks an answer names NOW, or none
-                out += ask_answers.next_lines(m.get("text", ""), now_asks, spec.sid, slug, now_held)
+        out += mail_lines(mail, {m["id"] for m in view.unacked_to(slug)}, slug,
+                          lambda m: ask_answers.next_lines(m.get("text", ""), now_asks, spec.sid, slug, now_held))
+    # a request read at an earlier boundary and still unanswered: that read was the only time it was shown
+    seen = {m["id"] for m in mail} | {o["id"] for o in view.queue_orders(slug)}
+    for m in view.unacked_to(slug):
+        if m["id"] not in seen:
+            out.append(f"UNANSWERED REQUEST {m['id']} from {m['by']} {m['ts']}: {short(m.get('text', ''), 300)} "
+                       f"(act on it or say why not, with `msg --re {m['id']}`)")
     dropped = recent_drops(view, slug)
     if dropped:
         out.append("DROPPED ASKS (not answered; disclose each to the maintainer in your next question set): "

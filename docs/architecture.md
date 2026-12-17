@@ -172,6 +172,11 @@ carrying the `order`, which `next` shows first as `QUEUE-ORDER`. The role applie
 - `shoal next` reads, in one call: the queue version, open offers, digest candidates when `next`
   is short, the integrity of the active and next items (taken, done elsewhere), unread mail, wait
   status, and whether the role's watcher is alive.
+  It marks the unread mail it prints as read, so it leaves none out unsaid (`worker.mail_lines`): the maintainer's
+  messages and a request that waits for an ack print in full, the newest five others up to 300 characters, older ones in
+  a short line, and past 30 a count says how many are not listed. A request still unanswered at a later boundary stays
+  listed (`UNANSWERED REQUEST <id>`) until a linked reply. Measured 2026-12-17: `next` printed the newest five of seven,
+  and a lead's order for a free GPU was one of the two marked read unseen.
 - `shoal queue` writes one ledger commit: `done`, claims (the active item is claimed if not held),
   passes with a reason class and an optional `suggest=<role>`, asks, the status, and the new
   queue version. Heartbeat, wait proof and telemetry are written locally in the same call.
