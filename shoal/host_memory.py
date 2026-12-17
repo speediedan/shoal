@@ -10,7 +10,9 @@ session runs inline, a container, another user's build. Three parts, all from fi
   slice; low memory alone is a full page cache. Together they fired in 8 spells, all real: five that went on to a global
   OOM kill or a host that stopped answering, and three sightings of the same trouble minutes later. A duration would miss
   the worst one: the sampler itself froze 2 s after the first stall, with avg10 at 2.7%. MemAvailable never read below 13 GiB
-  of 62 in any of them, so a line near zero never fires.
+  of 62 in any of them, so a line near zero never fires. The host's clock also runs while one job is throttled at its own
+  memory.high, which says nothing about the host: that time is taken off first (`own_us`, from slice_guard.OwnStalls). On
+  2026-12-17 a 13 GiB job loading at its own cap, 15.7 GiB available, had another job killed, and stalled on just the same.
 - `sessions` reads the units that hold agent sessions (`[jobs] session_units`) against their own memory.max, and names
   the largest process once one is near it: an inline command is gone by the time anyone looks.
 - `append_event` / `events` keep the few things health reports (health.host_memory_checks), in
@@ -64,12 +66,16 @@ def held(cdir: str):
     return v if v is not None else _int(_read(os.path.join(cdir, "memory.current")))
 
 
-def stall_total(proc: str = "/proc"):
-    """/proc/pressure/memory's `full` running total in microseconds, None when unreadable."""
-    for line in _read(os.path.join(proc, "pressure", "memory")).splitlines():
+def full_total(path: str):
+    """A memory pressure file's `full` running total in microseconds, None when unreadable."""
+    for line in _read(path).splitlines():
         if line.startswith("full "):
             return _int(line.rpartition("total=")[2])
     return None
+
+
+def stall_total(proc: str = "/proc"):
+    return full_total(os.path.join(proc, "pressure", "memory"))
 
 
 def available(proc: str = "/proc"):
@@ -84,18 +90,19 @@ def available(proc: str = "/proc"):
 
 
 class HostShort:
-    """The rule above across ticks: `tick(now, settings)` returns {"stall_pct", "avail_bytes", "total_bytes"} while the
-    host is short, else None. The first tick only takes the running total."""
+    """The rule above across ticks: `tick(now, settings, own_us)` returns {"stall_pct", "avail_bytes", "total_bytes"} while
+    the host is short, else None; `own_us` is the part of this tick's stall that jobs at their own cap explain. The first
+    tick only takes the running total."""
 
     def __init__(self, proc: str = "/proc"):
         self.proc, self.prev = proc, None
 
-    def tick(self, now: float, s: dict):
+    def tick(self, now: float, s: dict, own_us: int = 0):
         total = stall_total(self.proc)
         prev, self.prev = self.prev, (now, total)
         if total is None or prev is None or prev[1] is None or now <= prev[0]:
             return None
-        pct = 100.0 * max(0, total - prev[1]) / ((now - prev[0]) * 1e6)
+        pct = 100.0 * max(0, total - prev[1] - own_us) / ((now - prev[0]) * 1e6)
         avail, ram = available(self.proc)
         if avail is None or not ram or pct < s["host_stall"] or avail >= s["host_avail"] * ram:
             return None
