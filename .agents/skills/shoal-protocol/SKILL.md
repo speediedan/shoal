@@ -90,7 +90,17 @@ console, use the Playwright MCP tools (`mcp__playwright__*`: navigate, snapshot,
 browser on your own host, so they reach its `localhost` ports, need no sign-in, and close with `browser_close`. Do not use
 Claude in Chrome (`mcp__claude-in-chrome__*`) for this: it drives a browser on the maintainer's machine, which cannot
 reach your host's `localhost`, shares their tabs, and a server cannot sign one in (claude.ai's bot check stops a headless
-browser). If Playwright is missing on your host, record an ask; do not install a browser yourself.
+browser). If Playwright is missing from your session, see the next section; if your host does not have it, record an ask and do
+not install a browser yourself.
+
+## A tool server missing from your session
+
+A Claude role may start with only some of its host's MCP servers; the others' tools are then absent and no tool search finds
+them. Your brief names them, and `shoal mcp list --shoal <id> --slug <you>` prints them. Add what your work needs yourself:
+`shoal mcp add <name> --why "<for what>"` with `--for <n>h`, or `--keep` when it is a standing duty (a spreadsheet you keep up
+to date). Write in your start doc what you will do with it and end your turn with `queue --idle --restart-ready`, or your wait
+plus `--restart-ready`: you are restarted from the doc with it loaded, and later restarts keep it. `shoal mcp drop <name>` when
+the work is done. Other harnesses load every server of their host.
 
 ## When your shoal retires
 

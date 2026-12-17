@@ -91,6 +91,7 @@ python3 "$TESTD/test_unlinked_reply.py" || fail "an answer without its link page
 python3 "$TESTD/test_page_operator.py" || fail "a health page goes to the operator seat first, to the maintainer when it is theirs or left open (tests/test_page_operator.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"
 python3 "$TESTD/test_compaction_window.py" || fail "a Claude session is started with a compaction window above its handover limit, and context-report uses measured starts and counts compactions (tests/test_compaction_window.py)"
+python3 "$TESTD/test_mcp_on_demand.py" OnDemand || fail "a Claude role adds an MCP server for as long as it needs it, and is restarted to load it (tests/test_mcp_on_demand.py)"
 python3 "$TESTD/test_claude_mcp.py" || fail "a Claude session starts with only the MCP servers its host lists for it (tests/test_claude_mcp.py)"
 
 echo "== 1 working context: scope derives, migrate converts and removes scope"

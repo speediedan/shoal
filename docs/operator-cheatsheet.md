@@ -465,6 +465,8 @@ shoal gpu-watch status                           # per set: idle since, last ste
 shoal gpu-watch report --days 7                  # which steps were followed by busy GPUs, spend, wakes, idle minutes
 shoal gpu-watch tick --dry-run                   # what the next tick would do: nothing sent, no model call
 shoal gpu-watch off --name <set>                 # or --all; the timer goes when nothing is armed
+shoal mcp list --shoal <id> --slug <role>        # a Claude role's MCP servers: its host's list, what it added, what it can add
+shoal mcp add <name> --shoal <id> --slug <role> --by <your label> --why "<why>" [--for 6h | --keep]   # it restarts once, quietly
 shoal standby status                             # on the standby's host: watching or acting, last check, past stand-ins
 shoal standby on --dry-run                       # then without: [standby] seat and primary in this host's config first
 shoal standby tick --dry-run                     # what the next check would do: nobody woken, nothing recorded

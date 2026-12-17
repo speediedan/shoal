@@ -306,6 +306,11 @@
 # [claude_mcp.sessions]
 # <role slug or seat label> = ["<server>", "https://<connector host>/*"]
 # <another> = "all"
+# Short names for servers the client knows by URL only, for the lists above and for `shoal mcp add`, with which a role adds
+# a server it needs for as long as it needs it (it is restarted to load it). Servers of the client's own configuration can be
+# added by their names without an entry here.
+# [claude_mcp.servers]
+# <short name> = "https://<connector host>/*"
 
 # The memory limit shared by every Claude session of this host's daemon services and the commands they run inline
 # (`shoal-claude.slice`, written by `shoal claude-daemon install`; run it again after a change). At the limit the kernel

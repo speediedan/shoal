@@ -575,6 +575,7 @@ class View:
         self.fills: dict[str, str] = {}           # slug -> ts of its latest role-fill change
         self.retirements: list[dict] = []         # shoal-retired and shoal-unretired events, oldest first
         self._transfers: list[dict] = []          # `shoal transfer` records, each with its status (transfers())
+        self.mcp: dict[str, dict] = {}            # slug -> latest `mcp-servers` event (mcp_servers.py)
         self.moves: list[dict] = []               # `role-moved` events (move_role.py): a role that left or came
         self._left: set[str] = set()              # roles that left: `role-moved` to another shoal, `role-removed`
         self._fold()
@@ -734,6 +735,8 @@ class View:
                     self._viol(e, f"{by} may not end or bring back the shoal")
                     continue
                 self.retirements.append(e)
+            elif typ == "system" and e.get("event") == "mcp-servers" and by in OFFER_WRITERS:
+                self.mcp[str(e.get("role") or "")] = e
             elif typ == "system" and e.get("event") == "role-fill":
                 self.fills[str(e.get("role") or "")] = e.get("ts", "")  # the latest fill change: older passes lapse
             elif typ == "system" and e.get("event") == "role-moved":
