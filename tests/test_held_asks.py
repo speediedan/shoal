@@ -239,6 +239,22 @@ class SleptBusy(Fixture):
         import ui_herdr
         self.assertEqual(ui_herdr.role_mode(r), "", "no turn mode for a stale busy")
 
+    def test_woken_or_restarted_since_is_a_running_turn(self):
+        import context
+        import ledger_watch
+        late = ui_status.SLEPT_BUSY_GRACE_S + 60
+        ahead, before = (iso(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=s)) for s in (30, -30))
+        os.makedirs(state_dir(self.sid), exist_ok=True)
+        sidecar = ledger_watch.sidecar_path(self.sid, "r")
+        for wake, restart, outcome, stale in ((ahead, "", "", False), ("", ahead, "ok", False), ("", ahead, "failed", True),
+                                              (before, before, "ok", True)):
+            with self.subTest(wake=wake, restart=restart, outcome=outcome):
+                ledger_watch.save_sidecar(sidecar, {"last_wake": wake})
+                context._save_handover(self.sid, "r", {"restart": restart, "outcome": outcome})
+                r = self.row(late)
+                self.assertEqual(r["session_stale"], stale)
+                self.assertEqual(r["agent"]["group"], "needs-you" if stale else "working", r["agent"])
+
     def test_rule(self):
         t = "2026-12-12T04:34:27Z"
         at = datetime.datetime(2026, 12, 12, 17, 1, tzinfo=datetime.timezone.utc)
