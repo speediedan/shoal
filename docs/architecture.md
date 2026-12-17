@@ -817,6 +817,23 @@ OOM kill or a host that stopped answering. Then:
   were commands run inside a session; stopping the largest job would have cost a role its work and freed as little as 2.5
   of 62 GiB.
 
+**What runs beside the jobs** (`host_memory.Outside`, shoal#374). A unit of the user manager runs with `oom_score_adj` 200
+and a command over ssh with 0, worth a fifth of RAM and swap to every out-of-memory killer. On 2026-12-17 a host's own
+earlyoom ended three jobs of 15 to 17 GiB within 31 minutes, and spared the 47 GiB command over ssh that had filled the
+host; each job read as `failed exit=143`, like a stop by hand. So each tick looks at the 24 largest processes:
+
+- an agent's command outside every job unit, from `[jobs] outside_gib` (8, 0 for off), gets `oom_score_adj` 700 (raising one's
+  own needs no privilege) and a `session-memory` note, once per command and directory an hour, also to its role where
+  one can be named. That is a process in a session unit, or in a login scope with no terminal. A process at a
+  terminal, an editor's remote server and what it started, a service of its own, a container and an agent's client are
+  left alone;
+- a job process that vanishes while `MemAvailable` was under 15% of RAM in the last 20 s is looked up in earlyoom's
+  journal, beside the fast path (`slice_guard.explain_kill`). When it is named there, the job's `<unit>.guard` record
+  says so: `JOB-VERDICT ... result=host-oom` with the killer, what was available and the largest command outside, `HOST-OOM`
+  in `job status`, to the role and to the operator. `job wait` looks a second time after 8 s when a job ended on
+  SIGTERM or SIGKILL with no record. A job that lost one process and goes on keeps no record; its role is told. Without
+  earlyoom, or without the right to read its journal, nothing is claimed.
+
 The sampler pins its own pages (`mlockall`, on fault only, where `RLIMIT_MEMLOCK` is 2 GiB or more), so that it does not
 wait for its own code to be read back from disk. It also reads the units that hold agent sessions (`[jobs] session_units`,
 default `shoal-claude.slice` and `openchamber.service`) against their own `memory.max`. What health reports goes to

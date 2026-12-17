@@ -25,6 +25,7 @@ The command runs inside a wrapper that writes its exit code to a status file, be
 collected transient unit forgets its result. `wait` prints exactly one verdict line on
 every designed exit: JOB-VERDICT <unit> result=success|failed exit=<rc> | result=oom-kill (its memory
 ceiling was reached) | result=guard-stop (the jobs-slice memory guard stopped it, slice_guard.py) |
+result=host-oom (the host's own out-of-memory killer ended it, slice_guard.explain_kill) |
 UNIT-GONE-NO-STATUS | HOST-REBOOTED (another host's boot id changed under the job) | TIMEOUT | NOT-FOUND, followed by
 the log tail. An `ExecStopPost` writes the unit's result
 (`$SERVICE_RESULT`) beside the exit code, so an OOM kill is named even after the unit is collected.
@@ -1174,8 +1175,31 @@ def guard_of_run(rec: dict, meta: dict | None = None) -> dict:
     return rec
 
 
+def guard_word(rec: dict) -> str:
+    return "host-oom" if rec.get("killer") else "guard-stop"
+
+
+def killed_unexplained(rc, guard: dict, result: str) -> bool:
+    """A job that ended on SIGTERM or SIGKILL with no record of why: the host's killer is looked up beside the sampler's
+    fast path, so its record can come a few seconds after the job's end (KILL_RECORD_S)."""
+    return rc in (143, 137) and not guard and result != "oom-kill"
+
+
+KILL_RECORD_S = 8.0
+
+
 def guard_detail(rec: dict) -> str:
     """What the guard measured and what the owner should do: the verdict's explanation, the role's mail and the page."""
+    if rec.get("killer"):
+        top, what = rec.get("top") or {}, "nothing outside the jobs held much then"
+        if top:
+            import host_memory
+            what = f"a command outside every job unit held {gib((top.get('rss_mib') or 0) << 20)} then: {host_memory._top_text(top)}"
+        end = ("The job lost that process and runs on: check its log" if rec.get("runs_on") else
+               "Relaunch it from its last resume-safe checkpoint once there is room")
+        return (f"ended by the host's own out-of-memory killer ({rec['killer']}, {rec.get('signal', '?')}) at {rec.get('ts', '?')}, "
+                f"not by shoal: {gib(rec.get('avail_bytes'))} of {gib(rec.get('total_bytes'))} were available, the process it "
+                f"picked held {gib(rec.get('held_bytes'))}, and {what}. {end}")
     if rec.get("stall"):
         mins = round(float(rec.get("window_s") or 0) / 60)
         return (f"stopped by the {JOBS_SLICE} memory guard at {rec.get('ts', '?')} as STALLED: it sat at its own "
@@ -1772,7 +1796,7 @@ def _wait_remote(a, unit: str, meta: dict) -> int:
     host = meta["host"]
     rp = {"log": meta.get("log") or remote_paths(unit)["log"]}
     deadline = time.time() + a.timeout_min * 60 if a.timeout_min else None
-    misses = 0
+    misses, late = 0, False
     watch = ThrottleWatch(a, unit)
     print(f"{now_iso()} waiting on {unit} on {host} (pid {os.getpid()})")
     while True:
@@ -1800,8 +1824,12 @@ def _wait_remote(a, unit: str, meta: dict) -> int:
                     continue
                 rc = int(st["rc"]) if (st.get("rc") or "").lstrip("-").isdigit() else None
                 guard = guard_of_run(st.get("guard") or {}, meta)
+                if killed_unexplained(rc, guard, unit_result(st.get("result") or "")) and not late:
+                    late = True
+                    time.sleep(KILL_RECORD_S)
+                    continue
                 if guard:
-                    verdict = (f"JOB-VERDICT {unit} result=guard-stop exit={rc if rc is not None else '-'} "
+                    verdict = (f"JOB-VERDICT {unit} result={guard_word(guard)} exit={rc if rc is not None else '-'} "
                                f"({guard_detail(guard)})")
                 elif unit_result(st.get("result") or "") == "oom-kill":
                     verdict = (f"JOB-VERDICT {unit} result=oom-kill exit={rc if rc is not None else '-'} "
@@ -1850,7 +1878,7 @@ def _read(path: str) -> str:
 
 def _wait_local(a, unit: str, p: dict, meta: dict) -> int:
     deadline = time.time() + a.timeout_min * 60 if a.timeout_min else None
-    seen = False
+    seen = late = False
     watch = ThrottleWatch(a, unit)
     print(f"{now_iso()} waiting on {unit} (pid {os.getpid()})")
     base = p
@@ -1880,8 +1908,12 @@ def _wait_local(a, unit: str, p: dict, meta: dict) -> int:
                 continue
             result = unit_result(_read(p.get("result"))) or st.get("Result") or ""
             guard = read_guard(p.get("guard", ""), meta)
+            if killed_unexplained(rc, guard, result) and not late:
+                late = True
+                time.sleep(KILL_RECORD_S)
+                continue
             if guard:
-                verdict = (f"JOB-VERDICT {unit} result=guard-stop exit={rc if rc is not None else '-'} "
+                verdict = (f"JOB-VERDICT {unit} result={guard_word(guard)} exit={rc if rc is not None else '-'} "
                            f"({guard_detail(guard)})")
             elif result == "oom-kill":
                 verdict = (f"JOB-VERDICT {unit} result=oom-kill exit={rc if rc is not None else '-'} "
@@ -2044,7 +2076,7 @@ def _status_guard(sid: str, m: dict, st: dict) -> str:
     if st.get("ActiveState") in ("active", "activating"):
         return ""
     rec = read_guard(host_paths(m["unit"], paths(sid, m["unit"])).get("guard", ""), m)
-    return f"\n    GUARD-STOPPED: {guard_detail(rec)}" if rec else ""
+    return f"\n    {'HOST-OOM' if rec.get('killer') else 'GUARD-STOPPED'}: {guard_detail(rec)}" if rec else ""
 
 
 def _status_alerts(m: dict, alerts: list[dict]) -> str:

@@ -163,6 +163,9 @@
 # The systemd user units that hold agent sessions and what they run inline: read against their own MemoryMax, with a note
 # naming the largest process near the limit or killed at it. Default: the two below; one that does not run is skipped
 # session_units = ["shoal-claude.slice", "openchamber.service"]
+# From this size (GiB) an agent's command outside every job unit is put first in line for the host's out-of-memory
+# killer, before the jobs, and reported. Default: 8; 0 turns it off
+# outside_gib = 8
 # `job run` refuses a job asking for GPUs whose --memory-gib (or last guard-stopped peak) is over this share of the
 # target host's jobs slice MemoryHigh (`--admit-over-slice "<reason>"` waives it per job, on the record). Default: 0.6
 # gpu_job_slice_frac = 0.6

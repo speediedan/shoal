@@ -216,7 +216,8 @@ slice's; stop a job sharing `shoal-jobs.slice`, or raise `[jobs] slice_memory_hi
 pressure held at 60% or more for 30 s): nothing to stop by hand; see that its role re-runs it on a larger slice or
 smaller, and tune `[jobs] psi_guard*` in that host's config if it fired on work that should have run. A `host-memory` page means the host itself
 ran out of memory, or stalled, through something that is no shoal job (it names what held the most): find that command's
-owner and have it run as a job unit. A research
+owner and have it run as a job unit. A note `a command outside every job unit holds N GiB` is the early form of it, and
+`HOST-OOM <unit>` says the host's own killer ended that job and for what. A research
 request that should not run any more is cancelled with `shoal pool release <id> --host <host>` even before its
 grant (`pool status` lists it as `waiting ..., holding nothing`); never kill its hold processes by pid.
 

@@ -642,6 +642,18 @@ def session_units() -> tuple[str, ...]:
     return tuple(str(x) for x in v if x) if isinstance(v, (list, tuple)) else SESSION_UNITS
 
 
+def outside_gib() -> float:
+    """`[jobs] outside_gib` in the host config: from this size an agent's command outside every job unit is put first in
+    line for an out-of-memory killer and reported (host_memory.Outside). Default 8; 0 turns it off."""
+    v = file_values().get("jobs") or {}
+    v = v.get("outside_gib") if isinstance(v, dict) else None
+    try:
+        n = 8.0 if v is None or isinstance(v, bool) else float(v)
+    except (TypeError, ValueError):
+        return 8.0
+    return n if 0 <= n < float("inf") else 8.0
+
+
 def jobs_psi_guard() -> dict:
     """`[jobs] psi_guard*` in the host config: the jobs-slice memory guard `resources watch` runs (slice_guard.py).
     {"enabled": `psi_guard` (default true; false, 0, no or off turns it off), "raise": `psi_guard_raise` (whether it
