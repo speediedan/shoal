@@ -991,7 +991,8 @@ class MemoryPressure(unittest.TestCase):
         Path(p["meta"]).write_text(json.dumps(meta))
         st = {"ActiveState": "active", "SubState": "running", "ControlGroup": self.cg}
         out = io.StringIO()
-        with patch.object(j, "unit_state", return_value=st), contextlib.redirect_stdout(out):
+        with patch.object(j, "unit_state", return_value=st), \
+                patch.object(j, "live_units", return_value={"shoal-s-r-train"}), contextlib.redirect_stdout(out):
             j.cmd_status(argparse.Namespace(sid="psitest", slug=""))
         self.assertIn("shoal-s-r-train: active/running THROTTLED", out.getvalue())
         self.assertIn("memory pressure (avg10/avg60): job some 82/74% full 71/66%; shoal-jobs.slice", out.getvalue())
