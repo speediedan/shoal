@@ -1108,29 +1108,37 @@ def claude_env(account: str = "") -> dict:
     return _ENV if not accounts.several("claude") else accounts.env("claude", account)
 
 
-def claude_mcp_flags(name: str, account: str = "") -> list[str]:
+def claude_configured_mcp(account: str = "") -> dict[str, dict]:
+    """The MCP servers in the account's client configuration, by name; {} when it cannot be read."""
+    import json as _json
+    cfg = claude_env(account).get("CLAUDE_CONFIG_DIR") if account else ""
+    try:
+        with open(os.path.join(cfg, ".claude.json") if cfg else os.path.expanduser("~/.claude.json")) as fh:
+            got = _json.load(fh).get("mcpServers") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {str(n): d for n, d in got.items() if isinstance(d, dict)} if isinstance(got, dict) else {}
+
+
+def claude_mcp_flags(name: str, account: str = "", extra: tuple[str, ...] | list[str] = ()) -> list[str]:
     """The launch options that leave a new Claude session only the MCP servers its host lists for it (`config.claude_mcp`);
     [] when nothing is listed. A background session announces every server's tools and instructions again at each resume,
     10k to 14k tokens a wake, and roles called one in 0.7% of their tool calls (measured 2026-12-17, shoal#372).
 
     An allowlist in `--settings` and not `--strict-mcp-config`: that one needs each server's definition, secrets included, and
     cannot name a claude.ai connector. The job records the options, so every wake has them (measured over two wakes). Two
-    servers are the client's own and pass any allowlist: the artifacts one takes a denial, the browser one `--no-chrome`."""
+    servers are the client's own and pass any allowlist: the artifacts one takes a denial, the browser one `--no-chrome`.
+    `extra`: what the role added for itself (mcp_servers.py)."""
     import json as _json
-    want = config.claude_mcp(name)
+    want = config.claude_mcp(name, extra)
     if want is None:
         return []
     urls = [x for x in want if "://" in x]
     names = [x for x in want if "://" not in x]
     if urls:  # with one URL in the list, the client admits a remote server by URL only
-        cfg = claude_env(account).get("CLAUDE_CONFIG_DIR") if account else ""
-        try:
-            with open(os.path.join(cfg, ".claude.json") if cfg else os.path.expanduser("~/.claude.json")) as fh:
-                known = _json.load(fh).get("mcpServers") or {}
-        except (OSError, ValueError, AttributeError):
-            known = {}
+        known = claude_configured_mcp(account)
         for n in names:
-            u = known[n].get("url") if isinstance(known.get(n), dict) else None
+            u = known.get(n, {}).get("url")
             if u and u not in urls:
                 urls.append(str(u))
     rules: dict = {"allowedMcpServers": [{"serverName": n} for n in names if n not in CLAUDE_OWN_MCP]
@@ -1347,6 +1355,7 @@ class ClaudeBackend(Backend):
     reached whichever account the caller was made for.
     """
     ecosystem = "claude"
+    mcp_extra: tuple[str, ...] = ()  # servers the role added to its host's list (mcp_servers.py); the launcher sets it
 
     def __init__(self, account: str = ""):
         self.account = account
@@ -1604,7 +1613,7 @@ class ClaudeBackend(Backend):
             argv += ["--model", model]
         if effort:
             argv += ["--effort", effort]
-        argv += claude_mcp_flags(name or title, self.account)
+        argv += claude_mcp_flags(name or title, self.account, self.mcp_extra)
         # The job records its launch options and every later wake reuses them, so the window is set here only: a resume
         # that names an option starts a copy of the session instead (measured 2026-12-15).
         k = config.claude_compact_k()

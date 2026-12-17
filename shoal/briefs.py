@@ -387,6 +387,11 @@ def h4_disciplines(role: Role, spec: ShoalSpec) -> str:
 
 def brief_for(role: Role, spec: ShoalSpec) -> str:
     body = ledger_brief(role, spec)
+    try:
+        import mcp_servers
+        body += mcp_servers.brief_line(role, spec.sid)
+    except Exception:  # noqa: BLE001 - a brief never fails on it
+        pass
     return body + launch_config(role) + state_block(role, spec) + grants_block(role, spec) + note_block(role)
 
 

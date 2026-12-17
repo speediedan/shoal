@@ -486,6 +486,11 @@ def cmd_next(a) -> int:
     except Exception:  # noqa: BLE001 - an advisory never breaks `next`
         pass
     try:
+        import mcp_servers as _mcp
+        out += _mcp.lines(view, me, spec.sid)
+    except Exception:  # noqa: BLE001 - an advisory never breaks `next`
+        pass
+    try:
         import tidy as _tidy
         out += _tidy.lines(spec, me, view)
     except Exception:  # noqa: BLE001 - what the role's documents owe never breaks `next`

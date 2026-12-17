@@ -1612,6 +1612,22 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                             "detail": f"context {o[0]}k past its {o[1]}k limit, but the start doc fails its contract "
                                       f"({'; '.join(doc['problems'])[:160]}): fix {role.doc or 'it'} (`shoal doc-check`), "
                                       f"then end your turn; the handover follows at your next quiet boundary"})
+            elif o is None and dfr is None and (q.get("restart_ready") or auto) and _mcp_wanted(view, role):
+                # the role asked for an MCP server, which only a new session can load (mcp_servers.py)
+                want = ", ".join(_mcp_wanted(view, role))
+                if not q.get("restart_ready"):
+                    import startdoc as _sd
+                    doc = _sd.check(role.doc) if role.doc else {"ok": False, "problems": ["no start doc in the spec"]}
+                if doc is not None and not doc["ok"]:
+                    out.append({"slug": slug, "condition": "context-doc", "key": f"mcp:{role.session}",
+                                "since": q.get("ts") or iso(), "first_seen": True,
+                                "detail": f"you asked for the MCP server(s) {want}, which a restart loads, but the start doc "
+                                          f"fails its contract ({'; '.join(doc['problems'])[:160]}): fix {role.doc or 'it'} "
+                                          f"(`shoal doc-check`), then end your turn; the restart follows"})
+                else:
+                    out.append({"slug": slug, "condition": "context-restart", "key": f"mcp:{role.session}",
+                                "since": q.get("ts") or iso(), "first_seen": True,
+                                "detail": f"asked for the MCP server(s) {want}: restarted from its start doc to load them"})
             elif o is not None:
                 out.append({"slug": slug, "condition": "context-restart", "key": f"session:{role.session}",
                             "since": q.get("ts") or iso(), "first_seen": True, "over": list(o),
@@ -1641,6 +1657,14 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
             out.append({"slug": slug, "condition": "stale-active", "key": f"last:{last}", "since": last,
                         "detail": f"status active, last ledger write {last}, session between turns"})
     return out
+
+
+def _mcp_wanted(view, role) -> list[str]:
+    import mcp_servers
+    try:
+        return mcp_servers.pending(view, role)
+    except Exception:  # noqa: BLE001 - an unreadable request holds nothing else up
+        return []
 
 
 # ---- capacity freed: a GPU wait hears of GPUs that free anywhere on the pool ------------------------------------

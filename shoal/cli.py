@@ -111,6 +111,7 @@ import prune as _prune  # noqa: E402
 import detach as _detach  # noqa: E402
 import gpu_watch as _gpu_watch  # noqa: E402
 import standby as _standby  # noqa: E402
+import mcp_servers as _mcp_servers  # noqa: E402
 import retirement as _retirement  # noqa: E402
 from roles import (ECOSYSTEMS, SHOAL_DATA_ROOT, ShoalSpec, Role, default_spec_path, host_of, is_local,  # noqa: E402
                    home_dir, retired_text, state_dir, utcnow_iso)
@@ -764,6 +765,9 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
                       f"(claude --bg -n {role.tag}) and verify sidecar/heartbeat")
                 role.session = f"cc_DRYRUN_{role.slug}"
             else:
+                be.mcp_extra = _mcp_servers.at_launch(spec, role, led)
+                if be.mcp_extra:
+                    print(f"  MCP servers it added: {', '.join(be.mcp_extra)}")
                 try:
                     role.session = be.create(
                         f"{role.title}-r{role.seq}", spec.dir,
@@ -1665,6 +1669,7 @@ def main(argv: list[str] | None = None) -> int:
     _detach.add_parser(sub)
     _gpu_watch.add_parser(sub)
     _standby.add_parser(sub)
+    _mcp_servers.add_parser(sub)
     _retirement.add_parsers(sub)
     _ui_parsers(sub)
 
