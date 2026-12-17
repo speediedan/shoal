@@ -520,7 +520,7 @@ def role_row(spec: ShoalSpec, view, role, rows: list[dict], now: datetime.dateti
         prompt = oc_question or ""
     # its harness still says busy long after the role's last write put it to sleep: that is no running turn (a role ends
     # its turn on that write), so the row neither hides its asks nor reads working for it
-    slept = sess_slept(sess, hstatus, boundary, now)
+    slept = sess_slept(sess, hstatus, boundary, now, "" if remote else turn_called(spec.sid, slug, sc))
     agent = agent_state(role, hstatus, sub, st, q, reasons, "idle" if slept else sess, wait_done, stale_nb, answer)
     if role.ecosystem == "claude" and sess == "blocked" and not {"blocked-says-waiting", "blocked-on-question"} & set(reasons):
         said = claude_says(claude_session(rows, role.session) or {}, role.session)
@@ -1460,12 +1460,22 @@ BLOCKED_SUBS = ("session-blocked", "upstream")
 SLEPT_BUSY_GRACE_S = 600
 
 
-def sess_slept(sess: str, status: str, boundary: str, now=None) -> bool:
+def turn_called(sid: str, slug: str, sidecar: dict) -> str:
+    """When this host last called for a turn of the role: its watcher's last delivered wake or its last restart (UTC; "" for
+    neither)."""
+    import context as _ctx
+    h = _ctx._load_handover(sid, slug)
+    return max(sidecar.get("last_wake") or "", (h.get("restart") or "") if h.get("outcome") == "ok" else "")
+
+
+def sess_slept(sess: str, status: str, boundary: str, now=None, called: str = "") -> bool:
     """Whether a session its harness reports working is in fact between turns: the role's last write is a sleep status
     (waiting or idle, the last write of every turn) older than SLEPT_BUSY_GRACE_S. Measured 2026-12-12: an OpenCode role
     sat 14.5 h in a user-auth wait with an open ask while its server said `status:busy` all along, so the agents list read
-    it as mid-turn and never put it in Needs you; it took the maintainer's return wake within 76 s, so no turn was running."""
-    if sess != "working" or status not in ("idle", "waiting") or not boundary:
+    it as mid-turn and never put it in Needs you; it took the maintainer's return wake within 76 s, so no turn was running. A wake or restart after that write
+    (`called`, see turn_called) did start a turn, which writes nothing until it ends (measured 2026-12-17: two roles 25 and
+    30 min into such a turn read as waiting)."""
+    if sess != "working" or status not in ("idle", "waiting") or not boundary or called > boundary:
         return False
     age = age_s(boundary, now)
     return age is not None and age > SLEPT_BUSY_GRACE_S

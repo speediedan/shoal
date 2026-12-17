@@ -389,7 +389,8 @@ answer: the `asked` row's detail is every open ask by its first line (`ui_status
 them (`ledger.ask_lines`). A harness that still reports a running turn more than ten minutes after the role's last
 write put it to sleep (a waiting or idle status) is not taken as one (`ui_status.sess_slept`, the row's `session_stale`):
 its open asks and user waits reach Needs you, and its card shows no turn mode (2026-12-12: an OpenCode role sat 14.5 h
-in a user-auth wait with an open ask under `status:busy`, and answered the return wake within 76 s). An OpenCode
+in a user-auth wait with an open ask under `status:busy`, and answered the return wake within 76 s). A wake its watcher delivered, or a restart, after that write did start a turn,
+so the role reads as working until it writes again (`ui_status.turn_called`). An OpenCode
 session at its own question tool is read as one (`ui_status.opencode_question`, `opencode_store.open_question`: the
 newest assistant message's `question` call has not returned, read only while the server says busy): the tool holds the
 turn open, so the row has `blocked-on-question` and reads Needs you at once, not working behind its asks
