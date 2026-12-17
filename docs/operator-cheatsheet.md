@@ -543,7 +543,7 @@ shoal gpu-watch off --name <set>                 # or --all; the timer goes when
   slice, or raise `[jobs] slice_memory_high` in the host config.
 - The jobs-slice memory guard (in `resources watch`, the `shoal-resources` user service) stops the job thrashing
   `shoal-jobs.slice` when the slice's own `full` memory pressure (avg10) stays at or above 60% for 30 s: the job unit
-  in the slice with the most reclaim (`pgscan`), else the largest, at most one per 5 min, never anything outside the
+  in the slice with the most reclaim (`pgscan`), else the largest, never one that holds next to nothing, at most one per 5 min, never anything outside the
   slice. You get a page (`GUARD-STOP <unit> on <host>: ...`, with the pressure and the job's memory peak), its role a
   ledger msg, and its `job wait` reads `JOB-VERDICT ... result=guard-stop`. A job throttled only at its own unit cap,
   with the slice below 90% of its ceiling in effective use (current less inactive file cache) and the host calm, is

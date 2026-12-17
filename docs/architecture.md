@@ -717,7 +717,9 @@ finds it, looked up at most every 5 min and kept when systemd cannot be asked; u
 `/sys/fs/cgroup`) into each fast record (`jobs_slice`). When the slice's `full` avg10 stays at or above `[jobs]
 psi_guard_full` (60%) for `psi_guard_seconds` (30 s) with no dip, it picks the job unit in the slice with the most
 reclaim over that window (the child cgroup's `memory.stat` `pgscan` delta), or, where the kernel reports no
-`pgscan`, the one with the largest `memory.current`, and runs `systemctl --user stop <unit>`. Only a direct child of
+`pgscan`, the one with the largest `memory.current`, and runs `systemctl --user stop <unit>`. A job that holds under
+a tenth of what the largest job holds is never picked (`PICK_MIN_FRAC`): one that starts under a full slice is the one
+that reclaims, and its stop frees nothing (2026-12-17: 9 MB stopped for its neighbours' 33 GiB). Only a direct child of
 the slice named like a job unit (`shoal-*.service`) is a candidate: never the slice, a session, a watcher or
 anything outside it. At most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must hold
 for a fresh window before the next. A job throttled at its OWN unit `MemoryHigh` shows in the slice's pressure too
