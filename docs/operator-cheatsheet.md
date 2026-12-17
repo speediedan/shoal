@@ -569,6 +569,10 @@ shoal standby tick --dry-run                     # what the next check would do:
   ended before any job if memory runs out. `HOST-OOM <unit>` says that the host's own killer (earlyoom) ended a job, and
   what held the most. `[jobs] host_guard`, `host_guard_avail_frac`, `host_guard_stall_pct`
   and `session_units` in the host config.
+- `job run` sets `OMP_NUM_THREADS` to the job's share of the host's cores when nothing else does (`--threads N` to choose, 0
+  to leave it alone). `job run --critical "<why>" --memory-gib N` makes a job the last one the memory guard and the host's
+  killer end, with ten times the CPU weight: for the one job a deadline hangs on, not for a class of jobs. `job status`
+  shows who uses it.
 - `job run` refuses a GPU job (`--needs gpu...`) whose `--memory-gib`, or last guard-stopped peak, is over
   `[jobs] gpu_job_slice_frac = 0.6` of the target slice's MemoryHigh. A role that must run one there passes
   `--admit-over-slice "<reason>"`; you get a ledger msg `GPU-SHARE-WAIVED <unit> ...` with the reason.

@@ -180,6 +180,11 @@ def limit(path: str):
     return _int(_read(path))
 
 
+def critical(cdir: str) -> bool:
+    """Whether a job runs as `job run --critical`: only those units are given a memory.low."""
+    return bool(limit(os.path.join(cdir, "memory.low")))
+
+
 def is_job_unit(name: str) -> bool:
     """A child cgroup the guard may stop: a job unit (`shoal-<sid>-<slug>-<name>.service`, jobs.unit_name)."""
     return (name.startswith(jobs.UNIT_PREFIX + "-") and name.endswith(".service")
@@ -422,11 +427,15 @@ class SliceGuard:
         short = self.short.tick(now, s, own_us)
         if not short or not s.get("host", True) or (self.last_stop is not None and now - self.last_stop < HOST_SETTLE_S):
             return {}
-        mine = max(((host_memory.held(os.path.join(d, k)) or 0, k) for k in kids), default=(0, ""))
+        held = [(host_memory.held(os.path.join(d, k)) or 0, k) for k in kids]
+        mine = max(held, default=(0, ""))
         rest = host_memory.others(self.root, self.uid)
         top, name = rest[0] if rest else (0, "")
         ev = {"stall_pct": short["stall_pct"], "avail_bytes": short["avail_bytes"], "total_bytes": short["total_bytes"]}
-        if mine[1] and mine[0] >= HOST_JOB_MIN_FRAC * short["total_bytes"] and mine[0] >= top:
+        least = HOST_JOB_MIN_FRAC * short["total_bytes"]
+        if mine[1] and mine[0] >= least and mine[0] >= top:
+            if critical(os.path.join(d, mine[1])):  # another job that holds enough goes first
+                mine = max([x for x in held if x[0] >= least and not critical(os.path.join(d, x[1]))], default=mine)
             return {"stop": self.act(d, (mine[1], "host", 0), s, now, 0, dict(ev, host_short=True, held_bytes=mine[0]),
                                      stop=lambda child: self.kill_job(d, child))}
         why = f"{name} holds {jobs.gib(top)}" if top > mine[0] else "nothing here holds much of it"
@@ -656,13 +665,18 @@ class SliceGuard:
         (>= CHILD_STALL_MIN_PCT) only those are candidates, and where every readable child is near zero there
         is no candidate. With no pressure readable anywhere (an older kernel, a synthetic tree) every child
         is a candidate, as before. Of those, one that holds next to nothing beside the largest job is none
-        (PICK_MIN_FRAC): its stop would free nothing."""
+        (PICK_MIN_FRAC): its stop would free nothing. A critical job (`job run --critical`, the only units with a
+        memory.low) is picked only when no other job holds that much: where it alone stalls, the largest of the others
+        goes, since what they hold is what it lacks."""
         use = {k: v for k in kids if (v := _int(_read(os.path.join(d, k, "memory.current")))) is not None}
         floor = PICK_MIN_FRAC * max(use.values(), default=0)
         known = {k: v for k in kids if (v := child_full10(os.path.join(d, k))) is not None}
         if known:
             kids = [k for k, v in known.items() if v >= CHILD_STALL_MIN_PCT]
         kids = [k for k in kids if use.get(k, floor) >= floor]
+        if any(critical(os.path.join(d, k)) for k in kids):
+            rest = [k for k in use if use[k] >= floor and not critical(os.path.join(d, k))]
+            kids = [k for k in kids if k in rest] or rest or kids
         best = None
         for k in kids:
             v = pgscan(os.path.join(d, k))
