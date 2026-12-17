@@ -181,6 +181,61 @@ def mark_alert_wakes(sid: str, ids: list[str]) -> None:
             jobs.mark_alert_seen(sid, unit, started, int(n))
 
 
+OWN_FAIL_GRACE_S = 300.0      # a session's own waiter, or its running turn, goes first
+OWN_FAIL_WINDOW_S = 6 * 3600.0  # older failures are history, whatever the role wrote since
+
+
+def own_job_fail_wakes(view: View, slug: str, target: str = "", now: float | None = None) -> list[tuple[str, str]]:
+    """A wake for each of the role's own jobs on this host that ended with a non-zero exit code while the role sleeps on
+    something else (or on nothing), once it has written nothing to the ledger for OWN_FAIL_GRACE_S after that end.
+    A wait names one job; a second one that fails beside it told nobody until the first ended (measured 2026-12-13 to
+    17: 94 of 155 failed jobs ended while their role slept on something else; 17 of those roles wrote nothing for over
+    10 minutes, two for nearly an hour). The waited job itself is the wait's own matter. A job that was stopped, or killed by the memory
+    guard, leaves no exit code and has its own path; a job on another host is not looked at."""
+    import json as _json
+    import jobs
+    st = view.role_state(slug) or {}
+    if st.get("state") != "waiting" and not view.is_idle(slug):
+        return []
+    sid = view.ledger.sid
+    now = time.time() if now is None else now
+    ref = target[len("job:"):].removesuffix(".service") if target.startswith("job:") else ""
+    waited = (ref if ref.startswith("shoal-") else jobs.find_unit(sid, slug, ref)) if ref else ""
+    ended = []
+    prefix = jobs.unit_name(sid, slug, "")
+    try:
+        with os.scandir(jobs.paths(sid, "x")["sdir"]) as entries:
+            for e in entries:
+                if e.name.startswith(prefix) and e.name.endswith(".rc") and e.name[:-3] != waited:
+                    end = e.stat().st_mtime
+                    if OWN_FAIL_GRACE_S <= now - end <= OWN_FAIL_WINDOW_S:
+                        ended.append((end, e.name[:-3]))
+    except OSError:
+        return []
+    if not ended:
+        return []
+    wrote = max((str(e.get("ts") or "") for e in view.ledger.events() if e.get("by") == slug), default="")
+    out = []
+    for end, unit in sorted(ended):
+        at = datetime.datetime.fromtimestamp(end, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if wrote >= at:
+            continue  # it had a turn since: its own matter now
+        try:
+            with open(jobs.paths(sid, unit)["rc"]) as fh:
+                rc = int(fh.read().strip())
+            with open(jobs.paths(sid, unit)["meta"]) as fh:
+                meta = _json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if rc == 0 or not isinstance(meta, dict) or meta.get("slug") != slug:  # `<slug>-` may begin another role's slug
+            continue
+        out.append((f"jobfail:{unit}@{meta.get('started_utc', '')}",
+                    f"JOB-FAILED job:{meta.get('name') or unit} (exit {rc}, ended {at}; log {meta.get('log', '?')}): your "
+                    f"{'wait on ' + target if target else 'sleep status'} does not cover it; fix and re-run it, or let "
+                    f"it be, then write one `queue`"))
+    return out
+
+
 def peer_request_wakes(view: View, slug: str, m: dict) -> bool:
     """A peer's request that asks for an ack wakes its target between turns (idle, or waiting), not at the health
     ladder's 10-minute wake: the same turn, 10 to 15 minutes sooner (measured 2026-11-29/30: two requests from one role to
@@ -289,6 +344,7 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
                     _RESOLVED_SEEN.discard(key)
                     if pending is True and target.startswith("job:"):
                         out += job_alert_wakes(view.ledger.sid, slug, target, w.get("sub", ""))
+            out += own_job_fail_wakes(view, slug, target)
         except Exception as exc:  # noqa: BLE001 - a wait check never breaks (or wakes) the watcher
             print(f"{now_iso()} wait-check error: {short(str(exc), 120)}", file=sys.stderr)
     # an idle role with only blocked next items is as starved as one with none (features.blockers):

@@ -424,5 +424,73 @@ class WatcherWakes(Base):
         self.assertEqual(self.wakes(), [])
 
 
+class OwnJobFailWakes(Base):
+    """A role's own job that failed while its wait names another one (ledger_watch.own_job_fail_wakes)."""
+
+    class View:
+        def __init__(self, events=(), state="waiting", idle=False):
+            self.ledger = mock.Mock(sid=SID)
+            self.ledger.events.return_value = list(events)
+            self._state, self._idle = {"state": state}, idle
+
+        def role_state(self, slug):
+            return self._state
+
+        def is_idle(self, slug):
+            return self._idle
+
+    def ended(self, rc=1, ago=600, name=NAME, slug=SLUG):
+        """Record a job of `slug` that ended `ago` seconds before self.now."""
+        unit = jobs.unit_name(SID, slug, name)
+        p = jobs.paths(SID, unit)
+        os.makedirs(p["sdir"], exist_ok=True)
+        Path(p["meta"]).write_text(json.dumps({"unit": unit, "slug": slug, "name": name, "log": "/x.log",
+                                               "started_utc": "2026-12-17T11:04:48Z"}))
+        Path(p["rc"]).write_text(f"{rc}\n")
+        self.now = time.time()
+        os.utime(p["rc"], (self.now - ago, self.now - ago))
+
+    def wakes(self, target="job:other", **kw):
+        return ledger_watch.own_job_fail_wakes(self.View(**kw), SLUG, target, now=self.now)
+
+    @staticmethod
+    def wrote(ts, by=SLUG):
+        return [{"by": by, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))}]
+
+    def test_a_failed_job_beside_the_waited_one_wakes_the_role(self):
+        self.ended()
+        w = self.wakes(events=self.wrote(self.now - 1200))
+        self.assertEqual([k for k, _ in w], [f"jobfail:{UNIT}@2026-12-17T11:04:48Z"])
+        self.assertIn("JOB-FAILED job:chain (exit 1", w[0][1])
+        self.assertIn("your wait on job:other does not cover it", w[0][1])
+
+    def test_an_idle_role_is_woken_too_and_a_working_one_is_not(self):
+        self.ended()
+        self.assertEqual(len(self.wakes(target="", state="active", idle=True)), 1)
+        self.assertEqual(self.wakes(state="active"), [])
+
+    def test_the_session_s_own_waiter_goes_first(self):
+        self.ended(ago=60)
+        self.assertEqual(self.wakes(), [])
+
+    def test_a_write_by_the_role_since_then_ends_it_and_one_by_another_does_not(self):
+        self.ended()
+        self.assertEqual(self.wakes(events=self.wrote(self.now - 300)), [])
+        self.assertEqual(len(self.wakes(events=self.wrote(self.now - 300, by="peer"))), 1)
+
+    def test_success_the_waited_job_and_old_history_are_no_wake(self):
+        self.ended(rc=0)
+        self.assertEqual(self.wakes(), [])
+        self.ended()
+        self.assertEqual(self.wakes(target=f"job:{NAME}"), [])
+        self.assertEqual(self.wakes(target=f"job:{UNIT}.service"), [])
+        self.ended(ago=7 * 3600)
+        self.assertEqual(self.wakes(), [])
+
+    def test_a_job_of_a_role_whose_slug_begins_with_this_one_is_not_this_role_s(self):
+        self.ended(slug=f"{SLUG}-data", name="x")
+        self.assertEqual(self.wakes(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
