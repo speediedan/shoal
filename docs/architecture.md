@@ -787,7 +787,10 @@ slice's MemoryHigh, not the host's RAM), a smaller model or batch, or on a host 
 user's build is in no job. `shoal/host_memory.py` covers the host as a whole, on the same fast path and from files only.
 The rule (`HostShort`): `MemAvailable` under `[jobs] host_guard_avail_frac` (25%) of RAM while every task stood still on
 memory (`/proc/pressure/memory`, the `full` running total) for at least `host_guard_stall_pct` (10%) of the time since the
-last tick. It uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
+last tick. The time that jobs spent stalled at their own `memory.high` is taken off first (`slice_guard.OwnStalls`): the host's
+clock counts it, but it says nothing about the host. On 2026-12-17 a 13 GiB job loading at its own cap, with 15.7 GiB
+available, had the largest job beside it killed, and stalled on just the same. A job that itself holds 40% of RAM or more is
+not excused: on 2026-12-12 a 35 GiB job did fill the host. The rule uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
 The obvious rule, `full` avg10 at 40% or more for 4 s, fired in 47 spells over 188 hours of records from two hosts, nearly
 all of them one job reclaiming inside its own slice; this one fired only in the spells of that week that led to a global
 OOM kill or a host that stopped answering. Then:

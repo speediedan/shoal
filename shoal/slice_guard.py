@@ -64,7 +64,9 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   the cooldown above, and the record (`stall`: true) says why, so the job's `wait`, its role and the operator read
   that the guard stopped it as stalled and what to relaunch with;
 - it STOPS the largest job when the HOST is about to stall and that job is what fills it (`host_tick`, the rule in
-  host_memory.HostShort; it reads no window, since the first seconds are all there are). Only a job holding at least
+  host_memory.HostShort; it reads no window, since the first seconds are all there are). The time jobs spent stalled at
+  their OWN memory.high is no stall of the host (OwnStalls), unless such a job holds HOST_FILL_FRAC of RAM or more: then
+  it is what fills the host, cap or not. Only a job holding at least
   HOST_JOB_MIN_FRAC of RAM and more than anything outside the slice (host_memory.others: sessions' units, containers,
   other users) is stopped, and through `cgroup.kill`, since starting a process is what such a host cannot do. Otherwise
   nothing is stopped and the tick carries `host_short`, which health pages: on 2026-12-16 four of four spells came from
@@ -97,6 +99,7 @@ RAISE_STEP = 1.5        # how far one raise lifts a throttled job's own memory.h
 CHILD_RAISE_PCT = 25.0  # a job's own full avg10 from which it is raised whatever the slice's reads (job_tick)
 RAISE_MIN = 1 << 30     # a raise smaller than this frees nothing worth a mail: told as before
 HOST_JOB_MIN_FRAC = 0.1  # a job holding less of the host's RAM than this is never why the host is short
+HOST_FILL_FRAC = 0.4    # ... and one holding this much fills the host even while it is at its own cap
 HOST_SETTLE_S = 15.0    # how long after a stop the host rule waits for the memory to come back
 HOST_KEEP_FRAC = 0.1    # the share of the host's RAM a raise leaves available
 GPU_SELECTORS = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
@@ -252,6 +255,32 @@ def host_memory_now() -> dict:
     return resource_usage.memory_observation()
 
 
+class OwnStalls:
+    """What jobs at their own memory.high add to the host's stall clock: `tick(d, kids, ram)` returns the microseconds they
+    stood fully stalled since the last tick, summed. The running totals of all jobs are read each tick, so that the first
+    tick at a cap has a base; one whose files cannot be read, or that holds HOST_FILL_FRAC of RAM, explains nothing."""
+
+    def __init__(self):
+        self.prev: dict[str, int] = {}
+
+    def tick(self, d: str, kids: list[str], ram: int | None) -> int:
+        prev, self.prev, us = self.prev, {}, 0
+        for k in kids:
+            cdir = os.path.join(d, k)
+            total = host_memory.full_total(os.path.join(cdir, "memory.pressure"))
+            if total is None:
+                continue
+            self.prev[k] = total
+            if total <= prev.get(k, total):
+                continue
+            high, cur = limit(os.path.join(cdir, "memory.high")), _int(_read(os.path.join(cdir, "memory.current")))
+            held = host_memory.held(cdir)
+            if high and cur is not None and cur >= OWN_CAP_FRAC * high and held is not None and ram \
+                    and held < HOST_FILL_FRAC * ram:
+                us += total - prev[k]
+        return us
+
+
 class SliceGuard:
     """The guard's state across fast-path ticks. `tick(now)` returns {"psi": {...}} each tick the slice is readable
     (for the fast record), plus "stop": the record of a stop made this tick. `stop` and `notify` are injectable
@@ -273,6 +302,7 @@ class SliceGuard:
         self._kill = kill or host_memory.kill_cgroup
         self.uid = uid
         self.short = host_memory.HostShort(proc)
+        self.own_stalls = OwnStalls()
         self.cg, self.cg_at = "", None
         self.last_stop = None
         self.stops = 0
@@ -375,11 +405,13 @@ class SliceGuard:
     def host_tick(self, s: dict, now: float) -> dict:
         """The host rule (module doc): {"stop": record} when it stopped the job that fills the host, {"host_short": ...}
         when the host is short and no job is why, else {}."""
-        short = self.short.tick(now, s)
+        d = os.path.join(host_memory.user_base(self.root, self.uid), "shoal.slice", jobs.JOBS_SLICE)
+        kids = self.children(d) if s.get("host", True) else []
+        own_us = self.own_stalls.tick(d, kids, host_memory.available(self.proc)[1]) if kids else 0
+        short = self.short.tick(now, s, own_us)
         if not short or not s.get("host", True) or (self.last_stop is not None and now - self.last_stop < HOST_SETTLE_S):
             return {}
-        d = os.path.join(host_memory.user_base(self.root, self.uid), "shoal.slice", jobs.JOBS_SLICE)
-        mine = max(((host_memory.held(os.path.join(d, k)) or 0, k) for k in self.children(d)), default=(0, ""))
+        mine = max(((host_memory.held(os.path.join(d, k)) or 0, k) for k in kids), default=(0, ""))
         rest = host_memory.others(self.root, self.uid)
         top, name = rest[0] if rest else (0, "")
         ev = {"stall_pct": short["stall_pct"], "avail_bytes": short["avail_bytes"], "total_bytes": short["total_bytes"]}
