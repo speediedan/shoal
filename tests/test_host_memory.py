@@ -113,6 +113,52 @@ class Stop(HostCase):
         kept = json.loads(Path(jobs.guard_path(CAPTURE)).read_text())
         self.assertTrue(kept["host_short"])
 
+    def stalled(self, name, us):
+        """`us` more microseconds of full stall in one job's own pressure file."""
+        f = self.slice / f"{name}.service" / "memory.pressure"
+        self.own = getattr(self, "own", {})
+        self.own[name] = self.own.get(name, 0) + us
+        f.write_text(f"some avg10=1.00 avg60=0.10 avg300=0.00 total={self.own[name]}\n"
+                     f"full avg10=1.00 avg60=0.10 avg300=0.00 total={self.own[name]}\n")
+
+    def two_jobs(self, cur, high, beside=int(13.9 * GIB)):
+        for name, n, cap in ((CAPTURE, beside, 18 * GIB), (TRAIN, cur, high)):
+            self.job(name, cur=n)
+            (self.slice / f"{name}.service" / "memory.high").write_text(f"{cap}\n")
+        self.unit(OC, 1 * GIB)
+        g = self.guard()
+        self.stalled(TRAIN, 5_000_000)  # an old total is no stall of this tick
+        self.stalled(CAPTURE, 0)
+        g.tick(T0)
+        return g
+
+    def test_a_job_at_its_own_cap_is_no_stall_of_the_host(self):
+        """2026-12-17 01:25:38Z: a job loading at its own 13 GiB cap had the larger job beside it killed, and stalled on."""
+        g = self.two_jobs(int(12.9 * GIB), 13 * GIB)
+        self.stalled(TRAIN, 590_000)
+        self.host(592_000, int(15.4 * GIB))
+        self.assertEqual({k for k in g.tick(T0 + 2)} & {"stop", "host_short"}, set())
+        self.assertEqual(self.killed(), [])
+        with mock.patch.object(jobs, "_emit"):  # what it does not explain is still the host's
+            self.stalled(TRAIN, 600_000)
+            self.host(1_400_000, 13 * GIB)
+            rec = g.tick(T0 + 4)["stop"]
+        self.assertEqual((rec["unit"], round(rec["stall_pct"])), (CAPTURE, 40))
+
+    def test_a_stall_below_its_cap_explains_nothing(self):
+        g = self.two_jobs(8 * GIB, 13 * GIB)
+        self.stalled(TRAIN, 590_000)
+        self.host(592_000, 13 * GIB)
+        with mock.patch.object(jobs, "_emit"):
+            self.assertEqual(g.tick(T0 + 2)["stop"]["unit"], CAPTURE)
+
+    def test_a_job_that_fills_the_host_at_its_own_cap_is_still_stopped(self):
+        g = self.two_jobs(35 * GIB, 36 * GIB, beside=2 * GIB)
+        self.stalled(TRAIN, 900_000)
+        self.host(900_000, 13 * GIB)
+        with mock.patch.object(jobs, "_emit"):
+            self.assertEqual(g.tick(T0 + 2)["stop"]["unit"], TRAIN)
+
     def test_a_session_s_command_costs_no_job(self):
         """2026-12-16 18:51Z: 40 GiB of workers started from a session, beside a 2.5 GiB job."""
         self.job(CAPTURE, cur=int(2.5 * GIB))
