@@ -354,11 +354,25 @@ def claude_compact_k() -> int:
     return max(k, 100) if k > 0 else 0
 
 
-def claude_mcp(name: str) -> list[str] | None:
+def claude_mcp_servers() -> dict[str, list[str]]:
+    """`[claude_mcp.servers] <short name> = "<server name or URL pattern>"` (or a list of them): names for servers that the
+    client knows by URL only, such as a claude.ai connector, for the lists and for `shoal mcp add`."""
+    v = file_values().get("claude_mcp")
+    v = v.get("servers") if isinstance(v, dict) else None
+    out = {}
+    for k, x in (v.items() if isinstance(v, dict) else ()):
+        got = [str(y).strip() for y in (x if isinstance(x, list) else [x]) if str(y).strip()]
+        if got:
+            out[str(k)] = got
+    return out
+
+
+def claude_mcp(name: str, extra: tuple[str, ...] | list[str] = (), resolve: bool = True) -> list[str] | None:
     """The MCP servers a Claude session shoal starts may load: `[claude_mcp.sessions] <role slug or seat label>` in the host
     config, else `[claude_mcp] default`. None (neither is set, or the entry is "all") leaves the client's own set. An entry is
     a server's name, or a URL pattern, which is the only way to name a claude.ai connector or a plugin's server. `name` is
-    the session's name: a role's carries its `-r<seq>`."""
+    the session's name: a role's carries its `-r<seq>`. `extra`: what the role added for itself (mcp_servers.py). A short
+    name of `claude_mcp_servers` becomes what it stands for, unless `resolve` is False."""
     v = file_values().get("claude_mcp")
     v = v if isinstance(v, dict) else {}
     own = v.get("sessions") if isinstance(v.get("sessions"), dict) else {}
@@ -373,7 +387,11 @@ def claude_mcp(name: str) -> list[str] | None:
     if bad:  # the client drops such an entry without a word
         _warn(f"claude_mcp:{slug}", f"[claude_mcp] for {slug}: {', '.join(map(repr, bad))} is no server name (letters, digits, "
                                     f"- and _); name a claude.ai connector or a plugin's server by its URL")
-    return [x for x in out if x not in bad]
+    out = [x for x in dict.fromkeys([*out, *extra]) if x not in bad]
+    if not resolve:
+        return out
+    short = claude_mcp_servers()
+    return list(dict.fromkeys(y for x in out for y in short.get(x, [x])))
 
 
 CLAUDE_SLICE_MAX = "25%"

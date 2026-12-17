@@ -1939,6 +1939,17 @@ account's `.claude.json`. `--strict-mcp-config` was not used: it needs the defin
 a connector. A running session gets a changed list at its next restart. For one call to a server that is left out, a role
 runs `claude -p` with `--allowedTools` from its shell; a server it needs often goes in its list.
 
+**A server a role adds for itself** (`shoal mcp list|add|drop`, `mcp_servers.py`). The brief of a Claude role with a list names
+the servers that are left out, because a tool search does not find them. `mcp add <name> --why "<for what>"` records the
+role's additions as a `mcp-servers` system event in the ledger (`View.mcp`), so they hold across restarts and hosts: for
+24 h, `--for <n>h`, or `--keep` for a standing duty, until `mcp drop`. The names are those of `[claude_mcp.servers]`
+(for servers known by URL only), of the account's own client configuration, and the client's own two. A running session
+cannot take a server in, so an addition made by the running session makes the quorum restart the role from its start doc
+at its next quiet boundary (condition `context-restart`, key `mcp:<session>`), under the same terms as a context handover: the doc
+must meet its contract, and a deferral holds it. The launch adds what is held then (`ClaudeBackend.mcp_extra`). A drop, an end
+that comes or a longer time restarts nobody. `next` shows what is pending and what is held. A role changes its own only,
+and a standalone seat's list stays in the host config.
+
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on
 2026-12-03 by a research role whose handover at its fixed limit could land inside a decide-and-submit window, and
@@ -2072,6 +2083,7 @@ generic default.
 | `[standby] seat`, `primary`, `brief`, `also_ssh`, and the limits above | (file only) | none: this host is nobody's standby. `seat` is a saved seat here, `primary` is `<label>@<host>` with a route in `[hosts]` |
 | `[handover] standalone_k`, `operator_k` | (file only) | 300 each: a saved standalone seat's context handover limit in thousands of tokens, and an operator seat's (a label in `[offline] operator_seats`); a seat's own `ui handover --k` wins ([`handover.md`](handover.md)) |
 | `[handover] claude_compact_k` | (file only) | 600: the auto-compact window, in thousands of tokens, of every Claude session shoal starts (`claude --autocompact`); 0 leaves Claude Code's own (section 7, "Compaction window") |
+| `[claude_mcp.servers] <short name>` | (file only) | none: a name for a server known by URL only, for the lists and for `shoal mcp add` |
 | `[claude_mcp] default`, `[claude_mcp.sessions] <slug or label>` | (file only) | none: the MCP servers a Claude session shoal starts may load, by name or URL pattern; `"all"` for every one (section 7, "MCP servers of a session") |
 
 **Provider accounts** (`shoal/accounts.py`). An account is a way to run one provider's CLI: the same CLI with an
