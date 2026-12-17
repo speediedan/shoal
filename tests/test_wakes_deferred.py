@@ -177,6 +177,44 @@ class ProvenOver(Fixture):
         self.assertEqual((stopped, sent), ([SESSION[:8]], [backends.WORK_OVER_NOTE + "WAKE"]))
 
 
+class OutlivedItsWorker(Fixture):
+    """A background shell that survived the stop for an earlier wake: Claude Code still counts it, and none of it runs
+    under the new worker (2026-12-17). Real processes, found by the output file they hold open."""
+    ONE = {"tasks": 1, "queued": 0, "kinds": ["local_bash"], "drainableMonitors": 0}
+
+    def start(self, tid, script, runs):
+        """Start it and wait until `runs` is what it runs (not the shell before its exec)."""
+        with open(os.path.join(self.tasks, f"{tid}.output"), "w") as out:
+            p = subprocess.Popen(["bash", "-c", script], stdout=out, stderr=out, start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(os.killpg, p.pid, 9)  # not reaped before this, so the group is there
+        until = time.time() + 10
+        while time.time() < until and backends.orphan_task_commands([self.tasks]).get(tid) != [runs]:
+            time.sleep(0.05)
+        self.assertEqual(backends.orphan_task_commands([self.tasks]), {tid: [runs]})
+
+    def test_a_polling_script_holds_no_wake(self):
+        self.start("b1", "bash -c 'for k in 1 2; do sleep 30; done; echo NONE'; exit 1", "sleep 30")
+        poll = shell("b1", "bash /x/wait_plain.sh")
+        self.assertEqual(self.deliver(self.ONE, [poll]), "stop+resume (fake)")
+        self.assertEqual(self.deliver(self.ONE, []), "stop+resume (fake)", "Claude's list need not name it")
+        self.assertEqual(self.deliver(dict(self.ONE, tasks=2), [poll]), HELD, "a task no process accounts for")
+        self.assertEqual(self.deliver(dict(self.ONE, tasks=2), [poll, shell("b2")]), HELD)
+        self.assertEqual(self.deliver(dict(self.ONE, queued=1), [poll]), HELD, "one queued")
+        self.assertEqual(self.deliver(dict(self.ONE, kinds=["local_bash", "monitor"]), [poll]), HELD)
+        self.shells = ["python3 train.py"]
+        self.assertEqual(self.deliver(self.ONE, [poll]), HELD, "work under the worker decides")
+
+    def test_real_work_still_holds_it(self):
+        self.start("b1", "exec -a 'python3 train.py' sleep 30", "python3 train.py 30")
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")]), HELD)
+
+    def test_another_roles_job_wait_still_holds_it(self):
+        wait = f"shoal job wait --shoal {self.sid} --slug other --name t1"
+        self.start("b1", f"exec -a '{wait}' sleep 30", f"{wait} 30")
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")]), HELD)
+
+
 class WatcherEpisode(Fixture):
     def setUp(self):
         super().setUp()
@@ -239,6 +277,15 @@ class WatcherEpisode(Fixture):
         self.say("another")
         self.assertEqual(self.ticks([HELD])[1]["last_wake"], was, "a deferral is no wake")
         self.assertEqual(self.emitted, ["wake-deferred", "ledger-wake", "wake-deferred"])
+
+    def test_the_line_names_what_holds_it(self):
+        self.say()
+        self.row({"tasks": 1, "queued": 0, "kinds": ["local_bash"]}, [shell("b1", "bash wait_for_it.sh")])
+        out = self.ticks([HELD])[0]
+        self.assertIn("tried again every tick; Claude lists 1 task(s) (local_bash): shell \"bash wait_for_it.sh\" 300 min",
+                      out)
+        self.say("another")
+        self.assertNotIn("Claude lists", self.ticks(["deferred (mid-turn)"])[0], "only for background work")
 
     def test_a_turn_keeps_the_episode_and_another_session_ends_it(self):
         self.say()

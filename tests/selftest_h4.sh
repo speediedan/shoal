@@ -204,7 +204,7 @@ check "\[dry-run\] systemd-run --user --unit shoal-$SID-tl-ok" $H job run --shoa
 if ! have_systemd; then
   echo "SKIP 6 job units (live): $(skip_reason)"
 else
-check "JOB-STARTED" $H job run --shoal $SID --slug tl --name ok --memory-high 1G -- bash -c 'echo job-ok-output; sleep 2'
+check "JOB-STARTED" $H job run --shoal $SID --slug tl --name ok --memory-high 1G -- bash -c 'echo job-ok-output; sleep 8'  # still running when its slice is read, on a loaded host too
 [ "$(systemctl --user show shoal-$SID-tl-ok.service -p Slice --value)" = shoal-jobs.slice ] || fail "job unit not in shoal-jobs.slice"
 grep -qx "MemoryMax=20G" "$SHOAL_SYSTEMD_USER_DIR/shoal-jobs.slice" || fail "shoal-jobs.slice not written to the scratch unit dir"
 check "JOB-ALREADY-RUNNING" $H job run --shoal $SID --slug tl --name ok -- true
