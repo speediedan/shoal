@@ -1108,6 +1108,41 @@ def claude_env(account: str = "") -> dict:
     return _ENV if not accounts.several("claude") else accounts.env("claude", account)
 
 
+def claude_mcp_flags(name: str, account: str = "") -> list[str]:
+    """The launch options that leave a new Claude session only the MCP servers its host lists for it (`config.claude_mcp`);
+    [] when nothing is listed. A background session announces every server's tools and instructions again at each resume,
+    10k to 14k tokens a wake, and roles called one in 0.7% of their tool calls (measured 2026-12-17, shoal#372).
+
+    An allowlist in `--settings` and not `--strict-mcp-config`: that one needs each server's definition, secrets included, and
+    cannot name a claude.ai connector. The job records the options, so every wake has them (measured over two wakes). Two
+    servers are the client's own and pass any allowlist: the artifacts one takes a denial, the browser one `--no-chrome`."""
+    import json as _json
+    want = config.claude_mcp(name)
+    if want is None:
+        return []
+    urls = [x for x in want if "://" in x]
+    names = [x for x in want if "://" not in x]
+    if urls:  # with one URL in the list, the client admits a remote server by URL only
+        cfg = claude_env(account).get("CLAUDE_CONFIG_DIR") if account else ""
+        try:
+            with open(os.path.join(cfg, ".claude.json") if cfg else os.path.expanduser("~/.claude.json")) as fh:
+                known = _json.load(fh).get("mcpServers") or {}
+        except (OSError, ValueError, AttributeError):
+            known = {}
+        for n in names:
+            u = known[n].get("url") if isinstance(known.get(n), dict) else None
+            if u and u not in urls:
+                urls.append(str(u))
+    rules: dict = {"allowedMcpServers": [{"serverName": n} for n in names if n not in CLAUDE_OWN_MCP]
+                   + [{"serverUrl": u} for u in urls]}
+    if "claude-artifacts" not in names:
+        rules["deniedMcpServers"] = [{"serverName": "claude-artifacts"}]
+    return ["--settings", _json.dumps(rules)] + ([] if "claude-in-chrome" in names else ["--no-chrome"])
+
+
+CLAUDE_OWN_MCP = ("claude-artifacts", "claude-in-chrome")
+
+
 def view_env(provider: str, account: str) -> dict:
     """The variables a viewer (an attach or resume client) adds for an account: its overlay, and for the default
     account of a provider that has others, None for each variable another account sets (the viewer unsets it, so a
@@ -1569,6 +1604,7 @@ class ClaudeBackend(Backend):
             argv += ["--model", model]
         if effort:
             argv += ["--effort", effort]
+        argv += claude_mcp_flags(name or title, self.account)
         # The job records its launch options and every later wake reuses them, so the window is set here only: a resume
         # that names an option starts a copy of the session instead (measured 2026-12-15).
         k = config.claude_compact_k()

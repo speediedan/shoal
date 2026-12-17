@@ -1895,6 +1895,18 @@ option starts a copy of the session instead, so a session that is already runnin
 restart. A client too old for the option is started without it. `shoal doctor --spec` warns about a Claude role whose limit is
 at or above the compaction point. A deferral may still run past that point (`context_defer_k`), and is then compacted.
 
+**MCP servers of a session** (`config.claude_mcp`, `backends.claude_mcp_flags`). A background Claude session announces the
+tool names and instructions of every MCP server again each time it is resumed, and a role is resumed at every wake: 10k to
+14k tokens a wake, 9% of all context written, for servers that took 85 of 11,697 tool calls (measured 2026-12-17).
+`[claude_mcp] default` and `[claude_mcp.sessions] <slug or label>` in the host config list the servers a session starts
+with; with neither set nothing changes. `ClaudeBackend.create` passes the list as an allowlist in `--settings`, which
+the job records and every wake reuses: after a wake a test session wrote 0.4k tokens where an unlisted one wrote 9.6k. A
+plain name covers a server configured on the host. A claude.ai connector or a plugin's server is named by URL, and once a
+list has a URL the client admits remote servers by URL only, so shoal adds the URL of each listed name it finds in the
+account's `.claude.json`. `--strict-mcp-config` was not used: it needs the definitions, secrets included, and cannot name
+a connector. A running session gets a changed list at its next restart. For one call to a server that is left out, a role
+runs `claude -p` with `--allowedTools` from its shell; a server it needs often goes in its list.
+
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on
 2026-12-03 by a research role whose handover at its fixed limit could land inside a decide-and-submit window, and
@@ -2028,6 +2040,7 @@ generic default.
 | `[standby] seat`, `primary`, `brief`, `also_ssh`, and the limits above | (file only) | none: this host is nobody's standby. `seat` is a saved seat here, `primary` is `<label>@<host>` with a route in `[hosts]` |
 | `[handover] standalone_k`, `operator_k` | (file only) | 300 each: a saved standalone seat's context handover limit in thousands of tokens, and an operator seat's (a label in `[offline] operator_seats`); a seat's own `ui handover --k` wins ([`handover.md`](handover.md)) |
 | `[handover] claude_compact_k` | (file only) | 600: the auto-compact window, in thousands of tokens, of every Claude session shoal starts (`claude --autocompact`); 0 leaves Claude Code's own (section 7, "Compaction window") |
+| `[claude_mcp] default`, `[claude_mcp.sessions] <slug or label>` | (file only) | none: the MCP servers a Claude session shoal starts may load, by name or URL pattern; `"all"` for every one (section 7, "MCP servers of a session") |
 
 **Provider accounts** (`shoal/accounts.py`). An account is a way to run one provider's CLI: the same CLI with an
 environment overlay (`[accounts.claude-2] provider = "claude"`, `env = { CLAUDE_CONFIG_DIR = "~/.claude-2" }`). Every
