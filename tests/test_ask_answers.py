@@ -187,7 +187,7 @@ class Next(Fixture):
         text = self.next()
         self.assertIn("-> your ask 1 now", text)
         self.assertIn("peer note 6", text)
-        self.assertNotIn("peer note 0", text)
+        self.assertIn("peer note 0", text)  # nor is a peer's dropped: this read marks it read (tests/test_next_mail.py)
 
     def test_answered_takes_the_asks_id(self):
         for cmd in (["init", "-q"], ["config", "user.email", "t@example.invalid"], ["config", "user.name", "t"]):

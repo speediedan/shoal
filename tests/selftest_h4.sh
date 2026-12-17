@@ -85,6 +85,7 @@ python3 "$TESTD/test_question_held.py" || fail "a question only the agents row s
 python3 "$TESTD/test_parked.py" || fail "parked means no session, and every unpark is said (tests/test_parked.py)"
 python3 "$TESTD/test_move_role.py" || fail "move-role: a role changes shoals with its open work, and any interruption is finished by a re-run (tests/test_move_role.py)"
 python3 "$TESTD/test_netwait.py" || fail "the first unit runs after a boot wait for the network, no other run does (tests/test_netwait.py)"
+python3 "$TESTD/test_next_mail.py" 2>/dev/null || { python3 "$TESTD/test_next_mail.py"; fail "next hides no unread mail (tests/test_next_mail.py)"; }
 python3 "$TESTD/test_wakes_deferred.py" || fail "wakes held for a session's own background work: an artifact watch is none, proven-over work delivers, a long hold is paged once (tests/test_wakes_deferred.py)"
 python3 "$TESTD/test_unlinked_reply.py" || fail "an answer without its link pages nobody, a return sends only the pages that still hold (tests/test_unlinked_reply.py)"
 python3 "$TESTD/test_page_operator.py" || fail "a health page goes to the operator seat first, to the maintainer when it is theirs or left open (tests/test_page_operator.py)"
@@ -735,6 +736,18 @@ grep -q "Operator seat(s) acting for them: ext:ops; mail meant for a seat goes" 
 grep -q "END-OF-MAINTAINER-TEXT" <<<"$OUT" || fail "maintainer mail was shortened :: $OUT"
 ML=$(grep -n "^MAIL " <<<"$OUT" | cut -d: -f1); QL=$(grep -n "^QUEUE v" <<<"$OUT" | cut -d: -f1)
 [ -n "$ML" ] && [ "$ML" -lt "$QL" ] || fail "MAIL must print before QUEUE (a piped next consumed mail unseen) :: $OUT"
+# a peer's request read behind six newer messages is shown in full, and stays listed until it is answered
+sleep 1  # the mail cursor counts whole seconds
+RQ=$($H msg --shoal $SID --spec "$SPEC" --by up --to tl --kind request --ack --text "TAKE-THE-FREE-GPU" --no-sync 2>&1 | grep -o '\[[0-9a-f]\{10\}\]' | head -1 | tr -d '[]')
+[ -n "$RQ" ] || fail "no id for the request"
+for i in 1 2 3 4 5 6; do $H msg --shoal $SID --spec "$SPEC" --by up --to tl --text "later-$i" --no-sync >/dev/null 2>&1; done
+OUT=$($H next --shoal $SID --spec "$SPEC" --slug tl --no-sync 2>&1)
+grep -q "TAKE-THE-FREE-GPU (NEEDS AN ACK: .msg --re $RQ.)" <<<"$OUT" && grep -q "later-1" <<<"$OUT" \
+  || fail "next hid unread mail it marked read :: $OUT"
+OUT=$($H next --shoal $SID --spec "$SPEC" --slug tl --no-sync 2>&1)
+grep -q "^UNANSWERED REQUEST $RQ from up" <<<"$OUT" || fail "an unanswered request was shown once only :: $OUT"
+$H msg --shoal $SID --spec "$SPEC" --by tl --to up --kind ack --re "$RQ" --text taken --no-sync >/dev/null 2>&1
+grep -q "$RQ" <<<"$($H next --shoal $SID --spec "$SPEC" --slug tl --no-sync 2>&1)" && fail "an answered request is still listed"
 (cd "$SHOALD" && python3 -c "
 import health; from roles import ShoalSpec
 t = health.wake_text(ShoalSpec.load('$SPEC'), 'tl', 'probe', 'x')
