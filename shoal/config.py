@@ -68,6 +68,7 @@ that exports a variable before importing a module sees it.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -351,6 +352,28 @@ def claude_compact_k() -> int:
     except (TypeError, ValueError):
         k = CLAUDE_COMPACT_K
     return max(k, 100) if k > 0 else 0
+
+
+def claude_mcp(name: str) -> list[str] | None:
+    """The MCP servers a Claude session shoal starts may load: `[claude_mcp.sessions] <role slug or seat label>` in the host
+    config, else `[claude_mcp] default`. None (neither is set, or the entry is "all") leaves the client's own set. An entry is
+    a server's name, or a URL pattern, which is the only way to name a claude.ai connector or a plugin's server. `name` is
+    the session's name: a role's carries its `-r<seq>`."""
+    v = file_values().get("claude_mcp")
+    v = v if isinstance(v, dict) else {}
+    own = v.get("sessions") if isinstance(v.get("sessions"), dict) else {}
+    slug = re.sub(r"-r\d+$", "", name)
+    got = own.get(slug, v.get("default"))
+    if not isinstance(got, list):
+        if got not in (None, "all"):
+            _warn(f"claude_mcp:{slug}", f"[claude_mcp] for {slug} is neither a list nor \"all\": every server is loaded")
+        return None
+    out = [str(x).strip() for x in got]
+    bad = [x for x in out if "://" not in x and not re.fullmatch(r"[A-Za-z0-9_-]+", x)]
+    if bad:  # the client drops such an entry without a word
+        _warn(f"claude_mcp:{slug}", f"[claude_mcp] for {slug}: {', '.join(map(repr, bad))} is no server name (letters, digits, "
+                                    f"- and _); name a claude.ai connector or a plugin's server by its URL")
+    return [x for x in out if x not in bad]
 
 
 CLAUDE_SLICE_MAX = "25%"

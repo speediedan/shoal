@@ -293,6 +293,17 @@
 # [handover]
 # claude_compact_k = 600
 
+# The MCP servers a Claude session shoal starts may load. Each wake of a background session announces all of its servers
+# again (10k to 14k tokens with a dozen of them), so list only what a role uses. An entry is a server's name, or a URL
+# pattern for a claude.ai connector or a plugin's server (`claude mcp list` prints the URLs). `claude-artifacts` and
+# `claude-in-chrome` are the client's own two. "all" leaves a session every server. Read when a session starts. Default:
+# unset, every server; sessions you start yourself are never touched.
+# [claude_mcp]
+# default = ["<server>"]
+# [claude_mcp.sessions]
+# <role slug or seat label> = ["<server>", "https://<connector host>/*"]
+# <another> = "all"
+
 # The memory limit shared by every Claude session of this host's daemon services and the commands they run inline
 # (`shoal-claude.slice`, written by `shoal claude-daemon install`; run it again after a change). At the limit the kernel
 # kills the largest process, so leave the sessions (about 0.25 GiB each) plenty of room. Default 25% of the host's
