@@ -64,6 +64,11 @@ then skips a host whose slice lacks N GiB of headroom, and a job without `--plac
 (`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming the jobs that hold it) when N does not fit beside them.
 Wait for one of those jobs to end, or place it; do not drop `--memory-gib` to get past the check.
 
+**Threads.** A job gets its share of the cores as `OMP_NUM_THREADS` unless you set it (`--threads N`, or in the command).
+Several jobs that each scan one large matrix slow each other through memory bandwidth whatever their threads: run two at a
+time on a host, not five. `--critical "<why>"` (with `--memory-gib`) is for the one job a deadline hangs on: the other jobs
+are slowed and ended before it.
+
 **Size a GPU job's CPU offload from the jobs slice, not the host's RAM.** Layers offloaded to CPU live in your unit's
 memory, under the slice's MemoryHigh (`shoal job status` and the `(jobs slice: ...)` note show it), however much RAM
 the host has. A GPU job (`--needs gpu...`) that declares more than 60% of the target slice's MemoryHigh
