@@ -132,6 +132,9 @@ class Decide(unittest.TestCase):
         _, log = play(lambda m: {**stuck, "offline": True, "seat_stuck": "the usage limit" if m < 150 else ""}, 300)
         self.assertEqual(log, [(60, "takeover"), (150, "standdown")])
         self.assertEqual(play(lambda m: {**stuck, "offline": True, "seat_stuck": ""}, 300)[1], [])
+        # still stuck when the maintainer returns: it gives back all the same
+        _, log = play(lambda m: {**stuck, "offline": m < 100}, 300)
+        self.assertEqual(log, [(60, "takeover"), (100, "standdown")])
 
 
 class Whole(unittest.TestCase):
@@ -227,6 +230,7 @@ class Whole(unittest.TestCase):
         self.assertEqual(len(self.woken), 1)
         self.assertEqual(self.check(), 0)
         (T / "report").write_text(json.dumps({"activity": T0 + 5400, "stuck": ""}) + "\n")
+        self.assertEqual(self.check(), 1, "the fence closes when the seat can act again, before the hand-back")
         self.assertIn("gave back", self.run_ticks(90, 94, up=True))
 
     def test_dry_run_changes_nothing(self):
@@ -252,6 +256,23 @@ class Whole(unittest.TestCase):
             self.assertEqual(sb.beat(), {})
         with mock.patch.object(sb.config, "file_values", lambda: {}):
             self.assertEqual((sb.settings(), sb.beat()), ({}, {}))
+
+
+class Spawn(unittest.TestCase):
+    def test_a_turn_outlives_the_timer_unit_that_wakes_it(self):
+        """The tick is a oneshot unit that ends right after the wake: a turn not yet in its own scope died with it (6 of 8
+        in a probe unit, 2026-12-17). So Codex and Muse start turns through `spawn_detached`, which waits for that."""
+        import backends
+        import codex_harness
+        import muse
+        for mod in (codex_harness, muse):
+            calls = []
+            with mock.patch.object(backends, "spawn_detached", lambda argv, **kw: calls.append(kw)), \
+                    mock.patch.object(mod, "attached_client", lambda *a, **k: None, create=True), \
+                    mock.patch.object(mod, "sdir", lambda key, create=False: str(T)):
+                mod.start_run("", str(T), "hello")
+            self.assertEqual(len(calls), 1, mod.__name__)
+            self.assertEqual(len(calls[0]["pass_fds"]), 1, "the turn inherits its lock")
 
 
 if __name__ == "__main__":

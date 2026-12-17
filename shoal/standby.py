@@ -24,7 +24,7 @@ limit, a broken session): only while the maintainer is offline, for mail that ha
 While it acts it is woken for mail that needs action only, at most once per `gap_min` and `max_wakes` times; it gives
 back once the primary has been steady for `back_min`; a takeover within `again_h` of the last one needs twice the time,
 and after `max_per_day` in 24 h the maintainer is paged instead. `check` is the fence: the standby runs it before each
-write, and it fails as soon as the primary answers again.
+write, and it fails as soon as the primary answers (or, for a seat that could not act, can act) again.
 """
 from __future__ import annotations
 
@@ -170,7 +170,8 @@ def decide(st: dict, obs: dict, now: float, cfg: dict) -> tuple[dict, list[dict]
     if act:
         loud = [i for i in obs.get("loud") or [] if i not in act["told"]]
         steady = obs.get("up") and now - st["up_since"] >= cfg["back_min"] * minute
-        if steady and not (act["reason"] == "seat" and obs.get("seat_stuck")):
+        # for a stuck seat it stands in only as long as the maintainer is away: back, they get what the seat leaves
+        if steady and not (act["reason"] == "seat" and obs.get("seat_stuck") and obs.get("offline")):
             acts.append({"do": "standdown", "since": act["since"], "why": act["why"], "wakes": act["wakes"]})
             st.setdefault("past", []).append({"since": act["since"], "until": now, "reason": act["reason"]})
             st["past"] = st["past"][-20:]
@@ -287,6 +288,16 @@ def seat_report(label: str) -> dict:
             "stuck": (stop or {}).get("why") or (str(alert.get("detail") or alert.get("kind") or "") if alert else "")}
 
 
+def ask_seat(cfg: dict) -> dict:
+    """`seat_report` from the primary host over ssh, {} when it gave none."""
+    import maintenance
+    rc, out = maintenance._remote(cfg["host"], ["standby", "seat", cfg["label"]])
+    try:
+        return json.loads(out.strip().splitlines()[-1]) if rc == 0 else {}
+    except (ValueError, IndexError):
+        return {}
+
+
 def observe(st: dict, cfg: dict, now: float) -> tuple[dict, list[dict]]:
     """(the observation `decide` takes, the mail behind its `loud`)."""
     import maintenance
@@ -317,11 +328,7 @@ def observe(st: dict, cfg: dict, now: float) -> tuple[dict, list[dict]]:
         waiting = loud_mail(seat_watchdog.seat_mail(cfg["label"]), float(st.get("seat_seen") or 0.0), now)
         # one ssh read, and only when mail is old enough to matter
         if act or any(now - (epoch(m["ts"]) or now) >= cfg["seat_min"] * 60 for m in waiting):
-            rc, out = maintenance._remote(cfg["host"], ["standby", "seat", cfg["label"]])
-            try:
-                rep = json.loads(out.strip().splitlines()[-1]) if rc == 0 else {}
-            except (ValueError, IndexError):
-                rep = {}
+            rep = ask_seat(cfg)
             # no report is no reason to step in, and none to step back either
             obs["seat_stuck"] = str(rep.get("stuck") or "") if rep else ("its host gave no report" if act else "")
             if rep and not obs["seat_stuck"]:
@@ -519,6 +526,11 @@ def cmd_check(a) -> int:
     if act["reason"] == "host" and reachable(cfg):
         print(f"standby: NOT in charge: {cfg['host']} answers again. Stop writing, finish your log, end your turn")
         return 1
+    if act["reason"] == "seat":
+        rep = ask_seat(cfg)
+        if rep and not rep.get("stuck"):
+            print(f"standby: NOT in charge: {cfg['primary']} can act again. Stop writing, finish your log, end your turn")
+            return 1
     print(f"standby: in charge since {iso(act['since'])}")
     return 0
 

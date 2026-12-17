@@ -1790,12 +1790,13 @@ with nobody to answer them or to arbitrate GPUs. `[standby]` on a second host na
 - **Wakes:** one at the takeover, then only for mail that needs action (no note, plain ack or routine `GPU-WATCH:`
   report), at most one per `gap_min` (20) and `max_wakes` (8) in all; past that, one page to the maintainer. A wake that
   does not land is tried `wake_tries` (5) times, then paged once.
-- **Gives back** once the primary has answered for `back_min` (10) without a break. The primary seat gets one message: from when
+- **Gives back** once the primary has answered for `back_min` (10) without a break; from a stuck seat, as soon as that
+  seat can act or the maintainer is back. The primary seat gets one message: from when
   to when, why, and where the log is.
 - **No flapping:** within `again_h` (6) of the last stand-in the next one needs twice the time, and after `max_per_day` (2)
   in 24 h the maintainer is paged instead.
 - **The fence:** the standby runs `shoal standby check` before every write. It exits 1 at the first answer of the primary
-  host, before the hand-back, so two seats never act at once. Both changes are `seat-standin` events on every live shoal.
+  host (for a stuck seat: once that seat can act), before the hand-back, so two seats do not act at once. Both changes are `seat-standin` events on every live shoal.
 - **Who watches it:** its last sound check rides on its host's `host-beat`; health on the primary's host raises
   `standby-late` (a page to the operator seat) when a beat carries a check older than an hour.
 
