@@ -611,7 +611,7 @@ class Moves(Fixture):
         self.assertFalse(self.spec()["retired_utc"])
         link = self.root / f"state-a/{self.other}/jobs/moved-{self.unit}.json"
         self.assertTrue(link.is_symlink() and link.exists())
-        self.assertIn(f"{self.unit}: ", self.call("job", "status", "--shoal", self.other))
+        self.assertIn(f"{self.unit}: ", self.call("job", "status", "--shoal", self.other, "--all"))
         self.assertTrue((self.root / f"state-a/{self.sid}/jobs/{self.unit}.rc").exists())
         # the short name, through the link the role brought, counts as well
         spec = self.spec(self.other)
@@ -643,7 +643,7 @@ class Moves(Fixture):
         self.pair()
         d = self.root / f"state-a/{self.sid}/jobs"
         (d / "moved-shoal-gone-mover-x.json").symlink_to(self.root / "gone.json")
-        self.assertIn(self.unit, self.call("job", "status", "--shoal", self.sid))
+        self.assertIn(self.unit, self.call("job", "status", "--shoal", self.sid, "--all"))
         code = ("import sys; sys.path.insert(0, sys.argv[1]); import jobs, runblock; s = sys.argv[2]\n"
                 "print(jobs.job_meta(s, 'suite', 'mover')['unit'], len(runblock.role_metas(s, 'mover')), len(runblock.job_states(s, 'mover')), "
                 "jobs.running_siblings(s, 'mover'))")
