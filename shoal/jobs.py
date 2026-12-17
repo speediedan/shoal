@@ -317,9 +317,41 @@ def ensure_slice_script(high: str, mx: str, swap: bool = False, create_only: boo
             f'{JOBS_SLICE} {shlex.join(slice_live_props(high, mx, swap))} || true; fi; fi; true; }}')
 
 
+# Run inside the unit, on the host it runs on: OMP_NUM_THREADS unless something set it. The share is the host's cores
+# (not hyperthreads) over this job and the others in the slice that hold 1 GiB or more, at least 4. A job alone gets what
+# torch would take by itself.
+THREADS_SH = ('if [ -z "$OMP_NUM_THREADS" ]; then c=$(cut -d: -f3 /proc/self/cgroup); n=1; '
+              'for f in {root}"$c"/../*.service/memory.current; do '
+              '[ "$(cat "$f" 2>/dev/null || echo 0)" -ge 1073741824 ] && n=$((n+1)); done; '
+              'k=$(lscpu -p=CORE,SOCKET 2>/dev/null | grep -v "^#" | sort -u | wc -l); [ "$k" -gt 0 ] || k=$(nproc); '
+              't=$((k/n)); [ "$t" -ge 4 ] || t=4; [ "$t" -le "$k" ] || t=$k; export OMP_NUM_THREADS=$t; '
+              'echo "### job run set OMP_NUM_THREADS=$t ($k cores, $n job(s) at work; --threads N to choose)"; fi; ')
+CRITICAL_CPU_WEIGHT = 1000  # a unit without one has 100; no effect where the user manager has no cpu controller
+CRITICAL_OOM_ADJ = 0        # a job unit has 200 under systemd 255, where this ends at the user manager's own 100; under 249
+                            # both are 0, so asking for 100 would put the critical job first
+
+
+def thread_choice(a) -> str:
+    """What sets the job's thread count: "N" (`--threads N`), "" (nothing does: `--threads 0`, an `--env
+    OMP_NUM_THREADS=`, a `--cpu-heavy` job, which has the host to itself, or a `--ci-env` one, whose image decides), else
+    "auto": THREADS_SH in the unit's wrapper."""
+    n = getattr(a, "threads", None)
+    if n is not None and not isinstance(n, str):
+        return str(n) if n > 0 else ""
+    if any(str(kv).startswith("OMP_NUM_THREADS=") for kv in getattr(a, "env", None) or []):
+        return ""
+    return "" if getattr(a, "cpu_heavy", False) or getattr(a, "ci_env", "") else "auto"
+
+
 def unit_limits(a, slice_name: str) -> list[str]:
-    """The systemd-run options a job unit's memory ceilings add, and the ExecStopPost that records its result."""
+    """The systemd-run options a job unit's memory ceilings add, its thread count (`--threads N`), and what `--critical`
+    adds: a higher CPU weight, its declared memory kept for it within the slice, and a lower OOM score than other jobs."""
     out = ["--slice", slice_name] if slice_name else []
+    if getattr(a, "thread_mode", "").isdigit():
+        out += ["-E", f"OMP_NUM_THREADS={a.thread_mode}"]
+    if getattr(a, "critical", ""):
+        out += ["-p", f"CPUWeight={CRITICAL_CPU_WEIGHT}", "-p", f"OOMScoreAdjust={CRITICAL_OOM_ADJ}",
+                "-p", f"MemoryLow={a.memory_high or a.memory_max}"]
     if a.memory_high:
         out += ["-p", f"MemoryHigh={a.memory_high}"]
     if a.memory_max:
@@ -614,6 +646,8 @@ def _fit_meta(a) -> dict:
     gpus = needs_gpus(getattr(a, "needs", "cpu"))
     if gpus:
         out["gpus"] = gpus
+    if getattr(a, "critical", ""):
+        out["critical"] = a.critical
     return out
 
 
@@ -726,13 +760,15 @@ def alert_spec(a) -> tuple[dict, str]:
     return {"re": rx, "stall_min": float(stall or 0), "stall_paths": raw_paths}, ""
 
 
-def wrapper_script(rc_path: str, alert: dict | None = None) -> str:
+def wrapper_script(rc_path: str, alert: dict | None = None, threads: bool = False) -> str:
     """The unit's bash -c script: the command, then its exit code to `rc_path`. With `alert` ({"py", "log", "file",
     "spec"} paths), the scanner runs beside the command; when the command ends it is stopped and waited for (it reads
     the log's last lines first, about a second), so the exit code is written after its last alert. Its failure never
-    touches the command or its exit code. Only `$@`, `$?`, `$!` and `$x` inside the one script word: systemd expands
-    `${NAME}` and `$$` in a transient unit's command (result_hook), never these."""
+    touches the command or its exit code. `threads` puts THREADS_SH first. Only `$@`, `$?`, `$!`
+    and `$x` inside the one script word: systemd expands `${NAME}` and `$$` in a transient unit's command (result_hook), never these."""
     q = shlex.quote
+    if threads:
+        return THREADS_SH.replace("{root}", q(cgroup_root())) + wrapper_script(rc_path, alert)
     if not alert:
         return f'"$@"; rc=$?; echo "$rc" > {q(rc_path)}; exit "$rc"'
     return (f'python3 {q(alert["py"])} {q(alert["log"])} {q(alert["file"])} {q(alert["spec"])} </dev/null & s=$!; '
@@ -1288,7 +1324,8 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
     if spec and getattr(a, "placed", False):
         spec["gate"] = rp["granted"]  # a placed job's stall clock starts at its lease grant, not while it queues
     inner = wrapper_script(rp["rc"], {"py": rp["alert_py"], "log": rp["log"], "file": rp["alert"],
-                                      "spec": rp["alert_spec"]} if spec else None)
+                                      "spec": rp["alert_spec"]} if spec else None,
+                           threads=getattr(a, "thread_mode", "") == "auto")
     stage_alert = ""
     if spec:  # the scanner and its spec travel with the job: the other host needs no shoal checkout for them
         import base64
@@ -1352,6 +1389,14 @@ def cmd_run(a) -> int:
     if why:
         print(f"ERROR: {why}")
         return 1
+    a.critical = str(getattr(a, "critical", "") or "").strip()
+    if a.critical and not float(getattr(a, "memory_gib", 0) or 0) > 0:
+        print("ERROR: --critical needs --memory-gib N: that much memory is kept for the job")
+        return 1
+    if (getattr(a, "threads", None) or 0) < 0:
+        print("ERROR: --threads takes 0 (leave OMP_NUM_THREADS alone) or a positive number")
+        return 1
+    a.thread_mode = thread_choice(a)
     _view = None
     try:  # a freeze (before a restart or maintenance window) starts no new jobs
         from ledger import Ledger, View
@@ -1646,7 +1691,8 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
     if spec and getattr(a, "placed", False):
         spec["gate"] = p["granted"]  # a placed job's stall clock starts at its lease grant, not while it queues
     wrapper = ["/bin/bash", "-c", wrapper_script(p["rc"], {"py": SCANNER, "log": p["log"], "file": p["alert"],
-                                                            "spec": p["alert_spec"]} if spec else None), "shoal-job"]
+                                                            "spec": p["alert_spec"]} if spec else None,
+                                                     threads=getattr(a, "thread_mode", "") == "auto"), "shoal-job"]
     high, mx = _slice_limits(a)
     swap = _slice_swap(a)
     slice_name = JOBS_SLICE if slice_unit_text(high, mx, swap) else ""
@@ -1982,6 +2028,10 @@ def throttled_jobs(sid: str) -> list[tuple[dict, dict]]:
     return out
 
 
+def _critical_text(meta: dict) -> str:
+    return f" CRITICAL ({meta['critical']})" if meta.get("critical") else ""
+
+
 def _swap_text(meta: dict) -> str:
     """` swap=off (<why>)` for a job recorded with MemorySwapMax=0, else ""."""
     if not meta.get("no_swap"):
@@ -2048,7 +2098,7 @@ def cmd_status(a) -> int:
                        if m.get("placement") else "")
             pr = st.get("pressure") or {}
             print(f"{m['unit']}{where}: {st.get('ActiveState', 'unreachable')}{' THROTTLED' if pr.get('throttled') else ''} "
-                  f"rc={st.get('rc') or '-'} started={m['started_utc']}{granted}{_swap_text(m)} :: {' '.join(m['cmd'])[:80]}"
+                  f"rc={st.get('rc') or '-'} started={m['started_utc']}{granted}{_swap_text(m)}{_critical_text(m)} :: {' '.join(m['cmd'])[:80]}"
                   + (f"\n    {pressure_text(pr)}" if pr and st.get("ActiveState") == "active" else "")
                   + _status_alerts(m, st.get("alerts") or []))
             continue
@@ -2064,7 +2114,7 @@ def cmd_status(a) -> int:
                    if m.get("placement") else "")
         pr = pressure_of(st.get("ControlGroup", "")) if st.get("ActiveState") == "active" else {}
         print(f"{m['unit']}: {st.get('ActiveState', '?')}/{st.get('SubState', '?')}{' THROTTLED' if pr.get('throttled') else ''} "
-              f"rc={rc} started={m['started_utc']}{granted}{_swap_text(m)} :: {' '.join(m['cmd'])[:80]}"
+              f"rc={rc} started={m['started_utc']}{granted}{_swap_text(m)}{_critical_text(m)} :: {' '.join(m['cmd'])[:80]}"
               + (f"\n    last: {last}" if last else "") + (f"\n    {pressure_text(pr)}" if pr else "")
               + _status_guard(a.sid, m, st)
               + _status_alerts(m, job_alerts(a.sid, m["unit"], m)))
@@ -2155,6 +2205,14 @@ def add_parsers(sub) -> None:
                          "(--needs gpu...) unless the host config sets [jobs] research_gpu_no_swap = false")
     sw.add_argument("--swap", dest="swap", action="store_const", const=True,
                     help="allow swap (the systemd default), also for a --class research GPU job")
+    q.add_argument("--threads", type=int, default=None, metavar="N",
+                   help="OMP_NUM_THREADS for the job. Default: the host's cores over the jobs at work in the slice, at "
+                        "least 4, unless the command, --env or the host sets it (a --cpu-heavy or --ci-env job: not set); "
+                        "0 = never set it")
+    q.add_argument("--critical", default="", metavar="REASON",
+                   help="the one job others must not slow or end: ten times the CPU weight, its --memory-gib (needed) "
+                        "kept for it within the slice, and last in line for the host's OOM killer and the memory guard "
+                        "among the jobs. The reason shows in `job status`")
     q.add_argument("--cwd", default="")
     q.add_argument("--on", default="", help="ssh target (user@host): run the unit there instead; "
                                             "--cwd must exist on that host, lease wrapping is the command's job")

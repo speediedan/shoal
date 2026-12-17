@@ -315,6 +315,91 @@ class NoSwap(RunCase):
         self.assertNotIn("MemorySwapMax", out.getvalue())
 
 
+class Threads(RunCase):
+    """OMP_NUM_THREADS for a job nothing sets it for (THREADS_SH), and `--threads`."""
+
+    def script_of(self, **kw):
+        rc, calls, out = self.start(run_args(**kw))
+        self.assertEqual(rc, 0, out)
+        argv = calls[-1]
+        return argv, argv[argv.index("-c") + 1]
+
+    def test_who_sets_it(self):
+        _, script = self.script_of()
+        self.assertIn("OMP_NUM_THREADS=$t", script)
+        self.assertNotIn("${", script)  # systemd would expand it (wrapper_script)
+        self.assertNotIn("$$", script)
+        for kw in ({"threads": 0}, {"env": ["OMP_NUM_THREADS=3"]}, {"cpu_heavy": True}, {"ci_env": "x"}):
+            argv, script = self.script_of(name="n" + next(iter(kw)), **kw)
+            self.assertNotIn("OMP_NUM_THREADS", script, kw)
+            self.assertEqual(argv.count("OMP_NUM_THREADS=3"), int("env" in kw))
+        argv, script = self.script_of(name="n8", threads=8)
+        self.assertIn("OMP_NUM_THREADS=8", argv)
+        self.assertNotIn("OMP_NUM_THREADS", script)
+        self.assertEqual(self.start(run_args(threads=-1))[0], 1)
+
+    def test_the_share(self):
+        """Run the script against a fake slice: 16 cores over the jobs that hold 1 GiB or more, and never under 4."""
+        t = Path(self.tmp.name)
+        own = Path("/proc/self/cgroup").read_text().splitlines()[0].split(":", 2)[2]
+        slice_ = (t / "cg" / own.lstrip("/")).parent
+        (t / "cg" / own.lstrip("/")).mkdir(parents=True)
+        (t / "bin").mkdir()
+        (t / "bin" / "lscpu").write_text("#!/bin/sh\necho '# Core,Socket'\nfor i in $(seq 0 15); do echo $i,0; echo $i,0; done\n")
+        (t / "bin" / "lscpu").chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k != "OMP_NUM_THREADS"}
+        env["PATH"] = f"{t / 'bin'}:{env['PATH']}"
+        with mock.patch.object(jobs, "cgroup_root", return_value=str(t / "cg")):
+            script = jobs.wrapper_script(str(t / "rc"), threads=True)
+
+        def got(**extra):
+            r = subprocess.run(["/bin/bash", "-c", script, "shoal-job", "sh", "-c", "echo got $OMP_NUM_THREADS; exit 3"],
+                               capture_output=True, text=True, env=dict(env, **extra))
+            self.assertEqual((r.returncode, (t / "rc").read_text().strip()), (3, "3"), r.stderr)
+            return r.stdout.splitlines()
+        self.assertEqual(got()[-1], "got 16")
+        for i, gib_ in enumerate((14, 14, 0.5)):  # the last one is a watcher that holds next to nothing
+            (slice_ / f"shoal-a-b-{i}.service").mkdir()
+            (slice_ / f"shoal-a-b-{i}.service" / "memory.current").write_text(f"{int(gib_ * GIB)}\n")
+        out = got()
+        self.assertEqual(out[-1], "got 5")
+        self.assertIn("16 cores, 3 job(s) at work", out[0])
+        for i in range(3, 9):
+            (slice_ / f"shoal-a-b-{i}.service").mkdir()
+            (slice_ / f"shoal-a-b-{i}.service" / "memory.current").write_text(f"{2 * GIB}\n")
+        self.assertEqual(got()[-1], "got 4")
+        self.assertEqual(got(OMP_NUM_THREADS="12"), ["got 12"])
+
+
+class Critical(RunCase):
+    def test_the_unit_the_record_and_the_status(self):
+        rc, _, out = self.start(run_args(critical="the final check"))
+        self.assertEqual(rc, 1)
+        self.assertIn("--critical needs --memory-gib", out)
+        with mock.patch.object(jobs, "slice_usage", return_value=dict(usage(0), live_high_bytes=None)):
+            rc, calls, out = self.start(run_args(critical="the final check", memory_gib=12, memory_high=None))
+        self.assertEqual(rc, 0, out)
+        for want in ("CPUWeight=1000", "OOMScoreAdjust=0", "MemoryLow=12G"):
+            self.assertIn(want, calls[-1])
+        with mock.patch.object(jobs, "unit_state", return_value={"ActiveState": "inactive", "SubState": "dead"}), \
+                redirect_stdout(io.StringIO()) as st:
+            jobs.cmd_status(argparse.Namespace(sid="memtest", slug=""))
+        self.assertIn("CRITICAL (the final check)", st.getvalue())
+
+    def test_placed(self):
+        import pool_cli
+        req = {"sid": "memtest", "slug": "tl", "name": "pc", "cmd": ["true"], "env": [], "memory_high": "12G",
+               "memory_max": "16G", "job_slice": {"high": "", "max": ""}, "cwd": "/w", "class": "research",
+               "demand": pool.demand("gpu:1", job_class="research"), "critical": "why", "thread_mode": "auto",
+               "reservation": {"id": "r1", "devices": [{"uuid": "GPU-0", "vendor": "amd"}]}}
+        target = {"name": "home", "lease_cmd": "lease", "gpus": [], "reserved_devices": [], "worktree_root": ""}
+        unit = jobs.unit_name("memtest", "tl", "pc")
+        with redirect_stdout(io.StringIO()) as out:
+            pool_cli.launch(req, target, unit, jobs.paths("memtest", unit), "home", dry_run=True)
+        self.assertIn("MemoryLow=12G", out.getvalue())
+        self.assertIn("OMP_NUM_THREADS=$t", out.getvalue())
+
+
 GIB = 1 << 30
 
 

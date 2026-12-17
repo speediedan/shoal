@@ -195,6 +195,18 @@ class Guard(GuardCase):
         self.child_pressure(TRAIN, 0)
         self.assertEqual(self.run_for(self.guard(), 0, 60, full=75, during=grow), [])
 
+    def test_a_critical_job_goes_last(self):
+        (self.slice / f"{TRAIN}.service" / "memory.low").write_text(f"{6 * GIB}\n")
+        grow = lambda t: self.scan(TRAIN, 1000 + int(t) * 5000)  # noqa: E731
+        self.child_pressure(TRAIN, 80)
+        self.child_pressure(CAPTURE, 0)  # only the critical one stalls: what the other holds is what it lacks
+        made = self.run_for(self.guard(), 0, 30, full=75, during=grow)
+        self.assertEqual([m["unit"] for m in made], [CAPTURE])
+        # alone with a job that holds next to nothing, it is stopped like any other: the host must not stall for it
+        (self.slice / f"{CAPTURE}.service" / "memory.current").write_text(f"{9 << 20}\n")
+        made = self.run_for(self.guard(), 0, 30, full=75, during=grow)
+        self.assertEqual([m["unit"] for m in made], [TRAIN])
+
     def test_after_the_cooldown_a_fresh_window_is_needed(self):
         g = self.guard()
         self.run_for(g, 0, 40, full=75, during=lambda t: self.scan(TRAIN, 1000 + int(t) * 50))
