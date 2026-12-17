@@ -96,6 +96,15 @@ class Rule(HostCase):
 
 
 class Stop(HostCase):
+    def test_a_critical_job_goes_after_any_other_that_holds_enough(self):
+        (self.slice / f"{CAPTURE}.service" / "memory.low").write_text(f"{30 * GIB}\n")
+        self.job(CAPTURE, cur=30 * GIB)
+        self.job(TRAIN, cur=14 * GIB)
+        with mock.patch.object(jobs, "_emit"):
+            self.assertEqual(self.short(self.guard())["stop"]["unit"], TRAIN)
+            self.job(TRAIN, cur=1 * GIB)  # ending this one would free nothing that helps
+            self.assertEqual(self.short(self.guard(), 100)["stop"]["unit"], CAPTURE)
+
     def test_the_job_that_fills_the_host_is_killed_without_a_process(self):
         """2026-12-12: one job at 35 GiB, under three minutes before the host stopped answering."""
         self.job(CAPTURE, cur=35 * GIB)

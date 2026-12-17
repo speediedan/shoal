@@ -817,6 +817,21 @@ OOM kill or a host that stopped answering. Then:
   were commands run inside a session; stopping the largest job would have cost a role its work and freed as little as 2.5
   of 62 GiB.
 
+**Threads, and a job that must not be slowed** (shoal#374). A math library starts a thread per core in every process: on
+2026-12-17 five readers on one 32-thread host ran 31 to 47 threads each. So a job whose `OMP_NUM_THREADS` nothing sets gets
+its share at its start, counted in its own unit on its own host (`jobs.THREADS_SH`): the host's cores over this job and the
+others in the slice that hold 1 GiB or more, at least 4. A job alone gets every core, as before. The job's log says what was
+set. `--threads N` chooses it and `--threads 0` leaves it alone, as do `--cpu-heavy` (it has the host to itself) and
+`--ci-env` (its image decides). It is fixed at the start: a job does not give threads back when the next one comes.
+
+`job run --critical "<why>" --memory-gib N` is for the one job others must not slow or end. Its unit gets `CPUWeight=1000`
+(others 100; no effect where the user manager is not given the cpu controller), `OOMScoreAdjust=0` (measured: it
+then has 100 and other jobs 200 under systemd 255, about a tenth of RAM and swap to any out-of-memory killer; under
+systemd 249 all jobs have 0, so there it gains nothing from this one) and `MemoryLow` at its declared size, which the slice's reclaim takes from
+last. The memory guard knows it by that `memory.low`: it picks such a job only when no other holds enough to help, and where
+it alone stalls, the largest other one goes. The reason is in the meta and in `job status`. It does not buy memory
+bandwidth: several jobs that each scan one large matrix slow each other whatever their weight.
+
 **What runs beside the jobs** (`host_memory.Outside`, shoal#374). A unit of the user manager runs with `oom_score_adj` 200
 and a command over ssh with 0, worth a fifth of RAM and swap to every out-of-memory killer. On 2026-12-17 a host's own
 earlyoom ended three jobs of 15 to 17 GiB within 31 minutes, and spared the 47 GiB command over ssh that had filled the
