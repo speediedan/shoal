@@ -677,7 +677,7 @@ that had run for 37 minutes was stopped for it. So each unit carries its declare
 job fits only as long as jobs younger than 90 s (`SETTLE_S`) stay under theirs, `job run` says so, waits, and reads the slice
 again every 5 s until they have their size or are older (`jobs.settled`); it never waits longer than that, and refuses then
 if others keep starting. Counting declared sizes without waiting does not work: over 1,141 recorded admissions on two hosts
-(2026-12-10 to 12-17) it would have refused 84 at an age limit of 5 min, and the slice stayed below its limit in 79 of them,
+(2026-12-10 to 12-17) it would have refused 84 at an age limit of 5 min, and in 79 of them no stall of a full slice followed,
 since most jobs take less than they declare. They take it fast, though: 80% of the peak within 12 s at the median and 4 min at the 90th
 percentile. What it does not catch is a job that outgrows its declaration later; that stays the guard's. **The host** can have
 less left than the slice, when commands outside every job hold memory: a job is refused when what is available less 4 GiB

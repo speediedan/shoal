@@ -629,7 +629,7 @@ def _in_use(usage: dict) -> int:
 
 # A job reaches its size fast (1,141 admissions on two hosts, 2026-12-10 to 12-17: 80% of its peak within 12 s at the
 # median, 4 min at the 90th percentile), so a launch beside one that has just started waits this long at most and reads again.
-# Counting fresh jobs at their declared size without reading again would have refused 84 jobs at 5 min, 79 of which fit.
+# Counting fresh jobs at their declared size without reading again would have refused 84 jobs at 5 min; in 79 cases no stall of a full slice followed.
 SETTLE_S = 90.0
 SETTLE_POLL_S = 5.0
 HOST_RESERVE = 4 << 30  # what a launch leaves of the host's available memory
