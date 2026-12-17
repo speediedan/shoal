@@ -152,7 +152,8 @@ RETURN_PROTOCOL = (
     "PRs, finished items, rulings already given) and drop each one that no longer applies with `queue "
     "--drop-ask <n> --drop-reason <why>`, verifying live state first (a gate id is not a PR); the "
     "LIKELY-STALE hints are a starting point, not a verdict. (2) Build the question sets with `shoal asks "
-    "--question-json` (live PR titles and checks; never label a PR from memory), record a user-auth wait, "
+    "--question-json` (live PR titles and checks; never label a PR from memory), record a user-auth wait (not over a "
+    "job or CI wait still running: keep that one), "
     f"then raise EVERY set, one question-tool call per set (at most {ASKS_PER_SET} questions each). (3) Remove "
     "each answered ask with `queue --answered <n>`, in the same write that records your next wait or active item; "
     "an ask the maintainer answered with a hold until a later time is `queue --hold-ask <n> --hold-until <ISO UTC>` "
@@ -566,7 +567,7 @@ def cmd_next(a) -> int:
         fmt_item(c) for c in view.active(slug) if item_key(c["item"]) != item_key(active)]
     if held:
         out.append(f"HELD-UNSCHEDULED {', '.join(held)}: you hold these claims but your queue does not list them "
-                   f"(schedule them, or release them with --kind handoff|blocked so another role can take them)")
+                   f"(schedule them, or release them with --kind handoff so another role can take them)")
     import blockers as _bl
     try:
         stale_nb = _bl.stale(spec, view, slug, q or {})
@@ -698,13 +699,10 @@ def cmd_next(a) -> int:
                           if held else ""))
     except Exception:
         pass
-    out.append("# END EVERY TURN IN A SLEEP STATUS: the last write of a turn is `queue --wait ..` (waiter armed) or "
-               "`queue --idle`; `active` means you are still working. A turn that stops while active is woken to continue.")
-    out.append(f"# THEN POST YOUR STATUS BLOCK (three rows: Lane `{me.label if me else slug}` with the status you sleep "
-               f"in, Pipelines, Worktrees; next shows up to {queue_next_max(spec)} linked items with verbs): "
-               f"shoal-protocol references/status-and-states.md")
-    out.append(f"# then ONE write: shoal queue --shoal {spec.sid} --slug {slug} --active .. --next .. "
-               f"[--done .. --url ..] [--claim ..] [--pass ..] [--wait ..|--idle]")
+    out.append(f"# THEN ONE WRITE: shoal queue --shoal {spec.sid} --slug {slug} --active .. --next .. [--done .. --url ..] "
+               f"[--claim ..] [--pass ..] [--wait ..|--idle]. END EVERY TURN IN A SLEEP STATUS (--wait, or --idle; a turn that "
+               f"stops while active is woken to continue), then post your status block: Lane `{me.label if me else slug}`, "
+               f"Pipelines, Worktrees, up to {queue_next_max(spec)} linked next items with verbs")
     print("\n".join(out))
     return 0
 

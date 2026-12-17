@@ -1347,7 +1347,8 @@ def unraised_condition(view, slug: str, q: dict, role_status: str, between: bool
 
 def keep_wait_protocol(protocol: str) -> str:
     """The return protocol without its user-auth wait step: a role re-raising asks behind a CI wait keeps that wait."""
-    return protocol.replace("record a user-auth wait, then raise", "then raise")
+    return protocol.replace("record a user-auth wait (not over a job or CI wait still running: keep that one), then raise",
+                            "then raise")
 
 
 def parked_live(spec: ShoalSpec, role, cbusy: dict[str, str]) -> dict | None:

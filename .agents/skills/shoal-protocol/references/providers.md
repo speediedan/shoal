@@ -14,16 +14,13 @@ serializes access to shared resources by key.
 - **`run --key <k> -- <cmd>`** (optional) holds the lease for the command's life.
 - **`release`** (optional) clears an explicit hold.
 
-**Rules for a role:**
-- Wrap work that needs a shared resource in the provider (usually inside a job unit).
-- **Take only the scope you need.** A local CPU test suite takes `--lease cpu-light` (`job run --place
-  ... --needs cpu --cpu-light`): it yields to CI, so a pipeline's GPU phase never waits behind it. Take
-  `--lease cpu-heavy` only for CPU work that must hold the host (a benchmark), never a bare
-  `--cpu-heavy`: the bare flag also reserves every GPU, and the GPU queue waits behind your CPU suite.
-  GPU work asks for `--gpus 1 --min-vram <GiB>` unless it really needs the whole host. A long job with a
-  CPU phase and a short GPU phase is two jobs. `job run --place` picks the scope from `--needs` for you.
-- Never force-clear a lease you did not take. An unattributed hold is treated as another job's
-  hold: find its owner, or wait.
+**The scope to take.** `job run --place` picks it from `--needs`. By hand:
+- a CPU test suite takes `--lease cpu-light`, which yields to CI;
+- `--lease cpu-heavy` is for CPU work that must hold the host (a benchmark). **A bare `--cpu-heavy` also reserves every GPU,** so
+  the GPU queue waits behind your suite;
+- GPU work asks for `--gpus 1 --min-vram <GiB>` unless it needs the whole host. A long CPU phase and a short GPU phase are two jobs.
+
+An unattributed hold is another job's hold: find its owner, or wait.
 
 ## Wait targets
 
@@ -33,8 +30,10 @@ serializes access to shared resources by key.
 | --- | --- |
 | `job:<name>` | the job unit of that name (`shoal job run --name <name>`) |
 | `lease:<key>` | the lease provider's status for that key |
+| `time:<ISO UTC>` | the clock |
 | `gh-run:<repo>:<run id>` | a GitHub Actions run |
 | `gh-pr:<repo>#<n>` | a PR's checks (an empty check list is unknown, never green) |
+| `gh-issue:<repo>#<n>` | an issue, resolved when it closes |
 | `az-build:<id>` | an Azure Pipelines build (optional provider) |
 | `resv:<id>` | a pool reservation or request (`pool status` lists the ids): another role's while it stands, yours until granted |
 

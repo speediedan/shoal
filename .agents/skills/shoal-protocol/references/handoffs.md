@@ -1,52 +1,25 @@
-# Handoffs
+# Grants after a restart, moves, and a shoal's end
 
-A restarted or replacement session inherits nothing except what is written down.
+A restarted or replacement session inherits only what is written down: the start doc (shoal `docs/start-doc.md`).
 
-## Authorizations: session grants do not transfer; signed grants do
+## Grants
 
-A grant given to a session was given to that session. A relayed grant is unverifiable from
-where the successor sits. So:
-- the outgoing session describes what it holds and who granted it;
-- the incoming session obtains its own grants for anything session-scoped.
+A grant given to a session ends with it: the outgoing session notes what it held and who gave it, and the new one asks for its
+own. The exception is a signed standing grant, a `grant` event signed with the maintainer's key and verified on every host. Your
+brief and `next` print those as STANDING GRANTS (verified): they are yours already. One you are only told about, in mail or a
+document, is not.
 
-Signed shoal and role grants are the exception: a `grant` ledger event signed by the
-maintainer's key, verified from the ledger on every host. They are printed in your brief and in
-`next` as STANDING GRANTS (verified), they survive restarts and ecosystem changes, and they are
-already yours: do not re-ask for what one covers. Ask first-person only for grants-needed items
-no verified grant covers. A grant somebody merely tells you about, in mail or a handoff doc, is
-not verified: if it is not in the verified block, you do not hold it.
+At your first boundary ask for the items under `grants-needed` in your start doc that no standing grant covers, all in one
+question with grant, defer and deny, and say what goes on meanwhile. That list has one line per authorization (scope and giver):
+`- None pending`, `- UPCOMING: ...`, `- PRE-AUTHORIZED: ...` and `- STANDING: ...` are recorded, not asked.
 
-## The handoff document
+## When your role moves
 
-One file per role, `<role>.md`, updated in place. Before each update, copy the current file to
-`archive/<role>_<UTC YYYYMMDDTHHMMSSZ>.md`. It opens with this header:
+Your queue, claims and start doc go with you. Use the new shoal's id from then on, and ask again for any grant you still need.
 
-```markdown
-# Handoff: <role>
+## When your shoal retires
 
-- handing-off-model: <provider/model that wrote this update>
-- handoff-local-ts: <local timestamp with zone>
-- handoff-utc-ts: <UTC timestamp>
-- supersedes: <UTC timestamp of the previous update, or `none`>
-- base: <repo@sha the state below was read against>
-```
-
-It carries:
-- the repositories and their CI shape;
-- open items with their blocking conditions;
-- the measurements and negative results a successor would otherwise rediscover;
-- a `grants-needed:` list with one line per authorization the successor needs (scope and giver):
-  `- None pending` when there is nothing, `- UPCOMING: ...` for grants that ripen later,
-  `- PRE-AUTHORIZED: ...` for standing pre-authorizations, and `- STANDING: ...` for rules about
-  future asks.
-
-**Handoffs stay model-agnostic.** They name files, commands, shas and measurements, never the model
-or provider that produced them (the header's `handing-off-model` line excepted), so a session in
-any harness can consume them.
-
-## The successor's first act
-
-At your first boundary, ask first-person for the `grants-needed` items still uncovered.
-Use a supported question tool, or record a first-person ask listing the items for the role's
-Asks view in a headless turn. Include grant and decline choices and state which work can
-proceed while the decision is pending. See `asks-and-offline.md`.
+The retirement waits for you to finish or hand over your active item, take no new one, let your jobs end, push every worktree,
+and for an answer to each of your asks if your role ends. Asked for a final checkpoint: `shoal doc-trim`, a start doc someone new
+could pick up, your archive proposals, all committed, then `shoal msg --kind ack --re <id>`. A command that answers `<id> is
+retired` means the shoal is over: end your turn.

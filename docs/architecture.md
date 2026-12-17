@@ -80,7 +80,7 @@ to match against), so a group can work from other trackers or a plain file.
 | handover tidying | `shoal/tidy.py` (`lifecycle tidy`) | every relaunch of a role with an earlier session (`features.tidy`, default on) | no model: `doc-trim` before the new session's brief; then, detached, the commit of the doc and its log through the trusted hook and the archive run over the role's own candidates where `[checkpoint] archive` is `auto`; `next` names the moved blocks, the deep pass as the session's first task when due, and an over-budget start doc; `queue` refuses the session's second and later writes while that doc is still over `[tiers] doc_max_bytes`, never in a declared window or under a freeze ([`lifecycle.md`](lifecycle.md#at-a-handover)) |
 | log entries | `shoal/logentry.py` (`log-entry`) | always | read-only: one session's entries (or snapshots) from an append-only log by key, so the log is read an entry at a time ([`lifecycle.md`](lifecycle.md)) |
 | standalone registry | `shoal/standalone.py` | always | the per-host list of saved standalone sessions (`ui-standalone.json`); the viewer re-exports it |
-| briefs | `shoal/briefs.py` | always | the first prompt of every session, identical in shape for every role |
+| briefs | `shoal/briefs.py` | always | the first prompt of every session, one shape for every role: only what is that role's own (label, start doc, fill, command lines, watcher, grants). The rules are the protocol skill's |
 | work loop | `shoal/worker.py` (`next`, `queue`, `asks`, `offline`, `freeze`) | `workwake` | one read and one write per boundary |
 | return wakes | `shoal/offline_return.py` (`offline off`, `offline status`) | always | a return's wakes in a detached process, seen by a watcher between its ticks, a few resumes at a time per host, timed (section 4) |
 | session watcher | `shoal/ledger_watch.py` (`ledger-watch`) | always (work-only waking with `workwake`) | wakes its own session |
@@ -347,7 +347,7 @@ while deferred). The hint's GitHub reads (one per referenced item, cached per pr
 them: an ask whose item was not read by then is listed `(not checked: GitHub was slow)`. Two shoals with 28 asks read
 one by one took 33 s of GitHub reads and wake texts, past the Herdr app's 30 s exec limit (measured 2026-11-20), and
 3.5 s this way. A headless role (a `codex exec` or `muse exec` turn) has no question
-tool, so its brief (`briefs.raise_clause`) has it keep the asks recorded instead: the viewer's Asks view shows each one
+tool, so its brief (`briefs.ask_clause`) has it keep the asks recorded instead: the viewer's Asks view shows each one
 with the answer set `shoal asks` would put to the question tool (`worker.ask_options`: grant, defer, delegate review and
 deny for a merge), and the maintainer's answers reach the role as mail with a wake, `re ask <n> [<id>] "<opening
 words>": <choice>. <note>` a line per answered ask, every ask's answer sent at once from the role's Submit answers
@@ -399,11 +399,11 @@ turn open, so the row has `blocked-on-question` and reads Needs you at once, not
 open ask puts a role in Needs you whatever asks it also holds. `next` lists held
 asks with their times. `next` prints every
 unread message of the maintainer's beside the newest five (it marks them all read). A
-prompting role is answered this way as well (`briefs.ANSWER_MAIL` in both briefs), and the answer reaches it through an
+prompting role is answered this way as well (`next` says which ask each line answers: `ask_answers.next_lines`), and the answer reaches it through an
 open question (Wakes held for a person at the session, below). Each
 ask's note box is made when the Asks view arrives (`makeNoteInputs`), never while it draws: the app refuses an
 `InputState` made during render, which broke the dialog on its first ask. The
-restart brief's GRANTS NEEDED block says the same to a headless role: record the grants as one ask, not one question. Nor does a headless turn run a waiter: a background command ends with its exec process, so its JOBS clause (`briefs.h4_disciplines`) records a `job:` wait and ends the turn for the watcher to wake it on the verdict, where a Claude role follows its job with an in-session `job wait` (a Codex role's in-turn waiters each ended `exit -1`). Every role's JOBS clause sends a CPU-only suite to the pool (`--cpu-light --place auto --repo`): on 2026-11-18 local `cpu-light` lease waits ran a median 66 min on the host where most suites were started, against 13 on the other.
+restart brief's GRANTS NEEDED block says the same to a headless role: record the grants as one ask, not one question. Nor does a headless turn run a waiter: a background command ends with its exec process, so its JOBS clause (`briefs.h4_disciplines`) records a `job:` wait and ends the turn for the watcher to wake it on the verdict, where a Claude role follows its job with an in-session `job wait` (a Codex role's in-turn waiters each ended `exit -1`). An opencode role gets the headless form too: it has no background commands, and its brief used to offer it that waiter, which in the foreground held a role's turn for 8.8 h (2026-12-12). Every role's JOBS clause sends a CPU-only suite to the pool (`--cpu-light --place auto --repo`): on 2026-11-18 local `cpu-light` lease waits ran a median 66 min on the host where most suites were started, against 13 on the other.
 
 **Signed standing grants** (`features.grants`). A `grant` event from `user` carries an ssh
 signature (`ssh-keygen -Y sign -n shoal-grant`, maintainer's key) over its canonical form;

@@ -91,6 +91,7 @@ python3 "$TESTD/test_unlinked_reply.py" || fail "an answer without its link page
 python3 "$TESTD/test_page_operator.py" || fail "a health page goes to the operator seat first, to the maintainer when it is theirs or left open (tests/test_page_operator.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"
 python3 "$TESTD/test_compaction_window.py" || fail "a Claude session is started with a compaction window above its handover limit, and context-report uses measured starts and counts compactions (tests/test_compaction_window.py)"
+python3 "$TESTD/test_protocol_core.py" || fail "the protocol is eleven rules on one page (tests/test_protocol_core.py)"
 python3 "$TESTD/test_mcp_on_demand.py" OnDemand || fail "a Claude role adds an MCP server for as long as it needs it, and is restarted to load it (tests/test_mcp_on_demand.py)"
 python3 "$TESTD/test_claude_mcp.py" || fail "a Claude session starts with only the MCP servers its host lists for it (tests/test_claude_mcp.py)"
 
@@ -1835,20 +1836,27 @@ for eco in ("muse", "codex"):
     r.ecosystem = eco
     hb = briefs.brief_for(r, spec)
     assert "question-tool call" not in hb and "AskUserQuestion" not in hb and "ask the maintainer directly" not in hb, eco
-    missing = [x for x in ('re ask <n> [<id>] "<opening words>": <choice>', "never by its number", "names an ask you no longer have",
-                           "Never clear a still-valid ask", "queue --answered <id>") if x not in hb]
+    missing = [x for x in ("ASKS: you never prompt", "write the ask, not the options", "Never clear a still-valid ask") if x not in hb]
     assert not missing, (eco, missing, hb[:300])
     # no in-turn waiter: a `job wait` run inside a headless turn dies with it (a Codex role's three ended exit -1)
     jb = briefs.h4_disciplines(r, types.SimpleNamespace(sid=spec.sid, features={"jobs": True}))
     assert "--target job:<short>" in jb and "Never run `job wait`" in jb and "as your background waiter" not in jb, (eco, jb)
-    assert "A KILL IS A WAKE" not in jb, "a headless role has no in-session watcher to be killed"
+# opencode has no background commands: a `job wait` in its turn held the turn 8.8 h (2026-12-12), so its brief never offers one
+r.ecosystem = "opencode"
+oj = briefs.h4_disciplines(r, types.SimpleNamespace(sid=spec.sid, features={"jobs": True}))
+assert "--target job:<short>" in oj and "as your background waiter" not in oj, oj
+assert "NO background commands" in briefs.brief_for(r, spec), "an opencode role is not told what holds its turn"
 r.ecosystem = "claude"
 cj = briefs.h4_disciplines(r, types.SimpleNamespace(sid=spec.sid, features={"jobs": True}))
-assert "as your background waiter" in cj and "A KILL IS A WAKE" in cj, "a Claude role keeps its in-session waiter"
+assert "as your background waiter" in cj, "a Claude role keeps its in-session waiter"
 cb = briefs.brief_for(r, spec)
-assert "one question-tool call per set" in cb and "ask the maintainer directly with decline/hold" in cb, "claude brief changed"
-# a prompting role is answered from the Asks dialog too: by id and words, and through an open question
-assert "YOUR OPEN QUESTION WAS CLOSED" in cb and "never by its number" in cb, "claude brief lacks the dialog's answer form"
+assert "with the question tool, after recording it" in cb and "NO background commands" not in cb, "claude brief changed"
+# the rules are the skill's: the brief carries no second copy of them, and nothing the protocol contradicts
+for eco in ("claude", "opencode", "codex", "muse"):
+    r.ecosystem = eco
+    txt = briefs.brief_for(r, spec)
+    gone = [x for x in ("STATE PRIMITIVE", "do not message for it", "PR SIZING", "watch-register", "Re-arm after every wake") if x in txt]
+    assert not gone and "eleven rules" in txt, (eco, gone)
 spec.features = feats
 r.ecosystem = "muse"
 import worker
