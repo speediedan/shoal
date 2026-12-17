@@ -524,7 +524,9 @@ shoal standby tick --dry-run                     # what the next check would do:
 - A job fits inside the slice: its `--memory-high` is capped at the slice's MemoryHigh and its `--memory-max` at the
   slice's MemoryMax less `[jobs] slice_reserve` (default 4G), with one `(jobs slice: ...)` note on stderr when a cap
   applies. A job that declares `--memory-gib N` is refused (`JOB-REFUSED: shoal-jobs.slice holds ...`, exit 5, naming
-  the occupants) when the slice's current use plus N would pass its MemoryHigh; wait for an occupant to end or use
+  the occupants) when the slice's current use plus N would pass its MemoryHigh, or when the host itself has less than N
+  plus 4 GiB available. Beside a job that started in the last 90 s and is still under its declared size, the launch waits
+  for it to settle before it decides. When refused, wait for an occupant to end or use
   `--place auto`, which skips hosts without that much slice headroom. `--memory-gib N` also sets the unit's
   MemoryHigh to N and its MemoryMax to N plus a quarter (at least 4G) unless `--memory-high` / `--memory-max` are
   given. No `--memory-gib`: caps only. `--dry-run`
