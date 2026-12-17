@@ -518,11 +518,12 @@ def _mins_since(ts: str) -> float:
     return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() / 60
 
 
-def note_deferral(sc: dict[str, str], ch: str, n: int) -> bool:
+def note_deferral(sc: dict[str, str], ch: str, n: int, session: str = "") -> bool:
     """Record one deferred delivery (`ch`: `deferred (<why>)`) of n events; True when it starts an episode. An episode ends
     with a delivery or when nothing is left to deliver (end_deferral): a turn the session takes meanwhile does not end it,
     since the events are still held. Logged when it starts, when its reason changes, and once each DEFER_SAY_MIN (a
-    line every tick saying `delivered via deferred` read as 267 deliveries in the 9 h a role got none, 2026-12-06)."""
+    line every tick saying `delivered via deferred` read as 267 deliveries in the 9 h a role got none, 2026-12-06). A line for the session's own background work
+    names what Claude lists in flight for `session` (health.listed_in_flight)."""
     from backends import WORK_HOLD
     why = ch[len("deferred"):].strip()
     why = why[1:-1] if why.startswith("(") and why.endswith(")") else why
@@ -530,12 +531,18 @@ def note_deferral(sc: dict[str, str], ch: str, n: int) -> bool:
     if started:
         sc["deferred_since"] = now_iso()
     tries = _num(sc.get("deferred_tries")) + 1
+
+    def what() -> str:
+        if why != WORK_HOLD or not session:
+            return ""
+        from health import listed_in_flight
+        return f"; Claude lists {listed_in_flight(session)}"
     if sc.get("deferred_why") != why:
-        print(f"{now_iso()} HELD, not delivered: {n} event(s) wait ({why}); tried again every tick", flush=True)
+        print(f"{now_iso()} HELD, not delivered: {n} event(s) wait ({why}); tried again every tick{what()}", flush=True)
         sc["deferred_said"] = now_iso()
     elif _mins_since(sc.get("deferred_said", "")) >= DEFER_SAY_MIN:
         print(f"{now_iso()} STILL HELD, not delivered: {n} event(s) wait ({why}) since {sc['deferred_since']}, "
-              f"{tries} tries", flush=True)
+              f"{tries} tries{what()}", flush=True)
         sc["deferred_said"] = now_iso()
     sc.update(deferred_why=why, deferred_events=str(n), deferred_tries=str(tries))
     if why == WORK_HOLD:
@@ -1076,7 +1083,7 @@ def cmd_ledger_watch(a) -> int:
                     note_hold(sc, "question", len(new))
                     if role is not None:
                         note_question_client(sc, role)
-                if note_deferral(sc, ch, len(new)):
+                if note_deferral(sc, ch, len(new), session or ""):
                     # one event when a deferral starts, never one per tick (2026-11: one role logged 2,176 deferred
                     # attempts as wakes); it ends at the next delivery or when nothing is left to deliver
                     emit_wake(sid, slug, session, eco, reason, len(new), wake_economy.channel(ch), why,
