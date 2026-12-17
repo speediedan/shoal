@@ -2725,9 +2725,9 @@ def host_memory_checks(spec: ShoalSpec, directory: str = "", now: float | None =
         return []
     def at(t): return iso(datetime.datetime.fromtimestamp(t, datetime.timezone.utc))
     out = [{"slug": f"host:{host}", "key": f"{e['kind']}:{e.get('unit') or ''}:{e['ts']}", "since": at(float(e["ts"])),
-            "condition": "session-memory" if e["kind"].startswith("session-") else "host-memory",
+            "condition": "session-memory" if e["kind"].startswith(("session-", "outside")) else "host-memory",
             "detail": f"{at(float(e['ts']))} {host_memory.event_text(e)}",
-            "owner": (e.get("top") or {}).get("owner", "") if e["kind"] == "session-oom" else ""} for e in evs]
+            "owner": (e.get("top") or {}).get("owner", "") if e["kind"] in ("session-oom", "outside") else ""} for e in evs]
     if age is not None and age >= SAMPLER_SILENT_MIN * 60:
         out.append({"slug": f"host:{host}", "condition": "host-memory", "key": f"silent:{at(now - age)}",
                     "since": at(now - age),

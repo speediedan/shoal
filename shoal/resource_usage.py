@@ -123,6 +123,7 @@ FAST_RETAIN_DAYS = 7    # compressed fast days kept (a busy host: about 100 MiB 
 FAST_MIN_MIB = 128      # an app.slice unit using less is folded into the record's `rest`
 SUMMARY_MIN = 15.0      # minutes between journal summaries
 TOP_PROCS = 5
+WATCHED_PROCS = 24  # how many of the largest processes the guard looks at; the record keeps TOP_PROCS
 HOST_SHORT_REPEAT_S = 600.0  # quiet this long, the next tick short of memory is a new event
 DOCKER_RESCAN_S = 30.0  # how often the cgroup tree is walked for docker-*.scope cgroups
 
@@ -270,6 +271,7 @@ class FastSampler:
         if guard is not None:
             import host_memory
             self.sessions = host_memory.Sessions(cgroup_root, proc, getattr(guard, "uid", None))
+            self.outside = host_memory.Outside(proc)
         self.reset_window()
 
     def reset_window(self):
@@ -324,7 +326,8 @@ class FastSampler:
             errors.append(f"cgroups: {exc}")
         if not rec["cg"]:
             errors.append(f"no cgroup memory readable under {self.root}")
-        rec["top"] = top_processes(self.proc)
+        procs = top_processes(self.proc, TOP_PROCS if self.guard is None else WATCHED_PROCS)
+        rec["top"] = procs[:TOP_PROCS]
         self.guard_stop = self.guard_told = None
         self.events = []
         if self.guard is not None:
@@ -338,7 +341,7 @@ class FastSampler:
             self.guard_stop = g.get("stop")
             self.guard_told = g.get("self_throttled")
             try:
-                self._host_memory(rec, g.get("host_short"), now)
+                self._host_memory(rec, g.get("host_short"), now, procs)
             except Exception as exc:  # noqa: BLE001 - nor does what health reports
                 errors.append(f"host memory: {str(exc)[:160]}")
         if errors:
@@ -346,9 +349,13 @@ class FastSampler:
         self.new_ooms = self._fold(rec)
         return rec
 
-    def _host_memory(self, rec, short, now):
+    def _host_memory(self, rec, short, now, procs):
         import host_memory
         rec["sessions"], self.events = self.sessions.tick(config.session_units())
+        found, gone = self.outside.tick(now, procs, config.session_units(), config.outside_gib())
+        self.events += found
+        for job in gone:
+            self.guard.explain_kill(job)
         if self._last_ts is not None and now - self._last_ts > host_memory.GAP_S:
             self.events.append({"kind": "gap", "seconds": round(now - self._last_ts), "from": round(self._last_ts, 1),
                                 "avail_mib": rec["mem"].get("avail_mib"), "full10": rec["psi"].get("full10")})

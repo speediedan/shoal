@@ -96,7 +96,10 @@ the operator rather than cancelling and re-filing to get ahead. Release a reserv
 operator rather than waiting it out. A job whose wait ends `JOB-VERDICT ... result=guard-stop` was stopped by the
 host's jobs-slice memory guard: it held `shoal-jobs.slice` in reclaim (the verdict and your mail give the pressure and
 its memory peak). Do not re-run it unchanged on that host: place it on a host with a larger slice, or cut its resident
-memory, and declare its working set with `--memory-gib N` so the slice check refuses it where it cannot fit. Never run research as a `ci` job or under the host's lease directly: in the lease's
+memory, and declare its working set with `--memory-gib N` so the slice check refuses it where it cannot fit. `result=host-oom`
+means the host's own out-of-memory killer ended it, usually for a command someone ran outside every job unit, which the
+verdict names: re-run it once there is room. Never start a model load or anything over 4 GiB as a plain command, over
+`ssh` neither: no limit covers it, and it is ended first when memory runs out. Never run research as a `ci` job or under the host's lease directly: in the lease's
 first-come queue it sits ahead of CI builds, whose acquire steps then time out (measured 2026-11-08:
 three chains of recovery runs held a CI GPU for six hours ahead of two gated builds). Wait on research
 runs as `research-proto` (`--wait research-proto --target job:<name>`). A run that can stop working without

@@ -734,6 +734,22 @@ class Verdict(unittest.TestCase):
         self.assertIn("shoal-jobs.slice", out)
         self.assertNotIn("UNIT-GONE", out)
 
+    def test_a_job_ended_by_the_host_s_killer_says_so(self):
+        """The record comes a few seconds after the job's end: one more look, once (shoal#374)."""
+        Path(self.p["rc"]).write_text("143\n")
+        self.p["guard"] = os.path.join(self.tmp.name, "u.guard")
+        rec = {"unit": "u", "ts": "2026-12-17T18:15:50Z", "killer": "earlyoom", "signal": "SIGTERM"}
+        ended = {"LoadState": "not-found", "ActiveState": "inactive"}
+        slept = []
+        with mock.patch.object(jobs.time, "sleep", lambda s: (slept.append(s), jobs.write_guard(self.p["guard"], rec))):
+            rc, out = self.wait_local(ended)
+        self.assertEqual((rc, slept), (1, [jobs.KILL_RECORD_S]))
+        self.assertIn("JOB-VERDICT u result=host-oom exit=143 (ended by the host's own out-of-memory killer", out)
+        os.remove(self.p["guard"])
+        with mock.patch.object(jobs.time, "sleep", slept.append):
+            self.assertIn("result=failed exit=143", self.wait_local(ended)[1])
+        self.assertEqual(len(slept), 2)
+
     def test_local_oom_from_unit_result_beats_rc(self):
         Path(self.p["rc"]).write_text("137\n")
         rc, out = self.wait_local({"LoadState": "loaded", "ActiveState": "failed", "Result": "oom-kill"})

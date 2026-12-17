@@ -565,7 +565,9 @@ shoal standby tick --dry-run                     # what the next check would do:
   ... because the HOST ran out of memory`). If something else holds more, nothing is stopped and you get a `host-memory`
   page naming it: find that command's owner and have it run as a job unit. The same page says when the host stalled so
   hard that the sampler could not write, or that the sampler stopped. A note (no wake) tells you when a command neared or
-  was killed at the memory limit the sessions share. `[jobs] host_guard`, `host_guard_avail_frac`, `host_guard_stall_pct`
+  was killed at the memory limit the sessions share, or when one outside every job unit passes `outside_gib = 8`: it is then
+  ended before any job if memory runs out. `HOST-OOM <unit>` says that the host's own killer (earlyoom) ended a job, and
+  what held the most. `[jobs] host_guard`, `host_guard_avail_frac`, `host_guard_stall_pct`
   and `session_units` in the host config.
 - `job run` refuses a GPU job (`--needs gpu...`) whose `--memory-gib`, or last guard-stopped peak, is over
   `[jobs] gpu_job_slice_frac = 0.6` of the target slice's MemoryHigh. A role that must run one there passes

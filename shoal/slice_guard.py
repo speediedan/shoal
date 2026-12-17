@@ -75,6 +75,9 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   commands run inside a session, and the largest job (at one of them 2.5 GiB of 62) would have been stopped for nothing;
   on 2026-12-12 a 35 GiB job was the cause, under three minutes before the host stopped answering for twenty. Its stops wait HOST_SETTLE_S
   for the last one to free its memory, not the cooldown. `[jobs] host_guard = false` turns it off;
+- it EXPLAINS a job that the host's own killer ended (`explain_kill`): a job process that vanished while the host was short
+  (host_memory.Outside) is looked up in earlyoom's journal, and the job gets the same record, so that its verdict names the
+  killer and what held the most memory instead of an exit code 143 that reads like a stop by hand;
 - it tells the job's role (a ledger msg) and the operator (a health page), and emits a `job-guard-stop` event.
 
 Only a direct child of the slice whose name is a job unit (`shoal-*.service`) is ever stopped: never the slice itself,
@@ -104,6 +107,9 @@ RAISE_MIN = 1 << 30     # a raise smaller than this frees nothing worth a mail: 
 HOST_JOB_MIN_FRAC = 0.1  # a job holding less of the host's RAM than this is never why the host is short
 HOST_FILL_FRAC = 0.4    # ... and one holding this much fills the host even while it is at its own cap
 HOST_SETTLE_S = 15.0    # how long after a stop the host rule waits for the memory to come back
+KILL_LOOKS = 3          # how often earlyoom's journal is read for one vanished job process ...
+KILL_LOOK_S = 2.0       # ... and how long between two looks
+KILL_END_S = 10.0       # a job that still runs this long after it lost a process goes on: it keeps no record
 HOST_KEEP_FRAC = 0.1    # the share of the host's RAM a raise leaves available
 GPU_SELECTORS = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 
@@ -291,7 +297,7 @@ class SliceGuard:
     delays the next sample."""
 
     def __init__(self, root: str | None = None, settings=None, stop=None, notify=None, lookup=None, samples=None,
-                 proc: str = "/proc", set_memory=None, memory=None, kill=None, uid: int | None = None):
+                 proc: str = "/proc", set_memory=None, memory=None, kill=None, uid: int | None = None, kills=None, spawn=None):
         self.root = (root or jobs.cgroup_root()).rstrip("/")
         self._samples = samples or default_samples
         self.proc = proc
@@ -304,6 +310,8 @@ class SliceGuard:
         self._memory = memory or host_memory_now
         self._kill = kill or host_memory.kill_cgroup
         self.uid = uid
+        self._kills = kills or host_memory.earlyoom_kills
+        self._spawn = spawn or (lambda fn: threading.Thread(target=fn, daemon=True, name="slice-guard-kill").start())
         self.short = host_memory.HostShort(proc)
         self.own_stalls = OwnStalls()
         self.cg, self.cg_at = "", None
@@ -723,6 +731,51 @@ class SliceGuard:
         return rec
 
 
+    def explain_kill(self, job: dict) -> None:
+        """Find out, beside the fast path, whether the host's killer ended this job process (host_memory.Outside), and say
+        so in the job's record, to its role and to the operator. Nothing is written when the journal does not name it."""
+        self._spawn(lambda: self._explain(job))
+
+    def _explain(self, job: dict) -> dict:
+        hit = None
+        for i in range(KILL_LOOKS):
+            hit = self._kills(job["ts"] - 5).get(job["pid"])
+            if hit:
+                break
+            if i + 1 < KILL_LOOKS:
+                time.sleep(KILL_LOOK_S)
+        if not hit:
+            return {}
+        unit, owner = job["unit"], jobs.unit_owner(job["unit"])
+        rec = {"unit": unit, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(job["ts"])), "host": config.server(),
+               "killer": "earlyoom", "signal": hit[0], "held_bytes": hit[1] << 20, "avail_bytes": job["avail_bytes"],
+               "total_bytes": job["total_bytes"], "top": job.get("top") or {}, "sid": owner.get("sid", ""),
+               "slug": owner.get("slug", ""), "name": owner.get("name", "")}
+        path = jobs.guard_path(unit, owner)
+        try:
+            jobs.write_guard(path, rec)  # at once: the job's waiter reads it seconds after the job ended
+        except OSError as exc:
+            path, rec["record_error"] = "", str(exc)[:160]
+        cdir = os.path.join(host_memory.user_base(self.root, self.uid), "shoal.slice", jobs.JOBS_SLICE, f"{unit}.service")
+        end = time.time() + KILL_END_S
+        while os.path.isdir(cdir) and time.time() < end:
+            time.sleep(0.5)
+        if os.path.isdir(cdir):  # it lost a process and goes on: a later verdict must not blame the killer
+            rec["runs_on"] = True
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        if rec["sid"]:
+            jobs._emit(rec["sid"], rec["slug"] or "?", "job-host-kill", f"{unit}: {jobs.guard_detail(rec)}"[:200])
+        try:
+            self._notify(rec)
+        except Exception as exc:  # noqa: BLE001 - telling never stops the sampler
+            rec["notify_error"] = str(exc)[:160]
+        return rec
+
+
 def default_samples(since: float, host: str = "", directory: str = "") -> list[dict]:
     """This host's `resources watch` samples since `since` (gpu_watch.recent_samples: GPU utilization and leases),
     from the sampler's own directory when given."""
@@ -745,6 +798,8 @@ def notice_text(rec: dict) -> str:
                 f"it was NOT stopped, and its cap was not raised: {rec.get('not_raised') or 'no reason recorded'}. It "
                 "runs slowly: if its speed matters, relaunch it at a resume-safe boundary with a smaller footprint, or "
                 "with a larger --memory-gib N where that fits")
+    if rec.get("killer"):
+        return f"HOST-OOM {rec['unit']} on {rec.get('host') or 'this host'}: {jobs.guard_detail(rec)}"
     return f"GUARD-STOP {rec['unit']} on {rec.get('host') or 'this host'}: {jobs.guard_detail(rec)}"
 
 
