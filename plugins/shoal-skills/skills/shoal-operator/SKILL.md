@@ -227,6 +227,14 @@ new place within one poll; do not cancel and ask for a re-file, which kills the 
 line and tells each affected owner (`reservation-moved`). It refuses a held reservation and a move between requests
 that want nothing in common. Only the operator seat reorders: a role must not move another role's request.
 
+## Standby seat
+
+A second host can hold a standby for the operator seat (`[standby]` in its config, `shoal standby status` there). It takes
+over only after its 20 min limit of complete silence from your host, or, while the maintainer is offline, when your seat
+cannot act and mail has waited an hour. If you are the primary and find a `STANDBY HAND-BACK` message, read the standby's
+log before you act: what it answered or moved is done. Open a maintenance window before a planned reboot, or it may step in.
+If you are the standby, run `shoal standby check` before EVERY write and stop when it fails. A `standby-late` page means it has stopped looking: check its timer on its host.
+
 ## Health review
 
 On a schedule, after an upgrade, or when pages repeat, run the review in `shoal-health-review`. It

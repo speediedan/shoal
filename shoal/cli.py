@@ -110,6 +110,7 @@ import efficiency as _efficiency  # noqa: E402
 import prune as _prune  # noqa: E402
 import detach as _detach  # noqa: E402
 import gpu_watch as _gpu_watch  # noqa: E402
+import standby as _standby  # noqa: E402
 import retirement as _retirement  # noqa: E402
 from roles import (ECOSYSTEMS, SHOAL_DATA_ROOT, ShoalSpec, Role, default_spec_path, host_of, is_local,  # noqa: E402
                    home_dir, retired_text, state_dir, utcnow_iso)
@@ -1663,6 +1664,7 @@ def main(argv: list[str] | None = None) -> int:
     _prune.add_parser(sub)
     _detach.add_parser(sub)
     _gpu_watch.add_parser(sub)
+    _standby.add_parser(sub)
     _retirement.add_parsers(sub)
     _ui_parsers(sub)
 

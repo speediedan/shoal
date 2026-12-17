@@ -157,6 +157,8 @@ LADDERS = {
     # multi-host: a host that stopped beating has no quorum for its roles and nothing here can wake them,
     # so its silence is a page once per episode (the key carries its last beat)
     "host-silent": [(0, "page")],
+    # the standby operator seat's own check has stopped (standby.py): nobody would step in for this host's seat
+    "standby-late": [(0, "page")],
     # two hosts configured with one `server` name both think the same roles are theirs (double watchers, wakes,
     # launches): a page to rename one, once per clash
     "host-name-clash": [(0, "page")],
@@ -215,7 +217,7 @@ RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
 HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "wakes-deferred", "watcher-dead", "host-silent",
                "host-name-clash", "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon",
-               "handover-deferred", "parked-live", "host-memory", "session-memory")
+               "handover-deferred", "parked-live", "host-memory", "session-memory", "standby-late")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -2749,11 +2751,13 @@ def host_beats(spec: ShoalSpec, led, state: dict, dry_run: bool = False) -> list
         last = state.get("host_beat", "")
         if not dry_run and (not last or (age_min(last) or 0.0) >= beat_min):
             try:
-                led.append("shoal", "system", kind="host-beat", host=me, instance=host_instance(), **beat_spend(spec))
+                import standby
+                led.append("shoal", "system", kind="host-beat", host=me, instance=host_instance(), **beat_spend(spec),
+                           **standby.beat())
                 state["host_beat"] = iso()
             except Exception as exc:  # noqa: BLE001 - a beat must never stop the quorum
                 print(f"{iso()} health: host-beat write failed: {exc}")
-    out = name_clash(spec, led, silent_min)
+    out = name_clash(spec, led, silent_min) + standby_late(led)
     if not is_home(spec):
         return out
     beats: dict[str, str] = {}
@@ -2770,6 +2774,19 @@ def host_beats(spec: ShoalSpec, led, state: dict, dry_run: bool = False) -> list
                                   f"no health quorum and nothing on {me} can wake them. Asleep or offline is fine; "
                                   f"otherwise check its timers (`ssh {h} systemctl --user list-timers 'shoal-*'`)"})
     return out
+
+
+def standby_late(led) -> list[dict]:
+    """A standby operator seat (standby.py) that stands in for a seat on THIS host and has stopped looking: its host
+    still beats, and the beat carries an old check. Found here because nobody is woken on the standby's own host."""
+    import standby
+    last: dict[str, dict] = {}
+    for e in led.events():
+        if e.get("type") == "system" and e.get("kind") == "host-beat" and e.get("host") and \
+                str(e.get("ts", "")) >= str(last.get(e["host"], {}).get("ts", "")):
+            last[e["host"]] = e
+    return [{"slug": f"host:{h}", "condition": "standby-late", "key": f"standby:{last[h].get('standby')}",
+             "since": last[h]["ts"], "detail": why} for h, why in standby.late(last, time.time())]
 
 
 def beat_spend(spec: ShoalSpec) -> dict:
@@ -3247,7 +3264,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 if c.get("owner") and spec.role(c["owner"]) is not None and not dry_run:
                     led.append(SYSTEM_WRITER, "msg", to=c["owner"], kind="health", text=c["detail"][:500])
                     ch += f"; told {c['owner']}"
-            elif c["condition"] in ("host-silent", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
+            elif c["condition"] in ("host-silent", "standby-late", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
                                     "parked-live", "host-memory"):
                 send = page_user if c["condition"] in PERSONAL_CONDITIONS else page_operator
