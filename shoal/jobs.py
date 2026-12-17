@@ -10,7 +10,7 @@ survives the session, and is followed by a tiny in-session waiter that is safe t
     shoal job run  --shoal H --slug S --name suite [--memory-high 24G] [--memory-max 16G] [--no-swap|--swap] [--cwd DIR] -- pytest -x tests/
     shoal job run  --shoal H --slug S --name suite --on user@host --cwd /remote/dir -- <lease-wrapped cmd>
     shoal job wait --shoal H --slug S --name suite      # run as the background command; re-arm freely
-    shoal job status --shoal H [--slug S]
+    shoal job status --shoal H [--slug S] [--name suite] [--hours 24 | --all]
     shoal job stop --shoal H --slug S --name suite
 
 With `--on`, the same transient-unit model runs on another host over ssh (the unit, its log
@@ -1957,16 +1957,60 @@ def _swap_text(meta: dict) -> str:
     return f" swap=off ({meta.get('swap_reason') or '--no-swap'})"
 
 
+STATUS_RECENT_H = 6.0  # `status` lists the live jobs and those started this recently; --hours and --all show more
+
+
+def live_units(host: str = "") -> set[str] | None:
+    """Every shoal unit running now on `host` (this one when empty), in one call; None when it does not answer. Not one
+    shoal's only: a job that came with a moved role keeps the unit name of the shoal it was started in."""
+    args = ["list-units", "shoal-*.service", "--state=active,activating,deactivating,reloading", "--plain",
+            "--no-legend", "--full"]
+    try:
+        r = _ssh(host, "systemctl --user " + shlex.join(args), timeout=30) if host else _systemctl(*args)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    # a description with a newline in it (a job's command) splits its row: only a unit name counts
+    first = (ln.split()[0] for ln in r.stdout.splitlines() if ln.strip())
+    return {u.removesuffix(".service") for u in first if u.startswith("shoal-") and u.endswith(".service")}
+
+
+def status_records(metas: list[dict], hours: float) -> tuple[list[dict], list[str]]:
+    """(the jobs of `metas` running now or started in the last `hours`, oldest start first; the hosts that did not answer,
+    where an older job may still run)."""
+    from concurrent.futures import ThreadPoolExecutor
+    hosts = sorted({str(m.get("host") or "") for m in metas})
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(hosts)))) as ex:
+        live = dict(zip(hosts, ex.map(live_units, hosts)))
+    since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    keep = [m for m in metas if str(m.get("started_utc") or "") >= since
+            or m["unit"] in (live[str(m.get("host") or "")] or ())]
+    return sorted(keep, key=lambda m: str(m.get("started_utc") or "")), [h or "this host" for h in hosts if live[h] is None]
+
+
 def cmd_status(a) -> int:
-    metas = [m for m in records(a.sid) if m.get("unit")]
+    from concurrent.futures import ThreadPoolExecutor
+    metas = [m for m in records(a.sid) if m.get("unit") and (not a.slug or m.get("slug") == a.slug)]
+    if getattr(a, "name", ""):
+        metas = [m for m in metas if m.get("name") == a.name]
     if not metas:
         print("no jobs recorded")
         return 0
+    total, hours = len(metas), getattr(a, "hours", STATUS_RECENT_H)
+    if not (getattr(a, "all", False) or getattr(a, "name", "")):
+        metas, silent = status_records(metas, hours)
+        for h in silent:
+            print(f"WARN {h} did not answer: a job there started over {hours:g} h ago may be running and is not listed")
+        if len(metas) < total:
+            print(f"{len(metas)} of {total} recorded jobs: running now, or started in the last {hours:g} h "
+                  f"(--hours <n>, --name <job> or --all for others)")
+    remote = [m for m in metas if m.get("host")]
+    with ThreadPoolExecutor(max_workers=8) as ex:  # an ssh call each
+        states = dict(zip([m["unit"] for m in remote], ex.map(lambda m: remote_state(m["host"], m["unit"]), remote)))
     for m in metas:
-        if a.slug and m.get("slug") != a.slug:
-            continue
         if m.get("host"):
-            st = remote_state(m["host"], m["unit"])
+            st = states[m["unit"]]
             where = f" on {m['host']}"
             granted = (f" lease_granted={m.get('lease_granted') or st.get('granted') or '-'}"
                        if m.get("placement") else "")
@@ -2138,9 +2182,13 @@ def add_parsers(sub) -> None:
     q.add_argument("--tail", type=int, default=15)
     q.set_defaults(func=cmd_wait)
 
-    q = jsub.add_parser("status", help="list recorded jobs")
+    q = jsub.add_parser("status", help="list the running jobs and the recent ones (--all: every recorded job)")
     config.add_id_arg(q, required=True)
     q.add_argument("--slug", default="")
+    q.add_argument("--name", default="", help="this job only, whenever it ran")
+    q.add_argument("--hours", type=float, default=STATUS_RECENT_H,
+                   help="list ended jobs started in the last N hours (default %(default)g); a running job is always listed")
+    q.add_argument("--all", action="store_true", help="every recorded job, however old")
     q.set_defaults(func=cmd_status)
 
     q = jsub.add_parser("state", help="one unit's state on this host as JSON (for a `job:` wait on another host)")

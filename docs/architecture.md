@@ -698,7 +698,10 @@ caps it, so raise `[jobs] slice_memory_high` on such a host), or leave it off an
 **Memory pressure.** A ceiling that throttles rather than kills is silent: a unit at its slice's `MemoryHigh` reads
 `active` while its tasks stall on reclaim (measured 2026-11-25: `shoal-jobs.slice` sat above its 18G `MemoryHigh` for an
 hour at full pressure avg10 65 to 80%, and a small GPU training job read 3 MB/s in D state, making no progress while its
-research reservation sat idle). `job status` therefore prints, for each running job, the `memory.pressure` of the job's
+research reservation sat idle). `job status` lists the jobs running now and those started in the last 6 h
+(`jobs.STATUS_RECENT_H`; `--hours`, `--name` and `--all` show others), and says how many records it left out and which
+host did not answer: a shoal keeps every record, and one ssh read for each of 1,880 took minutes (measured 2026-12-17).
+It prints, for each running job, the `memory.pressure` of the job's
 own cgroup and of its parent slice (`some` and `full`, avg10/avg60, from the unit's `ControlGroup` under
 `/sys/fs/cgroup`, or `SHOAL_CGROUP_ROOT`; over the same ssh read for a job on another host), and marks the job
 `THROTTLED` when its own cgroup's `full` avg60 is at least 50% (`jobs.THROTTLE_FULL_PCT`). `job wait` prints one

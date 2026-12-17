@@ -433,7 +433,7 @@ shoal efficiency experiment --id <slug> --scope <owner>/<name> --metric job_minu
 ## Jobs
 
 ```bash
-shoal job status --shoal $S
+shoal job status --shoal $S                  # running now, or started in the last 6 h (--hours <n>, --name <job>, --all)
 shoal job stop --shoal $S --slug <role> --name <job> --dry-run
 ```
 
