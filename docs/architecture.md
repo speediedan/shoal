@@ -1900,8 +1900,8 @@ tool names and instructions of every MCP server again each time it is resumed, a
 14k tokens a wake, 9% of all context written, for servers that took 85 of 11,697 tool calls (measured 2026-12-17).
 `[claude_mcp] default` and `[claude_mcp.sessions] <slug or label>` in the host config list the servers a session starts
 with; with neither set nothing changes. `ClaudeBackend.create` passes the list as an allowlist in `--settings`, which
-the job records and every wake reuses: after a wake a test session wrote 0.4k tokens where an unlisted one wrote 9.6k. A
-plain name covers a server configured on the host. A claude.ai connector or a plugin's server is named by URL, and once a
+the job records and every wake reuses: in the second wake of a test session with two servers listed, 1.8k tokens were
+written, against 9.7k with no list. A plain name covers a server configured on the host. A claude.ai connector or a plugin's server is named by URL, and once a
 list has a URL the client admits remote servers by URL only, so shoal adds the URL of each listed name it finds in the
 account's `.claude.json`. `--strict-mcp-config` was not used: it needs the definitions, secrets included, and cannot name
 a connector. A running session gets a changed list at its next restart. For one call to a server that is left out, a role
