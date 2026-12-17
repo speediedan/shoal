@@ -403,21 +403,26 @@ def deferred_work_min(spec: ShoalSpec) -> float:
         return float(DEFERRED_WORK_MIN)
 
 
+def listed_in_flight(session: str) -> str:
+    """What Claude lists in flight for a session, each task with shoal's own evidence (backends.in_flight_text)."""
+    try:
+        from backends import get as get_backend, in_flight_text
+        row = get_backend("claude")._row(session, include_stopped=True) or {}
+        return in_flight_text(row, claude_job_state(row)) if row else "unknown (its session is not listed)"
+    except Exception as exc:  # noqa: BLE001 - the hold is the news; what holds it is said when it can be read
+        return f"unknown ({str(exc)[:60]})"
+
+
 def wakes_deferred(spec: ShoalSpec, role, held: dict) -> dict | None:
     """The `wakes-deferred` condition for a role whose live watcher has held its wakes for its Claude session's own
     background work (ledger_watch.current_deferral) past deferred_work_min; else None. Keyed by the episode's start. The
-    detail names what Claude lists in flight, each task with shoal's own evidence (backends.in_flight_text). It only
+    detail names what Claude lists in flight, each task with shoal's own evidence (listed_in_flight). It only
     reports: the watcher itself delivers once the work is proven over (backends.work_is_over)."""
     since = held.get("since") or ""
     held_min = age_min(since)
     if role is None or held_min is None or held_min < deferred_work_min(spec):
         return None
-    try:
-        from backends import get as get_backend, in_flight_text
-        row = get_backend("claude")._row(role.session, include_stopped=True) or {}
-        listed = in_flight_text(row, claude_job_state(row)) if row else "unknown (its session is not listed)"
-    except Exception as exc:  # noqa: BLE001 - the hold is the news; what holds it is said when it can be read
-        listed = f"unknown ({str(exc)[:60]})"
+    listed = listed_in_flight(role.session)
     return {"slug": role.slug, "condition": "wakes-deferred", "key": f"deferred:{since}", "since": since,
             "detail": f"its watcher has held {held.get('events', 0)} event(s) for {held_min:.0f} min, undelivered: its "
                       f"session has background work in flight. Claude lists {listed}. If that should have ended, stop it "

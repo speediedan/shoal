@@ -605,12 +605,62 @@ def _is_waiter(text: str, extra: tuple = ()) -> bool:
     return bool(WAITER_RE.search(text + " ")) or any(x and x in text for x in extra)
 
 
-def only_waiters(state: dict, slug: str = "", pid=None, extra: tuple = ()) -> bool:
+def orphan_task_commands(dirs: list[str]) -> dict[str, list[str]]:
+    """{task id: the commands it runs now}, for each background shell that holds its output file under one of `dirs` open:
+    the leaf processes of what it started. Found by the file, so whatever its parent is. A shell can outlive the worker
+    that started it, and Claude Code takes it over when the session is resumed: it counts the task and reports its end,
+    while nothing of it runs under the new worker (measured 2026-12-17: a polling script survived the stop for one
+    wake and then held the next ones for 28 min)."""
+    holders = task_holders(dirs)
+    if not holders:
+        return {}
+    kids: dict[int, list[int]] = {}
+    for e in os.listdir("/proc"):
+        if e.isdigit():
+            try:
+                stat = open(f"/proc/{e}/stat").read()
+                kids.setdefault(int(stat[stat.rindex(")") + 2:].split()[1]), []).append(int(e))
+            except (OSError, ValueError, IndexError):
+                continue
+    out: dict[str, list[str]] = {}
+    for tid, pids in holders.items():
+        todo, seen = list(pids), set()
+        while todo:
+            q = todo.pop()
+            if q in seen:
+                continue
+            seen.add(q)
+            if kids.get(q):
+                todo += kids[q]
+                continue
+            try:
+                cmd = open(f"/proc/{q}/cmdline").read().replace("\0", " ").strip()
+            except OSError:
+                continue
+            if cmd:
+                out.setdefault(tid, []).append(cmd)
+    return out
+
+
+def _orphans_run(state: dict, dirs: list[str]) -> list[str]:
+    """What a job's background shells run now when none is under its worker (`orphan_task_commands`): [] unless the shells
+    found account for every task Claude Code counts, each one its list names among them."""
+    fl = in_flight(state)
+    if set(fl.get("kinds") or []) - {"local_bash"}:
+        return []
+    found = orphan_task_commands(dirs) if dirs else {}
+    if len(found) < int(fl.get("tasks") or 0) or any(str(t.get("id") or "") not in found for t in open_tasks(state)):
+        return []
+    return [c for cmds in found.values() for c in cmds]
+
+
+def only_waiters(state: dict, slug: str = "", pid=None, extra: tuple = (), dirs: list[str] | None = None) -> bool:
     """True when every background task a Claude job has in flight is one of its waiters (`WAITER_RE`; a `job wait` names
     this role's `--slug`), so a wake may stop and resume it (2026-11-18: four roles' in-session `job wait`s held every
     wake, an operator's urgent message included, for hours). Failing that, what the worker's shells run now (`pid`,
-    `live_task_commands`): every command a waiter or a waiter's helper. False when anything else runs, or nothing says
-    what runs. `extra` adds a standalone seat's declared waiters (`_is_waiter`): an operator seat's mail watcher is a
+    `live_task_commands`): every command a waiter or a waiter's helper. With no shell under the worker, what the shells
+    that outlived an earlier one run (`dirs`, the job's task directories: `_orphans_run`). False when anything else runs,
+    or nothing says what runs. `extra` adds a standalone seat's declared waiters (`_is_waiter`): an operator seat's mail watcher is a
     shell script of its own, and it held the seat's every wake and its context handover for as long as it ran (measured
     2026-12-08 and 12-09: check-ins deferred 16 min, and no handover at 634k against a 500k limit)."""
     extra = tuple(x for x in extra or () if x)
@@ -618,9 +668,13 @@ def only_waiters(state: dict, slug: str = "", pid=None, extra: tuple = ()) -> bo
         return True
     fan = state.get("fan") if isinstance(state, dict) else None
     fl = in_flight(state)
-    if not fan or int(fl.get("queued") or 0) or any((t or {}).get("kind") != "shell" for t in fan):
+    if int(fl.get("queued") or 0) or any((t or {}).get("kind") != "shell" for t in fan or []):
         return False  # a subagent or a queued task has no shell to look at: it is work
     live = live_task_commands(pid) if pid else None
+    if live is None and pid:
+        live = _orphans_run(state, dirs or [])
+    elif not fan:
+        return False  # not itemised: the shells under the worker need not be all there is
     if not live:
         return False
     for cmd in live:
@@ -696,10 +750,10 @@ def claude_task_dirs(ids: list[str]) -> list[str]:
     return out
 
 
-def task_writers(dirs: list[str]) -> set[str]:
-    """Task ids whose output file under one of `dirs` a live process holds open (its stdout or stderr), from /proc."""
+def task_holders(dirs: list[str]) -> dict[str, set[int]]:
+    """{task id: the live processes that hold its output file under one of `dirs` open (stdout or stderr)}, from /proc."""
     roots = tuple(os.path.realpath(d) + os.sep for d in dirs)
-    out: set[str] = set()
+    out: dict[str, set[int]] = {}
     if not roots:
         return out
     try:
@@ -713,8 +767,13 @@ def task_writers(dirs: list[str]) -> set[str]:
             except OSError:
                 continue
             if t.startswith(roots) and t.endswith(".output"):
-                out.add(os.path.basename(t)[:-len(".output")])
+                out.setdefault(os.path.basename(t)[:-len(".output")], set()).add(int(pid))
     return out
+
+
+def task_writers(dirs: list[str]) -> set[str]:
+    """Task ids whose output file under one of `dirs` a live process holds open (`task_holders`)."""
+    return set(task_holders(dirs))
 
 
 def agent_finished(dirs: list[str], task_id: str) -> bool | None:
@@ -781,7 +840,7 @@ def work_holds(row: dict, state: dict, slug: str = "", extra: tuple = ()) -> boo
     """True when background work keeps a wake from a live Claude session: something in flight (`work_in_flight`) that is
     not only the role's own waiters (`only_waiters`, with a seat's declared ones in `extra`) and is not proven over
     (`work_is_over`)."""
-    return work_in_flight(state) and not only_waiters(state, slug, row.get("pid"), extra) \
+    return work_in_flight(state) and not only_waiters(state, slug, row.get("pid"), extra, row_task_dirs(row, state)) \
         and not work_is_over(row, state)
 
 
@@ -1337,11 +1396,12 @@ class ClaudeBackend(Backend):
                     return "stop+resume" + (" (dry-run)" if dry_run else " (fake)")
                 if busy_fl:  # its own job or CI waiters (they stop with the worker, the jobs and the watcher go on), or tasks
                     # proven over
-                    pid = row.get("pid")
-                    if extra and not only_waiters(state, slug, pid) and only_waiters(state, slug, pid, extra):
+                    pid, dirs = row.get("pid"), row_task_dirs(row, state)
+                    own = only_waiters(state, slug, pid, dirs=dirs)
+                    if extra and not own and only_waiters(state, slug, pid, extra, dirs):
                         text = SEAT_WAITERS_NOTE.format(waiters=", ".join(extra)) + text
                     else:
-                        text = (WAITERS_STOPPED_NOTE if only_waiters(state, slug, pid) else WORK_OVER_NOTE) + text
+                        text = (WAITERS_STOPPED_NOTE if own else WORK_OVER_NOTE) + text
                 if open_q:
                     text = QUESTION_CLOSED_NOTE + text
                 self.stop(str(row.get("id") or full[:8]))

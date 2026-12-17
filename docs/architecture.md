@@ -734,7 +734,12 @@ keeps its distance above MemoryHigh, at most the slice's MemoryMax. The job's re
 research GPU job in two days sat at its declared size with its GPU idle, beside half a slice free, until the operator
 raised it by hand). Where less than 1 GiB more fits, an input cannot be read, or `[jobs] psi_guard_raise = false`, the
 role and the operator get `UNIT-CAP ... NOT stopped, and its cap was not raised: <why>` (at most once per cooldown per
-job). Both leave a `jobs_slice_guard_own_cap` journal line, and the window starts over. The slice comparison
+job). Both leave a `jobs_slice_guard_own_cap` journal line, and the window starts over. A slice's `full` counts only the
+time that nothing in it runs, so working neighbours hide a job that stands still (2026-12-17: one stalled 48% of the
+time at its 14 GiB cap for 13 min, beside 36 GiB of free slice, while the slice read 19%). So with the slice below the
+threshold the guard also raises each job whose own `full` avg10 stays at or above 25% (`CHILD_RAISE_PCT`) for
+`psi_guard_seconds`, at its cap and with its `high` count rising (`SliceGuard.job_tick`); that rule only raises, and
+where there is no room it tells nobody. The slice comparison
 uses its effective use, `memory.current` less the reclaimable `inactive_file` in its `memory.stat` (clamped at 0; the
 plain current when stat reports none), because raw current counts file cache that costs nothing to drop (2026-12-15,
 #347: 85 GiB of an 80 GiB ceiling, 60 of it inactive file, blocked this rule while the guard went on to stop a healthy
@@ -787,7 +792,10 @@ slice's MemoryHigh, not the host's RAM), a smaller model or batch, or on a host 
 user's build is in no job. `shoal/host_memory.py` covers the host as a whole, on the same fast path and from files only.
 The rule (`HostShort`): `MemAvailable` under `[jobs] host_guard_avail_frac` (25%) of RAM while every task stood still on
 memory (`/proc/pressure/memory`, the `full` running total) for at least `host_guard_stall_pct` (10%) of the time since the
-last tick. It uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
+last tick. The time that jobs spent stalled at their own `memory.high` is taken off first (`slice_guard.OwnStalls`): the host's
+clock counts it, but it says nothing about the host. On 2026-12-17 a 13 GiB job loading at its own cap, with 15.7 GiB
+available, had the largest job beside it killed, and stalled on just the same. A job that itself holds 40% of RAM or more is
+not excused: on 2026-12-12 a 35 GiB job did fill the host. The rule uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
 The obvious rule, `full` avg10 at 40% or more for 4 s, fired in 47 spells over 188 hours of records from two hosts, nearly
 all of them one job reclaiming inside its own slice; this one fired only in the spells of that week that led to a global
 OOM kill or a host that stopped answering. Then:
@@ -1418,7 +1426,8 @@ Three parts:
   such deferral to a delivery, or until nothing is left to deliver; a new session starts its own. A page of another ladder
   that falls due meanwhile says the wakes are held undelivered, not "without effect".
 
-The watcher's log says `HELD, not delivered: N event(s) wait (<why>)` when a deferral starts or its reason changes, `STILL
+The watcher's log says `HELD, not delivered: N event(s) wait (<why>)` when a deferral starts or its reason changes (for
+background work with what Claude lists in flight, `health.listed_in_flight`), `STILL
 HELD, not delivered: ... since <time>, N tries` once an hour (`DEFER_SAY_MIN`), and `hold ended (...)`. The sidecar's
 `last_wake` moves only with a delivery.
 
@@ -3730,7 +3739,11 @@ urgent message included). Now, when every task the job's state lists (`fan`) is 
 session as for an idle one, and its prompt says the waiters were stopped and that the recorded waits cover the
 jobs. The job units run on and the detached watcher wakes the role on each recorded `job:` or CI wait. Anything
 else in flight (a test suite run in the session, a subagent, a task the state does not name) still defers, unless it is
-an artifact watch or proven over, and a long deferral is paged (`wakes-deferred`). A saved standalone seat adds its declared waiters (registry
+an artifact watch or proven over, and a long deferral is paged (`wakes-deferred`). A background shell can outlive the
+worker that started it: Claude Code takes it over when the session is resumed, and nothing of it runs under the new
+worker. So when no shell runs there, the shells are found by the output file each holds open
+(`backends.orphan_task_commands`), and they must account for every task Claude Code counts (2026-12-17: a polling script
+survived the stop for one wake and held the next ones for 28 min). A saved standalone seat adds its declared waiters (registry
 `waiters`, `shoal ui handover <label> --waiter <command>`, such as an operator seat's own mail watch script): they count
 as waiters for its wakes (`handover._pseudo` passes them to `deliver`, whose note then names them) and for its context
 handover's idle check (`handover.idle_row`, through `work_holds`), so the reset stops them with the old job and asks the
