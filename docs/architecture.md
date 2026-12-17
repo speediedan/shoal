@@ -1413,7 +1413,8 @@ Three parts:
   such deferral to a delivery, or until nothing is left to deliver; a new session starts its own. A page of another ladder
   that falls due meanwhile says the wakes are held undelivered, not "without effect".
 
-The watcher's log says `HELD, not delivered: N event(s) wait (<why>)` when a deferral starts or its reason changes, `STILL
+The watcher's log says `HELD, not delivered: N event(s) wait (<why>)` when a deferral starts or its reason changes (for
+background work with what Claude lists in flight, `health.listed_in_flight`), `STILL
 HELD, not delivered: ... since <time>, N tries` once an hour (`DEFER_SAY_MIN`), and `hold ended (...)`. The sidecar's
 `last_wake` moves only with a delivery.
 
@@ -3725,7 +3726,11 @@ urgent message included). Now, when every task the job's state lists (`fan`) is 
 session as for an idle one, and its prompt says the waiters were stopped and that the recorded waits cover the
 jobs. The job units run on and the detached watcher wakes the role on each recorded `job:` or CI wait. Anything
 else in flight (a test suite run in the session, a subagent, a task the state does not name) still defers, unless it is
-an artifact watch or proven over, and a long deferral is paged (`wakes-deferred`). A saved standalone seat adds its declared waiters (registry
+an artifact watch or proven over, and a long deferral is paged (`wakes-deferred`). A background shell can outlive the
+worker that started it: Claude Code takes it over when the session is resumed, and nothing of it runs under the new
+worker. So when no shell runs there, the shells are found by the output file each holds open
+(`backends.orphan_task_commands`), and they must account for every task Claude Code counts (2026-12-17: a polling script
+survived the stop for one wake and held the next ones for 28 min). A saved standalone seat adds its declared waiters (registry
 `waiters`, `shoal ui handover <label> --waiter <command>`, such as an operator seat's own mail watch script): they count
 as waiters for its wakes (`handover._pseudo` passes them to `deliver`, whose note then names them) and for its context
 handover's idle check (`handover.idle_row`, through `work_holds`), so the reset stops them with the old job and asks the
