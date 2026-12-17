@@ -17,7 +17,9 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   child whose own `memory.pressure` full avg10 reads near zero (below CHILD_STALL_MIN_PCT) when pressures are
   readable: a healthy job beside the stalled one reads near zero itself, and picking it frees the wrong memory
   (2026-12-15, issue #347). When every readable child is near zero it stops nothing; a child whose pressure
-  cannot be read is excluded only when a readable stalled child exists;
+  cannot be read is excluded only when a readable stalled child exists. Nor a child that holds under PICK_MIN_FRAC of
+  what the largest job holds: a job starting up under a full slice is the one that reclaims, and stopping it frees
+  nothing (2026-12-17: a job 12 s old with 9 MB was stopped for the 33 GiB of its three neighbours);
 - it writes why to `<unit>.guard` (jobs.guard_path), so the job's `wait` reads `JOB-VERDICT ... result=guard-stop`
   with the measured pressure, the job's memory peak and what to do, then runs `systemctl --user stop <unit>`;
 - at most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must stay high for a fresh
@@ -95,6 +97,7 @@ SLICE_RETRY_S = 60.0    # how often systemd is asked while the slice is not foun
 STALL_CHECK_S = 30.0    # how often a sustained host-pressure spell re-reads the jobs (samples, logs, /proc)
 OWN_CAP_FRAC = 0.9      # a job at or above this share of its own memory.high is at its cap
 CHILD_STALL_MIN_PCT = 1.0  # a child's own full avg10 below this reads as not stalled (never picked, issue #347)
+PICK_MIN_FRAC = 0.1     # ... and one holding less than this share of the largest job's memory frees nothing: not picked
 RAISE_STEP = 1.5        # how far one raise lifts a throttled job's own memory.high
 CHILD_RAISE_PCT = 25.0  # a job's own full avg10 from which it is raised whatever the slice's reads (job_tick)
 RAISE_MIN = 1 << 30     # a raise smaller than this frees nothing worth a mail: told as before
@@ -644,12 +647,14 @@ class SliceGuard:
         full pressure is readable and near zero is never a candidate (#347): where any child reads stalled
         (>= CHILD_STALL_MIN_PCT) only those are candidates, and where every readable child is near zero there
         is no candidate. With no pressure readable anywhere (an older kernel, a synthetic tree) every child
-        is a candidate, as before."""
+        is a candidate, as before. Of those, one that holds next to nothing beside the largest job is none
+        (PICK_MIN_FRAC): its stop would free nothing."""
+        use = {k: v for k in kids if (v := _int(_read(os.path.join(d, k, "memory.current")))) is not None}
+        floor = PICK_MIN_FRAC * max(use.values(), default=0)
         known = {k: v for k in kids if (v := child_full10(os.path.join(d, k))) is not None}
         if known:
             kids = [k for k, v in known.items() if v >= CHILD_STALL_MIN_PCT]
-            if not kids:
-                return None
+        kids = [k for k in kids if use.get(k, floor) >= floor]
         best = None
         for k in kids:
             v = pgscan(os.path.join(d, k))
@@ -661,9 +666,8 @@ class SliceGuard:
         if best is not None:
             return best
         for k in kids:
-            cur = _int(_read(os.path.join(d, k, "memory.current")))
-            if cur is not None and (best is None or cur > best[2]):
-                best = (k, "memory", cur)
+            if k in use and (best is None or use[k] > best[2]):
+                best = (k, "memory", use[k])
         return best
 
     def act(self, d: str, pick, s: dict, now: float, held: float, why: dict | None = None, stop=None) -> dict:

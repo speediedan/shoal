@@ -180,6 +180,21 @@ class Guard(GuardCase):
         self.assertEqual(len(self.stops()), 2)
         self.assertEqual(self.told, [rec, made[0]])
 
+    def test_a_job_that_holds_next_to_nothing_is_never_picked(self):
+        # 2026-12-17: three jobs filled the slice; the one stopped had started 12 s before and held 9 MB
+        small = "shoal-g-b-small"
+        self.job(small, cur=9 << 20, pgscan=0)
+        self.child_pressure(small, 16)
+        self.child_pressure(CAPTURE, 60)
+        self.child_pressure(TRAIN, 60)
+        grow = lambda t: (self.scan(small, int(t) * 9000), self.scan(TRAIN, 1000 + int(t) * 50))  # noqa: E731
+        made = self.run_for(self.guard(), 0, 30, full=75, during=grow)
+        self.assertEqual([m["unit"] for m in made], [TRAIN])
+        # the only stalled job is the small one: its stop would free nothing, so nothing is stopped
+        self.child_pressure(CAPTURE, 0)
+        self.child_pressure(TRAIN, 0)
+        self.assertEqual(self.run_for(self.guard(), 0, 60, full=75, during=grow), [])
+
     def test_after_the_cooldown_a_fresh_window_is_needed(self):
         g = self.guard()
         self.run_for(g, 0, 40, full=75, during=lambda t: self.scan(TRAIN, 1000 + int(t) * 50))
