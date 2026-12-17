@@ -89,6 +89,7 @@ to match against), so a group can work from other trackers or a plain file.
 | job units | `shoal/jobs.py` (`job run`, `wait`, `status`, `stop`) | always (brief guidance with `jobs`) | long local work outside the harness |
 | pool placement | `shoal/pool.py` (pure planner), `shoal/pool_cli.py` (`pool probe`, `pool status`, `pool expire`, `pool plan`, `job run --place`) | always (queue transfers with `placement`) | place CI jobs across this host and its `[hosts]` routes by predicted queue wait (section 6) |
 | idle-GPU watch | `shoal/gpu_watch.py` (`gpu-watch on`, `off`, `status`, `report`, `tick`; timer `shoal-gpu-watch`) | armed per host by the operator, for a bounded period | notice this host's GPUs idle (held or not) past a threshold and climb a measured ladder: facts and factual mail, a budgeted model evaluation, a wake only after that, one operator escalation (section 6, "Idle-GPU watch") |
+| standby operator seat | `shoal/standby.py` (`standby on`, `off`, `status`, `check`, `tick`; timer `shoal-standby`) | `[standby]` in the host config of a second host | a saved seat there stands in for the operator seat of a host that hangs, about never, and gives back (section 7, "Standby operator seat") |
 | board digest | `shoal/digest.py`, `shoal/sources.py` (`digest`, `triage`, `context`) | `digest` | one board read per group, ranked per role |
 | semantic matcher | `shoal/matcher.py`, run by the digest (its transport also serves `gpu-watch`) | `matcher` (`live: false` is shadow) | a model scores items against each lane's brief |
 | residual lane | a role with `aux: true`, `aux-init`, `aux-launch` (`shoal/aux.py`) | optional role | work no active lane covers |
@@ -1772,6 +1773,37 @@ container) or a failed call it runs on where it is, and the sidecar's `scope_not
 watcher's `scope=<unit>`, or `cgroup=<unit>` and the note. Off with `watch_scope = false` in the host config or
 `SHOAL_WATCH_SCOPE=0`; off under `SHOAL_FAKE_SESSIONS` unless `SHOAL_WATCH_SCOPE=1`.
 
+### Standby operator seat (`shoal standby`)
+
+The operator seat and everything that wakes it live on one host. When that host hangs, the roles on the other hosts run on
+with nobody to answer them or to arbitrate GPUs. `[standby]` on a second host names a saved seat there that stands in
+(`shoal/standby.py`). It should act about never, so it is slow and sure, and costs no model call while it watches.
+
+- **Takes over** when, for `after_min` (20, longer than a host-beat interval, so at least one beat is missing), in every
+  2-minute check: the primary host answers neither its route nor any `also_ssh` path; this host has just fetched the
+  ledger, so its own network works; nothing only that host can write (its host beat, a line of a role there or of the seat)
+  has reached the ledger; and no maintenance window is open for it. A failed fetch, or a gap over 7 min between checks,
+  starts the count again.
+- **Second trigger:** the host is up and its seat cannot act (a usage limit, a watchdog alert). Only while the maintainer
+  is offline, for mail that has waited `seat_min` (60). The primary host answers for its seat over ssh
+  (`standby seat <label>`), asked only when mail is that old. Online, the maintainer already gets what the seat leaves.
+- **Wakes:** one at the takeover, then only for mail that needs action (no note, plain ack or routine `GPU-WATCH:`
+  report), at most one per `gap_min` (20) and `max_wakes` (8) in all; past that, one page to the maintainer. A wake that
+  does not land is tried `wake_tries` (5) times, then paged once.
+- **Gives back** once the primary has answered for `back_min` (10) without a break; from a stuck seat, as soon as that
+  seat can act or the maintainer is back. The primary seat gets one message: from when
+  to when, why, and where the log is.
+- **No flapping:** within `again_h` (6) of the last stand-in the next one needs twice the time, and after `max_per_day` (2)
+  in 24 h the maintainer is paged instead.
+- **The fence:** the standby runs `shoal standby check` before every write. It exits 1 at the first answer of the primary
+  host (for a stuck seat: once that seat can act), before the hand-back, so two seats do not act at once. Both changes are `seat-standin` events on every live shoal.
+- **Who watches it:** its last sound check rides on its host's `host-beat`; health on the primary's host raises
+  `standby-late` (a page to the operator seat) when a beat carries a check older than an hour.
+
+The decision is one function of state, observation and time (`decide`), so the tests play whole episodes through it.
+What it cannot do: revive the hung host. The seat should be in a harness and account other than the primary's, so that a
+usage limit does not stop both.
+
 ### When roles wake, and what that costs
 
 A role spends tokens only on a turn, and every turn re-reads its context: cheaply from cache when warm,
@@ -1993,6 +2025,7 @@ generic default.
 | `[accounts.<name>]` | (file only) | none: another account of a provider (`provider`, `env`, optional `badge`); see below |
 | `[pages] self_notify` | (file only) | none: harnesses whose own client notifies the maintainer that a session waits on them (`config.self_notify`, section 8 "Pages") |
 | `[offline] operator_seats` | (file only) | none: saved standalone seats (`<label>` here, or `<label>@<host>`) that `offline on` records as acting for the maintainer when it has no `--proxy`, and `offline off` tells of the return (section 4) |
+| `[standby] seat`, `primary`, `brief`, `also_ssh`, and the limits above | (file only) | none: this host is nobody's standby. `seat` is a saved seat here, `primary` is `<label>@<host>` with a route in `[hosts]` |
 | `[handover] standalone_k`, `operator_k` | (file only) | 300 each: a saved standalone seat's context handover limit in thousands of tokens, and an operator seat's (a label in `[offline] operator_seats`); a seat's own `ui handover --k` wins ([`handover.md`](handover.md)) |
 | `[handover] claude_compact_k` | (file only) | 600: the auto-compact window, in thousands of tokens, of every Claude session shoal starts (`claude --autocompact`); 0 leaves Claude Code's own (section 7, "Compaction window") |
 

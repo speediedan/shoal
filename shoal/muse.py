@@ -335,12 +335,12 @@ def start_run(session: str, repo_dir: str, prompt: str, model: str = "", effort:
         argv += ["--model", model]
     if effort:
         argv += ["--effort", effort]
-    from backends import detached
+    from backends import spawn_detached  # returns once the turn has left a oneshot caller's cgroup
     log = open(os.path.join(d, "runner.log"), "a")
     try:
-        subprocess.Popen(detached(argv), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                         cwd=repo_dir if os.path.isdir(repo_dir) else None, env=turn_env(),
-                         start_new_session=True, pass_fds=[lock_fh.fileno()])
+        spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                       cwd=repo_dir if os.path.isdir(repo_dir) else None, env=turn_env(),
+                       pass_fds=[lock_fh.fileno()])
     finally:
         log.close()
         lock_fh.close()  # the child keeps the inherited, still-locked descriptor
@@ -700,11 +700,11 @@ def arm_watcher(spec, role, dry_run: bool = False) -> str:
     os.makedirs(sd, exist_ok=True)
     argv = [sys.executable, CLI, "ledger-watch", "--shoal", spec.sid, "--slug", role.slug,
             "--wake", f"exec:{role.session}", "--session", role.session, "--interval", "120"]
-    from backends import detached
+    from backends import spawn_detached
     log = open(os.path.join(sd, f"ledger-watch-{role.slug}.log"), "a")
     try:
-        subprocess.Popen(detached(argv), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                         start_new_session=True, env=turn_env())
+        spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                       env=turn_env())
     finally:
         log.close()
     return "armed"
