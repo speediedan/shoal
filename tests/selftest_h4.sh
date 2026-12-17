@@ -1445,6 +1445,17 @@ OUT=$(LEASE_STUB=held python3 -c "$WATCH_WAIT" "$SHOALD" "$SPEC")
 grep -q "^2 0" <<<"$OUT" || fail "watcher woke on a pending wait target :: $OUT"
 OUT=$(LEASE_STUB=free python3 -c "$WATCH_WAIT" "$SHOALD" "$SPEC")
 grep -q "^1 0" <<<"$OUT" && grep -q "^2 1 WAIT RESOLVED lease:gpu" <<<"$OUT" || fail "no grace-then-wake on a resolved wait :: $OUT"
+# a `time:` wait ends the same way: not before its time, and within two ticks after it, not after health's 15 min
+cp "/tmp/$SID/wait-tl" "/tmp/$SID/wait-tl.keep"
+for WHEN in "+1 hour" "-1 minute"; do
+  python3 - "/tmp/$SID/wait-tl" "time:$(date -u -d "$WHEN" +%Y-%m-%dT%H:%M:%SZ)" <<'PY2'
+import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.update(sub="research-window", target=sys.argv[2]); json.dump(d,open(p,"w"))
+PY2
+  OUT=$(python3 -c "$WATCH_WAIT" "$SHOALD" "$SPEC")
+  if [ "$WHEN" = "+1 hour" ]; then grep -q "^2 0" <<<"$OUT" || fail "watcher woke before the wait's time :: $OUT"
+  else grep -q "^1 0" <<<"$OUT" && grep -q "^2 1 WAIT RESOLVED time:" <<<"$OUT" || fail "no wake on a time: wait that ended :: $OUT"; fi
+done
+mv "/tmp/$SID/wait-tl.keep" "/tmp/$SID/wait-tl"
 # a finished item cannot sit in next (the role recorded it done, or a peer did)
 check "lists finished items: app#9301" $Q --slug tl --active app#9951:fix --next app#9301
 python3 - "$SPEC" <<'PY2'

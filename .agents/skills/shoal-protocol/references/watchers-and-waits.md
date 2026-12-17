@@ -35,7 +35,7 @@ turn. For long waits use a durable job, a provider run or a lease and record its
   delivery path.
 - In a headless `codex exec` or `muse exec` turn, use a SHOAL-managed job or lease for work
   that must outlive the turn. With `waittargets`, the ledger watcher checks job and lease
-  verdicts. The health quorum checks recorded targets such as hosted CI. To check a completed
+  verdicts and times. The health quorum checks recorded targets such as hosted CI. To check a completed
   job's result or collect its outputs, run `shoal job wait` when you wake.
 - **opencode has no background commands:** a `shoal job wait` (or any long poll) in a foreground shell keeps your turn
   running, and every wake (mail, a handoff, your own rescan) queues behind it. Record the wait with its `job:` target
@@ -110,7 +110,7 @@ whether to stop and rerun the job or continue waiting. Use the job's existing al
 <name>" --target job:<name>`). Do not follow it with a separate `shoal transition`: re-declaring a
 wait without `--target` used to erase the target, and nothing could then tell the wait had ended.
 Where the group sets `waittargets`, a CI wait without a target is refused, and your ledger watcher
-also wakes you when a `job:` or `lease:` target resolves, as a backstop for a waiter that failed.
+also wakes you within a few minutes when a `job:`, `lease:` or `time:` target resolves, as a backstop for a waiter that failed.
 
 **A finished item leaves `next`.** Record it `--done` and drop it from `--next` in the same write; it
 is never parked behind a hold. `queue` refuses a finished item in `next`.
