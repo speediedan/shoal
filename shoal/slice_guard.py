@@ -44,6 +44,11 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   to do (2026-12-16: the third research GPU job in two days to stall at the size it had declared, its GPU idle, beside
   half a slice free, until the operator raised it by hand). Without the room, or with `[jobs] psi_guard_raise = false`,
   the role and the operator are told as above, with the reason;
+- it raises a job stalled at its own cap also while the slice as a whole is calm (`job_tick`): the slice's `full` counts
+  only the time that nothing in it runs, so working neighbours hide the one that stands still (2026-12-17: a job loading
+  a model at its 14 GiB cap was stalled 48% of the time for 13 min, beside 36 GiB of free slice, and the slice read
+  19%). The job's own full avg10 at CHILD_RAISE_PCT for `psi_guard_seconds`, at its cap and with its `high` count
+  rising. This rule only raises: where there is no room nobody is told (health's `job-throttled` says it after a while);
 - it STOPS a job that is stalled at its own cap under host pressure (2026-12-14: two GPU jobs that offloaded model
   layers to CPU RAM sat at their own MemoryHigh for 20 to 100 minutes with their GPUs at 0% and no log output, the
   host's memory PSI full avg300 near 22% for an hour, and the rule above never fired because the slice's avg10 stayed
@@ -89,6 +94,7 @@ STALL_CHECK_S = 30.0    # how often a sustained host-pressure spell re-reads the
 OWN_CAP_FRAC = 0.9      # a job at or above this share of its own memory.high is at its cap
 CHILD_STALL_MIN_PCT = 1.0  # a child's own full avg10 below this reads as not stalled (never picked, issue #347)
 RAISE_STEP = 1.5        # how far one raise lifts a throttled job's own memory.high
+CHILD_RAISE_PCT = 25.0  # a job's own full avg10 from which it is raised whatever the slice's reads (job_tick)
 RAISE_MIN = 1 << 30     # a raise smaller than this frees nothing worth a mail: told as before
 HOST_JOB_MIN_FRAC = 0.1  # a job holding less of the host's RAM than this is never why the host is short
 HOST_SETTLE_S = 15.0    # how long after a stop the host rule waits for the memory to come back
@@ -271,6 +277,7 @@ class SliceGuard:
         self.last_stop = None
         self.stops = 0
         self.told_at: dict[str, float] = {}  # unit -> when its owner was last told "unit cap too small"
+        self.child_since: dict[str, tuple[float, int | None]] = {}  # child stalled by itself -> (since when, high count)
         self.reset()
         self.stall_reset()
 
@@ -327,10 +334,13 @@ class SliceGuard:
         if stalled:
             out["stop"] = stalled
             return out
+        kids = self.children(d)
         if full < s["full"]:
             self.reset()
+            raised = self.job_tick(d, kids, s, now)
+            if raised:
+                out["self_throttled"] = raised
             return out
-        kids = self.children(d)
         if self.above_since is None:
             self.above_since = now
             self.base = {k: v for k in kids if (v := pgscan(os.path.join(d, k))) is not None}
@@ -498,16 +508,40 @@ class SliceGuard:
                 out.append(k)
         return out
 
-    def tell_own_cap(self, d: str, own: list[str], s: dict, now: float, held: float) -> list[dict]:
+    def job_tick(self, d: str, kids: list[str], s: dict, now: float) -> list[dict]:
+        """Raise each job stalled at its own cap for the window while the slice is calm (module doc). Returns the records
+        of the raises made."""
+        own, held = [], 0.0
+        for gone in set(self.child_since) - set(kids):
+            del self.child_since[gone]
+        for k in kids:
+            cdir = os.path.join(d, k)
+            full = child_full10(cdir)
+            if full is None or full < CHILD_RAISE_PCT:
+                self.child_since.pop(k, None)
+                continue
+            since, base = self.child_since.setdefault(k, (now, high_events(cdir)))
+            if now - since < s["seconds"]:
+                continue
+            del self.child_since[k]  # a fresh window, whatever comes of this one
+            ev = high_events(cdir)
+            if base is not None and ev is not None and ev > base:
+                own.append(k)
+                held = max(held, now - since)
+        return self.tell_own_cap(d, own, s, now, held, raise_only=True) if own else []
+
+    def tell_own_cap(self, d: str, own: list[str], s: dict, now: float, held: float, raise_only: bool = False) -> list[dict]:
         """Raise each self-throttled job's own cap (raise_cap) and tell its role, or, where there is no room, tell the
-        role and the operator that the cap is too small (no stop), at most once per cooldown per job. Returns the
-        records sent."""
+        role and the operator that the cap is too small (no stop), at most once per cooldown per job; with `raise_only`
+        nobody. Returns the records sent."""
         sent = []
         for child in own:
             unit = child[:-len(".service")]
             cdir = os.path.join(d, child)
             owner = jobs.unit_owner(unit)
             raised = self.raise_cap(d, child, owner.get("meta") or {}, s)
+            if raise_only and not raised.get("high_bytes"):
+                continue
             last = self.told_at.get(unit)
             if not raised.get("high_bytes") and last is not None and now - last < s["cooldown_s"]:
                 continue

@@ -729,7 +729,12 @@ keeps its distance above MemoryHigh, at most the slice's MemoryMax. The job's re
 research GPU job in two days sat at its declared size with its GPU idle, beside half a slice free, until the operator
 raised it by hand). Where less than 1 GiB more fits, an input cannot be read, or `[jobs] psi_guard_raise = false`, the
 role and the operator get `UNIT-CAP ... NOT stopped, and its cap was not raised: <why>` (at most once per cooldown per
-job). Both leave a `jobs_slice_guard_own_cap` journal line, and the window starts over. The slice comparison
+job). Both leave a `jobs_slice_guard_own_cap` journal line, and the window starts over. A slice's `full` counts only the
+time that nothing in it runs, so working neighbours hide a job that stands still (2026-12-17: one stalled 48% of the
+time at its 14 GiB cap for 13 min, beside 36 GiB of free slice, while the slice read 19%). So with the slice below the
+threshold the guard also raises each job whose own `full` avg10 stays at or above 25% (`CHILD_RAISE_PCT`) for
+`psi_guard_seconds`, at its cap and with its `high` count rising (`SliceGuard.job_tick`); that rule only raises, and
+where there is no room it tells nobody. The slice comparison
 uses its effective use, `memory.current` less the reclaimable `inactive_file` in its `memory.stat` (clamped at 0; the
 plain current when stat reports none), because raw current counts file cache that costs nothing to drop (2026-12-15,
 #347: 85 GiB of an 80 GiB ceiling, 60 of it inactive file, blocked this rule while the guard went on to stop a healthy

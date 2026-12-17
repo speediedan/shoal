@@ -295,6 +295,53 @@ class Guard(GuardCase):
         self.assertEqual(len(self.raises()), 2)
         self.assertIn("shoal-jobs.slice has no more room", slice_guard.notice_text(told[0]))
 
+    def calm_run(self, g, start=0.0, end=32.0, child=48, rising=True):
+        """Tick with the slice calm (its neighbours work) and TRAIN stalled by itself at its own cap."""
+        told, t = [], start
+        self.child_pressure(CAPTURE, 0)
+        self.child_pressure(TRAIN, child)
+        while t <= end:
+            self.set_psi(19)
+            self.throttle(t if rising else 0)
+            r = g.tick(T0 + t)
+            self.assertNotIn("stop", r)
+            told += r.get("self_throttled") or []
+            t += 2
+        return told
+
+    def test_a_job_stalled_at_its_own_cap_is_raised_though_its_neighbours_work(self):
+        # 2026-12-17: 14G declared, the job stalled 48% of the time, the slice 19%, 36 of 80 GiB of it free
+        self.own_cap_setup(slice_cur=44 * GIB, slice_high=80 * GIB)
+        self.unit_high(14, 18)
+        self.record(TRAIN, "up", "train")
+        g = self.guard()
+        self.assertEqual(self.calm_run(g, end=28), [], "inside the window")
+        told = self.calm_run(g, 30, 32)
+        self.assertEqual(self.raises(), [f"--user set-property --runtime {TRAIN}.service "
+                                         f"MemoryHigh={21 * GIB} MemoryMax={25 * GIB}"])
+        self.assertIn("raised it from 14.0 GiB to 21.0 GiB", slice_guard.notice_text(told[0]))
+        self.assertEqual((self.told, self.stops()), (told, []))
+        self.unit_high(21, 25)
+        self.assertEqual(len(self.calm_run(g, 34, 66)), 1, "still stalled at the new cap: a further window raises it again")
+
+    def test_that_rule_needs_the_stall_the_cap_and_the_count_and_tells_nobody_without_room(self):
+        self.own_cap_setup(slice_cur=44 * GIB, slice_high=80 * GIB)
+        self.unit_high(14, 18)
+        self.assertEqual(self.calm_run(self.guard(), end=100, child=24), [], "not stalled enough")
+        self.assertEqual(self.calm_run(self.guard(), end=100, rising=False), [], "never throttled at its cap")
+        g = self.guard()
+        self.calm_run(g, 0, 20)
+        self.calm_run(g, 22, 22, child=10)
+        self.assertEqual(self.calm_run(g, 24, 50), [], "a dip starts the window over")
+        (self.slice / f"{TRAIN}.service" / "memory.current").write_text(f"{9 * GIB}\n")
+        self.assertEqual(self.calm_run(self.guard(), end=100), [], "not at its cap")
+        self.unit_high(14, 18)
+        (self.slice / "memory.current").write_text(f"{72 * GIB}\n")
+        self.assertEqual(self.calm_run(self.guard(), end=400), [], "no room")
+        self.config("[jobs]\npsi_guard_raise = false\n")
+        self.assertEqual(self.calm_run(self.guard(), end=100), [])
+        self.assertEqual((self.told, self.calls() and self.raises()), ([], []))
+
     def test_a_gpu_job_is_raised_to_the_gpu_share_only(self):
         self.own_cap_setup(slice_cur=16 * GIB, slice_high=32 * GIB)
         self.unit_high(14, 18)
