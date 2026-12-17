@@ -247,7 +247,43 @@ class Elsewhere(Base):
         out = io.StringIO()
         with mock.patch.object(jobs, "unit_state", return_value=GONE), redirect_stdout(out):
             self.assertEqual(jobs.cmd_state(argparse.Namespace(sid=SID, unit=UNIT)), 0)
-        self.assertEqual(json.loads(out.getvalue()), {"LoadState": "not-found", "ActiveState": "inactive", "rc": "3"})
+        self.assertEqual(json.loads(out.getvalue()), {"LoadState": "not-found", "ActiveState": "inactive", "rc": "3",
+                                                      "result": "success exited 0"})
+
+    def test_stopped_on_another_host_resolves_from_its_result(self):
+        self.answers = {"hostb": {"LoadState": "not-found", "ActiveState": "inactive", "rc": "", "result": "success killed TERM"}}
+        pending, why = self.wait()
+        self.assertIs(pending, False)
+        self.assertIn("ended with no exit code on hostb (unit result `success killed TERM`", why)
+
+
+class Stopped(Base):
+    """A stopped or killed job leaves its result line and no exit code: a wait on it is over (2026-12-17: a role slept 43
+    minutes on a capture that had been stopped before the wait was written)."""
+
+    def test_stopped_here(self):
+        self.host_files(rc=None, result="success killed TERM")
+        with mock.patch.object(jobs, "unit_state", return_value=GONE):
+            pending, why = providers.job(NAME, SLUG, SID)
+        self.assertIs(pending, False)
+        self.assertIn("ended with no exit code (unit result `success killed TERM`: stopped or killed)", why)
+
+    def test_running_again_under_the_name_is_pending(self):
+        self.host_files(rc=None, result="success killed TERM")
+        with mock.patch.object(jobs, "unit_state", return_value=ACTIVE):
+            self.assertIs(providers.job(NAME, SLUG, SID)[0], True)
+
+    def test_an_exit_code_is_named_before_the_result(self):
+        self.host_files(rc="3", result="exit-code exited 3")
+        with mock.patch.object(jobs, "unit_state", return_value=GONE):
+            self.assertIn("exited rc=3", providers.job(NAME, SLUG, SID)[1])
+
+    def test_placed_on_another_host(self):
+        for st, want in (({"ActiveState": "inactive", "LoadState": "not-found", "rc": "", "result": "oom-kill killed KILL"}, False),
+                         ({"ActiveState": "inactive", "LoadState": "not-found", "rc": "", "result": ""}, None)):
+            with mock.patch.object(jobs, "job_host", return_value="hostb"), \
+                    mock.patch.object(jobs, "remote_state_cached", return_value=st):
+                self.assertIs(providers.job(NAME, SLUG, SID)[0], want)
 
 
 if __name__ == "__main__":

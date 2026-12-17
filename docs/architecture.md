@@ -172,6 +172,11 @@ carrying the `order`, which `next` shows first as `QUEUE-ORDER`. The role applie
 - `shoal next` reads, in one call: the queue version, open offers, digest candidates when `next`
   is short, the integrity of the active and next items (taken, done elsewhere), unread mail, wait
   status, and whether the role's watcher is alive.
+  It marks the unread mail it prints as read, so it leaves none out unsaid (`worker.mail_lines`): the maintainer's
+  messages and a request that waits for an ack print in full, the newest five others up to 300 characters, older ones in
+  a short line, and past 30 a count says how many are not listed. A request still unanswered at a later boundary stays
+  listed (`UNANSWERED REQUEST <id>`) until a linked reply. Measured 2026-12-17: `next` printed the newest five of seven,
+  and a lead's order for a free GPU was one of the two marked read unseen.
 - `shoal queue` writes one ledger commit: `done`, claims (the active item is claimed if not held),
   passes with a reason class and an optional `suggest=<role>`, asks, the status, and the new
   queue version. Heartbeat, wait proof and telemetry are written locally in the same call.
@@ -852,7 +857,9 @@ delivered wake marks them reported. The remote state read carries the newest rec
 its `host`, or its placement's host) and, for a job on another host, reads its unit and rc file there over the same
 route (`jobs.remote_state_cached`: one ssh read per host and unit per minute in a process, an unreachable answer
 included). Active there is pending, an rc there is resolved, and only a host that cannot be reached (or a unit missing
-there with no rc file) is unknown. Measured 2026-11-25: a role waiting on a job it placed on the other host, in both
+there with neither an rc nor a result file) is unknown. A unit gone with no rc but with its result line ended too: a
+`job stop`, an OOM kill or the memory guard killed the wrapper before it wrote one. Measured 2026-12-17: a wait on a
+stopped capture was taken as covered, and its role slept 43 minutes. Measured 2026-11-25: a role waiting on a job it placed on the other host, in both
 directions, read `WAIT TARGET UNVERIFIABLE (unit ... not found and no rc file)` while the unit was active there.
 A job with no record here at all (started by ssh to the other host's own `shoal job run`, so its meta, unit and rc
 file are all there) is looked up on the other pool hosts when the unit is missing here: `jobs.find_elsewhere` runs

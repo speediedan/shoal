@@ -191,6 +191,14 @@ def _run(argv: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
                           stdin=subprocess.DEVNULL)
 
 
+def _stopped(unit: str, result: str, on: str = "") -> Result:
+    """A unit that is gone with no exit code but left its result line: a `job stop`, an OOM kill or the memory guard killed
+    the wrapper before it wrote one. It ended, whatever it got done. The callers read the unit first, so a job
+    running again under the name is never taken for ended. Measured 2026-12-17: a stopped capture read `not found and no rc file`,
+    its role's wait on it was taken and counted as covered, and nothing woke the role for 43 minutes."""
+    return False, f"unit {unit} ended with no exit code{on} (unit result `{' '.join(result.split())[:60]}`: stopped or killed)"
+
+
 @register("job")
 def job(ref: str, slug: str, sid: str) -> Result:
     # `job:<name>` is the name given to `job run`; the unit is shoal-<id>-<slug>-<name>.
@@ -210,6 +218,8 @@ def job(ref: str, slug: str, sid: str) -> Result:
             return True, f"unit {unit} {ract} on {host}"
         if rst.get("rc"):
             return False, f"unit {unit} exited rc={rst['rc']} on {host}"
+        if rst.get("result"):
+            return _stopped(unit, rst["result"], f" on {host}")
         if rst.get("LoadState") == "not-found":
             return None, f"unit {unit} not found on {host} and no rc file (unknown, not resolved)"
         return False, f"unit {unit} {ract or 'gone'} on {host}"
@@ -221,10 +231,14 @@ def job(ref: str, slug: str, sid: str) -> Result:
         return True, f"unit {unit} {active}"
     # a job started here over ssh from another host writes its rc file under ~/shoal-jobs (host_paths), and its meta
     # is on that other host: reading only the data dir called a clean finish unverifiable (2026-12-01)
-    rc_file = jobs.host_paths(unit, jobs.paths(sid, unit))["rc"] if sid else ""
+    files = jobs.host_paths(unit, jobs.paths(sid, unit)) if sid else {}
+    rc_file = files.get("rc", "")
     if rc_file and os.path.exists(rc_file):
         with open(rc_file) as fh:
             return False, f"unit {unit} exited rc={fh.read().strip()}"
+    if files.get("result") and os.path.exists(files["result"]):
+        with open(files["result"], errors="replace") as fh:
+            return _stopped(unit, fh.read() or "empty")
     if st.get("LoadState") == "not-found":
         # started on another pool host by ssh to its own `job run`: its unit and rc file are only there
         there = jobs.find_elsewhere(sid, unit) if sid else None
@@ -235,6 +249,8 @@ def job(ref: str, slug: str, sid: str) -> Result:
                 return True, f"unit {unit} {ract} on {host}"
             if rst.get("rc"):
                 return False, f"unit {unit} exited rc={rst['rc']} on {host}"
+            if rst.get("result"):
+                return _stopped(unit, rst["result"], f" on {host}")
             return False, f"unit {unit} {ract or 'gone'} on {host}"
         return None, f"unit {unit} not found and no rc file (unknown, not resolved)"
     return False, f"unit {unit} {active or 'gone'}"
