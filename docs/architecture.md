@@ -632,7 +632,8 @@ missing file: an existing slice there belongs to that host's own config, never t
 placement from a host with a 32G/38G slice rewrote its peer's 80G/96G slice, and the peer's jobs thrashed in it). Such a
 job is also fitted to the slice it runs in: its caps and the `--memory-gib` check read the target's live slice limits
 (`jobs.adopt_target_slice`, one ssh read per launch), and its meta's `slice.source` says `live on <host>`; when that
-slice is not running or unlimited, the launcher's limits stand. A file without the marker is the operator's
+slice is not running or unlimited, the launcher's limits stand. The `(jobs slice: ...)` note of an `--on` job waits for that
+read and names the caps it runs under, not the launcher's (`fit_in_slice(say=False)`). A file without the marker is the operator's
 and is left alone (`SHOAL_SYSTEMD_USER_DIR` redirects it, without a reload or a live change, for the selftests). An `ExecStopPost` records the unit's
 `$SERVICE_RESULT` in `<unit>.result` beside its rc file, because a collected transient unit forgets its result and the
 OOM stop kills the exit-code wrapper too: `job wait` then prints `JOB-VERDICT <unit> result=oom-kill exit=<rc|->`

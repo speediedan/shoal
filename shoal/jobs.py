@@ -1536,7 +1536,7 @@ def cmd_run(a) -> int:
     if capped:
         print(f"(priority window: MemoryMax {capped} for this job, from {a.memory_max or 'none'})", file=sys.stderr)
         a.memory_max = capped
-    fit_in_slice(a)
+    fit_in_slice(a, say=not getattr(a, "on", ""))  # a job for another host: its slice speaks (adopt_target_slice)
     a.no_swap, a.swap_reason = swap_choice(a, needs_gpus(getattr(a, "needs", "cpu")))
     unit = unit_name(a.sid, a.slug, a.name)
     p = paths(a.sid, unit)
@@ -1584,9 +1584,13 @@ def size_from_demand(a) -> None:
         a.memory_max = mx
 
 
-def fit_in_slice(a) -> None:
+def fit_in_slice(a, say: bool = True) -> None:
     """Cap the job's MemoryHigh and MemoryMax to the slice it runs in (slice_caps), with one note on stderr when a cap
-    applies; the requested values are kept as `a.memory_requested` for the meta."""
+    applies; the requested values are kept as `a.memory_requested` for the meta. `say=False` keeps the note for
+    adopt_target_slice: a job started on another host is fitted again to that host's slice, and a note about the
+    launcher's own slice misled before that (measured 2026-12-17: an operator read the launcher's caps for a job on the
+    other host and sized a relaunch from them)."""
+    a.slice_note = ""
     high, mx = _slice_limits(a)
     if not (high or mx):
         return  # no slice: the job runs outside it, under its own ceilings only
@@ -1596,7 +1600,9 @@ def fit_in_slice(a) -> None:
     new_high, new_max, notes = slice_caps(a.memory_high or "", a.memory_max or "", high, mx,
                                           lim.get("reserve") or "", total)
     if notes:
-        print(f"(jobs slice: {'; '.join(notes)})", file=sys.stderr)
+        a.slice_note = f"(jobs slice: {'; '.join(notes)})"
+        if say:
+            say_slice_note(a)
         a.memory_requested = {"high": a.memory_high or "", "max": a.memory_max or ""}
         a.memory_high, a.memory_max = new_high, new_max
 
@@ -1612,23 +1618,37 @@ def target_slice(a, host: str) -> dict:
     return u
 
 
+def say_slice_note(a) -> None:
+    """Print the note fit_in_slice kept, once."""
+    if getattr(a, "slice_note", ""):
+        print(a.slice_note, file=sys.stderr)
+        a.slice_note = ""
+
+
 def adopt_target_slice(a, host: str) -> None:
     """A job started on another host runs in that host's slice, so its caps come from that slice's live limits, not
     the launcher's host config: the job's ceilings are fitted again from what it asked for (fit_in_slice), and the
     meta records the limits it ran under. Nothing changes when the launcher runs jobs outside any slice (both limits
-    off), or when the target's slice is not running, unreadable or unlimited: the launcher's limits stand then."""
+    off), or when the target's slice is not running, unreadable or unlimited: the launcher's limits stand then, and so
+    does the note fit_in_slice kept about them."""
+    if _adopt_target_slice(a, host):
+        return
+    say_slice_note(a)
+
+
+def _adopt_target_slice(a, host: str) -> bool:
     high, mx = _slice_limits(a)
     if not (high or mx):
-        return
+        return False
     u = target_slice(a, host)
     if not (u.get("ok") and u.get("running")):
-        return
+        return False
     lh, lm = u.get("live_high_bytes"), u.get("live_max_bytes")
     if not (lh or lm):
-        return
+        return False
     new = {"high": fmt_size(lh) if lh else "", "max": fmt_size(lm) if lm else ""}
     if (high, mx) == (new["high"], new["max"]):
-        return
+        return False
     lim = dict(getattr(a, "job_slice", None) or {})
     lim.update(new, source=f"live on {host}")
     a.job_slice = lim
@@ -1636,6 +1656,7 @@ def adopt_target_slice(a, host: str) -> None:
     if asked:
         a.memory_high, a.memory_max = asked.get("high", ""), asked.get("max", "")
     fit_in_slice(a)
+    return True
 
 
 def learned_peak_bytes(a) -> int:
