@@ -512,6 +512,15 @@ def cmd_next(a) -> int:
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         with open(marker, "w") as fh:
             fh.write(max([since] + [m["ts"] for m in mail]) + "\n")
+    from roles import host_of, is_local
+    if getattr(a, "peek", False) and not is_local(me, spec):
+        # its read cursor lives on its own host: from here the last 24 h all read as unread (measured 2026-12-17: 402
+        # unread for a role on another host that had read them all), so say where the count is, and list nothing
+        if mail:
+            h = host_of(me, spec)
+            out.append(f"MAIL: {slug}'s read cursor is on {h}, not here: {len(mail)} msg(s) to it since {since}, read or "
+                       f"not; the unread ones: ssh {h} shoal next --shoal {spec.sid} --slug {slug} --peek")
+        mail = []
     if mail:
         out.append(f"MAIL {len(mail)} unread since your last `next` (read it now; "
                    + ("--peek: left unread for the role; " if getattr(a, "peek", False) else "this call marked it read; ")
