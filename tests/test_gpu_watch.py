@@ -217,6 +217,24 @@ class Detection(Base):
         self.tick(NOW, samples=False)
         self.assertIsNone(self.ep())
 
+    def test_suspended_card_without_utilization_is_idle(self):
+        # amdgpu refuses gpu_busy_percent while a card is runtime-suspended: such a card sleeps, so it is idle,
+        # also when some samples of the window caught it awake at 0%.
+        self.arm()
+        write_samples(NOW - 12 * 60, NOW, at=lambda ts: [
+            dict(gpu(G0), utilization_pct=None if int(ts) % 4 else 0.0, runtime_status="suspended"),
+            dict(gpu(G1), utilization_pct=None, runtime_status="suspended")])
+        self.tick(NOW, samples=False)
+        self.assertIsNotNone(self.ep())
+        self.assertEqual(sorted(self.ep()["holders"]), sorted([G0, G1]))
+
+    def test_suspended_card_with_vram_in_use_is_not_idle(self):
+        self.arm()
+        write_samples(NOW - 12 * 60, NOW, at=lambda ts: [dict(gpu(G0, vram=4096.0), utilization_pct=None,
+                                                                runtime_status="suspended")])
+        self.tick(NOW, samples=False)
+        self.assertIsNone(self.ep())
+
     def test_busy_two_samples_ends_the_episode_but_a_blip_does_not(self):
         self.arm()
         self.tick(NOW)
