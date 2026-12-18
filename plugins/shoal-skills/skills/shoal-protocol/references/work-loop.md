@@ -64,7 +64,8 @@ doc (contract: shoal `docs/start-doc.md`; check: `shoal doc-check <doc>`).
 **At the checkpoint** move finished detail to your append-only log, then `shoal doc-trim <doc> --dry-run`, carry anything still
 open in a listed block into NEXT, and run it without `--dry-run`. `shoal doc-check <doc> --shoal <id> --slug <you>
 --refresh-running` rewrites a RUNNING block from shoal's own records (edits inside its markers are lost), and `--bullets` also
-moves old items out of Running monitors and Pointers.
+moves old items out of Running monitors and Pointers. A list you read only when choosing the next piece of work (follow-ups, ideas, candidate
+experiments) may live in a sibling file the start doc links to; what the next session must act on stays in the start doc.
 
 **After an automatic handover** shoal has trimmed and committed the doc. `next` then prints what is left for the new session:
 `START DOC TRIMMED`, `DEEP PASS DUE`, `START DOC OVER BUDGET`.
