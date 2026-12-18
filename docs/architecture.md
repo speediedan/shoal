@@ -1258,7 +1258,9 @@ model and saves no state.
 
 **Idle.** From this host's own `resource_sample` records (`resources watch`, every 15 s, under
 `<data_root>/_resources/<host>/`): every sample in the last `--idle-min` shows the GPU under 5% utilization and 1 GiB of
-VRAM (a missing utilization is never read as idle), and the samples cover the whole window. A GPU a lease or
+VRAM (a missing utilization is never read as idle, except on a card whose `runtime_status` is `suspended`: amdgpu
+refuses to read the busy counter of a sleeping card, and a sleeping card runs nothing, so it counts as idle, as it does
+for placement), and the samples cover the whole window. A GPU a lease or
 reservation holds counts as idle only when the same holder held it through the window, so a job that just got its
 lease is not flagged while it loads, and a change of holder ends the episode (`lease-changed`). **Held but idle is a
 primary failure mode** (the holder's job died, or it reserved and never launched): held GPUs go through the same
