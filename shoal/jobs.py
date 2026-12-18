@@ -331,6 +331,9 @@ CRITICAL_OOM_ADJ = 0        # a job unit has 200 under systemd 255, where this e
                             # both are 0, so asking for 100 would put the critical job first
 
 
+DECLARED_ENV = "SHOAL_MEMORY_GIB"
+
+
 def thread_choice(a) -> str:
     """What sets the job's thread count: "N" (`--threads N`), "" (nothing does: `--threads 0`, an `--env
     OMP_NUM_THREADS=`, a `--cpu-heavy` job, which has the host to itself, or a `--ci-env` one, whose image decides), else
@@ -349,6 +352,8 @@ def unit_limits(a, slice_name: str) -> list[str]:
     out = ["--slice", slice_name] if slice_name else []
     if getattr(a, "thread_mode", "").isdigit():
         out += ["-E", f"OMP_NUM_THREADS={a.thread_mode}"]
+    if float(getattr(a, "memory_gib", 0) or 0) > 0:  # read back by the next admission (slice_usage_script)
+        out += ["-E", f"{DECLARED_ENV}={float(a.memory_gib):g}"]
     if getattr(a, "critical", ""):
         out += ["-p", f"CPUWeight={CRITICAL_CPU_WEIGHT}", "-p", f"OOMScoreAdjust={CRITICAL_OOM_ADJ}",
                 "-p", f"MemoryLow={a.memory_high or a.memory_max}"]
@@ -502,18 +507,28 @@ def slice_caps(high: str, mx: str, slice_high: str, slice_max: str, reserve: str
 def slice_usage_script() -> str:
     """A shell snippet printing the slice's live state as `key=value` lines (parse_slice_usage): its cgroup (empty when
     it is not running), memory.current, memory.high, memory.max, memory.stat's `file` (page cache, reclaimable), the
-    host's RAM, and `occupant=<name> <bytes>` for each
-    child cgroup (a running job unit). The same snippet runs here and over ssh (`job run --on`), so both read alike;
+    host's RAM and what of it is available, and for each child cgroup (a running job unit) `occupant=<name> <bytes>`,
+    `cache=<name> <bytes>` (its page cache) and `unit=<name> <start, monotonic us> <declared GiB>` (the last only for a
+    unit that declared a size; nothing else of its environment is printed), with `up=<s>`, the host's clock. The same snippet runs here and over ssh (`job run --on`), so both read alike;
     SHOAL_CGROUP_ROOT points it at a fake tree."""
     return (f"cg=$(systemctl --user show -p ControlGroup --value {JOBS_SLICE} 2>/dev/null) "
             "|| { echo error=systemctl; exit 0; }; "
             'r="${SHOAL_CGROUP_ROOT:-/sys/fs/cgroup}"; echo "cgroup=$cg"; '
-            "awk '/^MemTotal:/{printf \"total=%.0f\\n\", $2*1024}' /proc/meminfo 2>/dev/null; "
+            "awk '/^MemTotal:/{printf \"total=%.0f\\n\", $2*1024} /^MemAvailable:/{printf \"avail=%.0f\\n\", $2*1024}' "
+            "/proc/meminfo 2>/dev/null; "
             'if [ -n "$cg" ] && [ -d "$r$cg" ]; then d="$r$cg"; '
             'for k in current high max; do echo "$k=$(cat "$d/memory.$k" 2>/dev/null)"; done; '
             'echo "file=$(awk \'$1=="file"{print $2}\' "$d/memory.stat" 2>/dev/null)"; '
-            'for c in "$d"/*/; do [ -f "${c}memory.current" ] || continue; n=${c%/}; '
-            'echo "occupant=${n##*/} $(cat "${c}memory.current" 2>/dev/null)"; done; fi; true')
+            'us=""; for c in "$d"/*/; do [ -f "${c}memory.current" ] || continue; n=${c%/}; n=${n##*/}; us="$us $n"; '
+            'echo "occupant=$n $(cat "${c}memory.current" 2>/dev/null)"; '
+            'echo "cache=$n $(awk \'$1=="file"{print $2}\' "${c}memory.stat" 2>/dev/null)"; done; '
+            'echo "up=$(cut -d" " -f1 /proc/uptime 2>/dev/null)"; '
+            '[ -z "$us" ] || systemctl --user show -p Id -p ActiveEnterTimestampMonotonic -p Environment $us 2>/dev/null '
+            "| awk 'function out() { if (id != \"\") print \"unit=\" id \" \" t \" \" g; id = t = g = \"\" } "
+            "/^Id=/{id = substr($0, 4)} /^ActiveEnterTimestampMonotonic=/{t = substr($0, 31)} "
+            f"/^Environment=/{{if (match($0, /{DECLARED_ENV}=[0-9.]+/)) "
+            f"g = substr($0, RSTART + {len(DECLARED_ENV) + 1}, RLENGTH - {len(DECLARED_ENV) + 1})}} "
+            "/^$/{out()} END{out()}'; fi; true")
 
 
 def _int_or_none(v) -> int | None:
@@ -522,20 +537,33 @@ def _int_or_none(v) -> int | None:
 
 def parse_slice_usage(text: str) -> dict:
     """{"ok", "running", "cgroup", "current_bytes", "file_bytes", "in_use_bytes", "live_high_bytes", "live_max_bytes",
-    "total_bytes", "occupants"} from slice_usage_script's output; {"ok": False, "error"} when systemd could not be
+    "total_bytes", "avail_bytes", "occupants"} from slice_usage_script's output; {"ok": False, "error"} when systemd could not be
     asked. A slice that is not running holds nothing (current 0); a live limit of `max` (or none read) is None.
     `in_use_bytes` is memory.current less its page cache (`file`, which the kernel reclaims before it throttles a job:
     2026-12-13 a slice holding 21 GiB of cache refused jobs that fit three times); memory.current when `file` is not
     read."""
     kv: dict = {}
-    occ = []
+    occ, cache, units = [], {}, {}
     for line in str(text or "").splitlines():
         k, _, v = line.partition("=")
         if k == "occupant":
             name, _, n = v.rpartition(" ")
             occ.append({"name": name, "current_bytes": _int_or_none(n)})
+        elif k == "cache":
+            name, _, n = v.rpartition(" ")
+            cache[name] = _int_or_none(n)
+        elif k == "unit":
+            name, _, rest = v.partition(" ")
+            units[name] = (rest.split() + ["", ""])[:2]
         elif k:
             kv[k] = v.strip()
+    for o in occ:  # a fresh job that declared its size: how old it is and what it holds itself (slice_admission)
+        began, gib_ = units.get(o["name"], ("", ""))
+        try:
+            o.update(age_s=max(0.0, float(kv.get("up") or "x") - int(began) / 1e6), declared_bytes=int(float(gib_) * (1 << 30)),
+                     held_bytes=max(0, (o["current_bytes"] or 0) - (cache.get(o["name"]) or 0)))
+        except ValueError:
+            pass  # no declared size, or no clock: counted at what it holds
     if "error" in kv or "cgroup" not in kv:
         return {"ok": False, "error": kv.get("error") or "no answer"}
     running = bool(kv["cgroup"]) and "current" in kv
@@ -545,7 +573,7 @@ def parse_slice_usage(text: str) -> dict:
     out = {"ok": cur is not None, "running": running, "cgroup": kv["cgroup"], "current_bytes": cur,
            "file_bytes": fil, "in_use_bytes": use,
            "live_high_bytes": _int_or_none(kv.get("high", "")), "live_max_bytes": _int_or_none(kv.get("max", "")),
-           "total_bytes": _int_or_none(kv.get("total", "")),
+           "total_bytes": _int_or_none(kv.get("total", "")), "avail_bytes": _int_or_none(kv.get("avail", "")),
            "occupants": sorted(occ, key=lambda o: -(o["current_bytes"] or 0))}
     if cur is None:
         out["error"] = "memory.current unreadable"
@@ -577,12 +605,16 @@ def slice_high_bytes(usage: dict, high_cfg: str) -> int | None:
 
 def slice_report(high_cfg: str) -> dict:
     """This host's slice for the pool probe: its live state plus `high_bytes` (slice_high_bytes) and `headroom_bytes`
-    (high less what is in use, page cache not counted (parse_slice_usage); None for an unlimited or unreadable slice)."""
+    (high less what is in use, page cache not counted (parse_slice_usage), and no more than the host itself has left
+    (host_room); None for an unlimited or unreadable slice)."""
     u = slice_usage()
     if not u.get("ok"):
         return u
     high = slice_high_bytes(u, high_cfg)
-    out = dict(u, high_bytes=high, headroom_bytes=(high - _in_use(u)) if high is not None else None)
+    room = None if high is None else high - _in_use(u)
+    if room is not None and host_room(u) is not None:
+        room = min(room, host_room(u))
+    out = dict(u, high_bytes=high, headroom_bytes=room)
     shadow = slice_control_dropins()
     if shadow:
         out["control_dropins"] = shadow
@@ -595,10 +627,34 @@ def _in_use(usage: dict) -> int:
     return int(usage.get("current_bytes") or 0) if v is None else int(v)
 
 
+# A job reaches its size fast (1,141 admissions on two hosts, 2026-12-10 to 12-17: 80% of its peak within 12 s at the
+# median, 4 min at the 90th percentile), so a launch beside one that has just started waits this long at most and reads again.
+# Counting fresh jobs at their declared size without reading again would have refused 84 jobs at 5 min; in 79 cases no stall of a full slice followed.
+SETTLE_S = 90.0
+SETTLE_POLL_S = 5.0
+HOST_RESERVE = 4 << 30  # what a launch leaves of the host's available memory
+
+
+def host_room(usage: dict) -> int | None:
+    """What the host has available for a new job, less HOST_RESERVE; None when it was not read. Commands outside the slice
+    take from it and not from the slice: on 2026-12-17 a slice with 16 GiB left admitted four jobs on a host with 14 to 17
+    GiB available, and the host's killer ended three jobs."""
+    v = usage.get("avail_bytes")
+    return None if v is None else max(0, int(v) - HOST_RESERVE)
+
+
+def growing(usage: dict) -> list[dict]:
+    """The occupants younger than SETTLE_S that hold less than they declared, with `more_bytes`, what they may still take."""
+    return [dict(o, more_bytes=o["declared_bytes"] - o["held_bytes"]) for o in usage.get("occupants") or []
+            if o.get("age_s") is not None and o["age_s"] < SETTLE_S and o["declared_bytes"] > o["held_bytes"]]
+
+
 def slice_admission(usage: dict, demand_gib: float, high_cfg: str, where: str = "") -> dict:
-    """Whether a job that declares `demand_gib` fits in the slice beside its current occupants: {"checked", "refuse",
-    "text", ...}. Only a declared demand is checked, against the slice's MemoryHigh (slice_high_bytes): no demand, an
-    unlimited slice or an unreadable one is admitted (the caps still hold)."""
+    """Whether a job that declares `demand_gib` fits in the slice beside its current occupants and on the host: {"checked",
+    "refuse", "text", ...}. Only a declared demand is checked, against the slice's MemoryHigh (slice_high_bytes) and what
+    the host has available (host_room): no demand, an unlimited slice or an unreadable one is admitted (the caps still
+    hold). `settle_s` > 0: it fits only if jobs that have just started stay smaller than they declared (growing), so the
+    caller waits and reads again (admit)."""
     on = f" on {where}" if where else ""
     if not demand_gib or demand_gib <= 0:
         return {"checked": False, "refuse": False, "text": "no declared demand (--memory-gib): caps only"}
@@ -614,13 +670,28 @@ def slice_admission(usage: dict, demand_gib: float, high_cfg: str, where: str = 
     cache = f", plus {gib(fil)} of page cache it reclaims first" if fil else ""
     nums = (f"{JOBS_SLICE}{on} holds {gib(cur)} of its MemoryHigh {gib(high)}{cache} ({gib(max(high - cur, 0))} free); "
             f"this job declares {gib(dem)} (--memory-gib)")
+    room, young = host_room(usage), growing(usage)
+    more = sum(o["more_bytes"] for o in young)
     out = {"checked": True, "refuse": cur + dem > high, "high_bytes": high, "current_bytes": cur,
            "demand_bytes": dem, "occupants": usage.get("occupants") or []}
-    if out["refuse"]:
+    if room is not None:
+        out["avail_bytes"] = usage["avail_bytes"]
+    if not out["refuse"] and room is not None and dem > room:
+        out["refuse"] = True
+        out["text"] = (f"the host{on} has {gib(usage['avail_bytes'])} of memory available, of which {gib(HOST_RESERVE)} stay "
+                       f"free; this job declares {gib(dem)} (--memory-gib). {JOBS_SLICE} itself has {gib(high - cur)} left, so "
+                       f"something outside it holds the rest (`ps`, largest first). Wait for it to end, declare less, or let the "
+                       f"pool place the job (--place auto)")
+    elif out["refuse"]:
         out["text"] = (f"{nums}, so {gib(cur + dem)} would exceed it. Occupants: {occ}. Wait for one to end "
                        f"(`shoal job status`), declare less, or let the pool place it (--place auto)")
     else:
         out["text"] = f"{nums}: it fits ({gib(cur + dem)} of {gib(high)})"
+        if young and (cur + more + dem > high or room is not None and dem + more > room):
+            out["settle_s"] = SETTLE_S - min(o["age_s"] for o in young)
+            names = ", ".join(f"{o['name']} ({gib(o['held_bytes'])} of {gib(o['declared_bytes'])} after {o['age_s']:.0f} s)"
+                              for o in young)
+            out["text"] = (f"{nums}. It fits only beside what just started, which may still grow by {gib(more)}: {names}")
     return out
 
 
@@ -1254,12 +1325,15 @@ def guard_detail(rec: dict) -> str:
                 f"{rec.get('stall_pct', '?')}% of the time, and this job held the most ({gib(rec.get('held_bytes'))}). "
                 f"It was killed at once, with no time to save. Relaunch it from its last resume-safe checkpoint with a "
                 f"smaller footprint or on a host with more memory, and declare --memory-gib N")
+    new = ", ".join(f"{o['unit']} ({round(o['age_s'] / 60)} min before, {gib(o.get('held_bytes'))})" for o in rec.get("fresh") or [])
+    new = (f" Jobs that had just started beside it: {new}. The slice was filled by all of them together: start one large job, "
+           f"then the next when it has reached its size.") if new else ""
     how = (f"it had the most reclaim in the slice ({rec['pgscan_delta']} pages scanned over the window)"
            if rec.get("picked_by") == "pgscan" else "it held the most memory in the slice")
     peak = rec.get("peak_bytes") or rec.get("current_bytes")
     return (f"stopped by the {JOBS_SLICE} memory guard at {rec.get('ts', '?')}: the slice's full memory pressure "
             f"stayed at or above {rec.get('threshold', '?')}% (avg10) for {rec.get('sustained_s', '?')} s, peak "
-            f"{rec.get('full10_max', '?')}%, and {how}; its memory peak {gib(peak)}. Re-run it on "
+            f"{rec.get('full10_max', '?')}%, and {how}; its memory peak {gib(peak)}.{new} Re-run it on "
             f"a host with a larger slice ([jobs] slice_memory_high in that host's config) or cut its resident memory, "
             f"and declare --memory-gib N so the slice check refuses it where it cannot fit")
 
@@ -1462,7 +1536,7 @@ def cmd_run(a) -> int:
     if capped:
         print(f"(priority window: MemoryMax {capped} for this job, from {a.memory_max or 'none'})", file=sys.stderr)
         a.memory_max = capped
-    fit_in_slice(a)
+    fit_in_slice(a, say=not getattr(a, "on", ""))  # a job for another host: its slice speaks (adopt_target_slice)
     a.no_swap, a.swap_reason = swap_choice(a, needs_gpus(getattr(a, "needs", "cpu")))
     unit = unit_name(a.sid, a.slug, a.name)
     p = paths(a.sid, unit)
@@ -1510,9 +1584,13 @@ def size_from_demand(a) -> None:
         a.memory_max = mx
 
 
-def fit_in_slice(a) -> None:
+def fit_in_slice(a, say: bool = True) -> None:
     """Cap the job's MemoryHigh and MemoryMax to the slice it runs in (slice_caps), with one note on stderr when a cap
-    applies; the requested values are kept as `a.memory_requested` for the meta."""
+    applies; the requested values are kept as `a.memory_requested` for the meta. `say=False` keeps the note for
+    adopt_target_slice: a job started on another host is fitted again to that host's slice, and a note about the
+    launcher's own slice misled before that (measured 2026-12-17: an operator read the launcher's caps for a job on the
+    other host and sized a relaunch from them)."""
+    a.slice_note = ""
     high, mx = _slice_limits(a)
     if not (high or mx):
         return  # no slice: the job runs outside it, under its own ceilings only
@@ -1522,7 +1600,9 @@ def fit_in_slice(a) -> None:
     new_high, new_max, notes = slice_caps(a.memory_high or "", a.memory_max or "", high, mx,
                                           lim.get("reserve") or "", total)
     if notes:
-        print(f"(jobs slice: {'; '.join(notes)})", file=sys.stderr)
+        a.slice_note = f"(jobs slice: {'; '.join(notes)})"
+        if say:
+            say_slice_note(a)
         a.memory_requested = {"high": a.memory_high or "", "max": a.memory_max or ""}
         a.memory_high, a.memory_max = new_high, new_max
 
@@ -1538,23 +1618,37 @@ def target_slice(a, host: str) -> dict:
     return u
 
 
+def say_slice_note(a) -> None:
+    """Print the note fit_in_slice kept, once."""
+    if getattr(a, "slice_note", ""):
+        print(a.slice_note, file=sys.stderr)
+        a.slice_note = ""
+
+
 def adopt_target_slice(a, host: str) -> None:
     """A job started on another host runs in that host's slice, so its caps come from that slice's live limits, not
     the launcher's host config: the job's ceilings are fitted again from what it asked for (fit_in_slice), and the
     meta records the limits it ran under. Nothing changes when the launcher runs jobs outside any slice (both limits
-    off), or when the target's slice is not running, unreadable or unlimited: the launcher's limits stand then."""
+    off), or when the target's slice is not running, unreadable or unlimited: the launcher's limits stand then, and so
+    does the note fit_in_slice kept about them."""
+    if _adopt_target_slice(a, host):
+        return
+    say_slice_note(a)
+
+
+def _adopt_target_slice(a, host: str) -> bool:
     high, mx = _slice_limits(a)
     if not (high or mx):
-        return
+        return False
     u = target_slice(a, host)
     if not (u.get("ok") and u.get("running")):
-        return
+        return False
     lh, lm = u.get("live_high_bytes"), u.get("live_max_bytes")
     if not (lh or lm):
-        return
+        return False
     new = {"high": fmt_size(lh) if lh else "", "max": fmt_size(lm) if lm else ""}
     if (high, mx) == (new["high"], new["max"]):
-        return
+        return False
     lim = dict(getattr(a, "job_slice", None) or {})
     lim.update(new, source=f"live on {host}")
     a.job_slice = lim
@@ -1562,6 +1656,7 @@ def adopt_target_slice(a, host: str) -> None:
     if asked:
         a.memory_high, a.memory_max = asked.get("high", ""), asked.get("max", "")
     fit_in_slice(a)
+    return True
 
 
 def learned_peak_bytes(a) -> int:
@@ -1629,6 +1724,23 @@ def override_notice(a, text: str) -> None:
         print(f"(ledger notice of the waiver not written: {str(exc)[:160]})", file=sys.stderr)
 
 
+def settled(a, v: dict, demand: float, high_cfg: str, host: str) -> dict:
+    """The verdict once the jobs that had just started show their size: while `v` asks for it (slice_admission's
+    `settle_s`) the slice is read again every SETTLE_POLL_S, for SETTLE_S at most. One that still hangs on jobs started
+    since is refused then."""
+    if not v.get("settle_s") or a.dry_run:
+        return v
+    t0 = time.time()
+    print(f"(waiting up to {SETTLE_S:.0f} s: {v['text']})", file=sys.stderr, flush=True)
+    while v.get("settle_s") and time.time() - t0 < SETTLE_S:
+        time.sleep(min(SETTLE_POLL_S, v["settle_s"] + 0.1))
+        v = slice_admission(slice_usage(host), demand, high_cfg, host)
+    v["waited_s"] = round(time.time() - t0)
+    if v.get("settle_s"):
+        v.update(refuse=True, text=f"{v['text']}. Launch one large job, then the next when it has reached its size")
+    return v
+
+
 def admit(a, host: str = "") -> bool:
     """The slice usage check for a job started here or with --on (slice_admission): False after printing JOB-REFUSED
     when its declared demand does not fit beside the slice's occupants, or when a job that asks for GPUs (--needs
@@ -1671,9 +1783,10 @@ def admit(a, host: str = "") -> bool:
             return False
     if demand <= 0:
         return True
-    v = slice_admission(u, demand, high_cfg, host)
+    v = settled(a, slice_admission(u, demand, high_cfg, host), demand, high_cfg, host)
     a.slice_admission = {k: v[k] for k in ("checked", "refuse", "high_bytes", "current_bytes", "demand_bytes")
                          if k in v}
+    a.slice_admission.update({k: v[k] for k in ("avail_bytes", "waited_s") if v.get(k)})
     if a.dry_run:
         print(f"[dry-run] slice check: {'would refuse: ' if v['refuse'] else ''}{v['text']}")
         return True

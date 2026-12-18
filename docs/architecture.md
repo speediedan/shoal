@@ -632,7 +632,8 @@ missing file: an existing slice there belongs to that host's own config, never t
 placement from a host with a 32G/38G slice rewrote its peer's 80G/96G slice, and the peer's jobs thrashed in it). Such a
 job is also fitted to the slice it runs in: its caps and the `--memory-gib` check read the target's live slice limits
 (`jobs.adopt_target_slice`, one ssh read per launch), and its meta's `slice.source` says `live on <host>`; when that
-slice is not running or unlimited, the launcher's limits stand. A file without the marker is the operator's
+slice is not running or unlimited, the launcher's limits stand. The `(jobs slice: ...)` note of an `--on` job waits for that
+read and names the caps it runs under, not the launcher's (`fit_in_slice(say=False)`). A file without the marker is the operator's
 and is left alone (`SHOAL_SYSTEMD_USER_DIR` redirects it, without a reload or a live change, for the selftests). An `ExecStopPost` records the unit's
 `$SERVICE_RESULT` in `<unit>.result` beside its rc file, because a collected transient unit forgets its result and the
 OOM stop kills the exit-code wrapper too: `job wait` then prints `JOB-VERDICT <unit> result=oom-kill exit=<rc|->`
@@ -669,7 +670,22 @@ slice holds in use is `memory.current` less that page cache, which the kernel re
 demand would exceed the slice's
 `MemoryHigh` (the smaller of the configured one and the cgroup's `memory.high`) the job is refused with
 `JOB-REFUSED: shoal-jobs.slice holds <c> GiB of its MemoryHigh <h> GiB ...; Occupants: <unit> <GiB>, ...` and exit 5,
-the convention of the freeze and maintenance refusals (`jobs.slice_admission`). A job with no declared demand gets only
+the convention of the freeze and maintenance refusals (`jobs.slice_admission`).
+
+Two things make that reading wrong, and both are checked (shoal#367). **A job that has just started** holds almost nothing
+yet: on 2026-12-17 three jobs with 43 GiB declared got into a 32 GiB slice, the third two seconds after the second, and one
+that had run for 37 minutes was stopped for it. So each unit carries its declared size (`SHOAL_MEMORY_GIB`), and when the new
+job fits only as long as jobs younger than 90 s (`SETTLE_S`) stay under theirs, `job run` says so, waits, and reads the slice
+again every 5 s until they have their size or are older (`jobs.settled`); it never waits longer than that, and refuses then
+if others keep starting. Counting declared sizes without waiting does not work: over 1,141 recorded admissions on two hosts
+(2026-12-10 to 12-17) it would have refused 84 at an age limit of 5 min, and in 79 of them no stall of a full slice followed,
+since most jobs take less than they declare. They take it fast, though: 80% of the peak within 12 s at the median and 4 min at the 90th
+percentile. What it does not catch is a job that outgrows its declaration later; that stays the guard's. **The host** can have
+less left than the slice, when commands outside every job hold memory: a job is refused when what is available less 4 GiB
+(`HOST_RESERVE`) is under its declared size (`JOB-REFUSED: the host has ...`). In the same records that refuses four
+admissions, all four just before available memory fell to 5 GiB. The headroom the pool places by is bounded the same way.
+
+A job with no declared demand gets only
 the caps; a slice with no `MemoryHigh`, or one that cannot be read, is not checked; `--dry-run` prints the verdict
 (`[dry-run] slice check: would refuse: ...`) and refuses nothing. The meta records the verdict as `slice_admission`.
 A placed job's check is the planner's (Pool placement: Demand), whose slice headroom leaves page cache out the same
@@ -802,7 +818,10 @@ The rule (`HostShort`): `MemAvailable` under `[jobs] host_guard_avail_frac` (25%
 memory (`/proc/pressure/memory`, the `full` running total) for at least `host_guard_stall_pct` (10%) of the time since the
 last tick. The time that jobs spent stalled at their own `memory.high` is taken off first (`slice_guard.OwnStalls`): the host's
 clock counts it, but it says nothing about the host. On 2026-12-17 a 13 GiB job loading at its own cap, with 15.7 GiB
-available, had the largest job beside it killed, and stalled on just the same. A job that itself holds 40% of RAM or more is
+available, had the largest job beside it killed, and stalled on just the same. So is the time the whole slice stood at ITS
+`memory.high`, while 15% of RAM is available (`HOST_LOW_FRAC`, shoal#377): that is the slice rule's to judge, over its window.
+On the same day a slice at 32.3 of 32 GiB, with 15.6 GiB available, had a job killed at once "because the HOST ran out of
+memory". Over that week's records the spells led by the slice never had less than 21% available unless something outside the jobs filled the host. A job that itself holds 40% of RAM or more is
 not excused: on 2026-12-12 a 35 GiB job did fill the host. The rule uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
 The obvious rule, `full` avg10 at 40% or more for 4 s, fired in 47 spells over 188 hours of records from two hosts, nearly
 all of them one job reclaiming inside its own slice; this one fired only in the spells of that week that led to a global
@@ -812,6 +831,7 @@ OOM kill or a host that stopped answering. Then:
   outside the slice (`host_memory.others`: the sessions' units, containers, login scopes, other users). The kill is one
   write to its `cgroup.kill` (`systemctl stop` only where that fails), since starting a process is what such a host cannot
   do; the record, the job's verdict and the notices are those of a guard stop (`... because the HOST ran out of memory`).
+  A stop for the slice's pressure names the other jobs that started in the 10 min before it.
   The next stop waits 15 s for the memory to come back, not the cooldown;
 - otherwise nothing is stopped, and health pages `host-memory` naming what holds the memory. Four of that week's spells
   were commands run inside a session; stopping the largest job would have cost a role its work and freed as little as 2.5
@@ -1238,7 +1258,9 @@ model and saves no state.
 
 **Idle.** From this host's own `resource_sample` records (`resources watch`, every 15 s, under
 `<data_root>/_resources/<host>/`): every sample in the last `--idle-min` shows the GPU under 5% utilization and 1 GiB of
-VRAM (a missing utilization is never read as idle), and the samples cover the whole window. A GPU a lease or
+VRAM (a missing utilization is never read as idle, except on a card whose `runtime_status` is `suspended`: amdgpu
+refuses to read the busy counter of a sleeping card, and a sleeping card runs nothing, so it counts as idle, as it does
+for placement), and the samples cover the whole window. A GPU a lease or
 reservation holds counts as idle only when the same holder held it through the window, so a job that just got its
 lease is not flagged while it loads, and a change of holder ends the episode (`lease-changed`). **Held but idle is a
 primary failure mode** (the holder's job died, or it reserved and never launched): held GPUs go through the same
@@ -2325,7 +2347,9 @@ is the only coordination path (no host-to-host connection is needed for correctn
   `ssh <server> shoal ...` line. `start` and `add-role` record a remote role and launch only this host's
   roles; a full `restart` on a multi-host shoal restarts this host's roles. Mint on home, then launch each
   remote role on its host. A remote role is watched, woken and launched by its own host. A `next --peek` from
-  another host names the role's host for its watcher instead of reading that host's stale or absent sidecar.
+  another host names the role's host for its watcher instead of reading that host's stale or absent sidecar, and for
+  its mail: the read cursor (`mail-read-<slug>` in the state directory) is on the role's host, so the peek gives the
+  count since what it can see and the line to run there, and lists nothing as unread.
 - **Shared files.** Role files have one writer. `user` and `shoal` are written from any host, so the
   append-only writer files merge by union: `ledger.sync_pull` ensures the rule in the clone's
   `.git/info/attributes` (in force for every rebase) and commits it to `.gitattributes`.

@@ -182,9 +182,14 @@ def _gpu(sample: dict, uuid: str) -> dict:
 
 
 def gpu_idle(g: dict) -> bool:
-    """Idle needs a measured utilization: a missing metric is never read as zero."""
+    """Idle needs a measured utilization: a missing metric is never read as zero. A runtime-suspended card is the
+    exception: the driver refuses to read its busy counter while it sleeps (amdgpu returns EBUSY), and a card that
+    sleeps runs nothing, so suspended counts as idle, as it does for placement (`resource_usage`)."""
     u, v = g.get("utilization_pct"), g.get("vram_used_mib")
-    return isinstance(u, (int, float)) and u < IDLE_UTIL_PCT and (not isinstance(v, (int, float)) or v < IDLE_VRAM_MIB)
+    vram_low = not isinstance(v, (int, float)) or v < IDLE_VRAM_MIB
+    if u is None and g.get("runtime_status") == "suspended":
+        return vram_low
+    return isinstance(u, (int, float)) and u < IDLE_UTIL_PCT and vram_low
 
 
 def gpu_busy(g: dict) -> bool:

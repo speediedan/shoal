@@ -48,9 +48,14 @@ copies them back. `--place <host>` pins a host for an exact-hardware comparison.
 follows. A CPU suite takes `--cpu-light`, which yields to CI.
 
 **Memory.** `--memory-gib N` is the job's true working set: it sizes the unit (MemoryHigh N, MemoryMax N plus a quarter), and
-the job is refused or placed elsewhere when N does not fit in the host's `shoal-jobs.slice` beside the others. Wait for one to
-end, or place it; a smaller number only moves the failure to run time. Outside a job unit no limit covers a process, and it is
-ended first when the host runs out of memory.
+the job is refused (`JOB-REFUSED`, exit 5, naming the jobs that hold the slice) or placed elsewhere when N does not fit in the
+host's `shoal-jobs.slice` beside the others, or the host itself has less left. Right after another launch it first waits up to
+90 s, until that job has its size. Wait for one to end, or place it; a smaller number only moves the failure to run time. Outside
+a job unit no limit covers a process, and it is ended first when the host runs out of memory.
+
+**Threads.** A job gets its share of the cores as `OMP_NUM_THREADS` unless you set it (`--threads N`). Jobs that each scan one
+large matrix slow each other through memory bandwidth whatever their threads: two at a time on a host, not five. `--critical
+"<why>"` (with `--memory-gib`) is for the one job a deadline hangs on: the others are slowed and ended before it.
 
 **GPU jobs that offload to the CPU.** The offloaded layers count against the slice, not the host's RAM: size the offload from the
 `(jobs slice: ...)` note. More than 60% of the slice is refused, unless the job must run on that host: `--admit-over-slice

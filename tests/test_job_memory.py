@@ -457,6 +457,26 @@ class Caps(unittest.TestCase):
         self.assertEqual(err.getvalue().count("\n"), 1)
         self.assertTrue(err.getvalue().startswith("(jobs slice: MemoryHigh 34G -> 32G"))
 
+    def test_a_job_for_another_host_speaks_of_that_hosts_slice(self):
+        """With --on, the launcher's own slice is not where the job runs: its note waits for adopt_target_slice, which
+        fits the job again to the target's live slice (here it fits whole, so no note), and says the kept note only when
+        the target's slice cannot be read; never twice."""
+        def launch(u):
+            a = run_args(memory_high="34G", memory_max="36G", on="far")
+            a.job_slice = {"high": "32G", "max": "38G", "reserve": "4G", "swap": False}
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                    mock.patch.object(jobs, "slice_usage", return_value=u):
+                jobs.fit_in_slice(a, say=False)
+                self.assertEqual(err.getvalue(), "")
+                jobs.adopt_target_slice(a, "far")
+                jobs.adopt_target_slice(a, "far")  # admission and the start both adopt
+            return a, err.getvalue()
+        a, said = launch(usage(10, live_high_gib=80))
+        self.assertEqual((a.memory_high, said), ("34G", ""))
+        a, said = launch(usage(0, ok=False))
+        self.assertEqual(a.memory_high, "32G")
+        self.assertEqual(said.count("(jobs slice: MemoryHigh 34G -> 32G"), 1)
+
 
 class Usage(unittest.TestCase):
     """slice_usage_script + parse_slice_usage on a fake cgroup tree (SHOAL_CGROUP_ROOT) and a stub systemctl."""
@@ -498,6 +518,34 @@ class Usage(unittest.TestCase):
         self.assertEqual((u["file_bytes"], u["in_use_bytes"]), (8 * GIB, 4 * GIB))  # page cache is not in use
         self.assertEqual([o["name"] for o in u["occupants"]], ["shoal-b.service", "shoal-a.service"])
         self.assertGreater(u["total_bytes"] or 0, 0)
+
+    def test_a_fresh_job_s_age_declared_size_and_own_use(self):
+        up = float(Path("/proc/uptime").read_text().split()[0])
+        self.systemctl(f'case "$*" in *Environment*) printf "Id=shoal-a.service\\nActiveEnterTimestampMonotonic={int((up - 20) * 1e6)}'
+                       '\\nEnvironment=HF_TOKEN=secret SHOAL_MEMORY_GIB=14 X=1\\n\\nId=shoal-b.service\\n'
+                       f'ActiveEnterTimestampMonotonic=5\\nEnvironment=HF_TOKEN=secret\\n";; *) echo {self.cg};; esac')
+        d = Path(self.root + self.cg)
+        for unit in ("shoal-a.service", "shoal-b.service"):
+            os.makedirs(d / unit)
+            (d / unit / "memory.current").write_text(f"{3 * GIB}\n")
+            (d / unit / "memory.stat").write_text(f"anon {GIB}\nfile {2 * GIB}\n")
+        (d / "memory.current").write_text(f"{6 * GIB}\n")
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SHOAL_CGROUP_ROOT=self.root)
+        raw = subprocess.run(["bash", "-c", jobs.slice_usage_script()], capture_output=True, text=True, env=env).stdout
+        self.assertNotIn("secret", raw)  # a unit's environment holds tokens: only the declared size leaves it
+        u = jobs.parse_slice_usage(raw)
+        by = {o["name"]: o for o in u["occupants"]}
+        self.assertEqual((by["shoal-a.service"]["declared_bytes"], by["shoal-a.service"]["held_bytes"]), (14 * GIB, GIB))
+        self.assertTrue(15 < by["shoal-a.service"]["age_s"] < 60, by)
+        self.assertNotIn("declared_bytes", by["shoal-b.service"])
+        self.assertGreater(u["avail_bytes"], 0)
+
+    def test_the_host_s_room_bounds_the_slice_s_headroom(self):
+        with mock.patch.object(jobs, "slice_control_dropins", return_value=[]):
+            for avail, want in ((None, 16), (40, 16), (14, 10), (3, 0)):
+                u = dict(usage(16, live_high_gib=32), avail_bytes=None if avail is None else avail * GIB)
+                with mock.patch.object(jobs, "slice_usage", return_value=u):
+                    self.assertEqual(jobs.slice_report("32G")["headroom_bytes"], want * GIB)
 
     def test_not_running_holds_nothing(self):
         self.systemctl("echo")
@@ -578,6 +626,57 @@ class Admission(RunCase):
         rc, _calls, out, su = self.run_with(usage(40), name="out", memory_gib=16)
         self.assertEqual(rc, 0, out)
         su.assert_not_called()
+
+    def fresh(self, held, age, declared=14, beside=14, avail=40):
+        """2026-12-17 20:45:35Z: a 32 GiB slice with an old job, and one that started `age` s ago and holds `held` GiB."""
+        u = usage(beside + held, live_high_gib=32, occupants=[("shoal-x-old.service", beside), ("shoal-x-new.service", held)])
+        u["occupants"][1].update(age_s=age, declared_bytes=declared * GIB, held_bytes=int(held * GIB))
+        return dict(u, avail_bytes=avail * GIB)
+
+    def wait_for(self, reads, **kw):
+        now = [1000.0]
+        self.host_config('[jobs]\nslice_memory_high = "32G"\nslice_memory_max = "38G"\n')
+        with mock.patch.object(jobs, "slice_usage", side_effect=reads) as su, \
+                mock.patch.object(jobs.time, "sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)), \
+                mock.patch.object(jobs.time, "time", side_effect=lambda: now[0]):
+            rc, calls, out = self.start(run_args(memory_gib=14, **kw))
+        return rc, calls, out, su.call_count, now[0] - 1000
+
+    def test_a_launch_beside_one_that_has_just_started_waits_for_its_size(self):
+        rc, calls, out, n, s = self.wait_for([self.fresh(0.1, 2), self.fresh(3, 7), self.fresh(14, 12)])
+        self.assertEqual((rc, calls, n), (5, [], 3), out)  # two seconds after it, it would have been let in
+        self.assertIn("JOB-REFUSED: shoal-jobs.slice holds 28.0 GiB", out)
+        # one that stays small is waited for until it is no longer fresh, then counted at what it holds
+        rc, calls, out, n, s = self.wait_for([self.fresh(1, a) for a in range(60, 200, 5)], name="b")
+        self.assertEqual(rc, 0, out)
+        self.assertLessEqual(s, jobs.SETTLE_S)
+        self.assertEqual(self.meta("b")["slice_admission"]["waited_s"], round(s))
+
+    def test_jobs_that_keep_starting_do_not_hold_a_launch_for_ever(self):
+        rc, calls, out, n, s = self.wait_for([self.fresh(0.1, 2)] * 60)
+        self.assertEqual((rc, calls), (5, []), out)
+        self.assertLess(s, jobs.SETTLE_S + 2 * jobs.SETTLE_POLL_S)
+        self.assertIn("which may still grow by 13.9 GiB: shoal-x-new.service", out)
+
+    def test_nothing_waits_when_it_fits_anyway_or_the_other_is_old(self):
+        for i, u in enumerate((self.fresh(0.1, 2, beside=1), self.fresh(0.1, 300), usage(14, live_high_gib=32))):
+            rc, calls, out, n, s = self.wait_for([u], name=f"n{i}")
+            self.assertEqual((rc, n, s), (0, 1, 0), out)
+        rc, calls, out, n, s = self.wait_for([self.fresh(0.1, 2)], dry_run=True)
+        self.assertEqual((rc, n, s), (0, 1, 0), out)
+        self.assertIn("It fits only beside what just started", out)
+
+    def test_the_host_s_own_room_refuses(self):
+        # 2026-12-17 18:05Z: 13.5 GiB left in the slice, 13.7 GiB available on the host, 12 declared; the host's killer followed
+        self.host_config('[jobs]\nslice_memory_high = "80G"\nslice_memory_max = "96G"\n')
+        u = dict(usage(66.5, live_high_gib=80), avail_bytes=int(13.7 * GIB))
+        rc, calls, out, _ = self.run_with(u, memory_gib=12)
+        self.assertEqual((rc, calls), (5, []), out)
+        self.assertIn("JOB-REFUSED: the host has 13.7 GiB of memory available, of which 4.0 GiB stay free", out)
+        self.assertIn("shoal-jobs.slice itself has 13.5 GiB left, so something outside it holds the rest", out)
+        rc, calls, out, _ = self.run_with(dict(u, avail_bytes=17 * GIB), memory_gib=12)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{jobs.DECLARED_ENV}=12", calls[-1])  # what the next admission reads
 
     def test_unreadable_slice_admits(self):
         rc, calls, out, _ = self.run_with(usage(0, ok=False), memory_gib=16)

@@ -154,6 +154,47 @@ class Stop(HostCase):
             rec = g.tick(T0 + 4)["stop"]
         self.assertEqual((rec["unit"], round(rec["stall_pct"])), (CAPTURE, 40))
 
+    def three_in_a_full_slice(self, largest=12 * GIB, cur=32 * GIB):
+        """2026-12-17 20:45:58Z: 43 GiB declared in a 32 GiB slice. A first tick, then 790 ms of the slice standing still."""
+        self.job(CAPTURE, cur=largest)
+        self.job(TRAIN, cur=11 * GIB)
+        self.unit(OC, 1 * GIB)
+        self.slice_stat(cur=cur, high=32 * GIB)
+        f = self.slice / "memory.pressure"
+        psi = "some avg10=1.00 avg60=0.10 avg300=0.00 total={0}\nfull avg10=1.00 avg60=0.10 avg300=0.00 total={0}\n"
+        f.write_text(psi.format(7_000_000))
+        g = self.guard()
+        g.tick(T0)
+        f.write_text(psi.format(8_580_000))
+        return g
+
+    def test_a_slice_at_its_own_limit_is_no_stall_of_the_host(self):
+        g = self.three_in_a_full_slice()
+        self.host(1_578_000, int(15.4 * GIB))
+        self.assertEqual({k for k in g.tick(T0 + 2)} & {"stop", "host_short"}, set())
+        self.assertEqual(self.killed(), [])
+
+    def test_the_slice_explains_nothing_when_the_host_is_really_short(self):
+        for kw, avail in (({}, 9 * GIB), ({"largest": 26 * GIB}, 13 * GIB), ({"cur": 20 * GIB}, 13 * GIB)):
+            with self.subTest(kw=kw), mock.patch.object(jobs, "_emit"):
+                g = self.three_in_a_full_slice(**kw)
+                self.host(1_578_000, avail)
+                self.assertEqual(g.tick(T0 + 2)["stop"]["unit"], CAPTURE)
+
+    def test_a_stop_names_the_jobs_that_had_just_started(self):
+        self.job(CAPTURE, cur=12 * GIB)
+        self.job(TRAIN, cur=11 * GIB)
+        owner = lambda unit: {"sid": SID, "slug": "tl", "name": unit, "meta": {"started_utc": slice_guard.time.strftime(  # noqa: E731
+            "%Y-%m-%dT%H:%M:%SZ", slice_guard.time.gmtime(T0 - (25 if unit == TRAIN else 2000)))}}
+        with mock.patch.object(jobs, "unit_owner", side_effect=owner), mock.patch.object(jobs, "_emit"):
+            g = self.guard()
+            self.assertEqual(g.fresh(str(self.slice), f"{CAPTURE}.service", T0),
+                             [{"unit": TRAIN, "age_s": 25, "held_bytes": 11 * GIB}])
+            self.assertEqual(g.fresh(str(self.slice), f"{TRAIN}.service", T0), [])
+            rec = g.act(str(self.slice), (f"{CAPTURE}.service", "pgscan", 5), config.jobs_psi_guard(), T0, 30)
+        self.assertIn(f"Jobs that had just started beside it: {TRAIN} (0 min before, 11.0 GiB)", slice_guard.notice_text(rec))
+        self.assertTrue(json.loads(Path(jobs.guard_path(CAPTURE, owner(CAPTURE))).read_text())["fresh"])
+
     def test_a_stall_below_its_cap_explains_nothing(self):
         g = self.two_jobs(8 * GIB, 13 * GIB)
         self.stalled(TRAIN, 590_000)
