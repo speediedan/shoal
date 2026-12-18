@@ -457,6 +457,26 @@ class Caps(unittest.TestCase):
         self.assertEqual(err.getvalue().count("\n"), 1)
         self.assertTrue(err.getvalue().startswith("(jobs slice: MemoryHigh 34G -> 32G"))
 
+    def test_a_job_for_another_host_speaks_of_that_hosts_slice(self):
+        """With --on, the launcher's own slice is not where the job runs: its note waits for adopt_target_slice, which
+        fits the job again to the target's live slice (here it fits whole, so no note), and says the kept note only when
+        the target's slice cannot be read; never twice."""
+        def launch(u):
+            a = run_args(memory_high="34G", memory_max="36G", on="far")
+            a.job_slice = {"high": "32G", "max": "38G", "reserve": "4G", "swap": False}
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                    mock.patch.object(jobs, "slice_usage", return_value=u):
+                jobs.fit_in_slice(a, say=False)
+                self.assertEqual(err.getvalue(), "")
+                jobs.adopt_target_slice(a, "far")
+                jobs.adopt_target_slice(a, "far")  # admission and the start both adopt
+            return a, err.getvalue()
+        a, said = launch(usage(10, live_high_gib=80))
+        self.assertEqual((a.memory_high, said), ("34G", ""))
+        a, said = launch(usage(0, ok=False))
+        self.assertEqual(a.memory_high, "32G")
+        self.assertEqual(said.count("(jobs slice: MemoryHigh 34G -> 32G"), 1)
+
 
 class Usage(unittest.TestCase):
     """slice_usage_script + parse_slice_usage on a fake cgroup tree (SHOAL_CGROUP_ROOT) and a stub systemctl."""
