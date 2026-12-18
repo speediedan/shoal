@@ -279,7 +279,8 @@ attached never auto-parks.
 
 A standalone seat has no role queue. Check its session and registry state with
 `shoal ui standalone`. Keep its start doc current and verify its mail and check-in wake path at
-handoff. A Claude seat can use a harness task that re-invokes it on completion. For a headless
+handoff. A seat's backlog of follow-ups, read only when it picks what to build next, can live in a sibling file the start
+doc links to (the protocol's work loop, at the checkpoint). A Claude seat can use a harness task that re-invokes it on completion. For a headless
 Codex or Muse seat, use an external event watcher, such as a user systemd timer that delivers
 through SHOAL's saved-seat wake path between turns. Keep pending events until delivery succeeds.
 Behind that path, the UI feeder's watchdog (`shoal ui watchdog --list`; on by default for operator
