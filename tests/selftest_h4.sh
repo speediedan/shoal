@@ -87,6 +87,7 @@ python3 "$TESTD/test_move_role.py" || fail "move-role: a role changes shoals wit
 python3 "$TESTD/test_netwait.py" || fail "the first unit runs after a boot wait for the network, no other run does (tests/test_netwait.py)"
 python3 "$TESTD/test_next_mail.py" 2>/dev/null || { python3 "$TESTD/test_next_mail.py"; fail "next hides no unread mail (tests/test_next_mail.py)"; }
 python3 "$TESTD/test_wakes_deferred.py" || fail "wakes held for a session's own background work: an artifact watch is none, proven-over work delivers, a long hold is paged once (tests/test_wakes_deferred.py)"
+python3 "$TESTD/test_capability.py" || fail "the capability record: state rule, assessor-only writes, kinds, every group read (tests/test_capability.py)"
 python3 "$TESTD/test_unlinked_reply.py" || fail "an answer without its link pages nobody, a return sends only the pages that still hold (tests/test_unlinked_reply.py)"
 python3 "$TESTD/test_page_operator.py" || fail "a health page goes to the operator seat first, to the maintainer when it is theirs or left open (tests/test_page_operator.py)"
 python3 "$TESTD/test_handover_deferral.py" || fail "a capped handover deferral holds the context handover until its end or a cap (tests/test_handover_deferral.py)"

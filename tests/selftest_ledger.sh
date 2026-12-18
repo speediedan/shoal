@@ -1004,5 +1004,19 @@ PY2
 else
   echo "SKIP grants (no ssh-keygen)"
 fi
+echo "== capability record: the assessor writes, another role is refused, show reads the record"
+python3 -c "
+import json
+p = '$SPEC'; d = json.load(open(p)); d.setdefault('features', {})['capabilities'] = {'assessor': 'alpha', 'kinds': ['review']}
+open(p, 'w').write(json.dumps(d, indent=2) + '\n')"
+CAP="$H capability record --shoal t1shoal --spec $SPEC --no-sync"
+check "not this group's assessor" $CAP --by beta --model model-b --task review --result clean --note "fixture self check"
+check "not one of t1shoal's task kinds" $CAP --by alpha --model model-b --task deploy --result clean --note "fixture"
+check "unproven -> narrowed" $CAP --by alpha --subject beta --model model-b --task review --result fault --deciding --note "fixture" --dry-run
+check "narrowed" $CAP --by alpha --subject beta --model model-b --task review --result fault --deciding --note "fixture fault"
+check "fixture fault" $H capability show --shoal t1shoal --spec "$SPEC" --all-groups --no-sync
+$H ledger-lint --shoal t1shoal --spec "$SPEC" --no-sync 2>&1 | grep -q "capability" && fail "a recorded check was linted"
+echo "capability ok"
+
 rm -rf /tmp/t1shoal
 echo "SELFTEST PASS ($S)"

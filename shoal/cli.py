@@ -36,6 +36,9 @@ Subcommands:
   brief         print/write one role's first prompt (restart uses this).
   install-systemd / uninstall-systemd   watcher units per shoal generation.
   claude-daemon  run each Claude account's daemon as a durable systemd --user service (claude_daemon.py).
+  capability    the per-model capability record (capability.py): `record` one
+                sampled check (the group's assessor or user), `show` per model and
+                task kind over every group (read-only).
   spec absolutize-docs   rewrite relative role docs to absolute paths under --base.
   spec sources           list, add or remove the boards a live shoal draws on (a GitHub project, a label).
   ledger verbs  offer | withdraw | claim | release | done | msg | show | fill |
@@ -94,6 +97,7 @@ import context_cost as _context_cost  # noqa: E402
 import park as _park  # noqa: E402
 import move_role as _move_role  # noqa: E402
 import grants as _grants  # noqa: E402
+import capability as _capability  # noqa: E402
 import startdoc as _startdoc  # noqa: E402
 import tidy as _tidy  # noqa: E402
 import doctrim as _doctrim  # noqa: E402
@@ -1653,6 +1657,7 @@ def main(argv: list[str] | None = None) -> int:
     _park.add_parser(sub)
     _move_role.add_parser(sub)
     _grants.add_parsers(sub)
+    _capability.add_parsers(sub)
     _startdoc.add_parser(sub)
     _doctrim.add_parser(sub)
     _refs.add_parser(sub)

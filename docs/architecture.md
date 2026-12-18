@@ -67,6 +67,7 @@ to match against), so a group can work from other trackers or a plain file.
 | host config | `shoal/config.py`, `config/host.toml` | always | every host-specific value (section 8) |
 | spec | `shoals/<id>/shoal.json` in the ledger repository (`shoal/roles.py`, `shoal/layout.py`) | always | roles, sources, repos, `features`, generation history |
 | ledger | `shoals/<id>/ledger/<writer>.jsonl` (`shoal/ledger.py`, `shoal/ledger_cli.py`) | always | all traffic between roles; one writer per file |
+| capability record | `shoal/capability.py` (`capability record`, `capability show`) | always (`features.capabilities` names the assessor and kinds) | sampled checks of each model's work as `capability` ledger events, and the state each (model, effort, task kind) has reached, read across every group in the ledger repository (section 5) |
 | role start doc | each role's `plan_state.md` | always | mission, current state, next steps, `grants-needed`, a `Last updated` stamp, a short header (the contract: [`start-doc.md`](start-doc.md); `shoal doc-check`, `shoal doc-head`); contract v2's advisory warnings (incarnation tags older than the previous incarnation, a dead monitor pid or a finished `job:` monitor, the live-doc budget `[tiers] doc_max_bytes`) |
 | doc-trim | `shoal/doctrim.py` (`doc-trim`) | every relaunch of a role (`shoal/tidy.py`); on demand | deterministic, no model: moves a start doc's incarnation blocks older than the previous incarnation to its companion log between `doc-trim begin/end` markers, one pointer line per moved span; never the header, a fixed section or a section's own heading (opt-in `--bullets`: also a fixed section's old list items, never from mission or grants-needed, never a section's only item, in decisions only those marked superseded or retired; each kept one listed with its reason); the pointers and the log restore the original byte for byte ([`start-doc.md`](start-doc.md)) |
 | RUNNING block | `shoal/runblock.py` (`doc-check --refresh-running`) | on demand (the role's checkpoint) | rewrites only the lines between a start doc's `shoal:running` markers from the role's job records (unit state here, or the cached remote read with a 5 s timeout, in parallel), its ledger watcher sidecar and liveness, and its pool reservations (here and each pool host's probe, same timeout); `--create-running` adds the block under the doc's Running heading or as a new `## Running` section; doc-trim never moves it ([`start-doc.md`](start-doc.md)) |
@@ -132,14 +133,15 @@ generation holds it.
 
 ## 3. The ledger
 
-- **Nine event types:** `offer withdraw claim release done msg state system queue`. Each is one
+- **Eleven event types:** `offer withdraw claim release done msg state system queue grant capability`. Each is one
   CLI verb and one commit. A role writes only `<slug>.jsonl`; `user.jsonl` belongs to the
   maintainer and `shoal.jsonl` to the tooling. `git pull --rebase` never conflicts because no two
   writers share a file.
 - **Permissions are read-time.** Every projection ignores a line its writer was not allowed to
   write, and `ledger-lint` reports it (E1). Only `user` and the system writer may `offer` or
   `withdraw`; a role-written offer is a violation. A `queue` event outside its role's own file,
-  or a mode change by anyone but `user` or the system writer (`shoal`), is a violation.
+  or a mode change by anyone but `user` or the system writer (`shoal`), is a violation. So is a
+  `capability` event by anyone but `user` or the group's assessor, or by the assessor on its own work.
 - **Claims are first-landed-wins.** `claim` checks before and after its push; a loser writes
   `release --kind lost-race`.
 - **Declines are data.** `release --kind decline --reason .. --retry <condition>`; the item never
@@ -587,6 +589,49 @@ names the lanes it stays out of.
 
 **Fill modes.** `fill=self` roles pop the board when their queue is empty; `fill=assigned` roles
 work only offers to them or to `*`; `fill=none` roles never claim.
+
+### Capability record (`shoal capability`)
+
+A group hands differently capable models different work. The record says which task kinds each model has
+shown it does reliably, so the work given to a model can match what it has proven. It is kept on the
+model and its effort, never on the role: a role moves between harnesses and models, and the evidence stays
+with the model, where any later group that places it can read it. Design and alternatives:
+[`decisions.md`](decisions.md#capability-is-recorded-per-model-by-the-groups-assessor).
+
+- **One check, one event.** `shoal capability record --shoal <id> --by <assessor> --model <m> [--effort <e>]
+  --task <kind> --result clean|fault [--deciding] [--subject <role>] [--evidence <ref>] --note "<what>"` appends a
+  `capability` event (`model effort task result deciding subject evidence note`) to the group's own ledger.
+  `--model` may be left out when `--subject` names a role whose model the spec records; its effort comes with it.
+  `--dry-run` prints the record and the state it would leave.
+- **Who writes.** Only `user` or the group's assessor (`features.capabilities.assessor`, a role slug, or a list
+  of them so that a former assessor's records still count), and never on its own work (`--subject` equal to
+  `--by`). Inside a role's session, only the assessor's session may record. The verb refuses the rest, and
+  every reader applies the same rule to the lines that land (`capability.refusal`): a refused line is ignored
+  and `ledger-lint` lists it (E1). With no assessor named, only `user` records.
+- **Kinds.** `features.capabilities.kinds` is the group's short list of task kinds; when it is set, `record`
+  refuses a kind not on it. Read-time does not check kinds, so shortening the list keeps old records.
+- **The state rule**, per (model, effort, task kind), over its records oldest first (`capability.state_of`):
+
+  | state | when | results read by a stronger model |
+  | --- | --- | --- |
+  | `unproven` | no records, or fewer than K clean in a row and no fault since the kind was last widened | every one |
+  | `second-read` | a fault since the kind was last widened, none of them on a deciding result | every one |
+  | `narrowed` | a fault on a deciding result (`--deciding`) since the kind was last widened | every one; not handed to this model (next step) |
+  | `sampled` | the latest K results clean in a row | one in M |
+
+  K is `features.capabilities.widen_after` (default 5) and M is `features.capabilities.sample_every` (default 4).
+  Reaching K clean in a row is what widens a kind; a fault after that starts again from `second-read` or
+  `narrowed`. A plain fault after a deciding one never loosens `narrowed`.
+- **Shared by reading.** `shoal capability show [--model <m>] [--task <kind>] [--json]` reads the `capability`
+  events of every group under `shoals/` in the ledger clone, each group's lines checked against that group's
+  own spec, and prints one row per model, effort and task kind: samples, clean, faults, the current clean
+  streak, the last fault (time and note) and the state. Without `--shoal` it applies the defaults; `--shoal
+  <id>` shows only that group's records under its K and M, and `--all-groups` with it applies that group's
+  K and M to every group's records (the view the group would act on).
+- **Designed, not built.** Enforcement at hand-out: `offer --task <kind>` prints the receiving role's model
+  state for the kind and refuses a `narrowed` kind without `--override`; `next` tells the receiving role
+  whether its result will be read and by whom (every result, or one in M). The assessor's brief would name
+  the duty to record. These wait for the maintainer's review of the record itself.
 
 ## 6. Watchers and where work runs
 
@@ -2816,7 +2861,8 @@ A spec's `features` object switches components on per group: `workwake` (`true`,
 with `next_max`), `health` (`validity_wake_min`, `page`, `operator_page_min`, `direct_wake`), `continuation` (`after_min`),
 `waitdiscipline` (`rescan_cap_min`), `jobs`, `digest`, and
 `matcher` (`live`, `model`, `free_recheck_min`, `stale_hours`, `go_fallbacks`, `paid_fallback`,
-`private_repos`), `placement` (`true`, or an object with `margin_s`, `staging_s`, `max_moves`, `interval_s`,
+`private_repos`), `capabilities` (`assessor`, `kinds`, `widen_after`, `sample_every`: the capability record, section 5;
+`record` works without it, for `user` only), `placement` (`true`, or an object with `margin_s`, `staging_s`, `max_moves`, `interval_s`,
 `max_age_s`: queue transfers of placed jobs, section 6, off until a manual trial passes; `ci_budget_min`, the CI
 job runtime budget, and `job_memory_max`, `jobs_slice_memory_high`, `jobs_slice_memory_max`, `jobs_slice_reserve`, the job memory ceilings,
 all read whether or not transfers are on), and `prune` (`true`, or `{"enabled": true, "delete": false}`: automatic N-1 pruning of old
