@@ -551,3 +551,20 @@ is exactly what a model reaches for to end a turn.
 - **A scheduled self-check prompt:** costs tokens every cycle on every lane; the checks here run in
   the token-free quorum and at the role's own boundaries.
 
+
+## The protocol is eleven rules; the rest is a check or a reference
+
+**Decision.** The `shoal-protocol` skill holds eleven binding rules on one page. What a command refuses, or `next` prints while
+it is true, is not repeated in prose. Everything else is how-to in `references/`, and binds nothing. The brief carries only what
+is one role's own. A new rule names the failure it prevents (an incident or an issue), is a check in code where one can be
+written, and otherwise replaces or joins one of the eleven.
+
+**Why.** Rules had been added one incident at a time for three months. An inventory on 2026-12-12 found 225 statements a role
+reads, 63 of them second copies and several in conflict: the brief mandated a `transition` after each change, which the skill
+forbade because it blanked wait targets, and forbade the peer requests the skill prescribed. One contradiction had a measured
+cost: the brief offered opencode roles a background `job wait`, which that harness does not have, and a role's turn was held for
+8.8 h by one in the foreground.
+
+**Rejected alternatives.**
+- **Pruning sentence by sentence:** the copies and conflicts come from having four places that state rules; only one place may.
+- **Moving every rule into code:** some protect what no command sees (a start doc a stranger can use, not passing on authority).

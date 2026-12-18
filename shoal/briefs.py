@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
 """Brief builders: the exact first prompt each started session gets.
 
-ONE brief shape for every role (`ledger_brief`, 2026-09-20; flattened only
-since 2026-09-24), with the work-loop variant (`workwake_brief`) under
-features.workwake. Every brief points at the role's single start
-document (plan_state.md) plus the shared instructions; grants-needed items
-are extracted from that document at brief time, so the doc is the only place
-grants are configured. Model/effort ride along as launch config. Every brief
-names ONE state primitive (`shoal transition`) so heartbeat, wait proof and
-telemetry cannot be done separately and forgotten separately.
+ONE brief shape for every role (`ledger_brief`). It names what is this role's own: its label, start document, queue size, fill
+rule, command lines, watcher and grants. The rules themselves are the `shoal-protocol` skill's, and what `next` prints is not
+said here too. Grants-needed items are extracted from the start document at brief time, so the doc is the only place they are
+configured. Model/effort ride along as launch config.
 """
 from __future__ import annotations
 
@@ -16,7 +12,6 @@ import os
 import re
 
 import config
-from layout import group_dir
 from ledger import queue_next_max
 from roles import ShoalSpec, Role, state_dir
 
@@ -101,22 +96,8 @@ def grants_block(role: Role, spec=None, view=None) -> str:
             "gives the maintainer a grant / defer / deny choice), and do only work no item gates until the answer "
             "arrives as mail. Ask only for what no standing grant above covers:\n" + items)
     return out + (
-        "\nGRANTS NEEDED — before starting any work, ask the maintainer "
-        "directly (first-person), all items in ONE question with a "
-        "grant / deny option on each (this ask is the only sanctioned "
-        "interactive step of the restart). Ask only for what no standing "
-        "grant above covers:\n" + items)
-
-
-def state_block(role: Role, spec: ShoalSpec) -> str:
-    return (
-        f"\nSTATE PRIMITIVE (mandatory, one command per row-state change): "
-        f"`{SHOAL_CLI} transition --shoal {spec.sid} --slug {role.slug} --to active|idle|paused|offline` "
-        f"or `--to waiting --sub <local-ci|remote-ci|research-proto|research-window|user-auth|user-design|session-blocked|queue-empty> "
-        f"--holder '<who/what clears it>' --rescan-min <N> [--monitor '<armed watch>']`. "
-        f"It ticks your heartbeat, proves the wait (stale past rescan = STALL-SUSPECT), and "
-        f"emits telemetry in one step; re-run it when you re-verify a wait. Going quiet "
-        f"without a transition is the stall.")
+        "\nGRANTS NEEDED: before starting any work, ask the maintainer directly (first-person), all items in ONE question with "
+        "a grant / defer / deny option on each. Ask only for what no standing grant above covers:\n" + items)
 
 
 def watch_clause(role: Role, spec: ShoalSpec, arm: str, how_arm: str) -> str:
@@ -135,60 +116,26 @@ def watch_clause(role: Role, spec: ShoalSpec, arm: str, how_arm: str) -> str:
             "start inside a turn does not outlive it unless it is a `job run` unit or a lease waiter: wait on those "
             "(`queue --wait .. --target job:..|lease:..`) and end the turn, and the watcher wakes you when the "
             "target resolves. ")
-    return (f"WATCH (mandatory, first act after reading): arm `{arm}` {how_arm}; run it once with `--test` first and "
-            f"confirm the test wake arrived. Re-arm after every wake and "
-            f"{pid_proof(watch_sidecar(spec.sid, role.slug), sidecar=True)}. ")
+    return (f"WATCH (first act after reading): arm `{arm}` {how_arm}. To prove it runs, "
+            f"{pid_proof(watch_sidecar(spec.sid, role.slug), sidecar=True)}. "
+            + ("You have NO background commands: a `job wait` or any long poll in a turn keeps it open, and every wake queues "
+               "behind it. " if role.ecosystem == "opencode" else ""))
 
 
 HEADLESS = ("muse", "codex")  # turns are headless exec processes: no terminal, no question tool (watch_clause)
 
 
-def ask_evidence(role: Role) -> str:
-    """What a user-auth/user-design wait must stand on: a prompted question raised this turn, or for a headless role
-    (which cannot prompt) an ask it recorded this turn."""
+def ask_clause(role: Role) -> str:
+    """How this harness puts a decision to the maintainer. A role that can prompt raises question sets (`next` prints the
+    steps as ASKS TO RAISE); a headless one leaves them recorded, and the viewer's Asks view shows each with its answer set
+    (worker.ask_options). Either way an answer from that view comes back as mail, and `next` maps it to the ask it answers
+    (ask_answers.next_lines)."""
     if role.ecosystem in HEADLESS:
-        return ("an ask you recorded THIS turn with `queue --ask \"<question>\"` (first-person: your role, the item, a "
-                "PR's head SHA)")
-    return ("a first-person prompted question you raised THIS turn (question tool / AskUserQuestion, options plus "
-            "decline/hold) and recorded with `queue --ask \"<question>\"`")
-
-
-# How an answer from the Asks dialog reads, for every harness (ask_answers.py): by the ask's id and opening words, so a
-# role that reordered or replaced its asks never applies an answer to the wrong one
-ANSWER_MAIL = ("The answer arrives as mail, a line per ask: `re ask <n> [<id>] \"<opening words>\": <choice>. <detail>`, "
-               "read in `next` at your boundary. Match it by its id and words, never by its number: under the message "
-               "`next` says which of your current asks each line answers (act on it, then `queue --answered "
-               "<id>`), or that it names an ask you no longer have (do not apply it to another ask: tell the "
-               "maintainer).")
-
-
-def raise_clause(role: Role, sid: str) -> str:
-    """How recorded asks reach the maintainer. A role that can prompt raises them as question sets; a headless one
-    leaves them recorded, and the viewer's Asks view shows each with its answer set (worker.ask_options), so the
-    maintainer answers from the same choices and the answer comes back as mail."""
-    if role.ecosystem in HEADLESS:
-        return ("and keep the rest recorded: you never prompt (no question tool), and each recorded ask reaches the "
-                "maintainer as a question in the Asks view with its answer set (grant, defer, delegate review, deny "
-                "for a merge; grant, defer, deny otherwise), so write the ask, not the options. Never clear a "
-                "still-valid ask only to record it again. " + ANSWER_MAIL)
-    return (f"build the sets with `{SHOAL_CLI} asks --shoal {sid} --slug {role.slug} --question-json` (live PR "
-            "labels: never describe a PR from memory), and raise EVERY set, one question-tool call per set of at most "
-            "four; remove answered asks with `queue --answered <id>` in the same write that records what you do next "
-            "(with its `--wait` or `--active`), run unpiped (through grep or head, an ERROR that wrote nothing is "
-            "hidden). The maintainer may answer from the Asks dialog "
-            "instead, even while your question is open (shoal then closes it and resumes you: the wake says YOUR OPEN "
-            "QUESTION WAS CLOSED). " + ANSWER_MAIL + " BEFORE ANY PROMPTED QUESTION (merge asks "
-            "included): run `next` unpiped (never through head/grep: MAIL and banners print first); if it says USER "
-            "OFFLINE, record the ask with `queue --ask` instead. The question tool blocks your turn, so record the ask "
-            "and a user-auth wait first.")
-
-
-def grant_clause(role: Role) -> str:
-    """Grants are first-person in every harness; how the ask is put differs."""
-    if role.ecosystem in HEADLESS:
-        return ("Grants are first-person: record your own ask with `queue --ask` (the Asks view gives the maintainer "
-                "its decline and hold choices); authorizations never transfer.")
-    return "Grants are first-person: ask the maintainer directly with decline/hold options; authorizations never transfer."
+        return ("ASKS: you never prompt. Record each decision you need with `queue --ask` (first-person: your role, the item, a "
+                "PR's head SHA): the Asks view puts it to the maintainer with its answer set, so write the ask, not the "
+                "options. Never clear a still-valid ask only to record it again. ")
+    return ("ASKS: put a decision to the maintainer yourself, with the question tool, after recording it with `queue --ask`; "
+            "run `next` first, and if it says USER OFFLINE only record it. ")
 
 
 def arming(role: Role, spec: ShoalSpec) -> tuple[str, str]:
@@ -228,161 +175,46 @@ FILL_SENTENCE = {"self": "You fill your own queue: from offers first (by prio), 
                  "none": "You never claim."}
 
 
-def workwake_brief(role: Role, spec: ShoalSpec) -> str:
-    """The work-loop brief (architecture doc §3): wake on work only, two verbs per boundary."""
+def ledger_brief(role: Role, spec: ShoalSpec) -> str:
+    """The one brief shape, whatever the ecosystem. Differences are data: fill mode, watcher, harness clauses."""
     sid = spec.sid
-    feats = getattr(spec, "features", {}) or {}
     wake, how_arm = arming(role, spec)
     arm = (f"{SHOAL_CLI} ledger-watch --shoal {sid} --slug {role.slug} --wake {wake} "
            f"--session <your-full-session-id> --interval 120")
     fill = FILL_SENTENCE.get(role.fill, "")
     if getattr(role, "aux", False):
-        fill += (" You are the RESIDUAL lane (aux): your candidates are the free workable items no other active "
-                 "lane's brief covers, unblockers of their work first; `next` prints an AUX line naming the lanes "
-                 "you stay out of, and it changes as the roster changes. Pass an item that belongs to a lane with "
-                 "`--pass <item>:out-of-lane:suggest=<lane>`.")
+        fill += " You are the RESIDUAL lane (aux): `next` prints an AUX line naming the lanes you stay out of."
     return (
-        f"FIRST, load the `shoal-protocol` skill and follow it: it is the protocol this brief summarizes. "
-        f"You are {role.label} in shoal {sid} (incarnation {spec.incarnation}). Your Lane row label in every "
-        f"posted block is exactly `{role.label}`: the base name, then your session tag; never an incarnation "
-        f"number. Read: (1) {role.doc} "
-        f"(your plan_state start doc: mission, current state, decisions, grants-needed, next, and a `Last updated: <UTC>` line; keep it current, docs/start-doc.md; "
-        f"at each restart-ready checkpoint run `{SHOAL_CLI} doc-trim <doc>` (after `--dry-run`), which moves incarnation blocks older than your previous one to its log), "
-        f"(2) the shoal-protocol skill's references `ledger.md`, `work-loop.md` and "
-        f"`watchers-and-waits.md`. Your job is to work through a QUEUE: one active item and up to {queue_next_max(spec)} next items, "
-        f"declared by you in the ledger. {fill} "
-        f"AT EVERY BOUNDARY (a wake, or finishing/blocking an item) do exactly two things: READ `{SHOAL_CLI} next "
-        f"--shoal {sid} --slug {role.slug}` (queue, offers, candidates with scores and excerpts, mail, waits, watcher) "
-        f"and WRITE ONE `{SHOAL_CLI} queue --shoal {sid} --slug {role.slug} --active <repo#n:verb> --next <a,b,c> "
-        f"[--done <item> --url <evidence>] [--pass <item>:<class>[:suggest=<role>]] [--wait <sub> --holder <who> "
-        f"--target <lease:..|job:..|gh-run:..|gh-pr:..|az-build:..>] | --idle`. The write claims the active item, "
-        f"records done/passes/status and your new queue version in one commit. Every pop BACKFILLS next to {queue_next_max(spec)} "
-        f"(or give --reason why fewer). Then keep working the active item in the SAME turn. EVERY TURN ENDS IN A "
-        f"SLEEP STATUS: the last write of a turn is `queue --wait ..` (waiter armed first) or `queue --idle`, and the "
-        f"Lane row you post says that status, never `active`. If you stop while your status is still active, the "
-        f"health quorum wakes you to continue about 5 minutes later, which is a wasted turn. Sleep only when "
-        f"WAITING (arm the waiter first, give --target so the health quorum can verify it) or when your queue is "
-        f"empty (--idle). EVERY WAIT EXPIRES: a user-auth/user-design wait exists only together with "
-        f"{ask_evidence(role)}; a session-blocked wait names its blocker "
-        f"with `--blocked-on <role>:<repo#n>`; when `next` prints RESCAN EXPIRED, re-verify and re-raise or pivot "
-        f"to the next unblocked item. When `next` prints BLOCKING, another role waits on you: schedule that item or "
-        f"pass it with a reason. HELD-UNSCHEDULED claims are scheduled or released (`release --kind handoff`), "
-        f"never hoarded. WAKES ARE WORK-ONLY: new work while you are idle, a change to your active item, a wait "
-        f"you armed, or a health wake. Mail from other roles never wakes you; read it in `next` and act at the "
-        f"boundary. To get another role to DO something, offer it as work; do not message for it. "
-        f"{watch_clause(role, spec, arm, how_arm)}"
-        f"USER-OFFLINE: when `next` prints "
-        f"USER OFFLINE, never wait on the maintainer: record each blocking ask with `queue --ask`, stack PRs "
-        f"(gh-stack) or take the next unblocked item; holding asks, you are woken when they return (else it is "
-        f"mail). When they RETURN (or "
-        f"whenever `next` prints ASKS TO RAISE): re-verify every recorded ask, drop the ones that no longer apply "
-        f"(`queue --drop-ask <n> --drop-reason <why>`), {raise_clause(role, sid)} "
-        f"PR SIZING: every PR attempts to close at least two issues (find the second before the first push; a "
-        f"single-issue PR says why in its body); slices of one issue ('Advances #n') count as single-issue, and "
-        f"slices that share a change or files belong in ONE PR; separable work goes in a gh-stack with every "
-        f"gated-path change in the bottom layer, because only a PR based on the default branch queues a gated "
-        f"build. "
-        f"{h4_disciplines(role, spec)}{grant_clause(role)} Confirm arming with: `next` output echoed, watcher pid, test "
-        f"wake seen, first `queue` version written.")
+        f"FIRST, load the `shoal-protocol` skill and follow it: its eleven rules bind you, and this brief adds only what is "
+        f"yours. You are {role.label} in shoal {sid} (incarnation {spec.incarnation}). Read your start doc {role.doc} "
+        f"(mission, current state, decisions, grants-needed, next; keep its `Last updated: <UTC>` line current), then the "
+        f"skill's references `work-loop.md` and `watchers-and-waits.md`. You work through a QUEUE: one active item and up to "
+        f"{queue_next_max(spec)} next items, declared by you in the ledger. {fill} "
+        f"AT EVERY BOUNDARY read `{SHOAL_CLI} next --shoal {sid} --slug {role.slug}`, then write one `{SHOAL_CLI} queue "
+        f"--shoal {sid} --slug {role.slug} --active <repo#n:verb> --next <a,b,c> [--done <item> --url <evidence>] "
+        f"[--pass <item>:<class>[:suggest=<role>]] [--wait <sub> --holder <who> --target <kind:ref>] | --idle`, and go on in "
+        f"the SAME turn. "
+        f"{watch_clause(role, spec, arm, how_arm)}{ask_clause(role)}{h4_disciplines(role, spec)}").rstrip()
 
 
-def ledger_brief(role: Role, spec: ShoalSpec) -> str:
-    """ONE brief shape for every role in ledger mode (5.j/5.k): the same
-    verbs, the same watcher, the same wake discipline, whatever the
-    ecosystem. Differences are data: fill mode, permissions, wake adapter."""
-    sid = spec.sid
-    feats0 = getattr(spec, "features", {}) or {}
-    if feats0.get("workwake"):
-        return workwake_brief(role, spec)
-    wake, how_arm = arming(role, spec)
-    arm = (f"{SHOAL_CLI} ledger-watch --shoal {sid} --slug {role.slug} --wake {wake} "
-           f"--session <your-full-session-id> --interval 120")
-    feats = getattr(spec, "features", {}) or {}
-    if role.fill == "self" and feats.get("digest"):
-        fill = (f"FILL: self, via the shared board digest. When your queue is empty and you hold nothing, the "
-                f"watcher delivers your top digest candidates ranked against your working context (`{SHOAL_CLI} "
-                f"context show --shoal {sid} --slug {role.slug}`), each with score, why-tokens, blockers and a body "
-                f"excerpt: decide from those, open an issue only when the excerpt is not enough. Record ALL "
-                f"decisions of one wake in one call: `{SHOAL_CLI} triage --shoal {sid} --slug {role.slug} "
-                f"[--claim repo#n:verb] [--pass repo#n:CLASS[:suggest=<role>][:note=..]]...` with CLASS one of "
-                f"out-of-lane|blocked|needs-maintainer|needs-hardware|duplicate-or-stale; name `suggest=` "
-                f"whenever you know whose lane it is. Full ranked list: `{SHOAL_CLI} digest --shoal {sid} --slug "
-                f"{role.slug}`. user offers ALWAYS outrank board candidates.")
-    elif role.fill == "self":
-        fill = (f"FILL: self. When your queue is empty and you hold nothing, the watcher offers the top "
-                f"board candidates (priority table in board order, minus what the ledger shows taken or "
-                f"declined by you). Claim the top one that fits your lane (`claim`), or decline it with a "
-                f"reason (`release --kind decline --reason .. --retry ..`) so it never re-wakes you; "
-                f"user offers ALWAYS outrank board candidates.")
-    elif role.fill == "assigned":
-        fill = ("FILL: assigned. You work only offers addressed to you or to `*`; you never pop the board. "
-                "An empty queue is `transition --to waiting --sub queue-empty --holder user` plus one "
-                "`msg --to user` naming the next item you would take, then wait for the watcher.")
-    else:
-        fill = "FILL: none. You never claim; you observe."
-    nobody = ("Nobody relays for you: status is the ledger; the maintainer reads "
-             f"`shoal show --shoal {sid}`. Stall-suspect msgs come to YOU: answer by re-verifying the wait "
-             "(transition) or acting.")
-    return (
-        f"You are {role.slug} ({role.tag}, incarnation {spec.display_gen}, ledger mode, flattened) in shoal "
-        f"{sid}. Read: (1) {role.doc} (your plan_state "
-        f"start doc: mission, current state, decisions, grants-needed, next, and a `Last updated: <UTC>` line; keep it "
-        f"current), (2) the "
-        f"shoal-protocol skill's reference `ledger.md`. ALL traffic is the ledger "
-        f"(git repo {spec.ledger.get('repo', '')}, clone {spec.ledger_dir}, {os.path.relpath(group_dir(spec.ledger_dir, sid), spec.ledger_dir)}/ledger/<writer>.jsonl, "
-        f"one file per writer, append-only) through `{SHOAL_CLI}` verbs: `show --shoal {sid} --slug {role.slug} "
-        f"[--board]` (your view), `claim --slug {role.slug} --item repo#n:verb --base repo@sha`, "
-        f"`done --slug {role.slug} --item .. --url ..`, `release --slug {role.slug} --item .. --kind "
-        f"decline|blocked|handoff --reason ..`, `msg --by {role.slug} --to <slug|*|user> --text .. [--ack]` "
-        f"(answer an ack request with `--re <id> --kind ack`). No direct session sends to peers, ever. "
-        f"{fill} {nobody} "
-        f"WATCH (mandatory, first act after reading): arm `{arm}` {how_arm}. It wakes you ONLY for offers "
-        f"to you, msgs to you or `*`, a lost/contested claim, a withdrawal, or board candidates when "
-        f"self-filling; each event wakes at most once. Run it once with `--test` first and confirm "
-        f"LEDGER-WAKE-TEST arrived. On EVERY wake (this watcher or any CI/lease watch): run `show`, act, "
-        f"`transition`, re-arm — the ledger is read only on wakes, never polled by you. CI/lease waits arm "
-        f"agent_ci_watch.sh (or a harness Monitor) exactly as before, with your own session id. Register EVERY "
-        f"armed watch for daemon validation: `{SHOAL_CLI} watch-register --shoal {sid} --slug {role.slug} "
-        f"--kind ci|ledger|lease --target <what> --pid <pid> --session <your-full-session-id> "
-        f"[--rescan-min N]` (the daemon pages you if the pid dies or the rescan lapses +50%). Keep a "
-        f"`## Running monitors` section in your plan_state current (exact re-arm lines). {grant_clause(role)} "
-        f"{h4_disciplines(role, spec)}"
-        f"Confirm arming with: ledger view echoed (item counts), watcher pid, test wake seen; "
-        f"{pid_proof(watch_sidecar(sid, role.slug), sidecar=True)}.")
+NO_BACKGROUND = HEADLESS + ("opencode",)  # no in-turn waiter can bring a verdict: it dies with the turn, or holds it open
 
 
 def h4_disciplines(role: Role, spec: ShoalSpec) -> str:
-    """Watcher placement and recovery (architecture doc §5.3, §6); empty unless opted in."""
-    feats = getattr(spec, "features", {}) or {}
-    if not (feats.get("jobs") or feats.get("workwake")):
+    """The JOBS clause: the role's own `job run` line and how its harness gets the verdict; empty without `features.jobs`."""
+    if not (getattr(spec, "features", {}) or {}).get("jobs"):
         return ""
     sid = spec.sid
-    out = []
-    headless = role.ecosystem in HEADLESS
-    if feats.get("jobs"):
-        run = (f"JOBS: any local work that would hurt to lose (test suites, GPU renders, A/B runs, anything "
-               f"over a few minutes) runs as a job unit, never as a harness background command: `{SHOAL_CLI} job run "
-               f"--shoal {sid} --slug {role.slug} --name <short> [--memory-high 24G] -- <cmd>` (wrap GPU work in "
-               f"gpu_lease.sh inside <cmd>; a CPU-only suite takes `--cpu-light --place auto --repo <your checkout>` "
-               f"after pushing its commit, so the pool runs it on the host that finishes it first instead of queueing "
-               f"behind this host's leases; a run that can stop working without exiting adds `--alert-re '<regex>' "
-               f"--stall-min <N>`, so a fault line or N quiet minutes wakes you with JOB-ALERT while it runs on), ")
-        if headless:
-            # an in-turn `job wait` dies with the exec process (measured 2026-11-18: a Codex role's three waiters each
-            # ended `Failed (exit -1)`); the watcher shoal runs already wakes it on the job's verdict
-            out.append(run + f"then record `queue --wait local-ci --target job:<short>` and end your turn: your watcher "
-                             f"starts your next turn with the job's verdict. Never run `job wait` (or any waiter) "
-                             f"inside a turn: it ends with the turn, unfinished.")
-        else:
-            out.append(run + f"then follow it with `{SHOAL_CLI} job wait --shoal {sid} --slug {role.slug} "
-                             f"--name <short>` as your background waiter. The job survives your session and any reap; "
-                             f"the waiter is safe to re-arm and prints one JOB-VERDICT line.")
-    if not headless:  # a headless role has no in-session watcher to be killed
-        out.append(
-            "A KILL IS A WAKE: a watcher notification with status killed (any reason) is handled exactly like a "
-            f"wake: show, act, re-arm, then {pid_proof(watch_sidecar(sid, role.slug), sidecar=True)}, in the same "
-            "turn. Tally kills from notification status only, never from exit counts.")
-    return " ".join(out) + " " if out else ""
+    run = (f"JOBS: heavy work (rule 7) is `{SHOAL_CLI} job run --shoal {sid} --slug {role.slug} --name <short> --memory-gib <N> "
+           f"-- <cmd>`; a CPU-only suite adds `--cpu-light --place auto --repo <your checkout>` after pushing its commit, so it "
+           f"runs on the host that finishes it first; ")
+    if role.ecosystem in NO_BACKGROUND:
+        # an in-turn `job wait` dies with the exec process (measured 2026-11-18: a Codex role's three waiters each ended
+        # `Failed (exit -1)`), and in opencode it holds the turn (2026-12-12: 8.8 h, every wake queued behind it)
+        return run + ("then record `queue --wait local-ci --target job:<short>` and end your turn: your watcher wakes you with "
+                      "the verdict. Never run `job wait` (or any waiter) inside a turn to wait for it. ")
+    return run + (f"then follow it with `{SHOAL_CLI} job wait --shoal {sid} --slug {role.slug} --name <short>` as your "
+                  f"background waiter: it is safe to re-arm and prints one JOB-VERDICT line. ")
 
 
 def brief_for(role: Role, spec: ShoalSpec) -> str:
@@ -392,7 +224,7 @@ def brief_for(role: Role, spec: ShoalSpec) -> str:
         body += mcp_servers.brief_line(role, spec.sid)
     except Exception:  # noqa: BLE001 - a brief never fails on it
         pass
-    return body + launch_config(role) + state_block(role, spec) + grants_block(role, spec) + note_block(role)
+    return body + launch_config(role) + grants_block(role, spec) + note_block(role)
 
 
 def note_block(role: Role) -> str:
