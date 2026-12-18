@@ -19,7 +19,7 @@ export S=<id> SPEC=<path to the group's spec>
     ```
 
 - One role in depth, or its boundary view exactly as the role sees it (`--peek` leaves its mail
-  unread):
+  unread; run it on the role's own host, where its mail cursor and watcher are):
 
     ```bash
     shoal show --shoal $S --slug <role>

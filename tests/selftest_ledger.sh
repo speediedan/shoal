@@ -576,6 +576,12 @@ PY3
 # a peek from the home host names the remote role's host instead of reading this host's sidecar (control: local alpha)
 SHOAL_SERVER=hostA check "WATCH ledger-watch runs on hostB: check it there" $H next --shoal t1shoal --spec "$MH/shoals/t1shoal/shoal.json" --slug beta --peek --no-sync
 SHOAL_SERVER=hostA check "WATCH ledger-watch pid=" $H next --shoal t1shoal --spec "$MH/shoals/t1shoal/shoal.json" --slug alpha --peek --no-sync
+# ... and its mail: the read cursor is on hostB, so this host neither counts it as unread nor lists it
+expect 0 $H msg --shoal t1shoal --by user --to beta --text "peek-remote probe" >/dev/null
+OUT=$(SHOAL_SERVER=hostA $H next --shoal t1shoal --spec "$MH/shoals/t1shoal/shoal.json" --slug beta --peek --no-sync 2>&1 || true)
+grep -q "MAIL: beta's read cursor is on hostB, not here: .*ssh hostB shoal next --shoal t1shoal --slug beta --peek" <<<"$OUT" \
+  || fail "a remote peek did not name the cursor's host :: $OUT"
+! grep -q "unread since your last\|peek-remote probe" <<<"$OUT" || fail "a remote peek counted or listed mail as unread :: $OUT"
 SHOAL_SERVER=hostA check "REFUSED: beta run(s) on another host" $H restart --spec "$MH/shoals/t1shoal/shoal.json" --only beta --dry-run
 SHOAL_SERVER=hostA check "ssh hostB shoal restart" $H restart --spec "$MH/shoals/t1shoal/shoal.json" --only alpha,beta --dry-run
 # lifecycle: mint on home, launch each role on its own host
