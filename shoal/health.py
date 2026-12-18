@@ -173,6 +173,9 @@ LADDERS = {
     "context-restart": [(0, "page")],
     # past its limit in `auto`, at a quiet boundary, with a start doc that fails its contract: the role fixes it first
     "context-doc": [(0, "wake"), (60, "page")],
+    # a role waits on a peer that is itself not moving (View.wait_chain): one page to the operator seat, after both have
+    # stood 30 min; a linked answer closes it
+    "wait-chain": [(30, "page")],
     # a role's handover deferral (context.py `defer`): a note, never a wake or a page. It holds context-restart and
     # context-doc while it lasts, its open and close are health_condition events, and a run prints it when first seen
     "handover-deferred": [],
@@ -217,7 +220,7 @@ RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
 HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "wakes-deferred", "watcher-dead", "host-silent",
                "host-name-clash", "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon",
-               "handover-deferred", "parked-live", "host-memory", "session-memory", "standby-late")
+               "handover-deferred", "parked-live", "host-memory", "session-memory", "standby-late", "wait-chain")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -1564,6 +1567,20 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                                   f"A hold this old is a question: record it as an ask (`queue --ask`) or name "
                                   f"a checkable blocker (`<role>:<repo#n>`, `upstream:<target>`); a hold still "
                                   f"standing 4 h after this wake pages the maintainer"})
+        # a wait on a peer that is itself not moving (View.wait_chain): one page to the operator seat once both have stood
+        # 30 min, keyed by the peer's state, so a new stall is news again (measured 2026-12-15 to 12-18: 118 role-hours
+        # of waits on peers, 42 of them while the peer named was neither working nor running a job of its own)
+        if role_status == "waiting":
+            ch = view.wait_chain(slug)
+            if ch is not None:
+                ps = ch["peer_state"]
+                what = str(ps.get("holder") or ps.get("target") or ps.get("sub") or "")[:100]
+                out.append({"slug": slug, "condition": "wait-chain", "key": f"chain:{ch['peer']}:{ps.get('id', '')}",
+                            "since": ch["since"] or iso(),
+                            "detail": f"waits on {ch['peer']} ({str((view.role_state(slug) or {}).get('holder') or '')[:80]}), "
+                                      f"which is itself {ps.get('state')}" + (f" ({what})" if what else "")
+                                      + f" since {ps.get('ts', '?')}: wake {ch['peer']} if its part is due, or tell "
+                                      f"{slug} what it waits for now"})
         rc = return_condition(view, slug, q)
         if rc is not None:
             out.append(rc)
@@ -3291,7 +3308,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                     ch += f"; told {c['owner']}"
             elif c["condition"] in ("host-silent", "standby-late", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
-                                    "parked-live", "host-memory"):
+                                    "parked-live", "host-memory", "wait-chain"):
                 send = page_user if c["condition"] in PERSONAL_CONDITIONS else page_operator
                 ch = send(spec, f"{c['slug']}: {c['detail']}", state, dry_run, ladder=lad_key)
             else:

@@ -916,6 +916,48 @@ class View:
     def role_state(self, slug: str) -> dict | None:
         return self.states.get(slug)
 
+    # a wait or a run of the role's own: its waiter is not waiting on anyone, and a peer in one is not stalled
+    OWN_RUN_TARGETS = ("job:", "resv:", "lease:", "gh-run:", "az-build:", "pool:")
+
+    def roles_named(self, text: str, but: str = "") -> list[str]:
+        """The spec's role slugs named in free text as whole names (`looped-lens` is not named by `looped-lens-data`),
+        in order of first mention; `but` is left out."""
+        if self.spec is None or not text:
+            return []
+        hits = []
+        for r in self.spec.roles:
+            if r.slug == but:
+                continue
+            m = re.search(r"(?<![\w-])" + re.escape(r.slug) + r"(?![\w-])", text)
+            if m:
+                hits.append((m.start(), r.slug))
+        return [s for _, s in sorted(hits)]
+
+    def wait_holders(self, slug: str) -> list[str]:
+        """The roles `slug`'s current wait names: its `blocked_on` role, then those its `holder` text names. [] when it is
+        not waiting, or waits on a run of its own (a job, a reservation, a lease, CI)."""
+        st = self.states.get(slug) or {}
+        if st.get("state") != "waiting" or str(st.get("target") or "").startswith(self.OWN_RUN_TARGETS):
+            return []
+        out = []
+        b = str(st.get("blocked_on") or "").split(":", 1)[0]
+        if b and b != slug and (self.spec is None or self.spec.role(b) is not None):
+            out.append(b)
+        out += [r for r in self.roles_named(str(st.get("holder") or ""), but=slug) if r not in out]
+        return out
+
+    def wait_chain(self, slug: str) -> dict | None:
+        """The first peer `slug` waits on (wait_holders) that is itself not moving: not active, and not waiting on a
+        run of its own. {peer, peer_state, since} with `since` the later of the two state writes, else None (measured
+        2026-12-15 to 12-18: 118 role-hours of waits on peers, 42 of them while the named peer was stalled itself)."""
+        mine = self.states.get(slug) or {}
+        for p in self.wait_holders(slug):
+            ps = self.states.get(p) or {}
+            if not ps or ps.get("state") == "active" or (ps.get("state") == "waiting" and str(ps.get("target") or "").startswith(self.OWN_RUN_TARGETS)):
+                continue
+            return {"peer": p, "peer_state": ps, "since": max(str(mine.get("ts") or ""), str(ps.get("ts") or ""))}
+        return None
+
     def current_queue(self, slug: str) -> dict | None:
         """The role's latest declared queue version (proposal §D), or None. An ask the maintainer held to a time
         (`asks_held`, `queue --hold-ask`) is back among the open `asks` once that time has passed, so every reader
@@ -1087,6 +1129,12 @@ def render_role(view: View, slug: str, candidates: list[dict] | None = None,
             rescan += " RESCAN EXPIRED"
         blk = f" blocked-on={st['blocked_on']}" if st.get("blocked_on") else ""
         L.append(f"state: {st.get('state')}{sub}{holder}{blk}{rescan} (at {st['ts']})")
+        ch = view.wait_chain(slug)
+        if ch:
+            ps = ch["peer_state"]
+            what = ps.get("holder") or ps.get("target") or ps.get("sub") or ""
+            L.append(f"WAIT CHAIN: waits on {ch['peer']}, which is {ps.get('state')}"
+                     + (f" ({short(str(what), 60)})" if what else "") + f" since {ps.get('ts', '?')}")
     else:
         L.append("state: (no state event yet)")
     if hb_age_min is not None:
