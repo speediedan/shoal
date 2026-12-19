@@ -329,10 +329,11 @@ class Threads(RunCase):
         self.assertIn("OMP_NUM_THREADS=$t", script)
         self.assertNotIn("${", script)  # systemd would expand it (wrapper_script)
         self.assertNotIn("$$", script)
-        for kw in ({"threads": 0}, {"env": ["OMP_NUM_THREADS=3"]}, {"cpu_heavy": True}, {"ci_env": "x"}):
+        for kw in ({"threads": 0}, {"env": ["OMP_NUM_THREADS=3"]}, {"ci_env": "x"}):
             argv, script = self.script_of(name="n" + next(iter(kw)), **kw)
             self.assertNotIn("OMP_NUM_THREADS", script, kw)
             self.assertEqual(argv.count("OMP_NUM_THREADS=3"), int("env" in kw))
+        self.assertEqual(jobs.thread_choice(run_args(cpu_heavy=True)), "")  # placed jobs only (cmd_run)
         argv, script = self.script_of(name="n8", threads=8)
         self.assertIn("OMP_NUM_THREADS=8", argv)
         self.assertNotIn("OMP_NUM_THREADS", script)
