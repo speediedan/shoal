@@ -714,13 +714,13 @@ the cap, and a slice limit that is off caps nothing (`jobs.slice_caps`). A cap p
 given (`jobs.size_from_demand`): `MemoryHigh` N and `MemoryMax` N plus a quarter (at least 4G), rounded up, before the
 slice caps; before 2026-12-12 it sized nothing, and a capture declaring 32 GiB ran under the default `MemoryMax` 16G and
 was OOM-killed while loading. Without a demand, `MemoryHigh` defaults to 24G. Such a job also gets a usage check:
-the slice's `memory.current`, its `memory.stat` `file` (page cache) and each child cgroup's `memory.current` (its
-occupants) are read live, here or over the `--on` ssh, by one shell snippet (`jobs.slice_usage_script`). What the
-slice holds in use is `memory.current` less that page cache, which the kernel reclaims before it throttles a job
-(2026-12-13: a slice holding 21 GiB of cache refused jobs that fit three times, until the operator wrote
-`memory.reclaim` by hand); without a `file` reading it is `memory.current`. When that in-use amount plus the declared
-demand would exceed the slice's
-`MemoryHigh` (the smaller of the configured one and the cgroup's `memory.high`) the job is refused with
+the slice's `memory.current`, its `memory.stat` `file` (page cache) and `slab_reclaimable` (inode and dentry caches),
+and each child cgroup's `memory.current` (its occupants) are read live, here or over the `--on` ssh, by one shell
+snippet (`jobs.slice_usage_script`). What the slice holds in use is `memory.current` less those two, which the kernel
+reclaims before it throttles a job (2026-12-13: a slice holding 21 GiB of page cache refused jobs that fit three times,
+until the operator wrote `memory.reclaim` by hand; 2026-12-19: an empty 32 GiB slice with 2.3 GiB of such slab refused
+a 30 GiB job); without such a reading it is `memory.current`. When that in-use amount plus the declared demand would
+exceed the slice's `MemoryHigh` (the smaller of the configured one and the cgroup's `memory.high`) the job is refused with
 `JOB-REFUSED: shoal-jobs.slice holds <c> GiB of its MemoryHigh <h> GiB ...; Occupants: <unit> <GiB>, ...` and exit 5,
 the convention of the freeze and maintenance refusals (`jobs.slice_admission`).
 

@@ -506,11 +506,17 @@ def slice_caps(high: str, mx: str, slice_high: str, slice_max: str, reserve: str
     return high, mx, notes
 
 
+# What the kernel gives back before it throttles a job: page cache and the inode and dentry caches. The second counts too: after
+# a day of reading files it was 2.3 GiB of an empty 32 GiB slice, which then refused a 30 GiB job (2026-12-19). printf, since
+# some awks print a large sum as 2.28e+09
+RECLAIMABLE_AWK = "awk '$1==\"file\" || $1==\"slab_reclaimable\" {s += $2; n = 1} END {if (n) printf \"%.0f\", s}'"
+
+
 def slice_usage_script() -> str:
     """A shell snippet printing the slice's live state as `key=value` lines (parse_slice_usage): its cgroup (empty when
-    it is not running), memory.current, memory.high, memory.max, memory.stat's `file` (page cache, reclaimable), the
-    host's RAM and what of it is available, and for each child cgroup (a running job unit) `occupant=<name> <bytes>`,
-    `cache=<name> <bytes>` (its page cache) and `unit=<name> <start, monotonic us> <declared GiB>` (the last only for a
+    it is not running), memory.current, memory.high, memory.max, what the kernel reclaims of it (`file=`,
+    RECLAIMABLE_AWK), the host's RAM and what of it is available, and for each child cgroup (a running job unit) `occupant=<name> <bytes>`,
+    `cache=<name> <bytes>` (what is reclaimable of it) and `unit=<name> <start, monotonic us> <declared GiB>` (the last only for a
     unit that declared a size; nothing else of its environment is printed), with `up=<s>`, the host's clock. The same snippet runs here and over ssh (`job run --on`), so both read alike;
     SHOAL_CGROUP_ROOT points it at a fake tree."""
     return (f"cg=$(systemctl --user show -p ControlGroup --value {JOBS_SLICE} 2>/dev/null) "
@@ -520,10 +526,10 @@ def slice_usage_script() -> str:
             "/proc/meminfo 2>/dev/null; "
             'if [ -n "$cg" ] && [ -d "$r$cg" ]; then d="$r$cg"; '
             'for k in current high max; do echo "$k=$(cat "$d/memory.$k" 2>/dev/null)"; done; '
-            'echo "file=$(awk \'$1=="file"{print $2}\' "$d/memory.stat" 2>/dev/null)"; '
+            f'echo "file=$({RECLAIMABLE_AWK} "$d/memory.stat" 2>/dev/null)"; '
             'us=""; for c in "$d"/*/; do [ -f "${c}memory.current" ] || continue; n=${c%/}; n=${n##*/}; us="$us $n"; '
             'echo "occupant=$n $(cat "${c}memory.current" 2>/dev/null)"; '
-            'echo "cache=$n $(awk \'$1=="file"{print $2}\' "${c}memory.stat" 2>/dev/null)"; done; '
+            f'echo "cache=$n $({RECLAIMABLE_AWK} "${{c}}memory.stat" 2>/dev/null)"; done; '
             'echo "up=$(cut -d" " -f1 /proc/uptime 2>/dev/null)"; '
             '[ -z "$us" ] || systemctl --user show -p Id -p ActiveEnterTimestampMonotonic -p Environment $us 2>/dev/null '
             "| awk 'function out() { if (id != \"\") print \"unit=\" id \" \" t \" \" g; id = t = g = \"\" } "
@@ -541,7 +547,7 @@ def parse_slice_usage(text: str) -> dict:
     """{"ok", "running", "cgroup", "current_bytes", "file_bytes", "in_use_bytes", "live_high_bytes", "live_max_bytes",
     "total_bytes", "avail_bytes", "occupants"} from slice_usage_script's output; {"ok": False, "error"} when systemd could not be
     asked. A slice that is not running holds nothing (current 0); a live limit of `max` (or none read) is None.
-    `in_use_bytes` is memory.current less its page cache (`file`, which the kernel reclaims before it throttles a job:
+    `in_use_bytes` is memory.current less `file`, its page cache and reclaimable slab (the kernel takes both back before it throttles a job:
     2026-12-13 a slice holding 21 GiB of cache refused jobs that fit three times); memory.current when `file` is not
     read."""
     kv: dict = {}
@@ -607,7 +613,7 @@ def slice_high_bytes(usage: dict, high_cfg: str) -> int | None:
 
 def slice_report(high_cfg: str) -> dict:
     """This host's slice for the pool probe: its live state plus `high_bytes` (slice_high_bytes) and `headroom_bytes`
-    (high less what is in use, page cache not counted (parse_slice_usage), and no more than the host itself has left
+    (high less what is in use, file cache not counted (parse_slice_usage), and no more than the host itself has left
     (host_room); None for an unlimited or unreadable slice)."""
     u = slice_usage()
     if not u.get("ok"):
@@ -624,7 +630,7 @@ def slice_report(high_cfg: str) -> dict:
 
 
 def _in_use(usage: dict) -> int:
-    """What the slice holds that a new job must fit beside: memory.current less page cache (parse_slice_usage)."""
+    """What the slice holds that a new job must fit beside: memory.current less file cache (parse_slice_usage)."""
     v = usage.get("in_use_bytes")
     return int(usage.get("current_bytes") or 0) if v is None else int(v)
 
@@ -669,7 +675,7 @@ def slice_admission(usage: dict, demand_gib: float, high_cfg: str, where: str = 
     cur, dem = _in_use(usage), int(demand_gib * (1 << 30))
     fil = int(usage.get("file_bytes") or 0)
     occ = ", ".join(f"{o['name']} {_mem(o['current_bytes'])}" for o in usage.get("occupants") or []) or "none listed"
-    cache = f", plus {gib(fil)} of page cache it reclaims first" if fil else ""
+    cache = f", plus {gib(fil)} of file cache it reclaims first" if fil else ""
     nums = (f"{JOBS_SLICE}{on} holds {gib(cur)} of its MemoryHigh {gib(high)}{cache} ({gib(max(high - cur, 0))} free); "
             f"this job declares {gib(dem)} (--memory-gib)")
     room, young = host_room(usage), growing(usage)

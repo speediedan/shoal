@@ -520,6 +520,23 @@ class Usage(unittest.TestCase):
         self.assertEqual([o["name"] for o in u["occupants"]], ["shoal-b.service", "shoal-a.service"])
         self.assertGreater(u["total_bytes"] or 0, 0)
 
+    def test_reclaimable_slab_is_not_in_use(self):
+        self.systemctl(f"echo {self.cg}")
+        d = Path(self.root + self.cg)
+        os.makedirs(d / "shoal-a.service")
+        (d / "shoal-a.service" / "memory.current").write_text(f"{GIB}\n")
+        for stat, reclaimable in ((f"anon 1\nfile {16 * GIB}\nslab_reclaimable {2 * GIB}\nslab_unreclaimable {GIB}\nslab {3 * GIB}\n", 18 * GIB),
+                                  (f"slab_reclaimable {2 * GIB}\n", 2 * GIB), ("anon 1\n", None)):
+            (d / "memory.current").write_text(f"{19 * GIB}\n")
+            (d / "memory.stat").write_text(stat)
+            u = self.read()
+            self.assertEqual((u["file_bytes"], u["in_use_bytes"]), (reclaimable, 19 * GIB - (reclaimable or 0)))
+        # an empty slice that has read files for a day admits a job of nearly its whole size (2026-12-19: refused at 30 of 32)
+        (d / "memory.stat").write_text(f"file {16 * GIB}\nslab_reclaimable {2 * GIB + GIB // 2}\n")
+        u = dict(self.read(), avail_bytes=60 * GIB)
+        self.assertFalse(jobs.slice_admission(u, 30, "32G")["refuse"])
+        self.assertTrue(jobs.slice_admission(u, 32, "32G")["refuse"])
+
     def test_a_fresh_job_s_age_declared_size_and_own_use(self):
         up = float(Path("/proc/uptime").read_text().split()[0])
         self.systemctl(f'case "$*" in *Environment*) printf "Id=shoal-a.service\\nActiveEnterTimestampMonotonic={int((up - 20) * 1e6)}'
@@ -599,7 +616,7 @@ class Admission(RunCase):
         # real use still refuses, and the text names the cache
         rc, calls, out, _ = self.run_with(usage(12, live_high_gib=18, file_gib=2), memory_gib=10, name="suite3")
         self.assertEqual(rc, 5, out)
-        self.assertIn("holds 10.0 GiB of its MemoryHigh 18.0 GiB, plus 2.0 GiB of page cache it reclaims first", out)
+        self.assertIn("holds 10.0 GiB of its MemoryHigh 18.0 GiB, plus 2.0 GiB of file cache it reclaims first", out)
 
     def test_admitted_when_it_fits(self):
         rc, calls, out, _ = self.run_with(usage(1.5, live_high_gib=18), memory_gib=12)
