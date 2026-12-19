@@ -905,7 +905,13 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
         cover = plans_cover(facts["queued_plans"], list(gpus.values()), now,
                             float(rec.get("plan_soon_min", cfg["plan_soon_min"])) * 60)
         plan_key = ",".join(str(p["id"]) for p in cover)
-        if not ep["model_ts"] or fp != ep["model_fp"] or now - ep["model_ts"] >= recheck \
+        prev = ep.get("verdict") or {}
+        if prev.get("model") and not cover and rec["day"]["model_calls"] >= cfg["model_calls_day"]:
+            # out of calls for today with this episode judged by a model: that verdict stands (measured 2026-12-19:
+            # seven `none` for one small GPU, then the cap, taken as unjudged and escalated at once)
+            out(f"{name}: idle since {ep['since']}; daily model-call cap reached: the verdict "
+                f"{prev['verdict']} stands")
+        elif not ep["model_ts"] or fp != ep["model_fp"] or now - ep["model_ts"] >= recheck \
                 or plan_key != ep.get("plan_skip", ""):
             live = [s for s, r in facts["roles"].items() if not r["parked"]]
             calls: list = []
@@ -937,7 +943,9 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
                 if v["verdict"] == "wake":
                     ep["wake"] = {"role": target, "t": now, "closed": ""}
             elif v["verdict"] not in ("none",) and not dry:
-                ep["acted_ts"] = ep["acted_ts"] or now  # told nobody (unjudged, no workwake, cap): the operator is the backstop
+                # told nobody (unjudged, no workwake, cap): the operator is the backstop, a whole grace after a verdict
+                # turns unjudged, whatever an earlier one of this episode did
+                ep["acted_ts"] = now if v["verdict"] == UNJUDGED != prev.get("verdict") else ep["acted_ts"] or now
             line = (f"model verdict {v['verdict']}" + (f" for {target}" if target else "")
                     + (f" ({v.get('reason')})" if v.get("reason") else "") + (". Did: " + "; ".join(done) if done else ""))
             out(f"{name}: L2 {line}")

@@ -1382,7 +1382,8 @@ must be one JSON object `{"verdict": "none"|"nudge"|"wake"|"ask_lead", "role", "
 strictly (an unknown verdict, a nudge or wake to a slug that is not a role, an `ask_lead` with no `--notify` role, a
 missing message). A refused reply, no route (a host without the CLI) or the daily call cap gives the verdict `unjudged`:
 no mail, but L4 applies after its grace unless a later evaluation says `none`, since an evaluation that did not happen says
-nothing about whether the GPUs have work. Nothing beyond the facts bundle is sent.
+nothing about whether the GPUs have work. The cap reached in an episode a model has already judged is no new verdict: the last
+one stands, with no note, until the next day's calls. Nothing beyond the facts bundle is sent.
 
 **Messages.** Role mail is a plain ledger `msg` from the system writer, kind `info`, prefixed `GPU-IDLE:`, never
 `--wake`. Under `features.workwake` the role's watcher treats it as mail (`ledger_watch.actionable` wakes only for a
