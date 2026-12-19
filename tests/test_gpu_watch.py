@@ -820,6 +820,75 @@ class QueuedPlans(Base):
         self.assertEqual(len(self.model_calls), 2)
 
 
+class WorkList(Base):
+    """`on --work-list`: the lead's ranked list reaches the model, and a change to it is a new fact."""
+    def setUp(self):
+        super().setUp()
+        self.list = T / "gpu_queue.md"
+        self.list.write_text("1. train: capture set 7, one GPU, READY\n")
+
+    def test_the_list_is_in_the_prompt_and_a_new_entry_asks_again(self):
+        self.arm("--work-list", str(self.list))
+        self.tick(NOW)
+        self.tick(L2)
+        self.assertIn("capture set 7", self.model_calls[-1][1])
+        self.tick(L2 + 660)
+        self.assertEqual(len(self.model_calls), 1)  # nothing new
+        self.list.write_text("1. evalr: score set 8, one GPU, READY\n")
+        self.tick(L2 + 1320)
+        self.assertEqual(len(self.model_calls), 2)
+        self.assertIn("score set 8", self.model_calls[-1][1])
+
+    def test_a_missing_list_is_said_and_a_long_one_is_cut(self):
+        self.list.unlink()
+        self.assertIn("does not exist yet", self.arm("--work-list", str(self.list)))
+        self.assertIn("did not read", gw.work_list(self.rec()))
+        self.list.write_text("x" * (gw.WORK_LIST_MAX + 5))
+        self.assertTrue(gw.work_list(self.rec()).endswith("(cut here)"))
+
+    def test_no_list_changes_nothing(self):
+        self.arm()
+        self.tick(NOW)
+        self.tick(L2)
+        self.assertNotIn('"ready_work"', self.model_calls[-1][1])
+        self.assertEqual(gw.fingerprint({"roles": {}}), gw.fingerprint({"roles": {}, "ready_work": ""}))
+
+
+class ModelHost(Base):
+    """`[gpu_watch] model_host`: the call is made by another pool host's `gpu-watch ask`."""
+    def call(self, stdout, rc=0, route={"ssh": "other"}):
+        import routes as rt
+        seen, usage = [], {}
+
+        def run(argv, **k):
+            seen.append((argv, k.get("input")))
+            return subprocess.CompletedProcess(argv, rc, stdout, "far side said no")
+        with mock.patch.object(rt, "route", lambda h: route), mock.patch.object(rt, "ssh_argv", lambda r: ["ssh", "other"]), \
+                mock.patch.object(gw.subprocess, "run", run):
+            try:
+                return gw.remote_call("host-b", "opencode/m-free", "PROMPT", 10, usage), seen, usage
+            except (matcher.Unavailable, matcher.Transient) as exc:
+                return exc, seen, usage
+
+    def test_the_prompt_goes_on_stdin_and_the_reply_and_usage_come_back(self):
+        got, seen, usage = self.call('noise\n{"text": "hi", "usage": {"cost": 0}}\n')
+        self.assertEqual((got, usage, seen[0][1]), ("hi", {"cost": 0}, "PROMPT"))
+        self.assertIn("gpu-watch", seen[0][0][-1])
+        self.assertNotIn("PROMPT", " ".join(seen[0][0]))
+
+    def test_failures_are_no_route_never_a_verdict(self):
+        self.assertIsInstance(self.call("", rc=255)[0], matcher.Unavailable)
+        self.assertIsInstance(self.call('{"error": "busy", "transient": true}', rc=1)[0], matcher.Transient)
+        self.assertIsInstance(self.call("", route=None)[0], matcher.Unavailable)
+
+    def test_ask_prints_one_json_line(self):
+        out = io.StringIO()
+        with mock.patch.object(matcher, "call_opencode", lambda m, p, w, t, usage=None: usage.update(cost=0) or f"{m}:{p}"), \
+                mock.patch.object(sys, "stdin", io.StringIO("Q")), contextlib.redirect_stdout(out):
+            self.assertEqual(gw.cmd_ask(gw_args("ask", "--model", "m")), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"text": "m:Q", "usage": {"cost": 0}})
+
+
 class NoWake(Base):
     def test_no_wake_flag(self):
         self.arm("--no-wake")
@@ -856,6 +925,11 @@ class Lifecycle(Base):
         self.assertEqual(len(exp), 1)
         self.assertEqual(exp[0]["kind"], "info")
         self.assertFalse((T / "units" / "shoal-gpu-watch.timer").exists())
+
+    def test_for_always_never_expires(self):
+        self.assertIn("until switched off", self.arm("--for", "always"))
+        self.tick(NOW + 5 * 86400, samples=False)
+        self.assertIsNotNone(self.rec())
 
     def test_parse_verdict_is_strict(self):
         slugs = {"lead", "train"}
