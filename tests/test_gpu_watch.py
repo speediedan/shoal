@@ -470,6 +470,37 @@ class Ladder(Base):
         self.assertIn("unjudged", esc[0]["text"])
         self.assertEqual(self.wakes, [])
 
+    def test_the_call_cap_keeps_the_verdict_a_model_gave(self):
+        self.set_rec(recheck_min=10)
+        self.config("[gpu_watch]\nrecheck_min = 10\nmodel_calls_day = 1\n")
+        self.replies = [NONE]
+        self.tick(L2)
+        for i in range(1, 8):
+            self.tick(L2 + i * 700)
+        self.assertEqual(len(self.model_calls), 1)
+        self.assertEqual(self.rec()["last_verdict"]["verdict"], "none")
+        self.assertEqual([m for m in self.msgs("user") if m["kind"] == "request"], [])
+
+    def test_the_call_cap_with_no_verdict_yet_is_unjudged(self):
+        self.config("[gpu_watch]\nmodel_calls_day = 0\n")
+        self.tick(L2)
+        self.assertEqual(self.rec()["last_verdict"]["verdict"], "unjudged")
+        self.tick(L2 + esc_after())
+        self.assertEqual(len([m for m in self.msgs("user") if m["kind"] == "request"]), 1)
+
+    def test_unjudged_after_a_nudge_gets_its_own_grace(self):
+        self.set_rec(recheck_min=10)
+        self.config("[gpu_watch]\nrecheck_min = 10\nmodel_calls_day = 20\n")
+        self.replies = [WAKE.replace('"wake"', '"nudge"', 1), matcher.Unavailable("x"), matcher.Unavailable("x")] + [
+            matcher.Unavailable("x")] * 20
+        self.tick(L2)
+        self.tick(L2 + esc_after() - 60)
+        self.assertEqual(self.rec()["last_verdict"]["verdict"], "unjudged")
+        self.tick(L2 + esc_after() + 60)
+        self.assertEqual([m for m in self.msgs("user") if m["kind"] == "request"], [])
+        self.tick(L2 + 2 * esc_after())
+        self.assertEqual(len([m for m in self.msgs("user") if m["kind"] == "request"]), 1)
+
     def test_a_later_none_ends_an_unjudged_verdict(self):
         self.set_rec(recheck_min=10)
         self.config("[gpu_watch]\nrecheck_min = 10\nmodel_calls_day = 20\n")
@@ -521,7 +552,7 @@ class Ladder(Base):
         for i in range(4):
             self.tick(L2 + i * 700)
         self.assertEqual(len(self.model_calls), 2)
-        self.assertIn("cap", self.rec()["last_verdict"]["reason"])
+        self.assertEqual(self.rec()["last_verdict"]["reason"], "blocked on CI")  # the last judged verdict stands
 
     def test_dedupe_same_facts_same_role(self):
         self.set_rec(recheck_min=10)
