@@ -302,6 +302,46 @@ class HolderMail(unittest.TestCase):
                                               {"to": "r", "by": "h", "kind": "info"}))
 
 
+    def test_mail_from_a_role_the_wait_names_wakes(self):
+        # a research wait whose holder text names its sender: that sender's info mail wakes it (measured 2026-12-18)
+        self.led.append("r", "state", _commit=False, state="waiting", sub="research-window",
+                        holder="h capturing the stores, then x reads them", target="time:2099-01-01T00:00:00Z")
+        from ledger import View as _View
+        v = _View(self.led, self.spec)
+        self.assertEqual(v.wait_holders("r"), ["h", "x"])
+        self.assertTrue(lw.holder_mail_wakes(v, "r", {"to": "r", "by": "h", "kind": "info"}))
+        self.assertTrue(lw.holder_mail_wakes(v, "r", {"to": "r", "by": "x", "kind": "info"}))
+        self.assertFalse(lw.holder_mail_wakes(v, "r", {"to": "*", "by": "h", "kind": "info"}), "a broadcast does not wake")
+        # a wait on a run of its own names nobody
+        self.led.append("r", "state", _commit=False, state="waiting", sub="research-proto", holder="h's stores, job cap",
+                        target="job:cap")
+        self.assertEqual(_View(self.led, self.spec).wait_holders("r"), [])
+
+    def test_a_longer_slug_does_not_name_its_prefix(self):
+        from ledger import View as _View
+        roles = [Role(slug=s, ecosystem="claude", title=s, doc=f"/x/{s}.md", fill="assigned", session=f"{s}000000-0000")
+                 for s in ("r", "lens", "lens-data")]
+        spec = ShoalSpec(sid=self.sid, dir=self.root, incarnation=1, roles=roles, features={"workwake": True},
+                         ledger={"repo": "example.invalid/x.git", "dir": self.root})
+        v = _View(self.led, spec)
+        self.assertEqual(v.roles_named("lens-data capturing; then lens reads it"), ["lens-data", "lens"])
+        self.assertEqual(v.roles_named("lens-data capturing"), ["lens-data"])
+
+    def test_wait_chain_names_a_peer_that_is_not_moving(self):
+        from ledger import View as _View
+        self.led.append("r", "state", _commit=False, state="waiting", sub="research-window", holder="h's table",
+                        target="time:2099-01-01T00:00:00Z")
+        self.led.append("h", "state", _commit=False, state="waiting", sub="research-proto", holder="its fit",
+                        target="job:fit")
+        self.assertIsNone(_View(self.led, self.spec).wait_chain("r"), "a peer running its own job is moving")
+        self.led.append("h", "state", _commit=False, state="waiting", sub="research-window", holder="x's answer",
+                        target="time:2099-01-01T00:00:00Z")
+        ch = _View(self.led, self.spec).wait_chain("r")
+        self.assertEqual(ch["peer"], "h")
+        self.led.append("h", "state", _commit=False, state="active")
+        self.assertIsNone(_View(self.led, self.spec).wait_chain("r"))
+
+
 class Cost(unittest.TestCase):
     def test_cold_wake_cost_reads_the_deduplicated_first_call(self):
         with tempfile.TemporaryDirectory() as cc:

@@ -254,9 +254,11 @@ claim on, or withdrawal of, its active item; a health wake request. **Msgs are m
 prints them, and they wake nobody unless `user` sends one with `--wake`, or a peer role sends a `request` with
 `--ack` to a role between turns (idle, or waiting): that one wakes it at once rather than at the health ladder's
 10-minute unacked-work wake (`ledger_watch.peer_request_wakes`). A working role reads it at its boundary.
-A direct msg from the role a `session-blocked` wait names (`blocked_on`) also wakes the waiter, whatever its
-kind (`ledger_watch.holder_mail_wakes`): the blocker speaks for the wait itself (measured 2026-12-10, a
-handoff mail from the blocking role never woke the waiter, and the seat had to wake it as user).
+A direct msg from a role the waiter's wait names also wakes it, whatever its kind (`ledger_watch.holder_mail_wakes`):
+the `blocked_on` role, and the roles its `holder` text names as whole slugs (`View.wait_holders`, `View.roles_named`),
+unless it waits on a run of its own (a job, a reservation, a lease, CI). The blocker speaks for the wait itself (measured
+2026-12-10, a handoff mail from the blocking role never woke the waiter, and the seat had to wake it as user; 2026-12-18,
+a deciding result sent as info to a role whose research wait named its sender sat an hour unread).
 The other direction is work too: recording a `session-blocked` wait on a role files a `request` with `--ack` from the
 waiter to that holder, once per blocked target (`worker.blocked_requests`, field `blocked`), so it wakes the holder and
 is chased while unacked; it stops being chased once the waiter no longer waits on that target (`View._still_blocked`).
@@ -1465,6 +1467,7 @@ attempt(s)"). A restart already under way (the role's restart lock) is not a fai
 | `asks-on-return` | the maintainer came back (`user-offline` off, 3 min to 12 h ago) and a role holding asks (or waiting on the maintainer) has not written since; keyed by the return. `offline off` asks each other host to wake its own roles at once; this is the fallback when a host could not be reached; not held by the settle window | wake, once a return |
 | `asks-unraised` | the maintainer is online and a role holds open asks while at a quiet boundary with no question open, 10 min after its last write (an ask recorded before a CI wait otherwise showed as needs-you with nothing to answer); keyed by its asks, so a new ask raises again. The wake keeps the role's recorded wait (no user-auth wait over it). Never for a headless role (Codex, Muse: no question tool; its asks are answered from the Asks view) | wake, again at 120 min |
 | `hold-long` (`blockers`) | a `hold:` blocker kept past `hold_page_min` since it first blocked the item; keyed by item and first time | wake at sighting (convert it to an ask or a checkable blocker), page 240 later |
+| `wait-chain` | a waiting role names a peer (`View.wait_chain`) that is itself neither active nor waiting on a run of its own; keyed by the peer's state event, so a new stall is news again; `show` prints a `WAIT CHAIN` line | page the operator seat once both have stood 30 min (measured 2026-12-15 to 12-18: 118 role-hours of waits on peers, 42 of them on a stalled peer) |
 
 **Wakes held for a person at the session.** A detached watcher never delivers onto a person: it holds new events
 while an interactive client is attached to an exec session (Codex, Muse: one owner per session), or while a Claude

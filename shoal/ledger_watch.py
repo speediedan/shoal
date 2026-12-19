@@ -250,16 +250,15 @@ def peer_request_wakes(view: View, slug: str, m: dict) -> bool:
 
 
 def holder_mail_wakes(view: View, slug: str, m: dict) -> bool:
-    """A direct msg from the role this one waits on wakes it (measured 2026-12-10: jlens-research sat in a
+    """A direct msg from a role this one waits on wakes it (measured 2026-12-10: jlens-research sat in a
     session-blocked wait on looped-lens while looped-lens's mail handing it the next item never woke it, and
-    the seat had to `msg --wake` as user). The blocker speaks for the wait itself, so kind and ack do not
-    matter; a broadcast does not wake, and neither does the holder's mail to a role waiting on something else."""
+    the seat had to `msg --wake` as user). The roles waited on are the `blocked_on` role and those the wait's `holder`
+    names (`View.wait_holders`; measured 2026-12-18: a deciding result sent as info to a role whose research wait named
+    its sender sat an hour unread). The blocker speaks for the wait itself, so kind and ack do not matter; a broadcast
+    does not wake, and neither does the holder's mail to a role waiting on a run of its own or on something else."""
     if m.get("to") != slug or m.get("by") in ("user", "shoal") or m.get("by") == slug:
         return False
-    st = view.role_state(slug) or {}
-    if st.get("state") != "waiting" or st.get("sub") != "session-blocked":
-        return False
-    return str(st.get("blocked_on") or "").split(":", 1)[0] == m.get("by")
+    return m.get("by") in view.wait_holders(slug)
 
 
 def time_wait_idle(view: View, slug: str) -> bool:
@@ -280,8 +279,8 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
     offer while it is idle or in a `time:` wait with no job running (`time_wait_idle`), or a `--now` offer from user, a change to
     its ACTIVE item, board candidates when idle with nothing queued, or a health wake
     request. Msgs are mail (read by `shoal next`), except a `user` msg sent `--wake`, a peer's ack-requested
-    request to a role between turns (peer_request_wakes), and a direct msg from the role a session-blocked
-    wait names (holder_mail_wakes)."""
+    request to a role between turns (peer_request_wakes), and a direct msg from a role its wait names
+    (holder_mail_wakes)."""
     out = []
     workwake = bool((getattr(spec, "features", {}) or {}).get("workwake")) if spec is not None else False
     idle = view.is_idle(slug) if workwake else True
