@@ -496,7 +496,8 @@ shoal standby tick --dry-run                     # what the next check would do:
 - A reservation is taken all or nothing: a request waits holding nothing (`pool status` lists it as `waiting ...,
   holding nothing (<why>)`), then takes every device at once; a device another live reservation holds is never
   granted again, whichever role asks. `pool reserve` prints `RESERVE-WAITING <id>` when it has to wait; `pool release
-  <id>` cancels it, and its `pool reserve` exits `RESERVE-CANCELLED`. A reservation whose `--until` passed, or whose
+  <id>` cancels it, and its `pool reserve` exits `RESERVE-CANCELLED`. A request whose process ended is dropped, its owner is told, and the
+  same request filed again within 30 min keeps its place. A reservation whose `--until` passed, or whose
   holder died, is kept while a job placed in it still runs (`kept while <unit> runs` in `pool status`).
 - Waiting requests on a host are granted in line, first filed first, each waiting only for those ahead of it that
   want any of the same (`gpus:N` competes with every GPU request); `pool status` numbers them (`waiting 1. <id>`).

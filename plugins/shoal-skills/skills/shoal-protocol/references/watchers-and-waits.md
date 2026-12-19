@@ -84,7 +84,9 @@ would sit ahead of CI builds (2026-11-08: a CI GPU held for six hours ahead of t
 
 - Take one with `shoal pool reserve --host <host> --resources gpu@<uuid>|gpus:N|cpu-heavy --for <shoal>/<you> --until
   <ISO|job:<name>>`, if your grants allow it; otherwise the operator does. It is all or nothing: the request holds nothing until
-  every device is free (`RESERVE-WAITING <id>`).
+  every device is free (`RESERVE-WAITING <id>`). Start it with `setsid nohup ... &` and wait on `resv:<id>`: it outlives a wake
+  that stops your session, but a command chained behind it does not. If it is lost all the same, you are told: file the
+  same request again within 30 min and it keeps its place.
 - Release it, or drop a request you no longer need, with `shoal pool release <id> --host <host>`, as soon as the research is done:
   its devices are out of everyone's CI.
 - Requests are granted in line (`pool status` numbers them). Only the operator reorders it: ask, rather than cancel and file

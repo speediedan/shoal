@@ -533,6 +533,70 @@ class AllOrNothing(unittest.TestCase):
         self.assertIn("abandoned", gone[0]["released"])
         self.assertNotIn("rW", self.h.records())
 
+    def test_a_lost_request_filed_again_keeps_its_place_and_its_owner_is_told(self):
+        """A waiting request ends with its process (a session stopped for a wake): its owner hears it, and the same
+        request filed again takes the old place, once; another owner's or another size's does not."""
+        pr, t = self.h.pr, time.time()
+        with pr._locked():
+            pr._save({"rW": {"id": "rW", "for": "resvtest/r", "until": "job:x", "state": "waiting", "want": "gpus:1",
+                             "pid": self._dead_pid(), "pid_start": "", "host": "testhost", "queued_ts": t - 900}})
+        import pool_cli
+        with patch.object(pool_cli, "_tell_role") as told, patch.object(pr, "_emit") as ev:
+            pr.expire()
+        self.assertEqual([c.args[:2] for c in told.call_args_list], [("resvtest", "r")])
+        self.assertIn("rW", told.call_args.args[2])
+        self.assertEqual(ev.call_args.args[1], "reservation-lost")
+
+        def place(owner, want, now=t):
+            rec = {"for": owner, "want": want, "queued_ts": t}
+            return pr._take_place(rec, now), rec["queued_ts"]
+        self.assertEqual(place("resvtest/other", "gpus:1"), ("", t))
+        self.assertEqual(place("resvtest/r", "gpus:2"), ("", t))
+        self.assertEqual(place("resvtest/r", "gpus:1", t + pr.LOST_KEEP_MIN * 60 + 60), ("", t))
+        self.assertEqual(place("resvtest/r", "gpus:1"), ("rW", t - 900))
+        self.assertEqual(place("resvtest/r", "gpus:1"), ("", t), "once")
+
+    def test_a_cancelled_request_keeps_no_place(self):
+        pr = self.h.pr
+        with pr._locked():
+            pr._save({"rC": {"id": "rC", "for": "resvtest/r", "until": "job:x", "state": "cancelling", "want": "gpus:1",
+                             "pid": self._dead_pid(), "pid_start": "", "host": "testhost", "queued_ts": 1.0}})
+        import pool_cli
+        with patch.object(pool_cli, "_tell_role") as told:
+            pr.expire()
+        told.assert_not_called()
+        self.assertEqual(pr._lost(time.time()), [])
+
+    def test_a_request_whose_reader_went_away_keeps_its_place(self):
+        """The far side of a lost ssh client: its next progress line finds no reader."""
+        pr = self.h.pr
+        self.h.outside_hold("GPU-big", "a"), self.h.outside_hold("GPU-small", "b")
+
+        def gone(_text):
+            raise BrokenPipeError
+        import pool_cli
+        with patch.object(pool_cli, "_tell_role") as told, self.assertRaises(BrokenPipeError):
+            pr.reserve("gpus:1", "resvtest/r", "job:x", progress=gone)
+        self.assertEqual(self.h.records(), {})
+        self.assertEqual([r["for"] for r in pr._lost(time.time())], ["resvtest/r"])
+        told.assert_called_once()
+
+    def test_a_request_under_nohup_outlives_a_hangup(self):
+        h = self.h
+        h.outside_hold("GPU-big", "a"), h.outside_hold("GPU-small", "b")
+        old = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # what nohup does, inherited by the child
+        try:
+            p = h.reserve_cli("gpus:1")
+        finally:
+            signal.signal(signal.SIGHUP, old)
+        wait_for(lambda: any("held by" in str(r.get("waiting")) or "0 free" in str(r.get("waiting"))
+                             for r in h.records().values()))
+        p.send_signal(signal.SIGHUP)
+        time.sleep(1.0)
+        self.assertIsNone(p.poll())
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=30), 3)
+
     def test_a_rehold_for_a_reservation_released_meanwhile_releases_its_new_hold(self):
         """A role released its reservation while a sweep re-held it: the re-hold's new holder stayed on the card
         with no record for about 7 minutes, blocking the next request."""
