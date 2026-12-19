@@ -176,6 +176,11 @@ def step(e: dict, force: bool = False, dry_run: bool = False) -> str:
     st = e.setdefault("handover_state", {})
     k = context_k(e)
     label = e.get("label") or e["session"][:8]
+    if st.get("step") == "launching":
+        waits = _cut_short(e, st, label, dry_run)
+        if waits is not None:
+            return waits
+        st = e.setdefault("handover_state", {})  # nothing was launched: start the handover again
     if st.get("step") == "reset":
         if k is not None and k < lim:
             e.pop("handover_state", None)  # the new session is under its limit: the handover is complete
@@ -232,26 +237,86 @@ def step(e: dict, force: bool = False, dry_run: bool = False) -> str:
     return ""
 
 
-def _reset(e: dict, label: str, dry_run: bool) -> str:
-    """Reset the seat onto its start doc: a new conversation whose first message is the doc, the old one retired."""
-    if dry_run:
-        return f"{label}: would reset onto {e['doc']}"
-    st = e.setdefault("handover_state", {})
-    from backends import UnsupportedError, get as get_backend
+LAUNCH_SETTLE_S = 60   # a launch cut short can still list its new session this long after it began
+LAUNCH_OWNER_S = 600   # and the process that marked it is given this long to finish
+
+
+def mark_launch(e: dict) -> bool:
+    """Save, before a replacement is launched, that this process is about to launch one. The registry names the new
+    session only once the old one is verified stopped, about 25 s later: a feeder restarted in between (an upgrade does
+    that) found the seat still past its limit and launched a second one, and both ran as the seat (measured 2026-12-19).
+    False when the saved entry moved on, or another process's launch is marked: launch nothing then."""
+    import ui_herdr
+    now = next((x for x in ui_herdr.load_standalone(raw=True) if not x.get("host") and x.get("label") == e.get("label")
+                and (x.get("harness"), x.get("session")) == (e.get("harness"), e.get("session"))), None)
+    if now is None or _launching(now.get("handover_state") or {}):
+        return False
+    e["handover_state"] = {"step": "launching", "at": now_iso(), "from": e.get("job") or e["session"][:8],
+                           "pid": os.getpid()}
+    return ui_herdr.update_standalone(e, {"handover_state": e["handover_state"]})
+
+
+def _alive(pid) -> bool:
     try:
-        prompt = RESUME.format(doc=e["doc"]) + (RESUME_WAITERS.format(waiters=", ".join(waiters(e))) if waiters(e) else "")
-        out = get_backend(e["harness"]).reset(e["session"], prompt, label=label)
-    except UnsupportedError as exc:
-        st["stalled"] = now_iso()
-        return f"{label}: reset unsupported ({exc}); reset it by hand on {e['doc']}"
-    except Exception as exc:  # noqa: BLE001
-        return f"{label}: reset FAILED ({str(exc)[:120]}); retried later"
-    old = e.get("job") or e["session"][:8]
+        os.kill(int(pid), 0)
+    except (TypeError, ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _launching(st: dict) -> bool:
+    """Is the process that marked this launch still at it?"""
+    return (st.get("step") == "launching" and not st.get("failed")
+            and _age_h(st.get("at", "")) * 3600 < LAUNCH_OWNER_S and _alive(st.get("pid")))
+
+
+def _cut_short(e: dict, st: dict, label: str, dry_run: bool) -> str | None:
+    """A launch was marked and never recorded. Its process may still be at it: wait. Otherwise take over the session it
+    started, or, when it started none, return None: the caller begins again."""
+    if _launching(st):
+        return ""
+    from backends import get as get_backend
+    try:
+        out = get_backend(e["harness"]).adopt(e["session"], label, st.get("at", ""), dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001 - never launch another while the first is unknown
+        return f"{label}: a handover was cut short at {st.get('at')} and its new session could not be looked up ({str(exc)[:120]})"
+    if out:
+        return f"{label}: {out['did']}" if dry_run else _record(e, label, st.get("from", ""), out)
+    if _age_h(st.get("at", "")) * 3600 < LAUNCH_SETTLE_S:
+        return ""
+    e.pop("handover_state", None)
+    return None
+
+
+def _record(e: dict, label: str, old: str, out: dict) -> str:
     e["session"], e["job"] = out["session"], out.get("job") or ""
     e["handover_state"] = {"step": "reset", "at": now_iso(), "from": old}
     if out.get("still_live"):
         e["handover_state"]["still_live"] = out["still_live"]  # shown by --list until someone stops them
     return f"{label}: handed over: {out['did']}"
+
+
+def _reset(e: dict, label: str, dry_run: bool) -> str:
+    """Reset the seat onto its start doc: a new conversation whose first message is the doc, the old one retired."""
+    if dry_run:
+        return f"{label}: would reset onto {e['doc']}"
+    before = dict(e.get("handover_state") or {})
+    if not mark_launch(e):
+        return f"{label}: its saved entry changed, or another handover of it is running: not reset"
+    old = e["handover_state"]["from"]
+    from backends import UnsupportedError, get as get_backend
+    try:
+        prompt = RESUME.format(doc=e["doc"]) + (RESUME_WAITERS.format(waiters=", ".join(waiters(e))) if waiters(e) else "")
+        out = get_backend(e["harness"]).reset(e["session"], prompt, label=label)
+    except UnsupportedError as exc:
+        e["handover_state"] = dict(before, stalled=now_iso())
+        return f"{label}: reset unsupported ({exc}); reset it by hand on {e['doc']}"
+    except Exception as exc:  # noqa: BLE001
+        e["handover_state"]["failed"] = True  # the next pass takes over what it may have launched, else retries
+        return f"{label}: reset FAILED ({str(exc)[:120]}); retried later"
+    return _record(e, label, old, out)
 
 
 def tick(dry_run: bool = False) -> list[str]:

@@ -90,6 +90,11 @@ shoal ui handover --list                                          # every saved 
   In `auto` mode it resets a Claude seat past its limit and idle at its prompt (no turn running, and no background task
   beyond its waiters or tasks proven over) on its doc as it stands; it advises only when the doc fails the contract, and
   resets once it meets it.
+- **A reset cut short.** The feeder marks the entry (`handover_state.step = launching`, with its pid) before it launches the
+  new session, and names that session in the registry only once the old one is stopped. A feeder restarted in between, by an
+  upgrade for instance, takes over the session already launched instead of launching a second one (measured 2026-12-19: two
+  sessions ran as one operator seat). When none was launched, the reset begins again after a minute. A hand-run
+  `shoal handoff` sets the same mark, so the feeder leaves the seat alone until that command ends.
 - **`advise` mode** stops after the advice, and you reset by hand. So do Muse, Codex and opencode seats in `auto`, whose
   reset is not automatic yet.
 - **A failing doc** three hours after the advice shows as `STALLED` in `--list`.
