@@ -520,6 +520,8 @@ shoal standby tick --dry-run                     # what the next check would do:
   enough free there for the role's request (one GPU when it has none). The health wake `capacity-freed` names the
   host, how many freed and which reservation or lease holder ended; the role decides. Not for the host where its
   own request waits (the pool grants it there in order), nor for its own `resv:` target ending (`wait-resolved`).
+- A role asleep on something else while a reservation of its own was granted is woken once (`grant-idle`) when the
+  GPUs have done nothing since the grant, about 5 min after it.
 - Lease scope: a local CPU suite takes `--lease cpu-light` (`--needs cpu --cpu-light`), which yields to
   CI; CPU work that must hold the host takes `--lease cpu-heavy` (`--needs cpu --cpu-heavy`); a bare
   `--cpu-heavy` on the helper also reserves every GPU. Both flags need `--place auto|<host>`; a job without it

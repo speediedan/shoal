@@ -1128,6 +1128,16 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   reservation or lease holder ended, and how many stand free; the watcher delivers it with room past the offline
   banner (`ledger_watch.FACT_WAKES`). The role decides: reserve and re-point its wait, or keep it. With no role in
   a research wait, the pool is not read and the readings are dropped.
+- **A granted reservation nobody uses** (`health.grant_idle`). A grant wakes its owner only when the owner's wait names
+  that request. A role that waited on something else, or whose launcher had died, slept on while its cards stood reserved
+  and unused (measured 2026-12-19: two 32 GB cards for 6 minutes, with a line behind them). The quorum reads the pool
+  while a local role is waiting or idle, and raises `grant-idle` for a held reservation of such a role whose GPUs were
+  all idle (`gpu_watch.gpu_idle`: measured utilization under 5% and under 1 GiB of memory used) in every reading since
+  the grant: at least two readings 2 min apart, and 4 min after the grant (10 min while the role waits on a `job:`, which
+  may still be preparing on the CPU). It wakes once per reservation and is not held by `wake_gap_min`. One busy reading
+  ends it for that reservation (`grant_idle` in the quorum state): a card that falls idle after use is the GPU watch's
+  matter, and so is a reservation first read more than 10 min after its grant. The wake names the reservation, the host,
+  who waits behind it and the release command.
 - **Research reservations** (`shoal/pool_reserve.py`). `shoal pool reserve [--host H] --resources
   gpu@<uuid>,...|gpus:N|cpu-heavy --for <shoal>/<role> --until <ISO|job:NAME> [--note] [--timeout-min M]` takes
   the leases on H with the helper's background-holder mode (`--hold --pidfile`): one hold per device (a
@@ -1447,6 +1457,7 @@ sent an `unacked-work` wake 2 s later, and two sessions held the role). The new 
 | `unacked-work` | an unacknowledged operational request in any status, an offer to an idle role, a `--now` offer, or an outstanding wake request | wake 10, wake 30, page 60 (no page for a role's request whose recipient has written to its sender since, unlinked) |
 | `wait-resolved` | a checkable wait target is no longer pending, or every reservation a research wait on a `time:` target names in its holder has ended (`state.named_ended`); a `job:` wait whose job ended while the role's other jobs run here names them (`jobs.running_siblings`), so the role re-points its wait | wake 15, restart 60 |
 | `capacity-freed` | a role in a GPU wait, and a device another role's reservation, a lease holder or a queued ticket held at the last run is free now on a pool host where enough stand free for its need, counting only cards as large as those on the host its own request waits on (§6, "GPU capacity freed elsewhere"); not for a role whose named reservations are all its own and granted, nor for a holder this wait was already told of on that host; keyed by role and freeing event, live while a freed device stays free; not held by `wake_gap_min` | wake at sighting, once |
+| `grant-idle` | a held pool reservation of a waiting or idle role whose GPUs were all idle in every reading since the grant (§6, "A granted reservation nobody uses"); not when its wait target is that request; keyed by reservation; not held by `wake_gap_min` | wake 4 min after the grant (10 while it waits on a job), once |
 | `wait-validity` | any CI, lease or job wait (not `upstream`, and under wait discipline not one whose target is confirmed pending), every `validity_wake_min` (default 90); the ladder is keyed by the target, so re-declaring the same wait keeps escalating | wake, wake, restart, one interval apart |
 | `lease-orphan` (when `watch_leases` is on) | a lease its provider marks `orphan` (the holder's owner is gone, such as an abandoned CI build whose container still holds the lock), one per holder, counted from when the owner ended; the provider's reaper had its window | page 30 |
 
@@ -1952,7 +1963,7 @@ The quorum's wakes follow these rules (all under `features.health`):
 | `offline_hold` | `parked-work`, `hold-long`, `blocking-unscheduled` | these do not wake while the maintainer is offline (the step waits; pages were already deferred) |
 | `rewake_min` | 720 | `parked-work` and `hold-long` wake once per item set or hold in this window; a re-opened instance on the same evidence is skipped |
 | `online_settle_min` | 20 | no health wake for this long after the maintainer comes back (`offline off` already woke every role holding asks) |
-| `wake_gap_min` | 30 | at least this long between two health wakes of one role (`capacity-freed` excepted: a freed GPU may be taken within minutes, and each freeing event wakes a role once) |
+| `wake_gap_min` | 30 | at least this long between two health wakes of one role (`capacity-freed` and `grant-idle` excepted: a freed GPU may be taken within minutes and a reserved one is kept from others, and each event or grant wakes a role once) |
 | `wake_off` | none | conditions that never wake, only page (for example `["parked-work", "hold-long"]`) |
 | `detach_cards` | on | while the maintainer is offline, a role card's native client left attached past 60 min (`{"after_min": N}`; 15 min for a Claude context restart at 1.3x its limit, and online too 15 min after the page that says so) is ended with SIGTERM, so the wakes or the restart it holds go through; recorded as a msg to `user`. Only a client whose parents reach the role's card (its observer or `shoal view`) is touched (§7, "A card's client left attached") |
 | `stale_upkeep` | on | respawn an idle Claude worker that runs an older Claude Code than the installed one (no turn); report a busy one once per version. An old worker's updater keeps reinstalling the current version, and each reinstall restarts the background service and drops attached clients ([`handover.md`](handover.md), "Related upkeep") |

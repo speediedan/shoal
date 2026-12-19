@@ -438,8 +438,9 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
 
 
 # health wakes whose facts the role decides on: delivered with room for them, past the offline banner and the SHOAL-WAKE
-# prefix that fill the usual 160 characters (capacity-freed: what freed, on which host, how many are free there)
-FACT_WAKES = ("capacity-freed",)
+# prefix that fill the usual 160 characters (capacity-freed: what freed, on which host, how many are free there;
+# grant-idle: which reservation, where, and how to give it back)
+FACT_WAKES = ("capacity-freed", "grant-idle")
 
 
 def _wake_line(cond: str, text: str) -> str:
