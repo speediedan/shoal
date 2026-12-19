@@ -22,6 +22,9 @@ Grammar (every line: ts, by, type, id; the rest per type):
                                                stall-suspect|server-respawned|starved|hold
   state    state [sub holder rescan_utc monitor note session host]   row state
   system   event [note]                        ledger-init|generation-*|shoal-retired|shoal-unretired
+  capability model task result [effort deciding subject evidence note]
+                                               one sampled check of a model's work (capability.py):
+                                               result=clean|fault; by the group's assessor or user only
 
 A retired shoal's ledger is read only: `append` refuses (retirement.py writes its own last events).
 
@@ -63,7 +66,7 @@ LEDGER_DIR = config.ledger_dir()
 GIT_ENV = dict(os.environ, PATH="/usr/bin:/bin:/usr/local/bin:" + os.environ.get("PATH", ""),
                GIT_TERMINAL_PROMPT="0")
 
-TYPES = ("offer", "withdraw", "claim", "release", "done", "msg", "state", "system", "queue", "grant")
+TYPES = ("offer", "withdraw", "claim", "release", "done", "msg", "state", "system", "queue", "grant", "capability")
 QUEUE_NEXT_MAX = 3  # default length of a role's `next` list (one active item + up to N next)
 
 
@@ -568,6 +571,7 @@ class View:
         self.queues: dict[str, dict] = {}         # slug -> latest role-owned `queue` version
         self.modes: dict[str, dict] = {}          # mode name -> latest system mode event
         self.grant_events: list[dict] = []        # grant/revoke events by `user` (verified lazily, grants.py)
+        self.capability_events: list[dict] = []   # sampled checks by the assessor or `user` (capability.py)
         self.last_by: dict[str, str] = {}         # writer -> last ts
         self.violations: list[tuple[dict, str]] = []
         self.contested: dict[str, list[dict]] = {}
@@ -725,6 +729,13 @@ class View:
                     self._viol(e, f"grant event by {by}: only the maintainer grants")
                     continue
                 self.grant_events.append(e)
+            elif typ == "capability":
+                import capability as _cap
+                why = _cap.refusal(self.spec, by, str(e.get("subject") or ""), e.get("_writer_file")) or _cap.malformed(e)
+                if why:
+                    self._viol(e, why)
+                    continue
+                self.capability_events.append(e)
             elif typ == "system" and e.get("event") in ("needs-dismissed", "needs-restored"):
                 if by not in OFFER_WRITERS:
                     self._viol(e, f"{by} may not dismiss a role's needs-you")

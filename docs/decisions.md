@@ -568,3 +568,36 @@ cost: the brief offered opencode roles a background `job wait`, which that harne
 **Rejected alternatives.**
 - **Pruning sentence by sentence:** the copies and conflicts come from having four places that state rules; only one place may.
 - **Moving every rule into code:** some protect what no command sees (a start doc a stranger can use, not passing on authority).
+
+## Capability is recorded per model, by the group's assessor
+
+**Decision.** Which task kinds a model does reliably is a shared record of sampled checks: one `capability` event per
+check (model, effort, task kind, clean or fault, whether the result was deciding, the role whose work it was, evidence,
+a note), in the checking group's own ledger. Only `user` or the group's assessor (`features.capabilities.assessor`,
+its lead, the most capable model) writes one, and never on its own work. Each (model, effort, task kind) has a state by
+one rule: a fault on a deciding result narrows the kind, so every result is read by a stronger model; K clean results
+in a row (default 5) widen it to sampled, one result in M read (default 4); a later fault narrows it again; a fault
+on a result that was not deciding means every result is read until K clean in a row. `shoal capability show` reads
+the events of every group in the ledger repository. This change records and shows; enforcement at hand-out is the
+next step, after review (architecture doc, section 5, "Capability record").
+
+**Why.** One group kept this by hand in a markdown file: a scope table per role (tasks kept, tasks narrowed or
+second-read) and one line per sampled check. Its rule was to narrow a role's tasks while its work needed too much
+double-checking and widen them again once samples stayed clean. Eleven checks were written there, most of them faults
+in the work of one model run through OpenCode, the rest clean captures. The file could not be read by another group, its rule was
+applied by hand, and it was keyed on roles, which had moved between harnesses and models while the faults belonged to
+the model. Ledger events give the record the same audit trail, permissions and transport as the rest of the traffic,
+and the state follows from the events, so no reader can disagree about it.
+
+**Rejected alternatives.**
+- **A record per role:** a role changes harness and model (handoffs, quota fallback, a provider pin), so its record
+  would mix several models' evidence and lose each model's when the role moves. Keyed on the model, the evidence
+  helps any later group place that model.
+- **A separate store outside the ledgers** (a shared file or table across groups): a second transport with its own
+  writers, permissions and sync. Every group's ledger already lives in one repository, so reading all of them shares
+  the record with nothing new to keep.
+- **Any role recording checks, or a role recording its own:** the record would then say what weaker models think of
+  themselves. One writer per group, the strongest model, keeps it a second read.
+- **Enforcement now** (`offer --task` refusing a narrowed kind, `next` telling a role who reads its result): it
+  changes how work is handed out in every group that turns it on, before the rule and its defaults have been
+  reviewed against real records. It is designed and waits for that review.

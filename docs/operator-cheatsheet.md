@@ -227,6 +227,15 @@ export S=<id> SPEC=<path to the group's spec>
     shoal release --shoal $S --slug <holding-role> --item <repo>#<n> --kind handoff --to <new-role> --reason "<why>"
     ```
 
+- Record a sampled check of a model's work, and read what each model has proven (architecture doc §5, "Capability
+  record"). Only you or the group's assessor (`features.capabilities.assessor`) record, never on its own work;
+  `--deciding` marks a result that decided something, and a fault on one narrows the kind. `show` reads every group:
+
+    ```bash
+    shoal capability record --shoal $S --by <assessor|user> --subject <role> --task <kind> --result clean|fault [--deciding] --evidence <ref> --note "<what was checked>" --dry-run
+    shoal capability show [--model <m>] [--task <kind>] [--shoal $S [--all-groups]] [--json]
+    ```
+
 ## Group lifecycle
 
 - Start a group (dry-run first). `--role` is `SLUG,ECOSYSTEM,TITLE,DOC[,fill=self|assigned|none][,aux][,model=M][,effort=E]`:
