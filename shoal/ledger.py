@@ -129,15 +129,15 @@ def split_item(item: str) -> tuple[str, str]:
     return item, ""
 
 
-def item_key(item: str) -> str:
-    """Canonical matching key: lower-case, owner stripped when it is the
-    configured default owner, verb dropped. '<owner>/<repo>#600:fix' ->
-    '<repo>#600' when <owner> is the default owner."""
+def item_key(item: str, owners: dict[str, str] | None = None) -> str:
+    """Canonical matching key: lower-case, verb dropped, and the owner stripped when the bare name stands for that
+    repository: the group's own (its spec's `repos`), else the default owner's. With the default owner alone, a group
+    whose repositories belong to another owner had two keys for one item, and two roles held it at once (2026-12-19)."""
     key, _ = split_item(item)
     key = key.strip().lower()
     if "/" in key and "#" in key:
         owner, rest = key.split("/", 1)
-        if owner and owner == config.default_owner():
+        if owner and owner == config.repo_owner(rest.split("#", 1)[0], owners).lower():
             key = rest
     return key
 
@@ -560,6 +560,8 @@ class View:
         self.ledger = ledger
         self.spec = spec
         self.perms = Perms(spec)
+        self.repo_owners = config.repo_owners(getattr(spec, "repos", None))  # what a bare repository name means here
+        config.use_repos(self.repo_owners)
         self.offers: dict[str, dict] = {}       # offer id -> offer (with status)
         self.by_item: dict[str, list[dict]] = {}  # item key -> offers
         self.claims: dict[str, list[dict]] = {}   # item key -> live claims (ordered)
@@ -628,7 +630,7 @@ class View:
                     self._viol(e, f"{by} may not offer to {to}")
                     continue
                 e = dict(e, status="open")
-                key = item_key(e["item"])
+                key = self.key(e["item"])
                 if by == "user" and key in self.done:
                     # the maintainer offering a done item opens a new round of work on it (a review
                     # after another role's smoke check, 2026-10-13: the key drops the verb); a role's
@@ -637,8 +639,8 @@ class View:
                 self.offers[e["id"]] = e
                 self.by_item.setdefault(key, []).append(e)
             elif typ == "withdraw":
-                key = item_key(e.get("item", ""))
-                targets = [o for o in self.by_item.get(key, []) if o["status"] in ("open", "claimed")
+                key = self.key(e.get("item", ""))
+                targets = [o for o in self.by_item.get(key, []) if o["status"] in ("open", "claimed", "declined")
                            and (not e.get("to") or o["to"] == e.get("to"))
                            and (not e.get("re") or o["id"] == e.get("re"))]
                 if not targets:
@@ -651,7 +653,7 @@ class View:
                     o["status"] = "withdrawn"
                     o["withdrawn_by"] = by
             elif typ == "claim":
-                key = item_key(e.get("item", ""))
+                key = self.key(e.get("item", ""))
                 if not key:
                     self._viol(e, "claim without item")
                     continue
@@ -665,6 +667,8 @@ class View:
                         break
                 if addressed is None and any(o["status"] == "open" for o in self.by_item.get(key, [])):
                     addressed = next(o["to"] for o in self.by_item.get(key, []) if o["status"] == "open")
+                if addressed is None and self.declined_handoff(key, by):
+                    addressed = by
                 if not self.perms.may_claim(by, addressed, e.get("src", "")):
                     self._viol(e, f"{by} may not claim {key} (offer to {addressed})")
                     continue
@@ -678,7 +682,7 @@ class View:
                         o["status"] = "claimed"
                         o["claimed_by"] = by
             elif typ == "release":
-                key = item_key(e.get("item", ""))
+                key = self.key(e.get("item", ""))
                 mine = [c for c in self.claims.get(key, []) if c.get("_live") and c["by"] == by]
                 for c in mine:
                     c["_live"] = False
@@ -698,12 +702,16 @@ class View:
                     self.by_item.setdefault(key, []).append(o)
                 if e.get("kind") == "decline":
                     for o in self.by_item.get(key, []):
-                        if o["status"] == "claimed" and o.get("claimed_by") == by:
-                            o["status"] = "open"
-                            o.pop("claimed_by", None)
-                            o["declined_by"] = sorted(set(o.get("declined_by", []) + [by]))
+                        # a handoff to this role is over with its no: left open it kept every other role, its sender included,
+                        # off an item nobody held (2026-12-19). The maintainer's offer stays theirs to withdraw
+                        ours = o.get("src") == "handoff" and o["to"] == by and o["status"] == "open"
+                        if not ours and not (o["status"] == "claimed" and o.get("claimed_by") == by):
+                            continue
+                        o["status"] = "declined" if o.get("src") == "handoff" and o["to"] == by else "open"
+                        o.pop("claimed_by", None)
+                        o["declined_by"] = sorted(set(o.get("declined_by", []) + [by]))
             elif typ == "done":
-                key = item_key(e.get("item", ""))
+                key = self.key(e.get("item", ""))
                 self.done[key] = e
                 for t in self._transfers:
                     if t["status"] == "pending" and t["item"] == key:
@@ -763,7 +771,7 @@ class View:
                 if by not in OFFER_WRITERS:
                     self._viol(e, f"{by} may not transfer an item")
                     continue
-                key = item_key(e.get("item", ""))
+                key = self.key(e.get("item", ""))
                 for t in self._transfers:  # a later transfer of the same item replaces a pending one
                     if t["status"] == "pending" and t["item"] == key:
                         t.update(status="superseded", by_event=e["id"])
@@ -776,7 +784,7 @@ class View:
                 # verb checks the holder before it writes, so such a release answers it
                 for r in self.releases:
                     if t["status"] == "pending" and r["ts"] == t["ts"] and r["by"] == t["from"] \
-                            and item_key(r.get("item", "")) == key:
+                            and self.key(r.get("item", "")) == key:
                         _settle(t, r)
             elif typ == "system" and e.get("mode"):
                 if by not in OFFER_WRITERS:
@@ -788,10 +796,18 @@ class View:
             if len(live) > 1:
                 self.contested[key] = live
 
+    def key(self, item: str) -> str:
+        """`item_key` by this group's own repositories, whichever group the process folded last."""
+        return item_key(item, self.repo_owners)
+
+    def declined_handoff(self, key: str, slug: str) -> bool:
+        """True when `slug` declined a handoff of this item: it may still take it up, while nobody else was given it."""
+        return any(o["status"] == "declined" and o["to"] == slug for o in self.by_item.get(self.key(key), []))
+
     # -- queries
     def winner(self, key: str) -> dict | None:
         """The live claim that landed first (contested: commit order, then ts)."""
-        key = item_key(key)
+        key = self.key(key)
         live = [c for c in self.claims.get(key, []) if c.get("_live")]
         if not live:
             return None
@@ -815,6 +831,19 @@ class View:
                and o["to"] in (slug, "*") and slug not in o.get("declined_by", [])]
         return sorted(out, key=lambda o: (int(o.get("prio", DEFAULT_PRIO)), o["ts"]))
 
+    def decline_mail(self, slug: str, items: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """(role, text) for each role whose handoff `slug` is about to decline, from (item, reason) pairs. Its offer closes
+        with the decline, and the item then has neither a holder nor an offer, which only this mail says."""
+        out = []
+        for item, why in items:
+            key = self.key(item)
+            for o in self.by_item.get(key, []):
+                mine = o["status"] == "open" or o["status"] == "claimed" and o.get("claimed_by") == slug
+                if mine and o.get("src") == "handoff" and o["to"] == slug and self.perms.is_role(o["by"]):
+                    out.append((o["by"], f"{slug} declined the {key} you handed over ({o['id']}): {short(why, 200) or 'no reason given'}. "
+                                         f"It is nobody's now: claim it again, hand it to another role, or leave it on the board"))
+        return out
+
     def declined(self, slug: str, now: float | None = None) -> dict[str, dict]:
         """The items `slug` passed on that still keep it off them. A pass lapses (DECLINE_LAPSE_H by its class: a
         `blocked` pass after a day, an `out-of-lane` one after three, the rest after a week), and so does every pass
@@ -833,7 +862,7 @@ class View:
             hours = DECLINE_LAPSE_H.get(str(r.get("cls") or ""), DECLINE_LAPSE_H["*"])
             if t is not None and now - t > hours * 3600:
                 continue
-            out[item_key(r.get("item", ""))] = r
+            out[self.key(r.get("item", ""))] = r
         return out
 
     def taken(self) -> set[str]:
@@ -847,7 +876,7 @@ class View:
     def offered_open(self) -> set[str]:
         """Item keys with an open offer to anyone: already in the system, so
         never re-surfaced as a board candidate."""
-        return {item_key(o["item"]) for o in self.offers.values() if o["status"] == "open"}
+        return {self.key(o["item"]) for o in self.offers.values() if o["status"] == "open"}
 
     def last_done(self, slug: str, n: int = 3) -> list[dict]:
         ds = [d for d in self.done.values() if d["by"] == slug]
@@ -1010,12 +1039,12 @@ class View:
 
     def item_done(self, item: str) -> dict | None:
         """The `done` that resolves a blocker on `item` (BLOCKER STALE, blocked_by), or None while it is open."""
-        return self.done.get(item_key(item)) if item else None
+        return self.done.get(self.key(item)) if item else None
 
     def passed_since(self, slug: str, item: str, since: str) -> bool:
         """True when `slug` passed on `item` at or after `since`: its answer to a peer that waits on the item."""
-        key = item_key(item)
-        return any(r["by"] == slug and r.get("kind") == "decline" and item_key(r.get("item", "")) == key
+        key = self.key(item)
+        return any(r["by"] == slug and r.get("kind") == "decline" and self.key(r.get("item", "")) == key
                    and r["ts"] >= since for r in self.releases)
 
     def blocked_by(self, slug: str) -> list[dict]:
@@ -1036,7 +1065,7 @@ class View:
 
         def entry(r: str, b: str, since: str, holder: str) -> dict:
             item = b.split(":", 1)[1] if ":" in b else ""
-            w = self.winner(item_key(item)) if item else None
+            w = self.winner(self.key(item)) if item else None
             if w is not None and w.get("by") == r:
                 return {"role": r, "item": "", "own": item, "since": since, "holder": holder}
             return {"role": r, "item": item, "own": "", "since": since, "holder": holder}
@@ -1061,8 +1090,8 @@ class View:
         q = self.queues.get(slug)
         if q is None:
             return []
-        planned = {item_key(x) for x in [q.get("active") or ""] + list(q.get("next") or []) if x}
-        return sorted(item_key(c["item"]) for c in self.active(slug) if item_key(c["item"]) not in planned)
+        planned = {self.key(x) for x in [q.get("active") or ""] + list(q.get("next") or []) if x}
+        return sorted(self.key(c["item"]) for c in self.active(slug) if self.key(c["item"]) not in planned)
 
     def freeze(self) -> dict | None:
         """The live freeze mode event, or None. A freeze is a mode with an explicit end, never mail:

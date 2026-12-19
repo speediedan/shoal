@@ -3043,6 +3043,7 @@ python3 "$TESTD/test_retire_hooks.py" || fail "retirement hooks (tests/test_reti
 python3 "$TESTD/test_retire.py" || fail "staged retirement on two fake hosts: plan, steps killed anywhere, verify, grants, boards (tests/test_retire.py)"
 python3 "$TESTD/test_fill.py" || fail "capacious fill (tests/test_fill.py)"
 python3 "$TESTD/test_umbrella.py" || fail "umbrella rows (tests/test_umbrella.py)"
+python3 "$TESTD/test_item_owner.py" || fail "one key per item, and a declined handoff (tests/test_item_owner.py)"
 python3 "$TESTD/test_release_fill.py" || fail "release work first, lane work off the board (tests/test_release_fill.py)"
 python3 "$TESTD/test_handoff_respawn.py" || fail "a handoff that a background task would undo (tests/test_handoff_respawn.py)"
 check "name a start doc" $H doc-head
