@@ -1303,15 +1303,16 @@ for periods when a long queue of GPU work is expected:
 
 ```
 shoal gpu-watch on --shoal <id> [--gpus all|<uuid>,...] [--idle-min 10] [--model-min 20] [--wake-grace-min 30]
-                   [--escalate-grace-min 30] [--recheck-min 120] [--for 12h | --until ISO] [--notify <lead role>]
-                   [--no-wake] [--name NAME]
+                   [--escalate-grace-min 30] [--recheck-min 120] [--for 12h|always | --until ISO] [--notify <lead role>]
+                   [--work-list PATH] [--no-wake] [--name NAME]
 shoal gpu-watch off [--name NAME | --all]     shoal gpu-watch status [--json]     shoal gpu-watch tick [--dry-run]
 shoal gpu-watch report [--days 7] [--within-min 30] [--json]
 ```
 
 `on` arms a set of THIS host's GPUs for one shoal and writes the `shoal-gpu-watch` user timer (every 2 minutes,
 `gpu-watch tick`) if it is missing; `off` disarms, and removes the timer once nothing is armed. A set past its
-`--until` (default: 12 hours from arming) disarms itself on the next tick and tells the operator once. The armed sets
+`--until` (default: 12 hours from arming) disarms itself on the next tick and tells the operator once; `--for always`
+stays armed until `off`. The armed sets
 and an append-only log of everything the watch did are host state under `<data_root>/_gpu_watch/` (`sets.json`,
 `log.jsonl`). `status` shows per set: armed by and at, until, idle since, the episode's last step, holders, the last
 verdict, and today's counts and spend per model. `tick --dry-run` prints what it would do and sends nothing, calls no
@@ -1331,6 +1332,13 @@ leave the episode as it is. Busy is per GPU (2 consecutive busy samples; a singl
 nothing): a GPU of the episode that gets busy leaves it (`gpu-busy` in the log) and the rest stay on the ladder, the
 episode ends `busy` only when every GPU in it is busy, and a busy GPU outside the episode never hides an idle one
 beside it (an `all` set on a host whose second card runs a job still sees the idle card).
+
+**The work list.** The facts say what each role waits on, not what GPU work is left, so a model that reads them alone finds
+every waiting role legitimately blocked: 204 evaluations in a week of real use led to no mail and no wake while cards sat
+idle. `--work-list PATH` names a text file the lead keeps, ranked, one entry a line: owner, GPUs it needs, size, ready or
+what it waits on. It is read anew for each evaluation (its first 12,000 characters), a change to it is a new fact, and the
+model then wakes the owner of the highest ready entry that fits the idle GPUs. A list that does not read is said to the
+model, never taken as empty. Arm GPUs that some work needs together as one set: the model sees only its own set's idle cards.
 
 **The ladder.** No assumed backoff: each step is driven by how long the set has been idle and by whether the facts
 changed. Thresholds are `[gpu_watch]` defaults that `on` flags override per set.
@@ -1388,7 +1396,8 @@ free-model users (the matcher) can call it too. `opencode` is looked up on PATH,
 most once per 6 hours per host for this. The reply
 must be one JSON object `{"verdict": "none"|"nudge"|"wake"|"ask_lead", "role", "reason", "message"}`, validated
 strictly (an unknown verdict, a nudge or wake to a slug that is not a role, an `ask_lead` with no `--notify` role, a
-missing message). A refused reply, no route (a host without the CLI) or the daily call cap gives the verdict `unjudged`:
+missing message). A host without the CLI can name a pool host that has it, `[gpu_watch] model_host`: the call then runs
+there (`gpu-watch ask`, the prompt on stdin, over the host's route). A refused reply, no route (a host without the CLI) or the daily call cap gives the verdict `unjudged`:
 no mail, but L4 applies after its grace unless a later evaluation says `none`, since an evaluation that did not happen says
 nothing about whether the GPUs have work. The cap reached in an episode a model has already judged is no new verdict: the last
 one stands, with no note, until the next day's calls. Nothing beyond the facts bundle is sent.

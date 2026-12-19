@@ -156,7 +156,9 @@ End it with `shoal maintenance off --server <host>`, then wake any role that did
 
 When GPU work is expected to keep a host busy for hours, arm the idle-GPU watch on that host:
 `shoal gpu-watch on --shoal <id> --for 12h --notify <lead role>` (`--gpus <uuid>,...` for some of its GPUs,
-`--no-wake` to never wake a role). It treats a GPU held by a lease yet idle like an unheld one, mails the holder or
+`--no-wake` to never wake a role, `--for always` to keep it on). Give it `--work-list <path>`, a ranked text list the lead
+keeps of the GPU work still to run (owner, GPUs, ready or what it waits on): without one the model sees only waiting roles
+and finds nobody to tell. Arm cards that some work needs together as one set. It treats a GPU held by a lease yet idle like an unheld one, mails the holder or
 the owner of a reservation waiting elsewhere first, asks a budgeted model only after `--model-min`, and wakes a role
 only after that model found runnable work the mailed role left alone. Its routine notes to you are async info
 prefixed `GPU-WATCH:`; only `GPU-WATCH ESCALATE:` (a request, at most once per idle episode) needs you: the steps did
