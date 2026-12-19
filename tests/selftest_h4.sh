@@ -307,6 +307,7 @@ python3 "$TESTD/test_psi_guard.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$T
 python3 "$TESTD/test_gpu_watch.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_gpu_watch.py"; fail "the opt-in idle-GPU watch: tiers, backoff, caps, no wakes by default (tests/test_gpu_watch.py)"; }
 python3 "$TESTD/test_standby.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_standby.py"; fail "the standby operator seat: one takeover for a real outage, none for a short, flapping or own one (tests/test_standby.py)"; }
 python3 "$TESTD/test_job_host_paths.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_host_paths.py"; fail "a job's status files on its own host (tests/test_job_host_paths.py)"; }
+python3 "$TESTD/test_job_account.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_account.py"; fail "a job runs on its role's account (tests/test_job_account.py)"; }
 python3 "$TESTD/test_job_status.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_status.py"; fail "job status lists running and recent jobs (tests/test_job_status.py)"; }
 python3 "$TESTD/test_job_alert.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_alert.py"; fail "job alerts: scanner, wrapper, JOB-ALERT wait and the watcher's wake (tests/test_job_alert.py)"; }
 python3 "$TESTD/test_job_result_hook.py" 2>&1 | tail -1 | grep -qx OK ||{ python3 "$TESTD/test_job_result_hook.py"; fail "a job unit's result hook survives a reload on every launch path (tests/test_job_result_hook.py)"; }

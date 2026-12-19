@@ -2175,6 +2175,14 @@ default `~/.codex`).
   turn) runs with the overlay of the account that holds it; a new session starts in the account it was made for
   (`backends.get(ecosystem, account)`); a reset keeps its account. The default account's environment drops any variable
   naming another account, so a command run from inside a second account's session still reaches the default's.
+- **Jobs run in the account of the role that starts them.** systemd starts a unit without the caller's environment, so a
+  provider CLI called inside a job used to run on the default account whatever the role was on (2026-12-19: about 1,000
+  `claude -p` calls from one role's jobs took an account with no session on it to 97% of its 5 h window). `job run` now
+  passes the session's account variables (`accounts.unit_env`), home-relative so they hold on another host and in a placed
+  request; `--env` still names another. The launch line, the job record and `job status` say it (`accounts=claude:<name>`)
+  on a host with more than one account of a provider. `shoal accounts` lists the job units calling a provider's CLI right
+  now, under the account each one spends (`accounts.job_callers`, this host's processes): such calls may leave no
+  transcript, so they are invisible to a search for sessions.
 - **Usage.** Each declared Claude or Codex account is a usage provider of its own, by name (`claude-2`), read with its
   own sign-in; `usage_providers` lists each declared account after its provider. The credential override
   (`SHOAL_USAGE_CLAUDE_OAUTH_TOKEN`) is the default account's only.

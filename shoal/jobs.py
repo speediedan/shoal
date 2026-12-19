@@ -65,11 +65,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "telemetry"))
 
+import accounts  # noqa: E402
 import config  # noqa: E402
 from roles import data_dir, state_dir  # noqa: E402
 
 # Environment a job inherits (systemd-run --user starts from the manager's env, not the
-# caller's). Credentials are deliberately not in this list: pass them with --env.
+# caller's). Credentials are deliberately not in this list: pass them with --env. The caller's account selection is
+# added by cmd_run (accounts.unit_env), so it also travels to another host and with a placed request.
 PASS_ENV = ("PATH", "HOME", "USER", "LANG", "VIRTUAL_ENV", "PYTHONPATH", "HF_HOME", "IT_CACHE",
             "VENV_BASE", "CUDA_VISIBLE_DEVICES", "UV_CACHE_DIR", "PIP_CACHE_DIR", "TMPDIR",
             "GH_TOKEN_FILE")
@@ -1416,7 +1418,7 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
              "-p", f"WorkingDirectory={cwd}",
              "-p", f"StandardOutput=append:{rp['log']}", "-p", f"StandardError=append:{rp['log']}"]
     rargv += unit_limits(a, JOBS_SLICE if slice_sh else "") + result_hook(rp["result"])
-    for kv in a.env or []:
+    for kv in accounts.expand_unit_env(a.env or [], home or "~"):
         rargv += ["-E", kv]
     rargv += ["/bin/bash", "-c", inner, "shoal-job"] + cmd
     launch = " ".join(shlex.quote(x) for x in rargv)
@@ -1440,7 +1442,8 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
             "started_utc": now_iso(), "host": host, "log": rp["log"], "rc_file": rp["rc"],
             "memory_high": a.memory_high, "memory_max": a.memory_max, "class": getattr(a, "job_class", "ci"),
             "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
-            "slice": _slice_meta(a, high, mx, swap) if slice_sh else {}, "boot_id": boot_id, **_fit_meta(a)}
+            "slice": _slice_meta(a, high, mx, swap) if slice_sh else {}, "boot_id": boot_id, **_accounts_meta(a),
+            **_fit_meta(a)}
     if spec:
         meta["alert"] = spec
     with open(p["meta"], "w") as fh:
@@ -1448,7 +1451,7 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
     if os.path.exists(p["alert_seen"]):
         os.remove(p["alert_seen"])
     _emit(a.sid, a.slug, "job-start", f"{unit} on {host} {' '.join(cmd)[:100]}")
-    print(f"JOB-STARTED {unit} on {host} log={host}:{rp['log']}\n"
+    print(f"JOB-STARTED {unit} on {host} log={host}:{rp['log']}{_accounts_text(meta)}\n"
           f"follow with (background command, re-arm freely): "
           f"{config.cli()} job wait --shoal {a.sid} --slug {a.slug} --name {a.name}")
     return 0
@@ -1471,6 +1474,7 @@ def cmd_run(a) -> int:
         print("ERROR: --threads takes 0 (leave OMP_NUM_THREADS alone) or a positive number")
         return 1
     a.thread_mode = thread_choice(a)
+    a.env = accounts.unit_env() + list(a.env or [])  # the role's own account; an --env names another (the last wins)
     _view = None
     try:  # a freeze (before a restart or maintenance window) starts no new jobs
         from ledger import Ledger, View
@@ -1816,7 +1820,7 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
     for k in PASS_ENV:
         if os.environ.get(k):
             argv += ["-E", f"{k}={os.environ[k]}"]
-    for kv in a.env or []:
+    for kv in accounts.expand_unit_env(a.env or []):
         argv += ["-E", kv]
     argv += wrapper + cmd
     if a.dry_run:
@@ -1844,13 +1848,13 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
             "started_utc": now_iso(), "log": p["log"], "rc_file": p["rc"],
             "memory_high": a.memory_high, "memory_max": a.memory_max, "class": getattr(a, "job_class", "ci"),
             "no_swap": bool(getattr(a, "no_swap", False)), "swap_reason": getattr(a, "swap_reason", ""),
-            "slice": _slice_meta(a, high, mx, swap) if slice_name else {}, **_fit_meta(a)}
+            "slice": _slice_meta(a, high, mx, swap) if slice_name else {}, **_accounts_meta(a), **_fit_meta(a)}
     if spec:
         meta["alert"] = spec
     with open(p["meta"], "w") as fh:
         json.dump(meta, fh, indent=1)
     _emit(a.sid, a.slug, "job-start", f"{unit} {' '.join(cmd)[:120]}")
-    print(f"JOB-STARTED {unit} log={p['log']}\n"
+    print(f"JOB-STARTED {unit} log={p['log']}{_accounts_text(meta)}\n"
           f"follow with (background command, re-arm freely): "
           f"{config.cli()} job wait --shoal {a.sid} --slug {a.slug} --name {a.name}")
     return 0
@@ -2145,6 +2149,17 @@ def _critical_text(meta: dict) -> str:
     return f" CRITICAL ({meta['critical']})" if meta.get("critical") else ""
 
 
+def _accounts_meta(a) -> dict:
+    got = accounts.unit_accounts(a.env or [])
+    return {"accounts": got} if got else {}
+
+
+def _accounts_text(meta: dict) -> str:
+    """` accounts=claude:<name>`: what a provider CLI called in this job spends ("" where no provider has two)."""
+    got = meta.get("accounts") or {}
+    return " accounts=" + ",".join(f"{p}:{n}" for p, n in sorted(got.items())) if got else ""
+
+
 def _swap_text(meta: dict) -> str:
     """` swap=off (<why>)` for a job recorded with MemorySwapMax=0, else ""."""
     if not meta.get("no_swap"):
@@ -2211,7 +2226,7 @@ def cmd_status(a) -> int:
                        if m.get("placement") else "")
             pr = st.get("pressure") or {}
             print(f"{m['unit']}{where}: {st.get('ActiveState', 'unreachable')}{' THROTTLED' if pr.get('throttled') else ''} "
-                  f"rc={st.get('rc') or '-'} started={m['started_utc']}{granted}{_swap_text(m)}{_critical_text(m)} :: {' '.join(m['cmd'])[:80]}"
+                  f"rc={st.get('rc') or '-'} started={m['started_utc']}{granted}{_swap_text(m)}{_critical_text(m)}{_accounts_text(m)} :: {' '.join(m['cmd'])[:80]}"
                   + (f"\n    {pressure_text(pr)}" if pr and st.get("ActiveState") == "active" else "")
                   + _status_alerts(m, st.get("alerts") or []))
             continue
@@ -2227,7 +2242,7 @@ def cmd_status(a) -> int:
                    if m.get("placement") else "")
         pr = pressure_of(st.get("ControlGroup", "")) if st.get("ActiveState") == "active" else {}
         print(f"{m['unit']}: {st.get('ActiveState', '?')}/{st.get('SubState', '?')}{' THROTTLED' if pr.get('throttled') else ''} "
-              f"rc={rc} started={m['started_utc']}{granted}{_swap_text(m)}{_critical_text(m)} :: {' '.join(m['cmd'])[:80]}"
+              f"rc={rc} started={m['started_utc']}{granted}{_swap_text(m)}{_critical_text(m)}{_accounts_text(m)} :: {' '.join(m['cmd'])[:80]}"
               + (f"\n    last: {last}" if last else "") + (f"\n    {pressure_text(pr)}" if pr else "")
               + _status_guard(a.sid, m, st)
               + _status_alerts(m, job_alerts(a.sid, m["unit"], m)))
