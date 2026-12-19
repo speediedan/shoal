@@ -144,6 +144,11 @@ class Backend:
         after its advise step and a reset by hand stays possible."""
         raise UnsupportedError(f"{self.ecosystem}: no reset yet (a new session from the start doc, by hand)")
 
+    def adopt(self, session: str, label: str, since: str, dry_run: bool = False) -> dict:
+        """The rest of a `reset` that was cut short after its launch: the new session named `label` started at or after
+        `since` (UTC, to the second), with the old one retired, in `reset`'s form. {} when it started none."""
+        return {}
+
     def prune(self, session: str, job: str = "", mode: str = "purge", dry_run: bool = False) -> str:
         """Remove an OLD incarnation from the harness's own session listing, so retired sessions stop piling up there
         (docs/handover.md, "Pruning old incarnations"). `mode` is `purge` (remove) or `archive` (hide, recoverable);
@@ -1526,6 +1531,29 @@ class ClaudeBackend(Backend):
         did = f"new job {new[:8]} ({name}); stopped {old or '-'}"
         return {"session": new, "job": new[:8], "did": did + (f"; STILL LIVE: {', '.join(live)}" if live else ""),
                 "still_live": live}
+
+    def adopt(self, session: str, label: str, since: str, dry_run: bool = False) -> dict:
+        import calendar
+        import time as _time
+        rows = self._agents(include_stopped=True)
+        old = [str(h.get("id")) for h in claude_holders(rows, session) if h.get("id")]
+        start = calendar.timegm(_time.strptime(since, "%Y-%m-%dT%H:%M:%SZ"))
+
+        def created(r) -> float:  # the job's own record: the listing's startedAt moves when a stopped job is resumed
+            m = re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", str(_state_of(str(r.get("id"))).get("createdAt") or ""))
+            return (calendar.timegm(_time.strptime(m.group(), "%Y-%m-%dT%H:%M:%S")) if m
+                    else float(r.get("startedAt") or 0) / 1000)
+        new = sorted((r for r in rows if r.get("id") and r.get("name") == label and str(r["id"]) not in old
+                      and created(r) >= start), key=lambda r: (bool(r.get("pid")), created(r)))
+        if not new:
+            return {}
+        job = str(new[-1]["id"])
+        did = f"job {job} ({label}), launched by a handover that was cut short; stopped {', '.join(old) or '-'}"
+        if dry_run:
+            return {"session": "", "job": "", "did": f"would take over {did}"}
+        live = self.retire(old) if fake_sessions() is None else []
+        return {"session": str(new[-1].get("sessionId") or job), "job": job,
+                "did": f"took over {did}" + (f"; STILL LIVE: {', '.join(live)}" if live else ""), "still_live": live}
 
     def retire(self, jobs: list[str], verify_s: float = RETIRE_VERIFY_S) -> list[str]:
         """Stop every job and verify that none comes back: the background service can respawn a stopped job's worker

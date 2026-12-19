@@ -3961,4 +3961,6 @@ survived the stop for one wake and held the next ones for 28 min). A saved stand
 `waiters`, `shoal ui handover <label> --waiter <command>`, such as an operator seat's own mail watch script): they count
 as waiters for its wakes (`handover._pseudo` passes them to `deliver`, whose note then names them) and for its context
 handover's idle check (`handover.idle_row`, through `work_holds`), so the reset stops them with the old job and asks the
-new session to arm them again (2026-12-09: an operator seat's watcher kept it from a handover at 634k against 500k).
+new session to arm them again (2026-12-09: an operator seat's watcher kept it from a handover at 634k against 500k). The reset marks the
+entry before it launches (`handover.mark_launch`), and a pass that finds a mark whose process is gone takes over the session that
+was launched (`Backend.adopt`) instead of launching a second (2026-12-19: an upgrade restarted the feeder between the two).

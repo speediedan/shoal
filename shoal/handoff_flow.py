@@ -457,6 +457,8 @@ def standalone_handoff(a, entry: dict, doc: str, eco: str, deadline: float, prep
     for h in dict.fromkeys(x for x in (entry["harness"] if entry["harness"] == "claude" else "", eco) if x):
         # every CLI the stop and the launch run, before anything stops (an update in progress is waited for, bounded)
         backends.harness_exe(ECOSYSTEM_TOOLS.get(h, h))
+    if not handover.mark_launch(dict(original)):  # the feeder's automatic handover leaves the seat alone while this runs
+        raise HandoffError("the seat's automatic handover is launching its replacement now; no second one started")
     note(f"2/3 Checkpoint verified; retiring the old {entry['harness']} session")
     stopped = park.stop_session(seat)
     note(stopped)

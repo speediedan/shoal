@@ -1811,6 +1811,57 @@ A.mode = "off"
 with contextlib.redirect_stdout(io.StringIO()):
     handover.cmd_handover(A)
 assert ui_herdr.load_standalone(raw=True)[0]["handover"] == "off"
+# a handover cut short between its launch and its record (2026-12-19: an upgrade restarted the feeder there, the new
+# feeder launched a second session, and two ran as the seat): the next pass takes over the session already launched
+import backends, datetime as _dt
+os.environ["SHOAL_FAKE_CONTEXT"] = json.dumps({"seat": 620000})
+old = {"id": "fe5e7000", "sessionId": "fe5e7000-0000", "tempo": "idle", "inFlight": {}, "name": "seat", "startedAt": 1000}
+earlier = {"id": "0ld00001", "sessionId": "0ld00001-0000", "name": "seat", "startedAt": 500}
+def listed(*rows):
+    os.environ["SHOAL_FAKE_SESSIONS"] = json.dumps({"claude": [old, earlier, *rows], "opencode": {}})
+def seat_at(age_s, pid, **st):
+    at = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=age_s)
+    ui_herdr.save_standalone([{"harness": "claude", "session": "fe5e7000-0000", "job": "fe5e7000", "label": "seat", "doc": doc,
+        "handover": "auto", "handover_state": {"step": "launching", "at": at.strftime("%Y-%m-%dT%H:%M:%SZ"), "from": "fe5e7000",
+                                               "pid": pid, **st}}])
+    return {"id": "ad0b7000", "sessionId": "ad0b7000-0000", "pid": 11, "tempo": "active", "inFlight": {}, "name": "seat",
+            "startedAt": (at.timestamp() + 2) * 1000}
+saved = lambda: ui_herdr.load_standalone(raw=True)[0]
+launches = []
+_reset0 = backends.ClaudeBackend.reset
+def _counted(self, *a, **k):
+    launches.append(saved()["handover_state"])
+    return _reset0(self, *a, **k)
+backends.ClaudeBackend.reset = _counted
+GONE = 2 ** 22 + 5  # above the kernel's largest pid
+listed(seat_at(20, GONE))
+notes = handover.tick()
+assert any("took over job ad0b7000" in n and "stopped fe5e7000" in n for n in notes) and not launches, (notes, launches)
+assert (saved()["job"], saved()["session"], saved()["handover_state"]["step"]) == ("ad0b7000", "ad0b7000-0000", "reset"), saved()
+# its process still runs: left to it
+listed(seat_at(20, os.getpid()))
+assert handover.tick() == [] and saved()["handover_state"]["step"] == "launching" and not launches
+# it started nothing: a moment's grace (the launch may still be listed), then the handover begins again, marked first
+seat_at(20, GONE); listed()
+assert handover.tick() == [] and not launches
+seat_at(90, GONE)
+assert any("handed over: fake new job" in n for n in handover.tick()) and len(launches) == 1, launches
+assert launches[0]["step"] == "launching" and launches[0]["pid"] == os.getpid(), launches
+# a launch that raised is looked up too, though its process lives on
+listed(seat_at(20, os.getpid(), failed=True))
+assert any("took over job ad0b7000" in n for n in handover.tick()) and len(launches) == 1
+# a reset that raises is marked as failed, for the next pass
+def _raises(self, *a, **k): raise RuntimeError("no id in the output")
+backends.ClaudeBackend.reset = _raises
+seat_at(90, GONE); listed()
+assert any("reset FAILED" in n for n in handover.tick()) and saved()["handover_state"]["failed"] is True, saved()
+backends.ClaudeBackend.reset = _reset0
+# two processes: the one that read the entry before the other's mark launches nothing
+seat_at(5, os.getpid())
+stale = dict(saved()); stale.pop("handover_state")
+assert "not reset" in handover._reset(stale, "seat", False)
+ui_herdr.save_standalone([{"harness": "claude", "session": "fe5e7000-0000", "job": "fe5e7000", "label": "seat", "doc": doc,
+                           "handover": "off"}])
 # a doc that meets its contract: past the limit and idle, auto resets at once with no advice first (maintainer,
 # 2026-11-11: no advise-then-refresh round trip)
 os.environ["SHOAL_FAKE_CONTEXT"] = json.dumps({"seat": 620000})
