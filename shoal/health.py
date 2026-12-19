@@ -20,6 +20,8 @@ boundary), so a new instance restarts the ladder and one instance never escalate
   capacity-freed     a GPU another role's reservation, a lease or a queued ticket held is free now on a pool  wake@0
                      host, with enough free there for a local role in a GPU wait (once per freeing event; not
                      held by wake_gap_min)
+  grant-idle         GPUs a pool reservation holds for a sleeping role have done nothing since the grant  wake@0 (once a
+                     reservation; not held by wake_gap_min)
   asks-on-return     the maintainer came back; a role holding asks has not written since    wake@3 (once a return)
                      (or one waiting on the maintainer)
   blocker-resolved   a next item's role or provider blocker cleared                         wake@0
@@ -127,6 +129,8 @@ LADDERS = {
     # GPU capacity a role in a GPU wait could use freed elsewhere on the pool (capacity_freed): news for the role to
     # judge, once per freeing event; a role that lets it pass keeps its wait
     "capacity-freed": [(0, "wake")],
+    # GPUs granted to a role that sleeps on something else and have not been used since (grant_idle): once a reservation
+    "grant-idle": [(0, "wake")],
     "watcher-dead": [(10, "wake"), (40, "page")],
     # an interactive client attached to an exec session (a native view opened from the role's card and left open) holds
     # every wake its watcher would deliver, rightly, but silently: one page per hold (2026-11-22: a user offer sat 6 h)
@@ -253,7 +257,7 @@ ONLINE_SETTLE_MIN = 20
 WAKE_GAP_MIN = 30
 # news that spoils: a GPU freed now may be taken by the next request in minutes, so its wake is not held by the gap
 # (each freeing event wakes a role at most once, which is its rate limit)
-GAP_EXEMPT = ("capacity-freed",)
+GAP_EXEMPT = ("capacity-freed", "grant-idle")
 REARM_RETRY_MIN = 15
 RETURN_GRACE_MIN = 3     # `offline off`'s own wake goes first on its host
 RETURN_WINDOW_MIN = 720  # a return older than this is not news to a role that has not written since
@@ -1848,6 +1852,84 @@ def capacity_freed(spec: ShoalSpec, view, state: dict, probes: dict | None = Non
     return out
 
 
+GRANT_IDLE_MIN = 4       # minutes after the grant in which a launcher starts and loads its model unremarked
+GRANT_IDLE_JOB_MIN = 10  # the same while the role waits on a job, which may still be preparing on the CPU
+GRANT_IDLE_GAP_MIN = 2   # two idle readings at least this far apart: one reading can fall between two loads
+
+
+def grant_idle(spec: ShoalSpec, view, state: dict, probes: dict | None = None) -> list[dict]:
+    """`grant-idle`: a pool reservation of a sleeping local role was granted, and every GPU it holds has been idle in
+    every reading since. A grant wakes a role only when its wait names that request (`wait-resolved`); one that waits on
+    something else, or whose launcher died, slept on while the cards stood reserved and unused (measured 2026-12-19: two
+    32 GB cards, 6 minutes, with a line behind them).
+
+    Once per reservation, and only before its first use: a card seen busy once ends the watch of that reservation
+    (`grant_idle.used`), since a card that falls idle later is the GPU watch's matter. A device without a measured
+    utilization is never read as idle (`gpu_watch.gpu_idle`), and an unread host changes nothing."""
+    import pool_reserve
+    from gpu_watch import gpu_busy, gpu_idle
+    from state import read_wait
+    cands = {}
+    for role in spec.roles:
+        if not role.session or not is_local(role, spec):
+            continue
+        st = view.role_state(role.slug) or {}
+        if st.get("state") != "waiting" and not view.is_idle(role.slug):
+            continue  # at work: its turn may be about to start the load
+        w = read_wait(spec.sid, role.slug) or {}
+        cands[f"{spec.sid}/{role.slug}"] = (role.slug, str(w.get("target") or st.get("target") or "")
+                                            if st.get("state") == "waiting" else "")
+    if not cands:
+        return []  # the marks stand: a role that wakes and sleeps again is not told of the same grant twice
+    probes = pool_probes() if probes is None else probes
+    marks = state.setdefault("grant_idle", {})
+    now, live, out = iso(), set(), []
+    unread = False
+    for host, p in sorted(probes.items()):
+        if (p or {}).get("error") or not isinstance((p or {}).get("gpus"), list):
+            unread = True
+            continue
+        gpus = {str(g.get("uuid")): g for g in p["gpus"] if isinstance(g, dict)}
+        for r in p.get("reservations") or []:
+            if not isinstance(r, dict) or not r.get("alive", True) or pool_reserve.state_of(r) != "held":
+                continue
+            rid, devs = str(r.get("id")), [str(d.get("uuid")) for d in r.get("devices") or [] if isinstance(d, dict)]
+            granted = age_min(str(r.get("granted_utc") or ""))
+            if not devs or granted is None or not str(r.get("for") or "").startswith(spec.sid + "/"):
+                continue
+            live.add(rid)
+            # first read long after the grant (every role was at work, or shoal was just updated): what happened before
+            # is unknown, so nothing is said of it
+            m = marks.setdefault(rid, {} if granted <= GRANT_IDLE_JOB_MIN else {"used": now})
+            if m.get("used"):
+                continue
+            if any(gpu_busy(gpus.get(u) or {}) for u in devs):
+                marks[rid] = {"used": now}
+                continue
+            if not all(gpu_idle(gpus.get(u) or {}) for u in devs):
+                continue  # unmeasured
+            m.setdefault("idle_since", now)
+            slug, target = cands.get(str(r["for"]), ("", ""))
+            if not slug or target == f"resv:{rid}":  # its own wait tells it of the grant
+                continue
+            least = GRANT_IDLE_JOB_MIN if target.startswith("job:") else GRANT_IDLE_MIN
+            if granted < least or (age_min(m["idle_since"]) or 0.0) < GRANT_IDLE_GAP_MIN:
+                continue
+            behind = [str(q.get("for") or "?") for q in p.get("reservations") or [] if isinstance(q, dict)
+                      and q.get("alive", True) and pool_reserve.state_of(q) == "waiting"]
+            out.append({"slug": slug, "condition": "grant-idle", "key": f"grant:{rid}", "since": str(r["granted_utc"]),
+                        "first_seen": True,
+                        "detail": f"your reservation {rid} on {host} was granted at {r['granted_utc']} and its {len(devs)} "
+                                  f"GPU(s) have done nothing in the {granted:.0f} min since"
+                                  + (f"; waiting behind it: {', '.join(dict.fromkeys(behind))}" if behind else "")
+                                  + f". Your {'wait on ' + target if target else 'sleep status'} does not cover it: start "
+                                  f"the load, or give the cards back (`shoal pool release {rid} --host {host}`)"})
+    if not unread:
+        for gone in [k for k in marks if k not in live]:
+            del marks[gone]
+    return out
+
+
 def rearm_watcher(spec: ShoalSpec, role, state: dict, dry_run: bool = False) -> str:
     """Re-arm a dead DETACHED ledger-watch from the quorum, with no model turn: Claude `--wake direct`,
     opencode `send:` and muse/codex `exec:` watchers run setsid-detached, so shoal can start one as well as
@@ -2979,6 +3061,10 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         conds += capacity_freed(spec, view, state)
     except Exception as exc:  # noqa: BLE001 - a pool read never breaks a health run
         acts.append(("health", "capacity-freed", f"skipped ({str(exc)[:80]})"))
+    try:
+        conds += grant_idle(spec, view, state)
+    except Exception as exc:  # noqa: BLE001 - a pool read never breaks a health run
+        acts.append(("health", "grant-idle", f"skipped ({str(exc)[:80]})"))
     if not dry_run and is_local_any(spec) and health_cfg(spec).get("context_snapshot", True):
         try:
             # one context-cost snapshot per host per UTC day (context_cost.py): the first run after midnight writes it

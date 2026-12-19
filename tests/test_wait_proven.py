@@ -359,6 +359,83 @@ class CapacityFreed(unittest.TestCase):
         self.assertEqual(ledger_watch._wake_line("parked-work", text), f"HEALTH parked-work: {text[:159]}…")
 
 
+class GrantIdle(unittest.TestCase):
+    """A role asleep on something else is told once that its reservation was granted and stands unused (measured
+    2026-12-19: two cards held 6 min with no job, a line behind them)."""
+    RID = "r12190100-aaaa"
+
+    def setUp(self):
+        import health
+        self.health = health
+        role = lambda s: types.SimpleNamespace(slug=s, session="sess-" + s, server="")  # noqa: E731
+        self.spec = types.SimpleNamespace(sid="example", roles=[role("role"), role("peer")], home="")
+        self.st = {"state": "waiting", "target": "time:2099-01-01T00:00:00Z"}
+        self.view = types.SimpleNamespace(role_state=lambda s: self.st if s == "role" else {"state": "active"},
+                                          is_idle=lambda s: s == "role" and self.st["state"] == "idle")
+        self.state = {}
+        for p in (patch.object(health, "is_local", return_value=True), patch.object(state, "read_wait", return_value={})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def pool(self, used=(), granted=6, owner="example/role", **kw):
+        p = probe(["GPU-a0", "GPU-a1"], res=[resv(self.RID, owner, "GPU-a0", "GPU-a1", granted_utc=ago(granted), **kw),
+                                             resv("r12190200-bbbb", "other/third", state="waiting")])
+        for g in p["gpus"]:
+            g.update(utilization_pct=40.0 if g["uuid"] in used else 0.0, vram_used_mib=57.0)
+        return {"hosta": p}
+
+    def run_(self, probes, first_idle=None):
+        if first_idle is not None:
+            self.state["grant_idle"][self.RID]["idle_since"] = ago(first_idle)
+        return self.health.grant_idle(self.spec, self.view, self.state, probes)
+
+    def test_a_grant_unused_in_two_readings_wakes_its_sleeping_owner_once(self):
+        self.assertEqual(self.run_(self.pool()), [], "one reading can fall between two loads")
+        c = self.run_(self.pool(), first_idle=3)
+        self.assertEqual([(x["slug"], x["condition"], x["key"]) for x in c], [("role", "grant-idle", f"grant:{self.RID}")])
+        for want in (self.RID, "hosta", "2 GPU(s)", "other/third", "time:2099", f"pool release {self.RID} --host hosta"):
+            self.assertIn(want, c[0]["detail"])
+        self.assertEqual(self.run_(self.pool())[0]["key"], c[0]["key"], "one instance per reservation: one wake")
+        self.assertEqual(self.health.LADDERS["grant-idle"], [(0, "wake")])
+        self.assertIn("grant-idle", self.health.GAP_EXEMPT)
+
+    def test_a_card_used_once_ends_the_watch_of_that_reservation(self):
+        self.run_(self.pool())
+        self.assertEqual(self.run_(self.pool(used=["GPU-a1"]), first_idle=3), [])
+        self.assertEqual(self.run_(self.pool()), [], "idle after use is the GPU watch's matter")
+        self.assertIn("used", self.state["grant_idle"][self.RID])
+
+    def test_a_reservation_first_read_long_after_its_grant_is_left_alone(self):
+        self.run_(self.pool(granted=30))
+        self.assertIn("used", self.state["grant_idle"][self.RID], "it may have been used before the first reading")
+
+    def test_who_is_not_told(self):
+        self.run_(self.pool(granted=3))
+        self.assertEqual(self.run_(self.pool(granted=3), first_idle=3), [], "a launcher has 4 min to load its model")
+        self.st["target"] = "job:prep"
+        self.assertEqual(self.run_(self.pool(granted=6)), [], "its job may still be preparing")
+        self.assertEqual(len(self.run_(self.pool(granted=11))), 1)
+        self.st["target"] = f"resv:{self.RID}"
+        self.assertEqual(self.run_(self.pool(granted=11)), [], "its own wait tells it of the grant")
+        self.st = {"state": "active"}
+        self.assertEqual(self.run_(self.pool(granted=11)), [], "at work")
+        self.st = {"state": "idle"}
+        self.assertIn("Your sleep status", self.run_(self.pool(granted=11))[0]["detail"])
+        self.assertEqual(self.run_(self.pool(granted=11, state="waiting")), [], "not granted")
+
+    def test_an_unmeasured_card_or_an_unread_host_says_nothing(self):
+        self.run_(self.pool())
+        self.assertEqual(self.run_({"hosta": {"error": "unreachable"}}, first_idle=3), [])
+        self.assertIn(self.RID, self.state["grant_idle"], "unread is not gone")
+        p = self.pool()
+        for g in p["hosta"]["gpus"]:
+            g["utilization_pct"] = None
+        self.assertEqual(self.run_(p), [])
+        self.assertEqual(len(self.run_(self.pool())), 1, "a missing metric is neither use nor idleness")
+        self.run_({"hosta": probe(["GPU-a0"])})
+        self.assertEqual(self.state["grant_idle"], {}, "an ended reservation is forgotten")
+
+
 class GpuWaitHint(unittest.TestCase):
     def test_plain_mail_to_a_research_wait_gets_the_request_hint(self):
         import ledger_cli
