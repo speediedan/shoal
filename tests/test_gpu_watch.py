@@ -455,14 +455,30 @@ class Ladder(Base):
         self.tick(L2)
         self.assertEqual(len(self.msgs("lead")), 1)
 
-    def test_invalid_json_falls_back_and_never_escalates(self):
+    def test_invalid_json_is_unjudged_and_escalates_once(self):
         self.replies = ["I think someone should use them."]
         self.tick(L2)
         self.assertEqual(self.role_msgs(), [])
         v = self.rec()["last_verdict"]
-        self.assertEqual(v["verdict"], "none")
+        self.assertEqual(v["verdict"], "unjudged")
         self.assertIn("invalid reply", v["reason"])
-        self.tick(L4)
+        self.assertEqual([m for m in self.msgs("user") if m["kind"] == "request"], [])
+        self.tick(L2 + esc_after())
+        self.tick(L2 + esc_after() + 120)
+        esc = [m for m in self.msgs("user") if m["kind"] == "request"]
+        self.assertEqual(len(esc), 1)
+        self.assertIn("unjudged", esc[0]["text"])
+        self.assertEqual(self.wakes, [])
+
+    def test_a_later_none_ends_an_unjudged_verdict(self):
+        self.set_rec(recheck_min=10)
+        self.config("[gpu_watch]\nrecheck_min = 10\nmodel_calls_day = 20\n")
+        self.replies = [matcher.Unavailable("no cli"), matcher.Unavailable("no cli"), NONE]
+        self.tick(L2)
+        self.assertEqual(self.rec()["last_verdict"]["verdict"], "unjudged")
+        self.tick(L2 + 700)
+        self.assertEqual(self.rec()["last_verdict"]["verdict"], "none")
+        self.tick(L2 + esc_after())
         self.assertEqual([m for m in self.msgs("user") if m["kind"] == "request"], [])
 
     def test_unknown_role_is_refused(self):
