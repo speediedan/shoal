@@ -145,7 +145,12 @@ generation holds it.
 - **Claims are first-landed-wins.** `claim` checks before and after its push; a loser writes
   `release --kind lost-race`.
 - **Declines are data.** `release --kind decline --reason .. --retry <condition>`; the item never
-  re-surfaces to that role.
+  re-surfaces to that role. A decline also ends a handoff made to that role: the item is free again, and mail tells
+  the sender it is nobody's. The maintainer's offer stays open until `withdraw`.
+- **One item, one key.** `item_key` drops the owner when the bare repository name stands for that repository: the one of
+  that name in the spec's `repos`, else the `default_owner`'s. So `<owner>/<repo>#<n>` and `<repo>#<n>` are one item
+  wherever it is claimed, offered or finished. The rule follows the group, through the ledger, not the host: a group whose
+  repositories belong to another owner than the host's default had two keys for one item, and two roles held it at once.
 - **Handoffs.** `release --kind handoff --to <role> [--prio N]` turns the holder's claim into an
   implicit offer to that role. It is the only way a role gives another role work.
 - **Withdrawals never end a claim.** `withdraw` takes back an open or claimed offer; a claim on it
@@ -2176,7 +2181,7 @@ generic default.
 | `psi_out` | `SHOAL_PSI_OUT` | `<data_root>/_instruments/psi_events.jsonl` |
 | `server` | `SHOAL_SERVER` | the host name |
 | `timezone` | `SHOAL_TZ` | `$TZ` or `/etc/timezone`, else UTC |
-| `default_owner` | `SHOAL_DEFAULT_OWNER` | none |
+| `default_owner` | `SHOAL_DEFAULT_OWNER` | none: the owner of a bare repository name the group's spec does not list in `repos` |
 | `azure_org`, `azure_project` | `SHOAL_AZURE_ORG`, `SHOAL_AZURE_PROJECT` | none (the pipeline sensor needs them) |
 | `worktree_root` | `SHOAL_WORKTREE_ROOT` | `<data_root>/_pool/worktrees`: where placed jobs are staged on this host |
 | `[ci_envs.<name>]` | (file only) | none: CI environments this host offers placed jobs (`python`, `repos`) |
@@ -3619,8 +3624,8 @@ tabs read the feed of the machine their space is on. Each shoal also carries its
 each from the spec, and, from this host's last digest, its items as done, open, in flight (a role's active item) and assigned
 (in a role's queue, nobody's active item). The feed never reads a board itself, so those counts are as old as the digest, and a
 host that is not the shoal's home has the links alone. The digest records each board's title, page and done count for this.
-Queue items match board items by `item_key`, which needs `default_owner` set: without it a queue item keeps its owner, and reads
-as off the board. The same match gives a role's work items their board titles; an item not in the digest has none.
+Queue items match board items by `item_key`, which needs the repository in the spec's `repos`, or `default_owner` set: without
+either a queue item keeps its owner, and reads as off the board. The same match gives a role's work items their board titles; an item not in the digest has none.
 `next_total` counts the whole queue, since the lattice draws only the first few.
 **Freshness** (`ui_status.freshness`, one rule for every view): the doc carries `fresh`, with `as_of` (when its rows' live
 state was read: the status cache's `ts`, else the harness listing the graph's own rows read), `stale_after_s`

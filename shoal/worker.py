@@ -799,6 +799,8 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
                   f"item)")
             return 4
         addressed = next((o["to"] for o in view.by_item.get(key, []) if o["status"] == "open"), None)
+        if addressed is None and view.declined_handoff(key, slug):
+            addressed = slug
         if not view.perms.may_claim(slug, addressed, ""):
             print(f"CLAIM-REFUSED {key}: {slug} may not claim "
                   f"{'an unoffered item' if addressed is None else 'an offer to ' + addressed} (nothing written)")
@@ -1120,6 +1122,8 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
             led.append(slug, "msg", _commit=False, to=to, kind="info", text=text)
     except Exception:  # noqa: BLE001 - an umbrella note never fails a queue write
         pass
+    for sender, text in view.decline_mail(slug, [(p["item"], p["note"] or p["cls"]) for p in passes]):
+        led.append(slug, "msg", _commit=False, to=sender, kind="info", text=text)
     for p in passes:
         led.append(slug, "release", _commit=False, item=item_key(p["item"]), kind="decline", cls=p["cls"],
                    suggest=p["suggest"] or None, reason=p["note"] or p["cls"])

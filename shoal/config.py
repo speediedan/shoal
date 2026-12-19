@@ -21,7 +21,7 @@ when neither is importable the file is skipped with one warning on stderr.
   psi_out        SHOAL_PSI_OUT                               <data_root>/_instruments/psi_events.jsonl
   server         SHOAL_SERVER                                this host's name
   timezone       SHOAL_TZ                                    $TZ or /etc/timezone when it is an IANA name, else UTC
-  default_owner  SHOAL_DEFAULT_OWNER                         "" (item keys keep every owner)
+  default_owner  SHOAL_DEFAULT_OWNER                         "" (item keys keep every owner but the group's own repos')
   azure_org      SHOAL_AZURE_ORG                             "" (Azure pipeline sensors and GPU share need it)
   azure_project  SHOAL_AZURE_PROJECT                         ""
   azure_projects (none)                                      [azure_project] (projects an `az-build:<id>` is looked up in)
@@ -72,6 +72,7 @@ import re
 import shlex
 import shutil
 import sys
+import threading
 
 PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(PKG_DIR)
@@ -507,6 +508,37 @@ def tzinfo():
 def default_owner() -> str:
     """The owner stripped from item keys (`<owner>/<repo>#<n>` -> `<repo>#<n>`)."""
     return str(_get("default_owner", names("DEFAULT_OWNER"), "")).lower()
+
+
+# The repositories of the group this process reads (its spec's `repos`), as {bare name: owner}: per thread, since the app's
+# server folds several groups at once, with the latest of the process for a thread that folded none
+_REPO_OWNERS: dict[str, str] = {}
+_THREAD = threading.local()
+
+
+def repo_owners(repos) -> dict[str, str]:
+    """{bare repository name: owner} of a group's `<owner>/<name>` list. A name listed under two owners stands for the
+    default owner's, if that is one of them, and else for neither ("")."""
+    out: dict[str, str] = {}
+    for r in repos or []:
+        owner, _, name = str(r).strip().partition("/")
+        if owner and name:
+            had = out.setdefault(name.lower(), owner)
+            if had.lower() != owner.lower():
+                out[name.lower()] = default_owner() if default_owner() in (had.lower(), owner.lower()) else ""
+    return out
+
+
+def use_repos(owners: dict[str, str]) -> None:
+    """Read bare repository names as this group's from here on (`ledger.View` calls it for the group it folds)."""
+    global _REPO_OWNERS
+    _REPO_OWNERS = _THREAD.owners = dict(owners)
+
+
+def repo_owner(name: str, owners: dict[str, str] | None = None) -> str:
+    """The owner a bare repository name stands for: the group's own repository of that name, else the default owner."""
+    owners = getattr(_THREAD, "owners", _REPO_OWNERS) if owners is None else owners
+    return owners.get(name.lower(), default_owner())
 
 
 def azure_org() -> str:

@@ -238,6 +238,8 @@ def cmd_claim(a) -> int:
         print(f"CLAIM-REFUSED {key}: done {view.done[key]['ts']} by {view.done[key]['by']}" + "; an issue still open with work left: ask the maintainer to offer it again (a user offer reopens a done item)")
         return 4
     addressed = next((o["to"] for o in view.by_item.get(key, []) if o["status"] == "open"), None)
+    if addressed is None and view.declined_handoff(key, by):
+        addressed = by
     if not view.perms.may_claim(by, addressed, a.src):
         print(f"CLAIM-REFUSED {key}: {by} (fill={view.perms.roles.get(by, {}).get('fill')}) may not claim "
               f"{'an unoffered item' if addressed is None else 'an offer to ' + addressed}")
@@ -289,6 +291,8 @@ def cmd_release(a) -> int:
         return 0
     ev = led.append(by, "release", item=key, kind=a.kind, reason=a.reason, retry=a.retry, to=to or None,
                     prio=(int(a.prio) if to and getattr(a, "prio", 0) else None))
+    for sender, text in (view.decline_mail(by, [(key, a.reason or "")]) if a.kind == "decline" else []):
+        led.append(by, "msg", to=sender, kind="info", text=text)
     if to:
         print(f"handed {key} to {to} (an implicit offer; {to} claims it at its next boundary, woken if idle)")
     print(f"released {key} ({a.kind}) by {by} [{ev['id']}]")

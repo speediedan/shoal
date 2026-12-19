@@ -27,7 +27,8 @@ lists it.
 - A claim you will not work this generation goes back with `release --kind handoff`, so another role can take it.
 - An item you cannot or should not work: `queue --pass <item>:<class>[:suggest=<role>]`, or `release --kind decline --reason <why>
   --retry <condition>`. Classes: `out-of-lane` (another role clearly owns it), `blocked`, `needs-maintainer`, `needs-hardware`,
-  `duplicate-or-stale`. Said nowhere, the item looks taken and comes round to every role in turn.
+  `duplicate-or-stale`. Said nowhere, the item looks taken and comes round to every role in turn. Declining a handoff ends it and
+  tells its sender; the item is then free.
 - A pass keeps the item off your candidates for a while (`blocked` a day, `out-of-lane` three days, the rest a week). If you fill
   your own queue and are short of work, those two come back as `declined-earlier` candidates in `next`.
 - Order: offers to you or `*` by priority, then, for `fill=self`, the ranked board candidates `next` shows.

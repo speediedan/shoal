@@ -52,12 +52,12 @@ def kinds() -> tuple[str, ...]:
 
 
 def _repo_num(ref: str) -> tuple[str, str] | None:
-    """(owner/repo, number) from `owner/repo#n`, `repo#n`, `owner/repo:n` or `repo:n`; a bare
-    repo takes the configured default owner. None when unparseable."""
+    """(owner/repo, number) from `owner/repo#n`, `repo#n`, `owner/repo:n` or `repo:n`; a bare repo is the group's own of
+    that name, else the configured default owner's. None when unparseable."""
     m = re.fullmatch(r"(?:([\w.-]+)/)?([\w.-]+)[#:](\d+)", (ref or "").strip())
     if not m:
         return None
-    owner = m.group(1) or config.default_owner()
+    owner = m.group(1) or config.repo_owner(m.group(2))
     return (f"{owner}/{m.group(2)}", m.group(3)) if owner else None
 
 

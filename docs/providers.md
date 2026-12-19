@@ -55,9 +55,10 @@ can resolve it without the role. Each kind resolves to `pending`, `resolved` or 
 | `time` | an ISO UTC time (`2026-11-11T02:00:00Z`; `2026-11-11 02:00` is accepted and normalized) | the clock: pending until then, resolved after. The target of a `research-window` wait, and refused on any other substate | core |
 | `resv` | a pool reservation or request id (`r<MMDDHHMM>-<hex>`, as `pool reserve` prints it and `pool status` lists it) | the reservation records of every pool host (this host's file, the others' `pool probe`): another role's reservation is pending while it stands (held, kept for a job on it, or waiting) and resolved once gone; the waiter's own request is pending until granted; not found while a pool host cannot be read is unknown | core |
 
-GitHub refs may be written `repo#n` or `repo:n` and take the configured `default_owner`; they are
-stored in the canonical `owner/repo#n` form. An unknown kind or an unparseable ref is refused when
-the wait is written, and so is a target that is already resolved.
+GitHub refs may be written `repo#n` or `repo:n` and take the owner of the group's own repository of that name
+(the spec's `repos`), else of the configured `default_owner`; they are stored in the canonical
+`owner/repo#n` form. An unknown kind or an unparseable ref is refused when the wait is written, and so
+is a target that is already resolved.
 
 Under wait discipline, a target its provider confirms pending gets no periodic `wait-validity` wake: `wait-resolved`
 wakes the role when it ends, and the wait's rescan cap still expires it. A target that reads unknown keeps the validity
