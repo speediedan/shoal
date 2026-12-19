@@ -1332,7 +1332,7 @@ changed. Thresholds are `[gpu_watch]` defaults that `on` flags override per set.
 | L1 | idle >= `idle_min` (10) | facts: pool reservations on every pool host (`pool_cli.gather`, cached 20 s), the armed shoal's role table (state, wait target, blocker, active and next items, asks, parked, last ledger event), offline mode. A factual mail where tier 1 can say something specific: the role holding an idle GPU (a reservation on this host naming the device, or a job unit `shoal-<id>-<role>-...`), the owner of a reservation WAITING on another host that the unheld idle GPUs fit (count, vendor, VRAM). The operator's note also lists the plans queued for the idle GPUs | no | no |
 | L2 | idle >= `model_min` (20) | one model evaluation over the facts, which include `queued_plans`: GPU work already queued for the set's GPUs (pool requests waiting on this host, and the lease provider's queue here, each with its role, GPUs, place in line, waiting since and expected start when known), so a card spoken for does not read as every lane blocked; `nudge`, `wake` (or a nudge with `"runnable": true`) or `ask_lead` is one async mail to the named role or the `--notify` lead. When pool requests waiting here will take every idle GPU soon (expected start, or with none known time waited, within `plan_soon_min`, 60), the verdict is `none` (tier `1 (queued plan)`) with no model call | yes, unless a queued plan covers the GPUs | no |
 | L3 | `wake_grace_min` (30) after an L2 `wake` verdict was mailed | wake that role (`health.request_wake`, condition `gpu-idle`) if it wrote nothing to the ledger since the mail, the GPUs are still idle and its session is not proven mid-turn (`health.session_between_turns`) | no | one per role per episode, `wakes_day` (2) per set |
-| L4 | `escalate_grace_min` (30) after the wake, or after an L2 verdict other than `none` when no wake applies | one `GPU-WATCH ESCALATE:` request to the operator | no | the operator, once per episode |
+| L4 | `escalate_grace_min` (30) after the wake, or after an L2 verdict other than `none` (`unjudged` included) when no wake applies | one `GPU-WATCH ESCALATE:` request to the operator | no | the operator, once per episode |
 
 A wake therefore happens only AFTER a model evaluation said one role has GPU work it can run now, that role was
 mailed and given the grace, and it did nothing: never on idle time alone. A role mid-turn holds the wake (it is
@@ -1373,15 +1373,16 @@ table's free rows (as `opencode/<name>`). The switch is recorded in `<data_root>
 use the replacement until `free_model` in the host config names another model), logged (`free-model-replaced`), and
 the operator told once with an async `GPU-WATCH:` note naming the old and new model and why, so they can update
 `free_model`. With no free replacement the free tier is skipped (`free-model-none`, said once per model) and the L2
-verdict falls back to `none`. A model the signals cannot place (no `-free` suffix, no table row) is unknown and still
+verdict is `unjudged`. A model the signals cannot place (no `-free` suffix, no table row) is unknown and still
 called. `matcher.free_replacement` takes the model, a preference list, the end-date map and cache paths, so other
 free-model users (the matcher) can call it too. `opencode` is looked up on PATH, then the configured tool PATH, then
 `~/.opencode/bin/opencode` (`matcher.opencode_bin`), since a systemd unit's PATH lacks it. `opencode models` runs at
 most once per 6 hours per host for this. The reply
 must be one JSON object `{"verdict": "none"|"nudge"|"wake"|"ask_lead", "role", "reason", "message"}`, validated
 strictly (an unknown verdict, a nudge or wake to a slug that is not a role, an `ask_lead` with no `--notify` role, a
-missing message); a refused reply or no route falls back to verdict `none` (no mail, no escalation). Nothing beyond
-the facts bundle is sent.
+missing message). A refused reply, no route (a host without the CLI) or the daily call cap gives the verdict `unjudged`:
+no mail, but L4 applies after its grace unless a later evaluation says `none`, since an evaluation that did not happen says
+nothing about whether the GPUs have work. Nothing beyond the facts bundle is sent.
 
 **Messages.** Role mail is a plain ledger `msg` from the system writer, kind `info`, prefixed `GPU-IDLE:`, never
 `--wake`. Under `features.workwake` the role's watcher treats it as mail (`ledger_watch.actionable` wakes only for a

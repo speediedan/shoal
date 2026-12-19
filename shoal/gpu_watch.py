@@ -19,7 +19,7 @@ The ladder, by how long the set has been idle (each threshold configurable, `[gp
       wake. The model is called again only when the facts' fingerprint (lane states and GPU holders, nothing that
       changes every turn) changes or `recheck_min` passes: a `none` (legitimately blocked) costs nothing more until
       something changes. A queued plan that will take the idle GPUs soon (a request waiting for them on this host)
-      is a `none` without a model call.
+      is a `none` without a model call. When no model answers, the verdict is `unjudged`: no mail, and L4 applies.
   L3  a WAKE only after a model evaluation: the role the model said has runnable GPU work was mailed, has had
       `wake_grace_min` and written nothing to the ledger since, the GPUs are still idle and it is not mid-turn. At
       most one wake per role per episode and `wakes_day` per set per day; `--no-wake` turns L3 off.
@@ -57,6 +57,7 @@ FACTS_EVERY_S = 600.0  # after L1, the pool probes and role table are re-read at
 UNIT = "shoal-gpu-watch"
 ON_CALENDAR = "*:0/2"
 VERDICTS = ("none", "nudge", "wake", "ask_lead")
+UNJUDGED = "unjudged"  # no model answered (no route, an invalid reply, the daily cap): unknown, never a `none`
 PREFIX = "GPU-IDLE:"
 NOTE = "GPU-WATCH:"
 ESCALATE = "GPU-WATCH ESCALATE:"
@@ -919,7 +920,7 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
                 v, why = {"verdict": "(dry-run: no model call)", "role": "", "reason": "", "tier": 2}, ""
             else:
                 v, why, calls = ask_model(name, spec, facts, rec.get("notify") or "", rec, cfg)
-                v = dict(v, tier=2) if v else {"verdict": "none", "role": "", "reason": why, "tier": "1 (model fallback)"}
+                v = dict(v, tier=2) if v else {"verdict": UNJUDGED, "role": "", "reason": why, "tier": "1 (model fallback)"}
             if not dry:
                 ep["model_ts"], ep["model_fp"] = now, fp
             ep["verdict"] = v
@@ -936,7 +937,7 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
                 if v["verdict"] == "wake":
                     ep["wake"] = {"role": target, "t": now, "closed": ""}
             elif v["verdict"] not in ("none",) and not dry:
-                ep["acted_ts"] = ep["acted_ts"] or now  # told nobody (no workwake, cap): the operator is the backstop
+                ep["acted_ts"] = ep["acted_ts"] or now  # told nobody (unjudged, no workwake, cap): the operator is the backstop
             line = (f"model verdict {v['verdict']}" + (f" for {target}" if target else "")
                     + (f" ({v.get('reason')})" if v.get("reason") else "") + (". Did: " + "; ".join(done) if done else ""))
             out(f"{name}: L2 {line}")
