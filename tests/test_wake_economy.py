@@ -341,6 +341,27 @@ class HolderMail(unittest.TestCase):
         self.led.append("h", "state", _commit=False, state="active")
         self.assertIsNone(_View(self.led, self.spec).wait_chain("r"))
 
+    def test_wait_chain_leaves_a_peer_its_own_clock(self):
+        from ledger import View as _View
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def chain(due_min):
+            self.led.append("h", "state", _commit=False, state="waiting", sub="research-window", holder="its check",
+                            target="time:" + ts(now + dt.timedelta(minutes=due_min)))
+            return _View(self.led, self.spec).wait_chain("r")
+        self.led.append("r", "state", _commit=False, state="waiting", sub="research-window", holder="h's table",
+                        target="time:2099-01-01T00:00:00Z")
+        self.assertIsNone(chain(30), "its own check is due soon: it wakes itself")
+        self.assertEqual(chain(600)["peer"], "h", "a check set for much later hides nothing")
+        view = _View(self.led, self.spec)
+        view.states["h"] = dict(view.states["h"], ts=ts(now - dt.timedelta(minutes=50)),
+                                target="time:" + ts(now - dt.timedelta(minutes=7)))
+        view.states["r"] = dict(view.states["r"], ts=ts(now - dt.timedelta(minutes=50)))
+        view.last_by["h"] = ts(now - dt.timedelta(minutes=50))
+        self.assertEqual(view.wait_chain("r")["since"], ts(now - dt.timedelta(minutes=7)), "counted from the due time")
+        view.last_by["h"] = ts(now - dt.timedelta(minutes=2))
+        self.assertEqual(view.wait_chain("r")["since"], ts(now - dt.timedelta(minutes=2)), "a msg it wrote is movement")
+
 
 class Cost(unittest.TestCase):
     def test_cold_wake_cost_reads_the_deduplicated_first_call(self):

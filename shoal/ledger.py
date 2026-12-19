@@ -957,16 +957,29 @@ class View:
         out += [r for r in self.roles_named(str(st.get("holder") or ""), but=slug) if r not in out]
         return out
 
+    CHAIN_CLOCK_MAX_MIN = 120  # a peer that set itself a check this soon is moving; one set for tomorrow is not
+
     def wait_chain(self, slug: str) -> dict | None:
         """The first peer `slug` waits on (wait_holders) that is itself not moving: not active, and not waiting on a
         run of its own. {peer, peer_state, since} with `since` the later of the two state writes, else None (measured
-        2026-12-15 to 12-18: 118 role-hours of waits on peers, 42 of them while the named peer was stalled itself)."""
+        2026-12-15 to 12-18: 118 role-hours of waits on peers, 42 of them while the named peer was stalled itself).
+        A peer waiting for a `time:` of its own wakes itself then: until it is due, when that is soon
+        (CHAIN_CLOCK_MAX_MIN), it is moving, and after it `since` counts from the due time. Anything the peer wrote
+        since its state counts as movement too. Measured 2026-12-18 and 12-19: the first two pages were both false, one
+        a minute before the peer's own check, the other while the peer, woken by it, was sending its result."""
         mine = self.states.get(slug) or {}
         for p in self.wait_holders(slug):
             ps = self.states.get(p) or {}
             if not ps or ps.get("state") == "active" or (ps.get("state") == "waiting" and str(ps.get("target") or "").startswith(self.OWN_RUN_TARGETS)):
                 continue
-            return {"peer": p, "peer_state": ps, "since": max(str(mine.get("ts") or ""), str(ps.get("ts") or ""))}
+            moved = [str(mine.get("ts") or ""), str(ps.get("ts") or ""), self.last_by.get(p, "")]
+            kind, _, due = str(ps.get("target") or "").partition(":")
+            if ps.get("state") == "waiting" and kind == "time" and due:
+                if iso() < due <= iso(utcnow() + datetime.timedelta(minutes=self.CHAIN_CLOCK_MAX_MIN)):
+                    continue
+                if due <= iso():
+                    moved.append(due)
+            return {"peer": p, "peer_state": ps, "since": max(moved)}
         return None
 
     def current_queue(self, slug: str) -> dict | None:
