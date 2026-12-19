@@ -470,6 +470,7 @@ shoal maintenance off --server <host>            # (also ends at --until); a tes
 shoal job run --shoal $S --slug <role> --name <job> --class research --place auto -- <cmd>   # runs inside it
 shoal gpu-watch on --shoal $S --for 12h --notify <lead>   # opt-in idle-GPU watch on THIS host (all GPUs)
 shoal gpu-watch on --shoal $S --gpus <uuid>,<uuid> --name <set> --no-wake   # some GPUs; never wake a role
+shoal gpu-watch on --shoal $S --for always --notify <lead> --work-list <path>   # until off; wakes owners of ready work
 shoal gpu-watch status                           # per set: idle since, last step, holders, verdict, today's spend
 shoal gpu-watch report --days 7                  # which steps were followed by busy GPUs, spend, wakes, idle minutes
 shoal gpu-watch tick --dry-run                   # what the next tick would do: nothing sent, no model call
