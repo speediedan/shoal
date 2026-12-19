@@ -424,14 +424,16 @@ class WatcherWakes(Base):
         self.assertEqual(self.wakes(), [])
 
 
-class OwnJobFailWakes(Base):
-    """A role's own job that failed while its wait names another one (ledger_watch.own_job_fail_wakes)."""
+class OwnJobEndWakes(Base):
+    """A role's own job that ended while its wait names another one (ledger_watch.own_job_end_wakes)."""
 
     class View:
-        def __init__(self, events=(), state="waiting", idle=False):
+        def __init__(self, events=(), state="waiting", idle=False, peers=()):
             self.ledger = mock.Mock(sid=SID)
             self.ledger.events.return_value = list(events)
             self._state, self._idle = {"state": state}, idle
+            self.states = {SLUG: self._state, "other": {"state": "active"}, **{p: {"state": "waiting"} for p in peers}}
+            self._peers = peers
 
         def role_state(self, slug):
             return self._state
@@ -439,19 +441,37 @@ class OwnJobFailWakes(Base):
         def is_idle(self, slug):
             return self._idle
 
-    def ended(self, rc=1, ago=600, name=NAME, slug=SLUG):
-        """Record a job of `slug` that ended `ago` seconds before self.now."""
+        def wait_holders(self, slug):
+            return [SLUG] if slug in self._peers else []
+
+    def ended(self, rc=1, ago=600, name=NAME, slug=SLUG, host=""):
+        """Record a job of `slug` that ended `ago` seconds before self.now; on `host`, only its record is here."""
         unit = jobs.unit_name(SID, slug, name)
         p = jobs.paths(SID, unit)
         os.makedirs(p["sdir"], exist_ok=True)
         Path(p["meta"]).write_text(json.dumps({"unit": unit, "slug": slug, "name": name, "log": "/x.log",
-                                               "started_utc": "2026-12-17T11:04:48Z"}))
-        Path(p["rc"]).write_text(f"{rc}\n")
+                                               "started_utc": "2026-12-17T11:04:48Z", "host": host}))
         self.now = time.time()
+        if host:
+            self.away[unit] = (self.now - ago, str(rc))
+            return
+        Path(p["rc"]).write_text(f"{rc}\n")
         os.utime(p["rc"], (self.now - ago, self.now - ago))
 
+    def setUp(self):
+        super().setUp()
+        self.away, self.reads = {}, []
+        ledger_watch._REMOTE_OVER.clear()
+
+        def ends(host, prefix, window_s, **kw):
+            self.reads.append((host, prefix))
+            return dict(self.away)
+        p = mock.patch.object(jobs, "remote_ends", side_effect=ends)
+        p.start()
+        self.addCleanup(p.stop)
+
     def wakes(self, target="job:other", **kw):
-        return ledger_watch.own_job_fail_wakes(self.View(**kw), SLUG, target, now=self.now)
+        return ledger_watch.own_job_end_wakes(self.View(**kw), SLUG, target, now=self.now)
 
     @staticmethod
     def wrote(ts, by=SLUG):
@@ -490,6 +510,85 @@ class OwnJobFailWakes(Base):
     def test_a_job_of_a_role_whose_slug_begins_with_this_one_is_not_this_role_s(self):
         self.ended(slug=f"{SLUG}-data", name="x")
         self.assertEqual(self.wakes(), [])
+
+    def test_a_good_end_wakes_the_role_only_while_a_peer_waits_on_it_and_after_the_longer_grace(self):
+        self.ended(rc=0, ago=900)
+        self.assertEqual(self.wakes(), [])
+        w = self.wakes(peers=("wsl",))
+        self.assertEqual([k for k, _ in w], [f"jobend:{UNIT}@2026-12-17T11:04:48Z"])
+        self.assertIn("JOB-ENDED job:chain (exit 0", w[0][1])
+        self.assertIn("wsl waits on you", w[0][1])
+        self.assertEqual(self.wakes(peers=("wsl",), target=f"job:{NAME}"), [])
+        self.assertEqual(self.wakes(peers=("wsl",), events=self.wrote(self.now - 600)), [])
+        self.ended(rc=0, ago=400)
+        self.assertEqual(self.wakes(peers=("wsl",)), [])
+
+    def test_a_job_on_another_host_counts_and_is_not_asked_about_once_over(self):
+        self.ended(rc=0, ago=900, host="farhost")
+        w = self.wakes(peers=("wsl",))
+        self.assertEqual(len(w), 1)
+        self.assertIn(" on farhost; log", w[0][1])
+        self.assertEqual(self.reads, [("farhost", jobs.unit_name(SID, SLUG, ""))])
+        self.ended(rc=2, ago=600, host="farhost")
+        self.assertIn("JOB-FAILED job:chain (exit 2", self.wakes()[0][1])
+        self.ended(rc=2, ago=7 * 3600, host="farhost")
+        self.assertEqual(self.wakes(), [])
+        n = len(self.reads)
+        self.assertEqual(self.wakes(), [])
+        self.assertEqual(len(self.reads), n)
+
+    def test_a_remote_job_still_running_stopped_or_of_an_earlier_run_is_no_wake(self):
+        self.ended(host="farhost")
+        self.away.clear()
+        self.assertEqual(self.wakes(), [])
+        self.ended(rc="", host="farhost")
+        self.assertEqual(self.wakes(), [])
+        self.away[UNIT] = (1766000000.0 - 86400 * 365, "1")
+        self.assertEqual(self.wakes(), [])
+        self.assertEqual(ledger_watch._REMOTE_OVER, set())
+
+
+class RemoteEnds(unittest.TestCase):
+    """jobs.remote_ends: the shell script it sends, run here by a real shell in a scratch home."""
+
+    def test_ends_by_unit_with_a_stopped_one_and_one_read_a_minute(self):
+        with tempfile.TemporaryDirectory() as home:
+            d = Path(home, "shoal-jobs")
+            d.mkdir()
+            for n, text in (("shoal-s-tl-a.rc", "0\n"), ("shoal-s-tl-a.result", "success exited 0\n"), ("shoal-s-tl-b.rc", "3\n"),
+                            ("shoal-s-tl-c.result", "signal killed TERM\n"), ("shoal-s-tl-old.rc", "1\n"),
+                            ("shoal-s-x-a.rc", "1\n"), ("shoal-s-tl-a.log", "x\n")):
+                (d / n).write_text(text)
+            old = time.time() - 7200
+            os.utime(d / "shoal-s-tl-old.rc", (old, old))
+            calls = []
+
+            def ssh(host, script, timeout=60):
+                calls.append(host)
+                return subprocess.run(["sh", "-c", script], capture_output=True, text=True, env={**os.environ, "HOME": home})
+            jobs._REMOTE_ENDS.clear()
+            self.addCleanup(jobs._REMOTE_ENDS.clear)
+            with mock.patch.object(jobs, "_ssh", side_effect=ssh):
+                got = jobs.remote_ends("far", "shoal-s-tl-", 3600)
+                self.assertEqual({u: rc for u, (_, rc) in got.items()},
+                                 {"shoal-s-tl-a": "0", "shoal-s-tl-b": "3", "shoal-s-tl-c": ""})
+                self.assertAlmostEqual(got["shoal-s-tl-b"][0], time.time(), delta=60)
+                jobs.remote_ends("far", "shoal-s-tl-", 3600)
+            self.assertEqual(calls, ["far"])
+            with mock.patch.object(jobs, "_ssh", side_effect=OSError("down")):
+                self.assertEqual(jobs.remote_ends("down", "shoal-s-tl-", 3600), {})
+
+
+class LeaseFlagsNeedAPlace(unittest.TestCase):
+    """`job run --cpu-light` or `--cpu-heavy` without --place took no lease and said nothing: refused."""
+
+    def test_refused_without_place_and_not_with_it(self):
+        for kind in ("light", "heavy"):
+            a = argparse.Namespace(cmd=["--", "true"], place="", on="", threads=None, **{f"cpu_{kind}": True})
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(jobs, "alert_spec", return_value=({}, "")):
+                self.assertEqual(jobs.cmd_run(a), 1)
+            self.assertIn(f"--cpu-{kind} takes its lease only with --place", out.getvalue())
 
 
 if __name__ == "__main__":
