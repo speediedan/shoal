@@ -71,6 +71,7 @@ DEFAULT_TIMEOUT_MIN = 30
 POLL_S = 5.0          # a waiting request re-reads the helper's status this often (SHOAL_POOL_POLL_S)
 CANCEL_WAIT_S = 30.0  # `pool release` of a waiting request waits this long for its `pool reserve` to exit
 BLOCKER_SWEEP_S = 30.0  # a waiting request sweeps the reservations that block it at most this often (_sweep_blockers)
+LOST_KEEP_MIN = 30  # a request whose process ended keeps its place in line this long for the same request filed again
 
 
 class Cancelled(ValueError):
@@ -569,6 +570,59 @@ def _drop(rid: str) -> dict | None:
     return rec
 
 
+def _lost_path() -> str:
+    return os.path.join(_dir(), "lost-requests.json")
+
+
+def _lost(now: float) -> list[dict]:
+    """The requests that ended without being granted, cancelled or timed out in the last LOST_KEEP_MIN."""
+    try:
+        with open(_lost_path()) as fh:
+            rows = json.load(fh)
+        return [r for r in rows if now - float(r["lost"]) < LOST_KEEP_MIN * 60]
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+
+
+def _keep_place(rec: dict, now: float | None = None) -> None:
+    """Remember the place in line of a request whose process ended, for its owner's next one. Under `_locked`."""
+    now = time.time() if now is None else now
+    rows = [*_lost(now), {"id": rec.get("id"), "for": rec.get("for"), "want": rec.get("want"),
+                          "queued_ts": rec.get("queued_ts"), "lost": now}]
+    _write_lost(rows)
+
+
+def _write_lost(rows: list[dict]) -> None:
+    with contextlib.suppress(OSError):  # a place not kept is the old behaviour, never a failed sweep
+        tmp = f"{_lost_path()}.{os.getpid()}"
+        with open(tmp, "w") as fh:
+            json.dump(rows, fh)
+        os.replace(tmp, _lost_path())
+
+
+def _take_place(rec: dict, now: float) -> str:
+    """Give a new request the place its owner's lost one had (same owner, same resources), once; its id, or ""."""
+    rows = _lost(now)
+    for r in rows:
+        if r.get("for") == rec["for"] and r.get("want") == rec["want"] and r.get("queued_ts"):
+            rec["queued_ts"] = min(float(r["queued_ts"]), rec["queued_ts"])
+            _write_lost([x for x in rows if x is not r])
+            return str(r.get("id"))
+    return ""
+
+
+def _tell_lost(rec: dict) -> None:
+    """The owner of a request whose process ended hears it: an event and a line in its mail, no wake (a role that waits
+    on the request is woken by its own wait)."""
+    import pool_cli
+    text = (f"your waiting request {rec.get('id')} on {rec.get('host')} ({rec.get('want')}) is gone: its `pool reserve` "
+            f"process ended before the grant, and it held nothing. File it again within {LOST_KEEP_MIN} min and it "
+            f"keeps its place in line.")
+    _emit(rec, "reservation-lost", f"{rec.get('id')} lost its pool reserve process before the grant")
+    sid, _, role = str(rec.get("for") or "/").partition("/")
+    pool_cli._tell_role(sid, role, text)
+
+
 def _set_waiting(rid: str, why: str) -> None:
     with _locked():
         d = load()
@@ -632,9 +686,12 @@ def reserve(resources: str, owner: str, until: str, note: str = "", timeout_min:
            "queued_ts": time.time(),
            "holds": [], "devices": [], "cpu": False}
     with _locked():
+        was = _take_place(rec, now)
         d = load()
         d[rid] = rec
         _save(d)
+    if was:
+        _note(progress, f"{rid} takes the place in line of {was}, whose process ended before its grant")
     import agent_rotation
     agent_rotation.mark_pending(rid)  # out of rotation before the wait: a job assigned meanwhile queues behind it
     out = None
@@ -644,8 +701,12 @@ def reserve(resources: str, owner: str, until: str, note: str = "", timeout_min:
     finally:
         agent_rotation.clear_pending(rid)
         if out is None or out.get("error"):  # failed, cancelled or interrupted: nothing of it is left
-            _drop(rid)
+            gone = _drop(rid)
             _release_rid_files(rid, lease_cmd)
+            if out is None and gone is not None:  # it fell over (its reader went away: a lost ssh client), no answer
+                with _locked():
+                    _keep_place(gone)
+                _tell_lost(gone)
     agent_rotation.tick(force=True)  # a failed reservation puts the agent back here; a held one sweeps waiting builds
     if out.get("error"):
         raise (Cancelled if out.get("cancelled") else ValueError)(out["error"])
@@ -680,6 +741,8 @@ def _acquire(rec: dict, items: list[dict], lease_cmd: str, gpus: dict, timeout_m
         def on_signal(signum, _frame):
             flag["why"] = f"cancelled by signal {signal.Signals(signum).name}"
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            if s == signal.SIGHUP and signal.getsignal(s) == signal.SIG_IGN:
+                continue  # `nohup`: the caller asked that a hangup does not end it
             with contextlib.suppress(ValueError, OSError):
                 restore[s] = signal.signal(s, on_signal)
     os.makedirs(_dir(), exist_ok=True)
@@ -1089,6 +1152,8 @@ def _drop_abandoned(rid: str, seen: dict) -> dict | None:
             return None
         d.pop(rid)
         _save(d)
+        if state_of(cur) == "waiting":  # not one its owner was cancelling
+            _keep_place(cur)
     return cur
 
 
@@ -1141,6 +1206,8 @@ def expire(now: float | None = None, emit=True, peers: bool = False, only: set |
                     _release_rid_files(rid, lease_cmd)
                     gone["released"] = "abandoned (its pool reserve process is gone; it held nothing)"
                     out.append(gone)
+                    if emit and state_of(gone) == "waiting":
+                        _tell_lost(gone)
             continue
         until, reason = str(rec.get("until") or ""), ""
         if until.startswith("job:"):
@@ -1273,6 +1340,13 @@ def cmd_reserve(a) -> int:
     if a.host and a.host != local and a.host not in pool_cli.pool_names():
         print(f"RESERVE-FAILED: {a.host} is not a pool host (pool: {', '.join(pool_cli.pool_names()) or 'none'})")
         return 1
+    if not a.no_event:  # the process the role started, not the far side of its ssh call
+        import watch_scope
+        sid, _, role = str(a.owner).partition("/")
+        how, detail = watch_scope.move_request(sid, role or "role")
+        if how == "failed":
+            print(f"pool reserve stays in this session's cgroup ({detail}): a stop of the session ends its wait",
+                  file=sys.stderr, flush=True)
     if a.host and a.host != local:
         args = ["pool", "reserve", "--resources", a.resources, "--for", a.owner, "--until", a.until, "--note", a.note,
                 "--timeout-min", f"{a.timeout_min:g}", "--json", "--no-event"]

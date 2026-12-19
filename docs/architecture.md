@@ -1177,8 +1177,14 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   at once. Either way, while a job placed in it
   (its `job:<name>`, or one attached) is still running on H, it is kept (`kept` in the record, a
   `reservation-kept` event) and a lost hold is taken again where it can be, until that job ends. A waiting request
-  whose `pool reserve` is gone is dropped; one whose record vanished while it waits (an older `expire`, in a
-  `resources watch` started before an upgrade, drops a record with no holds) writes it back. A record written
+  whose `pool reserve` is gone is dropped: its owner gets a `reservation-lost` event and a line of mail, and the same
+  request filed again within 30 min (same owner, same `--resources`) takes the old place in line, once
+  (`_pool/lost-requests.json`). A `pool reserve` started from a Claude session first moves itself out of the daemon's
+  unit into `shoal-reserve-<role>-<pid>.scope` (`watch_scope.move_request`), because a direct wake stops and resumes
+  that session and ended every request waiting in its cgroup; under `nohup` it ignores a hangup. A command chained
+  behind it in the session's shell still ends with the session, so a role waits on `resv:<id>`.
+  A request whose record vanished while it waits (an older `expire`, in a `resources watch` started before an upgrade,
+  drops a record with no holds) writes it back. A record written
   before states existed reads as `held`, so reservations standing at an upgrade carry on unchanged.
   **Who sweeps.** The sweep runs in H's `resources watch` sample (every `--interval`, 15 s), in `pool status` (this
   host's, before it reads) and `pool expire` (by hand; `pool probe --expire` too), and in a waiting `pool reserve`

@@ -97,6 +97,19 @@ class TestMove(Base):
         self.assertEqual(watch_scope.move("s1", "x", pid=1), ("kept", "shoal-watch-x-1.scope"))
         self.assertEqual(self.argv(), [])
 
+    def test_a_request_leaves_the_daemons_unit_only(self):
+        """A `pool reserve` from a Claude session moves; one in a unit of its own, or a login session, stays."""
+        for cg in ("/user.slice/user-1000.slice/user@1000.service/app.slice/run-u1.service",
+                   "/user.slice/user-1000.slice/session-4.scope", ""):
+            self.cg["now"] = cg
+            self.assertEqual(watch_scope.move_request("s1", "r", pid=9)[0], "off")
+            self.assertEqual(self.argv(), [])
+        self.cg["now"] = DAEMON_CG
+        how, detail = watch_scope.move_request("s1", "r", pid=9)
+        self.assertEqual(how, "moved", detail)
+        self.assertTrue(detail.startswith("shoal-reserve-r-9.scope (was "), detail)
+        self.assertIn("shoal pool reserve r@s1", self.argv())
+
     def test_a_failed_call_never_raises(self):
         self.write_stub(1, "Access denied")
         how, detail = watch_scope.move("s1", "x", pid=7)
