@@ -160,6 +160,72 @@ def homes(provider: str) -> list[tuple[str, str]]:
     return out
 
 
+def unit_env(e: dict | None = None) -> list[str]:
+    """The account selection a job unit gets from the session that starts it: one K=V per provider whose HOME_VARS
+    variable is set in `e` (this process's environment). systemd starts a unit without the caller's environment, so a
+    provider CLI called in a job would otherwise run on the provider's default account. A path under the home directory
+    is written `~/...` (`expand_unit_env` puts the job's host's own home there)."""
+    e = os.environ if e is None else e
+    home_dir, out = os.path.expanduser("~"), []
+    for var, _dflt in HOME_VARS.values():
+        v = e.get(var)
+        if v:
+            out.append(f"{var}={'~' + v[len(home_dir):] if v.startswith(home_dir + os.sep) else v}")
+    return out
+
+
+def expand_unit_env(kvs: list[str], home_dir: str = "") -> list[str]:
+    """`kvs` with `~/` in an account variable replaced by `home_dir` (default: this host's home)."""
+    home_dir, names = home_dir or os.path.expanduser("~"), {v for v, _ in HOME_VARS.values()}
+    return [f"{k}={home_dir}{v[1:]}" if k in names and v.startswith("~/") else f"{k}={v}"
+            for k, _, v in (kv.partition("=") for kv in kvs)]
+
+
+def unit_accounts(kvs: list[str]) -> dict[str, str]:
+    """{provider: account name} a job with these K=V spends when it calls that provider's CLI, for the providers with
+    more than one account here; a directory no declared account has is shown as it is."""
+    e, out = dict(kv.split("=", 1) for kv in expand_unit_env(kvs) if "=" in kv), {}
+    for p, (var, _dflt) in HOME_VARS.items():
+        if several(p):
+            hit = next((a for a, h in homes(p) if _same_path(h, e[var])), None) if e.get(var) else ""
+            out[p] = e[var] if hit is None else name(p, hit)
+    return out
+
+
+def job_callers(proc: str = "/proc") -> dict[tuple[str, str], dict[str, int]]:
+    """{(provider, account): {job unit: processes}} for the provider CLIs running now inside this host's job units
+    (in the jobs slice, or named for a group id; a session's daemon or terminal is neither). Such calls can leave no transcript
+    (`claude -p --no-session-persistence`), so a search for sessions does not find them (2026-12-19: 1,000 calls took an
+    account with no session on it to its limit)."""
+    out: dict[tuple[str, str], dict[str, int]] = {}
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as fh:
+                argv = fh.read().decode(errors="replace").split("\0")
+            base = [os.path.basename(x) for x in argv[:2]]  # argv[1] too: a CLI started as `node <path>/codex`
+            prov = next((p for p in HOME_VARS if p in base or p + ".exe" in base), "")
+            if not prov:
+                continue
+            with open(os.path.join(proc, pid, "cgroup")) as fh:
+                cg = fh.read()
+            unit = re.search(r"/(shoal-[^/]+)\.service", cg)
+            if not unit or not ("/shoal-jobs.slice/" in cg or re.search(r"-\d{8}-\d{6}-", unit.group(1))):
+                continue
+            with open(os.path.join(proc, pid, "environ"), "rb") as fh:
+                e = dict(kv.split("=", 1) for kv in fh.read().decode(errors="replace").split("\0") if "=" in kv)
+        except OSError:
+            continue  # ended meanwhile, or another user's
+        h = e.get(HOME_VARS[prov][0]) or os.path.expanduser(HOME_VARS[prov][1])
+        acct = next((a for a, d in homes(prov) if _same_path(d, h)), h)  # no declared account: its directory, never the default
+        units = out.setdefault((prov, acct), {})
+        units[unit.group(1)] = units.get(unit.group(1), 0) + 1
+    return out
+
+
 def find_job(provider: str, job: str, sub: str = "jobs") -> str | None:
     """The account whose state directory holds `<home>/<sub>/<job>` ("" the default's), None when none does."""
     if not job:
@@ -1195,6 +1261,9 @@ def cmd_accounts(a) -> int:
         if r.get("signed_out"):  # whatever its meter says, no pick takes it until it signs in again
             line += f"  SIGNED OUT: {r['signed_out']}; no session starts here until `{r['remedy']}`"
         print(line)
+    for (p, acct), units in sorted(job_callers().items()):
+        print(f"{p}: job units calling it on {name(p, acct)} now: "
+              + ", ".join(f"{u} ({n} process{'es' if n > 1 else ''})" for u, n in sorted(units.items())))
     for p in sorted({r["provider"] for r in rows}):
         acct, why = choose(p)
         print(f"{p}: a new session would go to {name(p, acct)} ({why}; [accounts] select = "

@@ -53,6 +53,9 @@ host's `shoal-jobs.slice` beside the others, or the host itself has less left. R
 90 s, until that job has its size. Wait for one to end, or place it; a smaller number only moves the failure to run time. Outside
 a job unit no limit covers a process, and it is ended first when the host runs out of memory.
 
+**Model calls.** A provider CLI called in a job spends your own account, which other roles may share (`accounts=` in the launch
+line). Before a batch, check that your group allows it on that account, and keep the calls at once few.
+
 **Threads.** A job gets its share of the cores as `OMP_NUM_THREADS` unless you set it (`--threads N`). Jobs that each scan one
 large matrix slow each other through memory bandwidth whatever their threads: two at a time on a host, not five. `--critical
 "<why>"` (with `--memory-gib`) is for the one job a deadline hangs on: the others are slowed and ended before it.
