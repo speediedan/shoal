@@ -902,9 +902,11 @@ def raised():
     return [c for c in health.evaluate(spec, v, {}) if c["slug"] == "up" and c["condition"] == "blocking-unscheduled"]
 assert raised(), "the unscheduled case stopped raising"
 real = v.current_queue
-for field, value in (("active", "someowner/app#9301:fix"), ("next", ["someowner/app#9301:fix"])):
+# the owner is the one of the spec's `repos` (acme/app), not the host's default: that owner's `app` is another repository
+for field, value, want in (("active", "acme/app#9301:fix", False), ("next", ["acme/app#9301:fix"], False),
+                           ("active", "someowner/app#9301:fix", True)):
     v.current_queue = lambda s, real=real, field=field, value=value: dict(real(s) or {}, **{field: value}) if s == "up" else real(s)
-    assert not raised(), (field, raised())
+    assert bool(raised()) == want, (field, value, raised())
 PY2
 $H claim --shoal $SID --spec "$SPEC" --slug up --item app#9401:fix --no-sync >/dev/null
 check "HELD-UNSCHEDULED app#9401" $H queue --shoal $SID --spec "$SPEC" --slug up --active app#9301:fix --next "" --reason test --no-sync
