@@ -964,6 +964,39 @@ def remote_state_cached(host: str, unit: str, ttl_s: float = REMOTE_STATE_TTL_S,
     return st
 
 
+_REMOTE_ENDS: dict[tuple[str, str], tuple[float, dict[str, tuple[float, str]]]] = {}
+
+
+def remote_ends(host: str, prefix: str, window_s: float, ttl_s: float = REMOTE_STATE_TTL_S,
+                timeout: float = 15) -> dict[str, tuple[float, str]]:
+    """{unit: (end, rc)} for the units on `host` whose name starts with `prefix` and that ended within `window_s`: one
+    ssh read for all of them, kept for `ttl_s` in this process like remote_state_cached. `rc` is "" for one that left
+    only its result line (stopped, or killed before its wrapper wrote one). {} when the host does not answer."""
+    import time as _time
+    k = (host, prefix)
+    hit = _REMOTE_ENDS.get(k)
+    if hit is not None and _time.monotonic() - hit[0] < ttl_s:
+        return dict(hit[1])
+    script = (f"cd {REMOTE_DIR} 2>/dev/null || exit 0; find . -maxdepth 1 \\( -name {shlex.quote(prefix + '*.rc')} -o -name "
+              f"{shlex.quote(prefix + '*.result')} \\) -mmin -{max(1, int(window_s // 60))} -printf '%T@ %f\\n' | "
+              'while read -r t f; do c=; case "$f" in *.rc) c=$(head -c 16 "$f");; esac; echo "$t $f $c"; done')
+    out: dict[str, tuple[float, str]] = {}
+    try:
+        r = _ssh(host, script, timeout=timeout)
+        lines = r.stdout.splitlines() if r.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        lines = []
+    for line in lines:
+        w = line.split()
+        if len(w) < 2:
+            continue
+        unit, _, ext = w[1].rpartition(".")
+        if ext == "rc" or unit not in out:
+            out[unit] = (float(w[0]), w[2] if len(w) > 2 else "")
+    _REMOTE_ENDS[k] = (_time.monotonic(), dict(out))
+    return out
+
+
 def job_host(sid: str, unit: str) -> str:
     """The host a job's unit runs on, from its record here (`job run --on`, or `--place` onto another pool host), ""
     when it runs on this host or has no record here."""
@@ -1473,6 +1506,12 @@ def cmd_run(a) -> int:
     if (getattr(a, "threads", None) or 0) < 0:
         print("ERROR: --threads takes 0 (leave OMP_NUM_THREADS alone) or a positive number")
         return 1
+    if not getattr(a, "place", ""):  # only a placed job takes the lease (pool_cli); without one the flag did nothing
+        for kind in ("light", "heavy"):
+            if getattr(a, f"cpu_{kind}", False):
+                print(f"ERROR: --cpu-{kind} takes its lease only with --place auto|<host>; a job without --place takes it "
+                      f"around its own command: `<lease helper> --lease cpu-{kind} -- <cmd>` (nothing started)")
+                return 1
     a.thread_mode = thread_choice(a)
     a.env = accounts.unit_env() + list(a.env or [])  # the role's own account; an --env names another (the last wins)
     _view = None

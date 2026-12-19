@@ -181,18 +181,88 @@ def mark_alert_wakes(sid: str, ids: list[str]) -> None:
             jobs.mark_alert_seen(sid, unit, started, int(n))
 
 
-OWN_FAIL_GRACE_S = 300.0      # a session's own waiter, or its running turn, goes first
-OWN_FAIL_WINDOW_S = 6 * 3600.0  # older failures are history, whatever the role wrote since
+OWN_END_GRACE_S = 300.0      # a session's own waiter, or its running turn, goes first
+OWN_OK_GRACE_S = 600.0       # the same for one that ended well: most of those were within a turn
+OWN_END_WINDOW_S = 6 * 3600.0  # older ends are history, whatever the role wrote since
+OWN_REMOTE_START_S = 3 * 86400.0  # a job on another host started longer ago is not asked about
+_REMOTE_OVER: set[str] = set()  # runs (`unit@started`) on another host seen ended: never asked about again
 
 
-def own_job_fail_wakes(view: View, slug: str, target: str = "", now: float | None = None) -> list[tuple[str, str]]:
-    """A wake for each of the role's own jobs on this host that ended with a non-zero exit code while the role sleeps on
-    something else (or on nothing), once it has written nothing to the ledger for OWN_FAIL_GRACE_S after that end.
+def _own_jobs_ended(sid: str, slug: str, waited: str, now: float) -> list[tuple[float, str, str, dict]]:
+    """[(end, unit, rc, meta)] of the role's own jobs, here and on the hosts their records here name, that ended between
+    OWN_END_GRACE_S and OWN_END_WINDOW_S ago, oldest first, without the `waited` one. A host is read only while one of
+    the role's recent jobs there is not known to have ended (one ssh read a minute for all of them)."""
+    import json as _json
+    import jobs
+    prefix = jobs.unit_name(sid, slug, "")
+
+    def meta_of(unit: str) -> dict:
+        try:
+            with open(jobs.paths(sid, unit)["meta"]) as fh:
+                m = _json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        return m if isinstance(m, dict) and m.get("slug") == slug else {}  # `<slug>-` may begin another role's slug
+
+    def recent(end: float) -> bool:
+        return OWN_END_GRACE_S <= now - end <= OWN_END_WINDOW_S
+
+    out, away = [], {}
+    try:
+        with os.scandir(jobs.paths(sid, "x")["sdir"]) as entries:
+            files = {e.name: e.stat().st_mtime for e in entries
+                     if e.name.startswith(prefix) and e.name.endswith((".rc", ".json"))}
+    except OSError:
+        return []
+    for name, mtime in files.items():
+        unit, _, ext = name.rpartition(".")
+        if unit == waited:
+            continue
+        if ext == "rc" and recent(mtime):
+            meta = meta_of(unit)
+            if meta and not jobs.job_host(sid, unit):
+                try:
+                    with open(jobs.paths(sid, unit)["rc"]) as fh:
+                        out.append((mtime, unit, fh.read().strip(), meta))
+                except OSError:
+                    pass
+        elif ext == "json" and now - mtime <= OWN_REMOTE_START_S:
+            host = jobs.job_host(sid, unit)
+            if host:
+                meta = meta_of(unit)
+                if meta and f"{unit}@{meta.get('started_utc', '')}" not in _REMOTE_OVER:
+                    away.setdefault(host, {})[unit] = meta
+    for host, units in away.items():
+        ends = jobs.remote_ends(host, prefix, OWN_REMOTE_START_S)
+        for unit, meta in units.items():
+            end, rc = ends.get(unit, (0.0, ""))
+            started = str(meta.get("started_utc", ""))
+            if not end or utc_at(end) < started:  # still running, or the files of an earlier run of that name
+                continue
+            if recent(end):
+                out.append((end, unit, rc, meta))
+            elif now - end > OWN_END_WINDOW_S:
+                _REMOTE_OVER.add(f"{unit}@{started}")
+    return sorted(out, key=lambda x: x[:2])
+
+
+def utc_at(t: float) -> str:
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def own_job_end_wakes(view: View, slug: str, target: str = "", now: float | None = None) -> list[tuple[str, str]]:
+    """A wake for each of the role's own jobs that ended while the role sleeps on something else (or on nothing), once it
+    has written nothing to the ledger for OWN_END_GRACE_S after that end: always for one that failed, and for one that
+    ended well (OWN_OK_GRACE_S) only while a peer's wait names the role, since that peer may be waiting for its result.
+    With nobody waiting, the role may have chosen to sleep until its last job ends. Replayed over 1,686 ends of
+    2026-12-14 to 19: 51 good ends would have qualified, 18 on the busiest day over six roles, and those that fell within
+    a running turn would not have woken anyone.
     A wait names one job; a second one that fails beside it told nobody until the first ended (measured 2026-12-13 to
     17: 94 of 155 failed jobs ended while their role slept on something else; 17 of those roles wrote nothing for over
-    10 minutes, two for nearly an hour). The waited job itself is the wait's own matter. A job that was stopped, or killed by the memory
-    guard, leaves no exit code and has its own path; a job on another host is not looked at."""
-    import json as _json
+    10 minutes, two for nearly an hour). Measured 2026-12-19: a role ran seven captures on another host and waited on the
+    longest; the one a peer was blocked on had ended well, and both slept 30 minutes. The waited job itself is the wait's
+    own matter. A job that was stopped, or killed by the memory guard, leaves no exit code and has its own path; one
+    started on another host by that host's own `shoal job run` has no record here and is not looked at."""
     import jobs
     st = view.role_state(slug) or {}
     if st.get("state") != "waiting" and not view.is_idle(slug):
@@ -201,38 +271,28 @@ def own_job_fail_wakes(view: View, slug: str, target: str = "", now: float | Non
     now = time.time() if now is None else now
     ref = target[len("job:"):].removesuffix(".service") if target.startswith("job:") else ""
     waited = (ref if ref.startswith("shoal-") else jobs.find_unit(sid, slug, ref)) if ref else ""
-    ended = []
-    prefix = jobs.unit_name(sid, slug, "")
-    try:
-        with os.scandir(jobs.paths(sid, "x")["sdir"]) as entries:
-            for e in entries:
-                if e.name.startswith(prefix) and e.name.endswith(".rc") and e.name[:-3] != waited:
-                    end = e.stat().st_mtime
-                    if OWN_FAIL_GRACE_S <= now - end <= OWN_FAIL_WINDOW_S:
-                        ended.append((end, e.name[:-3]))
-    except OSError:
-        return []
+    ended = [x for x in _own_jobs_ended(sid, slug, waited, now) if x[2].lstrip("-").isdigit()]
     if not ended:
         return []
     wrote = max((str(e.get("ts") or "") for e in view.ledger.events() if e.get("by") == slug), default="")
+    peers = [r for r in view.states if r != slug and slug in view.wait_holders(r)]
     out = []
-    for end, unit in sorted(ended):
-        at = datetime.datetime.fromtimestamp(end, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for end, unit, rc, meta in ended:
+        at = utc_at(end)
         if wrote >= at:
             continue  # it had a turn since: its own matter now
-        try:
-            with open(jobs.paths(sid, unit)["rc"]) as fh:
-                rc = int(fh.read().strip())
-            with open(jobs.paths(sid, unit)["meta"]) as fh:
-                meta = _json.load(fh)
-        except (OSError, ValueError):
+        ok = int(rc) == 0
+        if ok and (not peers or now - end < OWN_OK_GRACE_S):
             continue
-        if rc == 0 or not isinstance(meta, dict) or meta.get("slug") != slug:  # `<slug>-` may begin another role's slug
-            continue
-        out.append((f"jobfail:{unit}@{meta.get('started_utc', '')}",
-                    f"JOB-FAILED job:{meta.get('name') or unit} (exit {rc}, ended {at}; log {meta.get('log', '?')}): your "
-                    f"{'wait on ' + target if target else 'sleep status'} does not cover it; fix and re-run it, or let "
-                    f"it be, then write one `queue`"))
+        host = jobs.job_host(sid, unit)
+        what = (f"job:{meta.get('name') or unit} (exit {int(rc)}, ended {at}{' on ' + host if host else ''}; "
+                f"log {meta.get('log', '?')}): your {'wait on ' + target if target else 'sleep status'} does not cover it")
+        key = f"{unit}@{meta.get('started_utc', '')}"
+        if ok:
+            out.append((f"jobend:{key}", f"JOB-ENDED {what}, and {', '.join(peers)} wait{'s' if len(peers) == 1 else ''} on "
+                                         f"you; hand on what they need from it, then write one `queue`"))
+        else:
+            out.append((f"jobfail:{key}", f"JOB-FAILED {what}; fix and re-run it, or let it be, then write one `queue`"))
     return out
 
 
@@ -343,7 +403,7 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
                     _RESOLVED_SEEN.discard(key)
                     if pending is True and target.startswith("job:"):
                         out += job_alert_wakes(view.ledger.sid, slug, target, w.get("sub", ""))
-            out += own_job_fail_wakes(view, slug, target)
+            out += own_job_end_wakes(view, slug, target)
         except Exception as exc:  # noqa: BLE001 - a wait check never breaks (or wakes) the watcher
             print(f"{now_iso()} wait-check error: {short(str(exc), 120)}", file=sys.stderr)
     # an idle role with only blocked next items is as starved as one with none (features.blockers):

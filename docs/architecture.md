@@ -959,14 +959,20 @@ emits a `JOB-ALERT` wake for unreported records on its second tick (a session's 
 added meanwhile do not restart that grace, or a job that keeps failing would never wake its role), and a
 delivered wake marks them reported. The remote state read carries the newest records for a job on another host.
 
-**A job that fails beside the waited one wakes its role.** A wait names one job, and a role often has several. The
-ledger watcher (`ledger_watch.own_job_fail_wakes`, with `waittargets`) emits a `JOB-FAILED` wake for each of the role's
-own jobs on its host that ended with a non-zero exit code while the role waits on something else or is idle, once the
-role has written nothing to the ledger for 5 minutes after that end (its own waiter or a running turn goes first; any
-write by the role since then ends the matter, and a failure older than 6 hours is history). A stopped or guard-killed
-job leaves no exit code and keeps its own path, and a job on another host is not looked at. Measured 2026-12-13 to 17:
-94 of 155 failed jobs ended while their role slept on something else; 17 of those roles wrote nothing for over 10
-minutes, two for nearly an hour.
+**A job that ends beside the waited one wakes its role.** A wait names one job, and a role often has several. The
+ledger watcher (`ledger_watch.own_job_end_wakes`, with `waittargets`) emits a `JOB-FAILED` wake for each of the role's
+own jobs that ended with a non-zero exit code while the role waits on something else or is idle, once the role has
+written nothing to the ledger for 5 minutes after that end (its own waiter or a running turn goes first; any write by
+the role since then ends the matter, and an end older than 6 hours is history). A job that ended well gives a
+`JOB-ENDED` wake after 10 minutes, and only while a peer's wait names the role (`View.wait_holders`): the peer may be
+waiting for that result, and with nobody waiting the role may sleep until its last job on purpose. A job on another host
+counts when its record is here (`job run --on`, or `--place`): `jobs.remote_ends` reads the ends of all the role's jobs on
+a host in one ssh call a minute, only while one of them, started in the last 3 days, is not known to have ended. A
+stopped or guard-killed job leaves no exit code and keeps its own path. Measured 2026-12-13 to 17: 94 of 155 failed jobs
+ended while their role slept on something else; 17 of those roles wrote nothing for over 10 minutes, two for nearly an
+hour. Measured 2026-12-19: a capture on another host that a peer was blocked on had ended well, and both roles slept 30
+minutes. Replayed over 1,686 ends in five days (six roles), 51 good ends
+qualify, 18 on the busiest day; those that fell within a running turn would have woken nobody.
 
 **A `job:` wait is verified where the job runs.** `providers.job` reads the job's record on this host (`jobs.job_host`:
 its `host`, or its placement's host) and, for a job on another host, reads its unit and rc file there over the same
@@ -1044,7 +1050,9 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   the command, the job takes its start claim (a directory: a move that took it first cancels this
   start), writes a grant-time marker, exports `SHOAL_JOB_OUT` (a per-job output dir), the CI
   environment (`SHOAL_CI_ENV`, `SHOAL_ENV_PYTHON`, its bin dir on `PATH`) and, for CPU work, empty
-  `CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES`.
+  `CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES`. Without `--place` no lease is taken, so
+  `--cpu-light` and `--cpu-heavy` are refused there (measured 2026-12-19: a job given `--cpu-light` alone ran 11 minutes
+  at 5 cores with no lease and no word about it).
 - **Record.** The job meta keeps the placement (hosts considered with their predicted starts, the
   choice, reason, SHA, lease scope, demand, submit time) and `lease_granted`, the marker's ISO UTC
   time, so time before it is lease wait and time after it is the job's own. `job wait` records the
