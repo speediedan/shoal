@@ -220,8 +220,11 @@ Context cost is measured, not guessed: `shoal context-report [--days N] [--json]
 model calls. A call is one model reply, counted once by its message id: Claude Code writes one transcript record per
 content block, each repeating the reply's usage, and before 2026-12 every record counted, so reports, snapshots
 (`"v": 1`) and handover paybacks from then read about 2x high (1.8x to 2.3x measured). Old snapshot files are kept as
-written; snapshots since carry `"v": 2`. Per session it reports:
+written. V2 counts deduplicated replies and v3 adds the daily spend fields. Per session it reports:
 - calls and calls per day;
+- calls per active UTC hour, cost per call, and first-call input context for sessions that began in the window;
+- the fraction of calls that ran one tool and the share of cost by tool class. Each tool on a multi-tool reply gets an
+  equal fraction of that reply's cost. Text-only calls go to `other`;
 - cold calls (more than half the context written fresh) and cold wakes (gaps over the cache's hour);
 - average and current context;
 - the cost split (warm reads, writes, cold writes, output), and the cost in base-input tokens (cache read 0.1, 1 h write
@@ -244,10 +247,14 @@ handed it over every 16 to 27 turns (11 to 13 h); most roles grew 12k to 20k per
 34 turns, one role at 35k per turn in 12); the wake relay (since retired) grew under 3k per turn and would not reach it
 for 150 turns.
 
-The first health run on each host after midnight UTC writes yesterday's snapshot to
+The first health run on each host after midnight UTC writes yesterday's v3 snapshot to
 `<data_root>/_context/<server>-<YYYY-MM-DD>.json` (`features.health.context_snapshot`, default on; `context-report
---snapshot` by hand). A few days of snapshots show each session's pattern, busy or mostly idle, and that is what a limit is
-set from.
+--snapshot` by hand). Daily snapshots keep even one-call sessions and include Claude subagent spend under the parent role.
+The fresh-context metric uses main sessions. For tracked roles and saved local seats, the snapshot also reads Codex
+rollout usage, Muse completed-model events and OpenCode's message store. Gemini CLI sessions are discovered from the
+local chat store. Where there is no
+usable per-call record in the window, the session is listed as **not measured**. Native counts are labeled as raw
+tokens. Claude's rates use its cost weights.
 
 Two regimes were measured (2026-10-22):
 - **A busy interactive session** pays 70 to 80% of its cost in warm reads, a tenth of its context on every call. A handover

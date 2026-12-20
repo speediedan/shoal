@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Synthetic local usage stores and Claude tool attribution in a daily snapshot."""
+
+import datetime as dt
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shoal"))
+import context_cost as cost  # noqa: E402
+from roles import Role, ShoalSpec  # noqa: E402
+
+START = dt.datetime(2026, 1, 10, tzinfo=dt.timezone.utc)
+END = START + dt.timedelta(days=1)
+
+
+def write(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+
+def claude(at, mid, content=(), tokens=1000, output=0):
+    return {"type": "assistant", "timestamp": at.isoformat(), "message": {
+        "id": mid, "model": "claude-test", "usage": {"input_tokens": tokens, "output_tokens": output}, "content": content}}
+
+
+def tool(num, command="", name="Bash", **args):
+    return {"type": "tool_use", "id": str(num), "name": name, "input": {"command": command, **args}}
+
+
+class Snapshot(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = {"SHOAL_DATA_ROOT": tmp.name, "SHOAL_LEDGER_DIR": tmp.name, "SHOAL_SERVER": "host-a",
+               "SHOAL_CONFIG": str(self.root / "host.toml"), "SHOAL_CODEX_HOME": str(self.root / "codex"),
+               "SHOAL_MUSE_DATA": str(self.root / "muse"), "GEMINI_CLI_HOME": tmp.name,
+               "OPENCODE_DB": str(self.root / "opencode.db"), "XDG_CONFIG_HOME": tmp.name}
+        for guard in (patch.dict(os.environ, env),
+                      patch.object(cost, "claude_dirs", return_value=[str(self.root / "claude")]),
+                      patch.dict(os.environ, {"SHOAL_FAKE_SESSIONS": '{"claude": [], "opencode": {}}'})):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def test_calls_are_deduplicated_and_cost_is_split_by_tool(self):
+        path = self.root / "claude" / "projects" / "fixture" / "abba0000.jsonl"
+        commands = [f"shoal {verb}" for verb in ("next", "queue", "msg", "show", "claim", "release")]
+        commands += ["shoal job run", "shoal pool status", "echo ready && sleep 4", "gh pr view 1", "pwd"]
+        records = [claude(START, str(i), [tool(i, cmd)]) for i, cmd in enumerate(commands)]
+        records.append(claude(START, "doc", [tool("doc", name="Read", file_path="notes.md")]))
+        records += [claude(START + dt.timedelta(hours=1), "multi", content, output=out)
+                    for content, out in (([], 0), ([tool("a", "shoal next")], 0),
+                                         ([tool("a", "shoal next"), tool("b", "gh status")], 200))]
+        records.append(claude(START + dt.timedelta(hours=1), "text"))
+        write(path, records)
+        [row] = cost.report(1, END)["sessions"]
+        self.assertEqual(row["calls"], 14)
+        self.assertEqual(row["calls_per_hour"], 7)
+        self.assertEqual(row["first_ctx_k"], 1)
+        self.assertAlmostEqual(row["cost_per_call_k"], 15 / 14)
+        self.assertAlmostEqual(row["one_tool_share"], 12 / 14)
+        self.assertAlmostEqual(sum(row["by_tool"].values()), 1)
+        self.assertEqual(set(row["by_tool"]), {label for label, *_ in cost.TOOL_CLASSES})
+        for name in ("shoal next", "shoal job/pool", "gh", "other"):
+            self.assertAlmostEqual(row["by_tool"][name], 2 / 15)
+        self.assertTrue(all(v > 0 for v in row["by_tool"].values()))
+
+    def test_window_boundary_does_not_invent_a_fresh_session_or_split_a_reply(self):
+        path = self.root / "claude" / "projects" / "fixture" / "abba0000.jsonl"
+        write(path, [claude(START - dt.timedelta(seconds=1), "before"),
+                     claude(START, "before", [tool("a", "shoal next")]),
+                     claude(START, "inside"),
+                     claude(END, "inside", [tool("b", "shoal queue")], output=100),
+                     claude(END, "after")])
+        [row] = cost.report(1, END, everything=True)["sessions"]
+        self.assertIsNone(row["first_ctx_k"])
+        self.assertEqual(row["calls"], 1)
+        self.assertEqual(row["cost_per_call_k"], 1.5)
+        self.assertEqual(row["by_tool"]["shoal queue"], 1)
+
+    def test_snapshot_includes_available_harness_usage_and_unknowns(self):
+        codex = "a0000000-0000-4000-8000-000000000001"
+        muse = "b0000000-0000-4000-8000-000000000002"
+        gemini = "c0000000-0000-4000-8000-000000000003"
+        opencode = "ses_0123456789"
+        roles = [Role("a", "codex", session=codex), Role("b", "muse", session=muse),
+                 Role("c", "opencode", session=opencode), Role("d", "codex", session="missing"),
+                 Role("e", "claude", session="abba0000")]
+        spec = ShoalSpec(sid="alpha", dir=str(self.root), incarnation=1, roles=roles)
+        write(self.root / "codex" / "sessions" / "2026" / "01" / "10" / f"rollout-test-{codex}.jsonl", [
+            {"type": "session_meta", "timestamp": START.isoformat()},
+            {"type": "response_item", "timestamp": START.isoformat(),
+             "payload": {"type": "function_call", "name": "exec_command", "arguments": '{"cmd":"shoal next"}'}},
+            *[{"type": "event_msg", "timestamp": START.isoformat(),
+               "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 1500},
+                           "last_token_usage": {"total_tokens": 1500, "input_tokens": 1000}}}}] * 2,
+        ])
+        muse_records = [
+            {"recorded_at": int(START.timestamp() * 1_000_000), "payload": {"kind": "run", "event": event}}
+            for event in ({"kind": "model_response_created", "response_id": "response"},
+                          {"kind": "model_completed", "usage": {"input_tokens": 1000, "output_tokens": 500}},
+                          {"kind": "assistant_tool_calls_committed", "response_id": "response",
+                           "tool_calls": [{"name": "bash", "args": '{"command":"shoal show"}'}]})]
+        write(self.root / "muse" / "2026" / "01" / "10" / muse / "session.jsonl", [
+            {"retained_frame": True, "children": [{"record_json": json.dumps(r)} for r in muse_records]}])
+        write(self.root / ".gemini" / "tmp" / "fixture" / "chats" / f"session-test-{gemini[:8]}.jsonl", [
+            {"sessionId": gemini, "startTime": START.isoformat()},
+            {"type": "gemini", "id": "reply", "timestamp": START.isoformat(),
+             "tokens": {"input": 1000, "total": 1500}, "toolCalls": [{"name": "run_shell_command", "args": {"command": "gh status"}}]}])
+        with sqlite3.connect(os.environ["OPENCODE_DB"]) as db:
+            db.executescript("CREATE TABLE session_v2(id); CREATE TABLE session_message(id, session_id, type, time_created, data);"
+                             "CREATE TABLE session_part(message_id, session_id, type, data);")
+            db.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+                       ("m", opencode, "assistant", int(START.timestamp() * 1000),
+                        json.dumps({"tokens": {"input": 100, "output": 500, "cache": {"read": 900}}})))
+            db.execute("INSERT INTO session_part VALUES (?, ?, ?, ?)", ("m", opencode, "tool",
+                       json.dumps({"name": "bash", "state": {"input": {"command": "sleep 3"}}})))
+        project = self.root / "claude" / "projects" / "fixture"
+        write(project / "abba0000.jsonl", [claude(START, "one")])
+        write(project / "abba0000" / "subagents" / "agent-fixture.jsonl", [claude(START, "two")])
+        path = cost.write_snapshot(START.date(), spec=spec)
+        doc = json.loads(Path(path).read_text())
+        self.assertEqual(doc["v"], 3)
+        rows = {r["harness"]: r for r in doc["sessions"] if r["measured"]}
+        self.assertEqual(set(rows), {"claude", "codex", "muse", "opencode", "google"})
+        for provider in ("codex", "muse", "opencode", "google"):
+            row = rows[provider]
+            self.assertEqual((row["calls"], row["calls_per_hour"], row["cost_per_call_k"], row["first_ctx_k"]), (1, 1, 1.5, 1))
+            self.assertEqual(row["unit"], "tokens")
+        self.assertEqual(rows["codex"]["by_tool"]["shoal next"], 1)
+        self.assertEqual(rows["opencode"]["by_tool"]["sleep"], 1)
+        self.assertEqual(rows["google"]["by_tool"]["gh"], 1)
+        self.assertEqual(rows["muse"]["by_tool"]["shoal show"], 1)
+        [child] = [r for r in doc["sessions"] if r["kind"] == "subagent"]
+        self.assertEqual((child["shoal"], child["slug"], child["first_ctx_k"]), ("alpha", "e", None))
+        [missing] = [r for r in doc["sessions"] if not r["measured"]]
+        self.assertEqual(missing["slug"], "d")
+        self.assertNotIn("cost_per_call_k", missing)
+
+    def test_opencode_v1_counts_each_step_once(self):
+        session = "ses_0123456789"
+        stamp = int(START.timestamp() * 1000)
+        with sqlite3.connect(os.environ["OPENCODE_DB"]) as db:
+            db.executescript("CREATE TABLE message(id, session_id, time_created, data);"
+                             "CREATE TABLE part(id, message_id, time_created, data);")
+            db.execute("INSERT INTO message VALUES (?, ?, ?, ?)", ("m", session, stamp - 1, "{}"))
+            step = {"type": "step-finish", "tokens": {"input": 1000, "output": 500}}
+            parts = [{"type": "tool", "tool": "bash", "state": {"input": {"command": "shoal release"}}}, step, step]
+            db.executemany("INSERT INTO part VALUES (?, ?, ?, ?)",
+                           [(i, "m", stamp, json.dumps(part)) for i, part in enumerate(parts)])
+        from spend_usage import _opencode
+        calls = [c for c in _opencode(session, START, END) if c[2] is not None]
+        self.assertEqual([c[3] for c in calls], [("shoal release",), ()])
+        self.assertEqual([c[2] for c in calls], [1500, 1500])
+
+
+if __name__ == "__main__":
+    unittest.main()

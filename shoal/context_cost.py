@@ -30,14 +30,16 @@ Snapshots (one per host per UTC day, written by the first health run after midni
 A call is one model reply, deduplicated by message id (read_session). Before 2026-12 every transcript record counted, and
 Claude Code writes one per content block with the reply's usage repeated, so reports, snapshots and handover payback
 from then read about 2x high (1.8x to 2.3x measured); those snapshot files (`"v": 1`) are left as written, and
-snapshots since carry `"v": 2`.
+v2 snapshots count deduplicated calls. V3 snapshots add per-call rates, fresh context and tool attribution.
 """
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import glob
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +57,48 @@ FRESH_CTX = 75000  # a fresh session's first context (brief plus start doc) wher
 FRESH_DAYS = 7  # how far back a measured start still counts
 LIMITS_K = (300, 400, 500)  # candidate handover limits the replay tries
 
+# First match wins within a tool invocation. The coordination labels also define the health thresholds.
+TOOL_CLASSES = (
+    *((f"shoal {verb}", rf"\bshoal\s+{verb}\b", "", True)
+      for verb in ("next", "queue", "msg", "show", "claim", "release")),
+    ("shoal job/pool", r"\bshoal\s+(?:job|pool)\b", "", True),
+    ("sleep", r"(?:^|[\s;&|/])sleep(?=\s|[;&|]|$)", "", False),
+    ("gh", r"\bgh\s+\w", "", False),
+    ("documents", r"\.md\b|\bdi-sync\b", r"\.md$|^skill$", False),
+    ("other", "", "", False),
+)
+
+
+def tool_class(name: str, args: dict) -> str:
+    command = str(args.get("command") or args.get("cmd") or "") if isinstance(args, dict) else ""
+    path = str(args.get("file_path") or args.get("path") or args.get("filePath") or "") if isinstance(args, dict) else ""
+    target = "skill" if name.lower() == "skill" else path
+    return next(label for label, shell, document, _ in TOOL_CLASSES
+                if (shell and re.search(shell, command)) or (document and re.search(document, target, re.I))
+                or label == "other")
+
+
+def spend_metrics(calls: list[tuple], first_in_window: bool) -> dict:
+    """Summarize (timestamp, input context, cost or raw tokens, tool classes or None) records."""
+    hours = len({t.astimezone(dt.timezone.utc).strftime("%Y%m%d%H") for t, _, _, _ in calls})
+    cost = sum(c[2] for c in calls)
+    classified = bool(calls) and all(c[3] is not None for c in calls)
+    shares = None
+    if classified and cost:
+        totals = dict.fromkeys((label for label, *_ in TOOL_CLASSES), 0.0)
+        for _, _, tokens, tools in calls:
+            labels = tools or ("other",)
+            for label in labels:
+                totals[label] += tokens / len(labels)
+        shares = {label: tokens / cost for label, tokens in totals.items()}
+    first = calls[0][1] if calls and first_in_window else None
+    return {"calls": len(calls), "active_hours": hours, "spend_tokens": cost,
+            "calls_per_hour": len(calls) / hours if hours else None,
+            "cost_per_call_k": cost / len(calls) / 1000 if calls else None,
+            "first_ctx_k": first / 1000 if first is not None else None,
+            "one_tool_share": sum(len(c[3]) == 1 for c in calls) / len(calls) if classified else None,
+            "by_tool": shares}
+
 
 def claude_dir() -> str:
     from backends import claude_base
@@ -67,7 +111,20 @@ def claude_dirs() -> list[str]:
     return claude_bases()
 
 
-def names() -> dict[str, dict]:
+def specs() -> dict:
+    """The readable shoal specs in the configured ledger clone, keyed by full shoal id."""
+    from roles import ShoalSpec
+    out = {}
+    for path in glob.glob(os.path.join(config.ledger_dir(), "shoals", "*", "shoal.json")):
+        try:
+            spec = ShoalSpec.load(path)
+        except (OSError, ValueError, TypeError):
+            continue
+        out[spec.sid] = spec
+    return out
+
+
+def names(groups: dict | None = None) -> dict[str, dict]:
     """{conversation id: {"name", "job", "kind"}} from Claude's job records (current and original ids), the tombstones
     of pruned jobs (~/.claude/archived_sessions/jobs/), the shoal specs (roles, and their generation history) and the
     viewer registry (standalone sessions). A pruned incarnation keeps its name this way. Unknown ids are reported by
@@ -101,33 +158,38 @@ def names() -> dict[str, dict]:
     except Exception:  # noqa: BLE001 - names are a convenience
         pass
     try:
-        from roles import ShoalSpec
-        for p in glob.glob(os.path.join(config.ledger_dir(), "shoals", "*", "shoal.json")):
-            spec = ShoalSpec.load(p)
+        from roles import is_local
+        for spec in (specs() if groups is None else groups).values():
             short = spec.sid.rsplit('-', 2)[0]
             for g in spec.generations:  # retired incarnations: `<slug>-r<seq>@<shoal>` when nothing else names them
                 seqs = g.get("seqs") or {}
                 for slug, sess in (g.get("sessions") or {}).items():
                     r = spec.role(slug)
-                    if not sess or (r is not None and r.ecosystem != "claude"):
+                    if not sess or (r is not None and (r.ecosystem != "claude" or not is_local(r, spec))):
                         continue
                     nm = f"{slug}-r{seqs[slug]}@{short}" if seqs.get(slug) else f"{slug}@{short}"
                     hit = [k for k, v in out.items() if v["job"] == sess[:8] or k.startswith(sess[:8])]
                     for k in hit:
                         if out[k]["name"] in (out[k]["job"], ""):
                             out[k].update(name=nm, kind="role")
+                        out[k].update(shoal=spec.sid, slug=slug)
                     if not hit:  # a job id alone is its conversation's first 8 characters: report() looks it up so
-                        out[sess] = {"name": nm, "job": sess[:8], "kind": "role"}
+                        out[sess] = {"name": nm, "job": sess[:8], "kind": "role", "shoal": spec.sid, "slug": slug}
             for r in spec.roles:
-                if r.ecosystem == "claude" and r.session:
+                if r.ecosystem == "claude" and r.session and is_local(r, spec):
+                    hit = False
                     for sid, v in out.items():
                         if v["job"] and (v["job"] == r.session[:8] or sid.startswith(r.session[:8])):
-                            v.update(name=f"{r.slug}@{short}", kind="role")
+                            v.update(name=f"{r.slug}@{short}", kind="role", shoal=spec.sid, slug=r.slug)
+                            hit = True
+                    if not hit:
+                        out[r.session] = {"name": f"{r.slug}@{short}", "job": r.session[:8], "kind": "role",
+                                          "shoal": spec.sid, "slug": r.slug}
     except Exception:  # noqa: BLE001
         pass
     try:
-        p = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "shoal", "ui-standalone.json")
-        for e in json.load(open(p)).get("sessions", []):
+        from standalone import load_standalone
+        for e in load_standalone(raw=True):
             ej, es = str(e.get("job") or ""), str(e.get("session") or "")[:8]
             for sid, v in out.items():  # by recorded ids only: an entry with neither names nothing
                 if e.get("harness") == "claude" and not e.get("host") and \
@@ -168,15 +230,19 @@ def _compaction(line: str, since: dt.datetime, until: dt.datetime, out: list) ->
 
 
 def read_session(path: str, since: dt.datetime, until: dt.datetime,
-                 compactions: list | None = None) -> tuple[list[tuple], list[dt.datetime]]:
+                 compactions: list | None = None, *, spend: dict | None = None) -> tuple[list[tuple], list[dt.datetime]]:
     """(calls as calls_of gives them, turn start times) in the window, from one pass over the transcript. Claude Code
     writes one record per content block of a reply, each repeating the reply's usage: a call is one message id (its
     first record's time, the largest output any of its records gives), so a reply of thinking, text and two tool uses
     counts once, not four times (counted per record before 2026-12, snapshots from then read about 2x high). A record
     with no message id counts once. `compactions`, when given, collects (time, context before) for each time Claude Code
-    compacted the conversation in the window."""
+    compacted the conversation in the window. With `spend`, append tool classes to each call tuple and record whether
+    the transcript began in the window."""
     out, turns = [], []
     seen: dict[str, int] = {}
+    tools: list[dict] = []
+    if spend is not None:
+        spend["first_in_window"] = True
     try:
         fh = open(path, errors="replace")
     except OSError:
@@ -199,29 +265,51 @@ def read_session(path: str, since: dt.datetime, until: dt.datetime,
                 t = dt.datetime.fromisoformat(str(d.get("timestamp", "")).replace("Z", "+00:00"))
             except ValueError:
                 continue
-            if t < since or t >= until:
+            if t.tzinfo is None:
+                continue
+            m = d.get("message") or {}
+            mid = str(m.get("id") or "") if d.get("type") == "assistant" else ""
+            if t < since:
+                if spend is not None:
+                    spend["first_in_window"] = False
+                    if mid:
+                        seen.setdefault(mid, -1)
+                continue
+            if t >= until and (spend is None or seen.get(mid, -1) < 0):
                 continue
             if d.get("type") == "user":
                 turns.append(t)
                 continue
-            m = d.get("message") or {}
             u = m.get("usage") or {}
+            if not u or m.get("model") == "<synthetic>":
+                continue
             cc = u.get("cache_creation") or {}
             read, cin = int(u.get("cache_read_input_tokens") or 0), int(u.get("input_tokens") or 0)
             w_all = int(u.get("cache_creation_input_tokens") or 0)
             w1h, w5m = int(cc.get("ephemeral_1h_input_tokens") or 0), int(cc.get("ephemeral_5m_input_tokens") or 0)
             if not (w1h or w5m) and w_all:
                 w1h = w_all  # older records carry only the total
-            mid = str(m.get("id") or "")
-            if mid and mid in seen:
-                j = seen[mid]
+            j = seen.get(mid, len(out))
+            if j < 0:
+                continue  # this reply's first record was before the window
+            if spend is not None:
+                if j == len(out):
+                    tools.append({})
+                for b in m.get("content") or []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        key = b.get("id") or len(tools[j])
+                        tools[j][key] = tool_class(str(b.get("name") or ""), b.get("input") or {})
+            if j < len(out):
                 o = int(u.get("output_tokens") or 0)
                 if o > out[j][6]:
                     out[j] = out[j][:6] + (o,) + out[j][7:]
                 continue
             if mid:
                 seen[mid] = len(out)
-            out.append((t, cin + read + w_all, read, w1h, w5m, cin, int(u.get("output_tokens") or 0), str(m.get("model") or "")))
+            out.append((t, cin + read + (w_all or w1h + w5m), read, w1h, w5m, cin,
+                        int(u.get("output_tokens") or 0), str(m.get("model") or "")))
+    if spend is not None:
+        out = [c + (tuple(classes.values()),) for c, classes in zip(out, tools)]
     out.sort()
     turns.sort()
     return out, turns
@@ -281,7 +369,7 @@ def replay(calls: list[tuple], turns: list[dt.datetime], limit_k: float, fresh: 
 
 
 def summarize(calls: list[tuple], days: float, turns: list[dt.datetime] | None = None,
-              limits: tuple = LIMITS_K, fresh: int = FRESH_CTX) -> dict:
+              limits: tuple = LIMITS_K, fresh: int = FRESH_CTX, *, first_in_window: bool = False) -> dict:
     W = WEIGHTS
     read = sum(c[2] for c in calls)
     w1h, w5m = sum(c[3] for c in calls), sum(c[4] for c in calls)
@@ -297,10 +385,12 @@ def summarize(calls: list[tuple], days: float, turns: list[dt.datetime] | None =
     # difference in context on every later call, so a session no larger than a fresh one has no payback
     h = 0.5 * ctx_now + W["w1h"] * fresh
     gain = ctx_now - fresh
+    spend = spend_metrics([(c[0], c[1], W["read"] * c[2] + W["w1h"] * c[3] + W["w5m"] * c[4]
+                            + W["in"] * c[5] + W["out"] * c[6], c[8] if len(c) > 8 else None)
+                           for c in calls], first_in_window)
     return {
-        "calls": len(calls), "calls_per_day": round(len(calls) / max(days, 1 / 24), 1),
+        **spend, "calls_per_day": round(len(calls) / max(days, 1 / 24), 1),
         "cold_calls": len(cold), "cold_wakes": gaps,
-        "active_hours": len({c[0].strftime("%Y%m%d%H") for c in calls}),
         "context_avg_k": round(avg / 1000), "context_now_k": round(ctx_now / 1000),
         "tokens": {"cache_read": read, "cache_write_1h": w1h, "cache_write_5m": w5m, "input": cin, "output": outp},
         "cost_eq_m": round(cost / 1e6, 2),
@@ -333,31 +423,47 @@ def measured_fresh(until: dt.datetime | None = None) -> tuple[dict[str, int], in
 
 def _slug(name: str) -> str:
     """The role slug in a session's name: `<slug>@<shoal>`, `<slug>-r<seq>@<shoal>` or `<slug>-r<seq>`."""
-    import re
     return re.sub(r"-r\d+$", "", name.partition("@")[0])
 
 
 def report(days: float = 1.0, until: dt.datetime | None = None, everything: bool = False,
-           limits: tuple = LIMITS_K) -> dict:
+           limits: tuple = LIMITS_K, *, groups: dict | None = None, subagents: bool = False) -> dict:
     """{host, since, until, days, weights, limits_k, sessions: [{id, name, kind, job, ...summary}]} for this host's
     Claude sessions with at least one call in the window (or at least 3 unless `everything`), costliest first."""
     until = until or dt.datetime.now(dt.timezone.utc)
     since = until - dt.timedelta(days=days)
-    nm = names()
+    nm = names() if groups is None else names(groups)
     by, other = measured_fresh(until)
     rows = []
-    for f in [f for d in claude_dirs() for f in glob.glob(os.path.join(d, "projects", "*", "*.jsonl"))]:
-        if os.path.getmtime(f) < since.timestamp():
+    paths = {}
+    for d in claude_dirs():
+        for f in glob.glob(os.path.join(d, "projects", "*", "*.jsonl")):
+            paths[os.path.realpath(f)] = (os.path.basename(f)[:-6], False)
+        if subagents:
+            for f in glob.glob(os.path.join(d, "projects", "*", "*", "subagents", "**", "*.jsonl"), recursive=True):
+                parent = os.path.relpath(f, os.path.join(d, "projects")).split(os.sep)[1]
+                paths[os.path.realpath(f)] = (parent, True)
+    for f, (parent, child) in sorted(paths.items()):
+        try:
+            modified = os.path.getmtime(f)
+        except OSError:
+            continue
+        if modified < since.timestamp():
             continue
         compacted: list = []
-        calls, turns = read_session(f, since, until, compacted)
+        spend: dict = {}
+        calls, turns = read_session(f, since, until, compacted, spend=spend)
         if not calls or (len(calls) < 3 and not everything):
             continue
-        sid = os.path.basename(f)[:-6]
-        n = nm.get(sid) or nm.get(sid[:8], {})
-        name, pre = n.get("name") or sid[:8], sorted(k for _, k in compacted)
-        rows.append({"id": sid, "name": name, "kind": n.get("kind") or "unknown", "job": n.get("job") or "",
-                     **summarize(calls, days, turns, limits, by.get(_slug(name), other)),
+        n = nm.get(parent) or nm.get(parent[:8], {})
+        name, pre = n.get("name") or parent[:8], sorted(k for _, k in compacted)
+        sid = f"{parent}/{os.path.basename(f)[:-6]}" if child else parent
+        rows.append({"id": sid, "name": f"{name} (subagent)" if child else name,
+                     "kind": "subagent" if child else n.get("kind") or "unknown", "job": n.get("job") or "",
+                     "harness": "claude", "unit": "base-input", "measured": True,
+                     "shoal": n.get("shoal", ""), "slug": n.get("slug", ""),
+                     **summarize(calls, days, turns, limits, by.get(_slug(name), other),
+                                 first_in_window=spend["first_in_window"] and not child),
                      "compactions": len(pre), "compacted_at_k": round(pre[len(pre) // 2] / 1000) if pre else None})
     rows.sort(key=lambda r: -r["cost_eq_m"])
     return {"v": 2, "host": config.server() or os.uname().nodename, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -370,7 +476,7 @@ def snapshot_path(day: dt.date) -> str:
     return os.path.join(config.data_root(), "_context", f"{host}-{day.isoformat()}.json")
 
 
-def write_snapshot(day: dt.date | None = None) -> str:
+def write_snapshot(day: dt.date | None = None, *, spec=None) -> str:
     """Yesterday's (UTC) report as one file per host and day; '' when it already exists. Atomic: several health runs on
     one host race for it, and exactly one writes it."""
     day = day or (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).date()
@@ -378,20 +484,25 @@ def write_snapshot(day: dt.date | None = None) -> str:
     if os.path.exists(p):
         return ""
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    try:
-        fd = os.open(p + ".lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        return ""
-    try:
+    with open(p + ".lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ""
+        if os.path.exists(p):
+            return ""
         until = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), tzinfo=dt.timezone.utc)
-        doc = report(1.0, until)
+        from spend_usage import sessions as other_sessions
+        groups = specs()
+        if spec is not None:
+            groups[spec.sid] = spec
+        doc = report(1.0, until, everything=True, groups=groups, subagents=True)
+        doc.update(v=3, day=day.isoformat())
+        doc["sessions"].extend(other_sessions(groups, until - dt.timedelta(days=1), until))
         with open(p + ".tmp", "w") as fh:
             json.dump(doc, fh, indent=1)
         os.replace(p + ".tmp", p)
         return p
-    finally:
-        os.close(fd)
-        os.remove(p + ".lock")
 
 
 def render(doc: dict) -> str:

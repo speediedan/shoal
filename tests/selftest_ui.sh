@@ -2076,6 +2076,7 @@ assert open(calls).read().split() == ["a3"] and "press a key" in buf.getvalue(),
 print("reattach after a service restart ok")
 PY2
 
+python3 "$TESTD/test_spend_snapshot.py" || fail "daily spend snapshot from synthetic usage stores"
 echo "== 9 context-report: cost per session from transcripts, warm vs cold, payback, one snapshot per host and day"
 python3 - "$SHOALD" "$S" <<'PY2' || fail "context-report"
 import datetime as dt, json, os, sys; sys.path.insert(0, sys.argv[1])
@@ -2101,7 +2102,7 @@ assert r["payback"]["warm_calls"] > 0 and r["payback"]["cold_wakes"] < 1, r["pay
 # one snapshot per host and day; a second call writes nothing
 p = context_cost.write_snapshot(now.date())
 assert p and os.path.exists(p) and context_cost.write_snapshot(now.date()) == "", p
-assert json.load(open(p))["v"] == 2  # v2: calls deduplicated by message id
+assert json.load(open(p))["v"] == 3  # v3: per-call spend metrics
 assert "busy-seat" in context_cost.render(doc)
 # turns: a prompt with an origin starts one; tool results, meta records and a subagent's prompts do not
 def rec(t, **kw):
