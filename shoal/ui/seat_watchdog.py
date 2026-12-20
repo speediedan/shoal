@@ -106,9 +106,9 @@ def last_activity(e: dict) -> float | None:
             finally:
                 con.close()
             return row[0] / 1000 if row and row[0] else None
-        if harness in ("muse", "codex"):
-            import importlib
-            age = importlib.import_module({"muse": "muse", "codex": "codex_harness"}[harness]).activity_age(session)
+        import exec_harness
+        if exec_harness.is_exec(harness):
+            age = exec_harness.module_for(harness).activity_age(session)
             return None if age is None else time.time() - float(age)
     except Exception:  # noqa: BLE001 - unreadable activity is no evidence either way
         return None

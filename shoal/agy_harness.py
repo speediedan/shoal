@@ -280,6 +280,47 @@ def activity_age(session: str) -> float | None:
         return None
 
 
+def transcript_state(session: str) -> dict:
+    """Read-only turn state from the tail of `transcript.jsonl`: `{question, has_reply, ended}`.
+    `question` is True when the newest planner step invoked a user-question tool (`ask_question` / `ask_user_question`)
+    with no subsequent user input; `has_reply` is True when the newest step is a finished `PLANNER_RESPONSE` with text
+    waiting for the user; `ended` is its `created_at` timestamp."""
+    out = {"question": False, "has_reply": False, "ended": ""}
+    p = transcript_path(session)
+    if not p:
+        return out
+    try:
+        with open(p, "rb") as fh:
+            fh.seek(max(os.path.getsize(p) - TAIL_BYTES, 0))
+            lines = fh.read().decode(errors="replace").splitlines()
+    except OSError:
+        return out
+    for ln in reversed(lines):
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        etype = str(d.get("type") or "").upper()
+        if etype == "USER_INPUT":
+            return out
+        if etype == "PLANNER_RESPONSE":
+            ts = str(d.get("created_at") or "")
+            calls = d.get("tool_calls")
+            if isinstance(calls, list) and calls:
+                names = {str(c.get("name") or c.get("tool_name") or "").lower()
+                         for c in calls if isinstance(c, dict)}
+                if names & {"ask_question", "ask_user_question", "askuserquestion"}:
+                    return {"question": True, "has_reply": False, "ended": ts}
+                return out
+            body = _transcript_text(d.get("content") or d.get("response") or "").strip()
+            if body:
+                return {"question": False, "has_reply": True, "ended": ts}
+            return out
+    return out
+
+
 def context_tokens(session: str) -> int | None:
     """Context size of the conversation's last model call (`input_tokens + cache_read_tokens`), read from the
     tail of `transcript.jsonl` (falling back to the latest `step_update.usage` in `run.jsonl`). Never uses
@@ -975,6 +1016,47 @@ def prune_conversation(session: str, delete: bool = True) -> str:
     return f"deleted conversation {session}"
 
 
+def cmd_agy_new(a) -> int:
+    """Start a new Google Antigravity conversation (a first turn, then optionally save it as a standalone seat
+    via `ui pick --harness google --save`)."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", a.name):
+        print(f"agy-new: {a.name!r} is not a usable seat name (letters, digits, . _ -)")
+        return 2
+    cwd = os.path.abspath(os.path.expanduser(a.cwd))
+    if not os.path.isdir(cwd):
+        print(f"agy-new: no such directory: {cwd}")
+        return 2
+    prompt = open(a.prompt_file).read() if a.prompt_file else a.prompt
+    if not prompt.strip():
+        print("agy-new: a first prompt is required (--prompt or --prompt-file)")
+        return 2
+    try:
+        acct = accounts.normalize("google", getattr(a, "account", "") or "")
+        cid = create_session(cwd, prompt, model=a.model, effort=a.effort, account=acct)
+        end = time.time() + a.wait
+        while busy(cid) and time.time() < end:
+            time.sleep(1)
+        if busy(cid):
+            print(f"agy-new: the first turn is still running after {a.wait} s (conversation {cid})")
+            return 1
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"agy-new: {e}")
+        return 1
+    print(f"{a.name}  {cid}  {cwd}")
+    pick = [sys.executable, CLI, "ui", "pick", "--harness", "google", "--id", cid,
+            "--label", a.label or a.name, "--cwd", cwd, "--save"]
+    if acct:
+        pick += ["--account", acct]
+    if a.model:
+        pick += ["--model", a.model]
+    if a.effort:
+        pick += ["--effort", a.effort]
+    if a.pick:
+        return subprocess.call(pick)
+    print(f"open it with: shoal {' '.join(pick[2:])}")
+    return 0
+
+
 def arm_watcher(spec, role, dry_run: bool = False) -> str:
     """Shoal runs a Google role's persistent watcher: `ledger-watch --wake exec:<id>` starts a turn whenever
     there is work. ALREADY ARMED makes a second start a no-op."""
@@ -991,6 +1073,18 @@ def add_parsers(sub) -> None:
     p.add_argument("--model", default="")
     p.add_argument("--effort", default="")
     p.set_defaults(func=cmd_agy_run)
+    n = sub.add_parser("agy-new", help="start a new Google Antigravity standalone conversation")
+    n.add_argument("name")
+    n.add_argument("--cwd", default=".")
+    n.add_argument("--prompt", default="")
+    n.add_argument("--prompt-file", default="")
+    n.add_argument("--model", default="")
+    n.add_argument("--effort", default="")
+    n.add_argument("--account", default="")
+    n.add_argument("--label", default="")
+    n.add_argument("--wait", type=int, default=900, help="seconds to wait for the first turn to finish")
+    n.add_argument("--pick", action="store_true", help="also save it as a standalone Herdr card (ui pick --save)")
+    n.set_defaults(func=cmd_agy_new)
     q = sub.add_parser("agy-tail", help="read-only view of a Google Antigravity conversation's turns")
     q.add_argument("--session", required=True)
     q.add_argument("--once", action="store_true")

@@ -261,10 +261,14 @@ def cmd_seat_dismiss(key: str, undo: bool = False, dry_run: bool = False) -> int
             ui_herdr.save_standalone(entries)
         print(f"{'[dry-run] ' if dry_run else ''}{label}: shows as needing you again if it still does")
         return 0
-    if (e.get("harness") or "claude") != "claude":
-        print(f"{label}: a {e.get('harness')} seat reports no finished reply, so there is nothing to dismiss")
+    harness = e.get("harness") or "claude"
+    if harness == "claude":
+        rep = standalone_report(ui_status.claude_rows(), e["session"], e.get("job", ""), label)
+    elif harness == "google":
+        rep = native_report("google", e["session"], label, e.get("cwd", ""))
+    else:
+        print(f"{label}: a {harness} seat reports no finished reply, so there is nothing to dismiss")
         return 1
-    rep = standalone_report(ui_status.claude_rows(), e["session"], e.get("job", ""), label)
     if rep is None or rep.get("turn") != "blocked" or not rep.get("ended"):
         print(f"{label}: does not need you now (no finished reply waiting), so there is nothing to dismiss")
         return 1
@@ -278,18 +282,22 @@ def cmd_seat_dismiss(key: str, undo: bool = False, dry_run: bool = False) -> int
 
 
 def native_report(harness: str, session: str, label: str, cwd: str = "") -> dict | None:
-    """{state, kind, title, msg, turn} for a Muse, Codex or OpenCode standalone seat, from its harness's status line:
-    working while a turn runs (an attached Muse or Codex client counts only while its journal moves), else idle. None
-    reports a turn's end. OpenCode's line comes from its server (`openchamber session status`), which runs whether or
-    not a client is attached: without this, a seat whose client was detached (Ctrl+C) had no report and left the
-    agents list (2026-12-10)."""
+    """{state, kind, title, msg, turn} for a Muse, Codex, Google Antigravity or OpenCode standalone seat, from its
+    harness's status line: working while a turn runs (an attached exec client counts only while its journal/transcript
+    moves), else idle (or needs-you when the harness's transcript reports an open question or a finished reply waiting
+    for the user). OpenCode's line comes from its server (`openchamber session status`), which runs whether or not a
+    client is attached: without this, a seat whose client was detached (Ctrl+C) had no report and left the agents list
+    (2026-12-10)."""
+    mod = None
     try:
         if harness == "opencode":
             from backends import get as get_backend
             line = get_backend("opencode").status(session, cwd or os.path.expanduser("~"))
         else:
-            import importlib
-            mod = importlib.import_module({"muse": "muse", "codex": "codex_harness"}[harness])
+            import exec_harness
+            mod = exec_harness.module_for(harness)
+            if mod is None:
+                return None
             line = mod.status_line(session)
     except Exception:  # noqa: BLE001 - no report rather than a wrong one
         return None
@@ -297,8 +305,19 @@ def native_report(harness: str, session: str, label: str, cwd: str = "") -> dict
         return None  # an unreadable server or an unknown session: no report rather than a wrong idle
     busy = (("status:busy" in line and ("attached" not in line or " active" in line))
             or "status:running" in line or "status:working" in line)
-    return {"state": "working" if busy else "idle", "kind": "", "need": "", "title": f"standalone/{label}",
-            "msg": "running a turn" if busy else "between turns", "turn": "working" if busy else "idle", "bg": 0, "ended": ""}
+    if busy:
+        return {"state": "working", "kind": "", "need": "", "title": f"standalone/{label}",
+                "msg": "running a turn", "turn": "working", "bg": 0, "ended": ""}
+    if mod is not None and hasattr(mod, "transcript_state"):
+        ts = mod.transcript_state(session)
+        if ts.get("question"):
+            return {"state": "blocked", "kind": "question", "need": "", "title": f"standalone/{label}",
+                    "msg": "waits at a question", "turn": "blocked", "bg": 0, "ended": ts.get("ended") or ""}
+        if ts.get("has_reply") and ts.get("ended"):
+            return {"state": "idle", "kind": "", "need": "", "title": f"standalone/{label}",
+                    "msg": "your turn: waiting for a reply", "turn": "blocked", "bg": 0, "ended": ts["ended"]}
+    return {"state": "idle", "kind": "", "need": "", "title": f"standalone/{label}",
+            "msg": "between turns", "turn": "idle", "bg": 0, "ended": ""}
 
 
 def starved(r: dict) -> bool:

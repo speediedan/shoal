@@ -996,6 +996,66 @@ finally:
         os.environ.pop("SHOAL_AGY_BIN", None)
     else:
         os.environ["SHOAL_AGY_BIN"] = old_bin
+
+# Standalone seats: discovery (skipping subagents), states (idle/question/your-turn/dismissed/working),
+# context gauge, watchdog activity, and app restart plan
+import sqlite3, ui_app, ui_herdr, handover, seat_watchdog
+seat_xdg = os.path.join(S, "seat-xdg")
+seat_herdr = os.path.join(S, "seat-herdr")
+seat_led = os.path.join(S, "seat-ledgers")
+os.makedirs(seat_led, exist_ok=True)
+sub_cid = "44444444-4444-4444-8444-444444444444"
+os.makedirs(os.path.join(S, "agy-data", "brain", sub_cid, ".system_generated", "logs"), exist_ok=True)
+open(os.path.join(S, "agy-data", "conversations", f"{sub_cid}.db"), "wb").write(b"sub")
+sdb = os.path.join(S, "agy-data", "conversation_summaries.db")
+with sqlite3.connect(sdb) as scon:
+    scon.execute("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text, title text, workspace_uris text, parent_conversation_id text, nesting_depth integer)")
+    scon.execute("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                 (cid, "Seat Title", json.dumps([f"file://{S}/ws"]), "", 0))
+    scon.execute("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                 (sub_cid, "Subagent", json.dumps([f"file://{S}/ws"]), cid, 1))
+old_xdg = os.environ.get("XDG_CONFIG_HOME")
+old_herdr = os.environ.get("HERDR_APP_HOME")
+os.environ["XDG_CONFIG_HOME"] = seat_xdg
+os.environ["HERDR_APP_HOME"] = seat_herdr
+try:
+    s_listed = backends.get("google").sessions()
+    s_by_id = {x["session"]: x for x in s_listed}
+    assert cid in s_by_id and sub_cid not in s_by_id, s_by_id
+    assert s_by_id[cid]["label"] == "Seat Title" and s_by_id[cid]["cwd"] == f"{S}/ws", s_by_id[cid]
+    ui_herdr.save_standalone([{"harness": "google", "session": cid, "label": "gseat", "cwd": f"{S}/ws", "model": "gemini-helium-low"}])
+    pl = ui_app.plan([], seat_led, True)
+    assert pl["programs"].get("gseat") == "google", pl["programs"]
+    assert any(sp["kind"] == "standalone" and sp["name"] == "gseat" for sp in pl["spaces"]), pl["spaces"]
+    se = ui_herdr.load_standalone(raw=True)[0]
+    with open(tr, "a") as fh:
+        fh.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-20T03:00:05Z",
+                             "input_tokens": 12000, "cache_read_tokens": 38000, "tool_calls": [{"name": "ask_question"}]}) + "\n")
+    srep = ui_app.native_report("google", cid, "gseat", f"{S}/ws")
+    assert ui_app.standalone_agent(srep, entry=se)[:2] == ("needs-you", "question"), srep
+    assert ui_herdr.standalone_state(se, []) == ("QUESTION", "blocked")
+    assert handover.context_k(se) == 50, handover.context_k(se)
+    assert seat_watchdog.last_activity(se) is not None
+    with open(tr, "a") as fh:
+        fh.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-20T03:01:00Z",
+                             "input_tokens": 15000, "cache_read_tokens": 45000, "content": "Done."}) + "\n")
+    srep = ui_app.native_report("google", cid, "gseat", f"{S}/ws")
+    assert ui_app.standalone_agent(srep, entry=se)[:2] == ("needs-you", "your-turn"), srep
+    assert ui_app.cmd_seat_dismiss("gseat") == 0
+    se = ui_herdr.load_standalone(raw=True)[0]
+    assert ui_app.standalone_agent(srep, entry=se)[:2] == ("dismissed", "your-turn")
+    with agy.exec_harness.acquire_lock(agy.sdir(cid, create=True), "test"):
+        srep = ui_app.native_report("google", cid, "gseat", f"{S}/ws")
+        assert ui_app.standalone_agent(srep, entry=se)[:2] == ("working", "working"), srep
+finally:
+    if old_xdg is None:
+        os.environ.pop("XDG_CONFIG_HOME", None)
+    else:
+        os.environ["XDG_CONFIG_HOME"] = old_xdg
+    if old_herdr is None:
+        os.environ.pop("HERDR_APP_HOME", None)
+    else:
+        os.environ["HERDR_APP_HOME"] = old_herdr
 print("step 4 integrations ok")
 PY
 echo "SELFTEST AGY OK ($S)"

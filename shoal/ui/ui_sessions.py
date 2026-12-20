@@ -88,8 +88,78 @@ def _list(argv: list[str], env: dict, method: str, params: dict, timeout: float 
         p.stdout.close()
 
 
+def _google_summaries(root: str) -> dict[str, dict]:
+    """Read-only lookup of `{conversation_id: {title, cwd, subagent}}` from `conversation_summaries.db`."""
+    import sqlite3
+    from urllib.parse import unquote, urlparse
+    db = os.path.join(root, "conversation_summaries.db")
+    if not os.path.isfile(db):
+        return {}
+    out: dict[str, dict] = {}
+    try:
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2) as con:
+            rows = con.execute(
+                "SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth "
+                "FROM conversation_summaries"
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return {}
+    for cid, title, uris, parent, depth in rows:
+        if not cid:
+            continue
+        cwd = ""
+        if isinstance(uris, str) and uris.strip():
+            try:
+                parsed = json.loads(uris)
+            except ValueError:
+                parsed = [uris]
+            if isinstance(parsed, list):
+                for u in parsed:
+                    if isinstance(u, str) and u.startswith("file://"):
+                        cwd = unquote(urlparse(u).path)
+                        break
+        out[str(cid)] = {
+            "title": str(title or "").strip(),
+            "cwd": cwd,
+            "subagent": bool(parent) or bool(depth),
+        }
+    return out
+
+
+def _google_sessions() -> list[dict]:
+    """The 100 most recently modified root Google Antigravity conversations on disk (no CLI invocation)."""
+    import agy_harness as agy
+    metas: dict[str, dict] = {}
+    for _, root in agy.agy_homes():
+        metas.update(_google_summaries(root))
+    rows = sorted(agy.list_conversations(), key=lambda r: float(r.get("mtime") or 0.0), reverse=True)
+    out: list[dict] = []
+    for r in rows:
+        cid = r.get("id") or ""
+        if not cid:
+            continue
+        meta = metas.get(cid) or {}
+        if meta.get("subagent"):
+            continue
+        e = {
+            "harness": "google",
+            "session": cid,
+            "label": (meta.get("title") or cid[:12])[:40],
+            "cwd": meta.get("cwd") or "",
+            "state": "saved",
+        }
+        if r.get("account"):
+            e["account"] = r["account"]
+        out.append(e)
+        if len(out) >= 100:
+            break
+    return out
+
+
 def stored_sessions(harness: str) -> list[dict]:
     """The 100 most recently updated root sessions; for Codex, interactive threads and named headless ones."""
+    if harness == "google":
+        return _google_sessions()
     if harness == "codex":
         import codex_harness as backend
         name, args, method = "codex", ["app-server", "--stdio"], "thread/list"

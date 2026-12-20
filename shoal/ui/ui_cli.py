@@ -131,7 +131,7 @@ def add_parsers(sub) -> None:
     q.add_argument("--pause", action="store_true")
     q.set_defaults(func=ui_herdr.cmd_act)
 
-    q = u.add_parser("pick", help="save a standalone session (Claude, opencode, Muse or Codex) as a seat; without --id, "
+    q = u.add_parser("pick", help="save a standalone session (Claude, opencode, Muse, Codex or Google) as a seat; without --id, "
                                   "choose one in this terminal (the Herdr app: the actions dialog's Add session)")
     session_arg(q)
     q.add_argument("--harness", default="", choices=("", *backends.ecosystems()))

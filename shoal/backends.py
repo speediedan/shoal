@@ -1917,11 +1917,6 @@ class GoogleBackend(_ExecBackend):
     ecosystem = "google"
     supports_accounts = True
 
-    def sessions(self) -> list[dict]:
-        """Standalone conversation listing for the UI picker is left empty here (the UI/view change wires it
-        into `ui_sessions.stored_sessions`)."""
-        return []
-
     def create(self, title: str, repo_dir: str, dry_run: bool = False,
                brief: str = "", name: str = "", model: str = "",
                effort: str = "") -> str:
