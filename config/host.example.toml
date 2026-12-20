@@ -252,6 +252,12 @@
 # [accounts.capacity]      # what each plan buys, in units where a Claude Max plan is 100 (Codex Plus 18, Pro 125)
 # claude = "max"           # a default account by its provider's name; a plan, a number, or { plan = "plus", units = 20 }
 # codex = "plus"
+# [accounts.week_units]    # optional: what one full week of each account holds, in weighted base-input token units
+# claude = 500_000_000     # (`shoal capability value` prints each task's share of that week when set)
+# codex = 90_000_000
+# [accounts.usd_month]     # optional: monthly price of each account in USD (week dollars = usd_month / 4.345)
+# claude = 100
+# codex = 20
 # [accounts.prefer]        # optional: the roles balancing may move onto a provider (default: any role)
 # codex = ["<role-slug>"]
 # [accounts.models]        # optional: where a role may run, its home first; it moves only when its provider will not last

@@ -52,6 +52,12 @@ import config  # noqa: E402
 # cost weights relative to one base input token (Anthropic prompt caching): cache read 0.1, 1 h cache write 2.0, 5 m cache
 # write 1.25, uncached input 1.0; output 5.0 (the Opus/Sonnet/Haiku output-to-input price ratio)
 WEIGHTS = {"read": 0.1, "w1h": 2.0, "w5m": 1.25, "in": 1.0, "out": 5.0}
+
+
+def weighted_cost(new: int = 0, cached: int = 0, output: int = 0, w1h: int = 0, w5m: int = 0) -> float:
+    """Cost-equivalent of one call or window in base input tokens, using WEIGHTS."""
+    W = WEIGHTS
+    return W["in"] * new + W["read"] * cached + W["out"] * output + W["w1h"] * w1h + W["w5m"] * w5m
 CACHE_TTL_S = 3600
 COLD_MIN_CTX = 20000
 FRESH_CTX = 75000  # a fresh session's first context (brief plus start doc) where none was measured (`measured_fresh`)
@@ -386,8 +392,8 @@ def summarize(calls: list[tuple], days: float, turns: list[dt.datetime] | None =
     # difference in context on every later call, so a session no larger than a fresh one has no payback
     h = 0.5 * ctx_now + W["w1h"] * fresh
     gain = ctx_now - fresh
-    spend = spend_metrics([(c[0], c[1], W["read"] * c[2] + W["w1h"] * c[3] + W["w5m"] * c[4]
-                            + W["in"] * c[5] + W["out"] * c[6], c[8] if len(c) > 8 else None)
+    spend = spend_metrics([(c[0], c[1], weighted_cost(c[5], c[2], c[6], c[3], c[4]),
+                            c[8] if len(c) > 8 else None)
                            for c in calls], first_in_window)
     return {
         **spend, "calls_per_day": round(len(calls) / max(days, 1 / 24), 1),

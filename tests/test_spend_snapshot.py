@@ -223,6 +223,76 @@ class Snapshot(unittest.TestCase):
         [after] = other_sessions({spec.sid: spec}, END, END + dt.timedelta(hours=1))
         self.assertEqual((after["calls"], after["spend_tokens"], after["first_ctx_k"]), (1, 1050, None))
 
+    def test_role_usage_breaks_down_every_provider_and_respects_local_host(self):
+        from spend_usage import role_usage
+        codex = "a0000000-0000-4000-8000-000000000011"
+        muse = "b0000000-0000-4000-8000-000000000012"
+        google = "c0000000-0000-4000-8000-000000000013"
+        opencode = "ses_roleusage01"
+        t2 = START + dt.timedelta(minutes=10)
+        # Claude with cache read + 1h write + uncached input + output
+        write(self.root / "claude" / "projects" / "fixture" / "cccc0000.jsonl", [
+            {"type": "assistant", "timestamp": START.isoformat(), "message": {
+                "id": "m1", "model": "claude-test",
+                "usage": {"input_tokens": 50, "cache_read_input_tokens": 900,
+                          "cache_creation": {"ephemeral_1h_input_tokens": 400, "ephemeral_5m_input_tokens": 100},
+                          "output_tokens": 200}}},
+            {"type": "assistant", "timestamp": t2.isoformat(), "message": {
+                "id": "m2", "model": "claude-test",
+                "usage": {"input_tokens": 50, "cache_read_input_tokens": 1100, "output_tokens": 100}}},
+        ])
+        # Codex where input_tokens includes cached_input_tokens
+        write(self.root / "codex" / "sessions" / "2026" / "01" / "10" / f"rollout-test-{codex}.jsonl", [
+            {"type": "event_msg", "timestamp": START.isoformat(),
+             "payload": {"type": "token_count", "info": {
+                 "total_token_usage": {"total_tokens": 1500},
+                 "last_token_usage": {"total_tokens": 1500, "input_tokens": 1000, "cached_input_tokens": 600}}}},
+        ])
+        # Muse where input_tokens includes cache_read_tokens
+        write(self.root / "muse" / "2026" / "01" / "10" / muse / "session.jsonl", [
+            {"recorded_at": int(START.timestamp() * 1_000_000), "payload": {"kind": "run", "event": {
+                "kind": "model_completed",
+                "usage": {"input_tokens": 1000, "cache_read_tokens": 700, "output_tokens": 250}}}},
+        ])
+        # OpenCode v2 where input excludes cache.read and cache.write
+        with sqlite3.connect(os.environ["OPENCODE_DB"]) as db:
+            db.executescript("CREATE TABLE IF NOT EXISTS session_v2(id);"
+                             "CREATE TABLE IF NOT EXISTS session_message(id, session_id, type, time_created, data);"
+                             "CREATE TABLE IF NOT EXISTS session_part(message_id, session_id, type, data);")
+            db.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+                       ("m1", opencode, "assistant", int(START.timestamp() * 1000),
+                        json.dumps({"tokens": {"input": 100, "output": 300, "reasoning": 50,
+                                               "cache": {"read": 800, "write": 50}}})))
+        # Google where input_tokens excludes cache_read_tokens
+        write(self.root / "agy" / "brain" / google / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": START.isoformat(),
+             "input_tokens": 200, "cache_read_tokens": 800, "output_tokens": 100},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": t2.isoformat(),
+             "input_tokens": 150, "cache_read_tokens": 900, "output_tokens": 50},
+        ])
+        roles = [
+            Role("r_cl", "claude", session="cccc0000"),
+            Role("r_cx", "codex", session=codex),
+            Role("r_mu", "muse", session=muse),
+            Role("r_oc", "opencode", session=opencode),
+            Role("r_gg", "google", session=google),
+            Role("r_rm", "google", session=google, server="other-host"),
+            Role("r_none", "google", session="missing-session"),
+        ]
+        spec = ShoalSpec(sid="alpha", dir=str(self.root), incarnation=1, roles=roles)
+        self.assertEqual(role_usage(spec, "r_cl", START, END),
+                         {"new": 600, "cached": 2000, "output": 300, "calls": 2, "minutes": 10.0, "w1h": 400, "w5m": 100})
+        self.assertEqual(role_usage(spec, "r_cx", START, END),
+                         {"new": 400, "cached": 600, "output": 500, "calls": 1, "minutes": 0.0})
+        self.assertEqual(role_usage(spec, "r_mu", START, END),
+                         {"new": 300, "cached": 700, "output": 250, "calls": 1, "minutes": 0.0})
+        self.assertEqual(role_usage(spec, "r_oc", START, END),
+                         {"new": 150, "cached": 800, "output": 350, "calls": 1, "minutes": 0.0})
+        self.assertEqual(role_usage(spec, "r_gg", START, END),
+                         {"new": 350, "cached": 1700, "output": 150, "calls": 2, "minutes": 10.0})
+        self.assertIsNone(role_usage(spec, "r_rm", START, END))
+        self.assertEqual(role_usage(spec, "r_none", START, END), {"calls": 0})
+
 
 if __name__ == "__main__":
     unittest.main()
