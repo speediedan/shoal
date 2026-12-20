@@ -307,7 +307,8 @@ def session_state(role, rows: list[dict], opencode_probe: bool, repo_dir: str = 
         if e is None:
             return "unknown"
         return claude_turn(e)
-    if role.ecosystem in ("muse", "codex"):
+    import exec_harness as _eh
+    if _eh.is_exec(role.ecosystem):
         try:
             from backends import get as get_backend
             s = get_backend(role.ecosystem).status(role.session, repo_dir or os.getcwd())
@@ -341,7 +342,8 @@ def _client_holds(role, spec) -> bool:
         if role.ecosystem == "claude":
             import park
             return bool(park._claude_client(role))
-        if role.ecosystem in ("muse", "codex"):
+        import exec_harness as _eh
+        if _eh.is_exec(role.ecosystem):
             from backends import get as get_backend
             return "attached" in get_backend(role.ecosystem).status(role.session, spec.dir or os.getcwd())
     except Exception:  # noqa: BLE001 - a read model never fails on an advisory

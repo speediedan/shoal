@@ -247,9 +247,22 @@ def attached_client(session: str) -> int:
     return 0
 
 
+def presence_held(session: str) -> bool:
+    """True when any `agy` process (including a remote-control daemon turn) holds `<data_dir>/presence/<session>.lock`,
+    checked read-only via `/proc/locks` (never takes a lock)."""
+    if not session:
+        return False
+    for _, root in agy_homes():
+        p = os.path.join(root, "presence", f"{session}.lock")
+        if os.path.exists(p) and exec_harness.lock_held(p):
+            return True
+    return False
+
+
 def busy(session: str) -> bool:
-    """True while a turn holds the conversation's lock or an interactive client is attached."""
-    return bool(attached_client(session)) or exec_harness.lock_busy(sdir(session))
+    """True while a turn holds the conversation's lock, an interactive client is attached, or another `agy` process
+    (such as a remote-control daemon turn) holds the conversation's presence lock."""
+    return bool(attached_client(session)) or exec_harness.lock_busy(sdir(session)) or presence_held(session)
 
 
 def last_run(session: str) -> dict:
@@ -357,6 +370,8 @@ def start_run(session: str, repo_dir: str, prompt: str, model: str = "", effort:
         return session
     if session and attached_client(session):
         raise BusyError(f"agy conversation {session[:8]} has an interactive client attached")
+    if session and not exec_harness.lock_busy(sdir(session)) and presence_held(session):
+        raise BusyError(f"agy conversation {session[:8]} is active in another process or remote-control session")
     key = session or "new-" + uuid.uuid4().hex[:12]
     d = sdir(key, create=True)
     lock_fh = exec_harness.acquire_lock(d, f"agy conversation {(session or key)[:8]}")
@@ -522,6 +537,9 @@ def cmd_agy_run(a) -> int:
     if session and attached_client(session):
         print(f"busy: an interactive client is attached to conversation {session[:8]}")
         return 75
+    if a.lock_fd is None and session and not exec_harness.lock_busy(d) and presence_held(session):
+        print(f"busy: conversation {session[:8]} is active in another process or remote-control session")
+        return 75
     if a.lock_fd is None:
         try:
             held = exec_harness.acquire_lock(d, f"agy conversation {key[:8]}")
@@ -676,16 +694,23 @@ def messages(session: str, limit: int = 20) -> str:
 
 
 def interactive_flags(model: str = "", effort: str = "") -> list[str]:
-    """Flags for an interactive `agy` client. `SHOAL_AGY_VIEW_ARGS` replaces the whole list."""
+    """Flags for an interactive `agy` client. `SHOAL_AGY_VIEW_ARGS` replaces the whole list.
+    Includes `--remote-control` by default (controlled by `[google] remote_control` / `SHOAL_AGY_REMOTE_CONTROL`);
+    headless turns (`run_argv`) never pass `--remote-control`."""
     extra = config.env("AGY_VIEW_ARGS")
     if extra:
         return extra.split()
+    out = ["--remote-control"] if getattr(config, "google_remote_control", lambda: True)() else []
     m = resolve_model(model or config.env("AGY_MODEL") or "", effort)
-    return ["--model", m] if m else []
+    if m:
+        out += ["--model", m]
+    return out
 
 
 def interactive_view(session: str, model: str = "", effort: str = "") -> int:
     """Explicit native access, serialized with `start_run` so a watcher cannot win the attach race."""
+    if session and not exec_harness.lock_busy(sdir(session)) and presence_held(session):
+        raise BusyError(f"agy conversation {session[:8]} is active in another process or remote-control session")
     return exec_harness.interactive_view_locked(
         sys.modules[__name__], session,
         [agy_bin(), "--conversation", session, *interactive_flags(model, effort)],
@@ -735,8 +760,51 @@ def _display_event(ev: dict, streaming: bool) -> bool:
     return streaming
 
 
+def _transcript_text(val) -> str:
+    """Extract plain text from a transcript `content` field (string or list of text blocks)."""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts = []
+        for item in val:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                t = item.get("text") or item.get("content")
+                if isinstance(t, str):
+                    parts.append(t)
+        return "".join(parts)
+    return ""
+
+
+def _display_transcript_entry(ev: dict) -> None:
+    """Render public turn output and tool names from `transcript.jsonl`, never prompts or raw tool payloads."""
+    if not isinstance(ev, dict):
+        return
+    etype = str(ev.get("type") or "").upper()
+    if etype == "USER_INPUT":
+        print("\n--- turn started ---", flush=True)
+        return
+    if etype == "PLANNER_RESPONSE":
+        body = _transcript_text(ev.get("content") or ev.get("response") or "")
+        if body.strip():
+            print(exec_harness.safe_text(body), flush=True)
+        calls = ev.get("tool_calls")
+        if isinstance(calls, list):
+            for c in calls:
+                if isinstance(c, dict):
+                    tname = c.get("name") or c.get("tool_name") or ""
+                    if tname:
+                        print(f"[tool:{exec_harness.safe_text(str(tname))}]", flush=True)
+        return
+    tname = ev.get("tool_name") or (ev.get("tool_info") or {}).get("name") or ""
+    if tname:
+        print(f"[tool:{exec_harness.safe_text(str(tname))}]", flush=True)
+
+
 def cmd_agy_tail(a) -> int:
-    """Read-only live view of a conversation's turns without taking the session lock."""
+    """Read-only live view of a conversation from its `transcript.jsonl` (falling back to `run.jsonl` until the
+    transcript appears), without taking the session lock."""
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "ui"))
     from ui_view import _getkey
     import native_client
@@ -744,11 +812,16 @@ def cmd_agy_tail(a) -> int:
     interactive = getattr(a, "allow_interactive", False)
     keys = "[q/esc/ctrl+c] back to card" + ("   [i] native interactive (only when idle; /exit releases it)" if interactive else "")
     print(keys, flush=True)
-    offset, streaming, inode, last_state = 0, False, None, ""
-    path = os.path.join(sdir(a.session), "run.jsonl")
+    offset, streaming, inode, last_state, mode = 0, False, None, "", ""
+    run_path = os.path.join(sdir(a.session), "run.jsonl")
     try:
         while True:
             before = offset
+            tr = transcript_path(a.session)
+            use_mode = "transcript" if tr else "run"
+            path = tr or run_path
+            if use_mode != mode:
+                offset, streaming, inode, mode = 0, False, None, use_mode
             try:
                 with open(path, "rb") as fh:
                     st = os.fstat(fh.fileno())
@@ -769,7 +842,10 @@ def cmd_agy_tail(a) -> int:
                         except ValueError:
                             continue
                         if isinstance(ev, dict):
-                            streaming = _display_event(ev, streaming)
+                            if mode == "transcript":
+                                _display_transcript_entry(ev)
+                            else:
+                                streaming = _display_event(ev, streaming)
             except OSError:
                 pass
             if a.once:
@@ -786,6 +862,47 @@ def cmd_agy_tail(a) -> int:
                                      getattr(a, "model", ""), getattr(a, "effort", ""), keys)
     except KeyboardInterrupt:
         return 0
+
+
+def daemon_status(account: str = "") -> dict:
+    """Read-only probe of the host's Antigravity remote-control daemon (`agy server status`).
+    Drops SSH_* variables via `accounts.cli_env`. Returns `{running, signed_in, mode, active_turns, summary}`."""
+    e = accounts.cli_env("google", account, allow_update=False, allow_api=False)
+    exe = config.harness_which("agy") or shutil.which("agy", path=e.get("PATH", ""))
+    if not exe:
+        return {"running": False, "signed_in": None, "mode": "", "active_turns": 0,
+                "summary": "agy is not on this host's tool path"}
+    try:
+        r = subprocess.run([exe, "server", "status"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=15, env=e)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"running": False, "signed_in": None, "mode": "", "active_turns": 0,
+                "summary": f"stopped ({exc.__class__.__name__})"}
+    out = _clean_stderr((r.stdout or "") + "\n" + (r.stderr or ""))
+    kv: dict[str, str] = {}
+    for ln in out.splitlines():
+        if ":" in ln:
+            k, _, v = ln.partition(":")
+            kv[k.strip().lower()] = v.strip()
+    status_val = kv.get("status", "").lower()
+    running = r.returncode == 0 and status_val == "running"
+    mode = kv.get("mode", "")
+    auth_val = kv.get("auth", "").lower()
+    signed_in: bool | None = None
+    if auth_val:
+        signed_in = auth_val in ("ok", "valid", "authenticated", "signed in")
+    try:
+        active_turns = int(kv.get("active turns", "0").split()[0])
+    except (ValueError, IndexError):
+        active_turns = 0
+    if running:
+        auth_txt = "signed in" if signed_in else ("not signed in" if signed_in is False else "auth unknown")
+        extra = f", mode {mode}" if mode else ""
+        turns = f", {active_turns} active turn(s)" if active_turns else ""
+        summary = f"running, {auth_txt}{extra}{turns}"
+    else:
+        summary = "stopped"
+    return {"running": running, "signed_in": signed_in, "mode": mode, "active_turns": active_turns, "summary": summary}
 
 
 def list_conversations() -> list[dict]:

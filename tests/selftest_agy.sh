@@ -201,6 +201,7 @@ with open(os.path.join(logs_dir, "transcript.jsonl"), "a") as tf:
     tf.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
                          "created_at": "2026-12-20T02:00:01Z", "model": model or "gemini-helium-low",
                          "input_tokens": inp, "cache_read_tokens": cr, "output_tokens": 20,
+                         "tool_calls": [{"name": "run_command"}],
                          "content": "stub: " + prompt[:40]}) + "\n")
 
 ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}})
@@ -482,8 +483,29 @@ import agy_harness as agy
 S, cid = sys.argv[1], sys.argv[2]
 argv = agy.view_argv(cid, model="gemini-helium", effort="xhigh")
 assert "--conversation" in argv and cid in argv and "gemini-helium-xhigh" in argv and "--effort" not in argv, argv
+assert "--remote-control" in argv, argv
+assert "--remote-control" not in agy.run_argv(cid, S + "/ws", model="gemini-helium", effort="xhigh")
+os.environ["SHOAL_AGY_REMOTE_CONTROL"] = "0"
+try:
+    assert "--remote-control" not in agy.view_argv(cid, model="gemini-helium", effort="xhigh")
+finally:
+    os.environ.pop("SHOAL_AGY_REMOTE_CONTROL", None)
 obs = agy.observer_argv(cid, model="gemini-helium", effort="xhigh")
 assert "agy-tail" in obs and "--allow-interactive" in obs, obs
+# presence/<cid>.lock held by another process (e.g. remote-control daemon) reads busy and holds wakes
+import fcntl
+pdir = os.path.join(S, "agy-data", "presence")
+os.makedirs(pdir, exist_ok=True)
+plock = os.path.join(pdir, f"{cid}.lock")
+with open(plock, "a+") as pfh:
+    fcntl.flock(pfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert agy.presence_held(cid) and agy.busy(cid)
+    try:
+        agy.start_run(cid, S + "/ws", "blocked")
+        raise AssertionError("start_run must refuse when presence lock is held")
+    except agy.BusyError:
+        pass
+assert not agy.presence_held(cid) and not agy.busy(cid)
 listed = agy.list_conversations()
 assert any(r["id"] == cid for r in listed), listed
 did = agy.prune_conversation(cid)
@@ -929,6 +951,51 @@ assert listed >= 2 and cid in by_id and cid_db in by_id, (listed, by_id)
 assert by_id[cid].verdict == "prune" and by_id[cid_db].verdict == "prune"
 assert by_id[cid_db].nbytes == 4096, f"expected .db size 4096, got {by_id[cid_db].nbytes}"
 assert by_id[cid].nbytes >= len(b"pbdata") + os.path.getsize(tr), by_id[cid].nbytes
+# daemon_status, doctor.google_daemons, health.google_daemon_checks, and ui_view observer/attach SSH stripping
+sys.path.insert(0, os.path.join(os.environ["SHOALD"], "ui"))
+import io
+from contextlib import redirect_stdout
+import ui_view
+daemon_stub = os.path.join(S, "agy-daemon-stub")
+open(daemon_stub, "w").write(f"""#!{sys.executable}
+import os, sys
+if sys.argv[1:3] == ["server", "status"]:
+    mode = os.environ.get("FAKE_DAEMON", "ok")
+    if mode == "stopped":
+        print("Status: stopped")
+        sys.exit(1)
+    auth = "ok" if mode == "ok" else "not signed in"
+    print(f"Status: running\\nMode: remote-control\\nAuth: {{auth}}\\nActive turns: 0")
+    sys.exit(0)
+""")
+os.chmod(daemon_stub, 0o700)
+old_bin = os.environ.get("SHOAL_AGY_BIN")
+os.environ["SHOAL_AGY_BIN"] = daemon_stub
+os.environ["SSH_CONNECTION"] = "1.2.3.4 1 5.6.7.8 22"
+try:
+    os.environ["FAKE_DAEMON"] = "ok"
+    assert agy.daemon_status()["running"] and agy.daemon_status()["signed_in"] is True
+    os.environ["FAKE_DAEMON"] = "stopped"
+    assert not agy.daemon_status()["running"]
+    d = doctor.Doc()
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        doctor.google_daemons(d)
+    assert d.warns == 0 and d.fails == 0 and "INFO google daemon" in buf.getvalue(), buf.getvalue()
+    sp_g = roles.ShoalSpec(sid="sd", dir=S + "/ws", roles=[roles.Role(slug="g1", ecosystem="google", session=cid)])
+    gconds = health.google_daemon_checks(sp_g)
+    assert len(gconds) == 1 and gconds[0]["condition"] == "google-daemon", gconds
+    argv_obs, env_obs = ui_view.viewer("google", cid, observe=True)
+    assert "agy-tail" in argv_obs and "SSH_CONNECTION" not in env_obs, (argv_obs, env_obs)
+    argv_att, env_att = ui_view.viewer("google", cid, observe=False)
+    assert "--remote-control" in argv_att and "SSH_CONNECTION" not in env_att, (argv_att, env_att)
+finally:
+    os.environ.pop("FAKE_DAEMON", None)
+    os.environ.pop("SSH_CONNECTION", None)
+    if old_bin is None:
+        os.environ.pop("SHOAL_AGY_BIN", None)
+    else:
+        os.environ["SHOAL_AGY_BIN"] = old_bin
 print("step 4 integrations ok")
 PY
 echo "SELFTEST AGY OK ($S)"

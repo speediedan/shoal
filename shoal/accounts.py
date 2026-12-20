@@ -1616,6 +1616,9 @@ def cmd_accounts(a) -> int:
     if getattr(a, "check", False):
         for r in rows:
             r["signin"] = signin(r["provider"], r["account"])
+            if r["provider"] == "google":
+                import agy_harness
+                r["daemon"] = agy_harness.daemon_status(r["account"])
     scores = {}
     for p in {r["provider"] for r in rows}:
         try:
@@ -1643,6 +1646,8 @@ def cmd_accounts(a) -> int:
             line += f"  token {'expired ' + format(-r['token_hours'], '.1f') + ' h ago' if r['token_hours'] < 0 else format(r['token_hours'], '.1f') + ' h left'}"
         if "signin" in r:
             line += f"  {r['signin']}"
+        if isinstance(r.get("daemon"), dict):
+            line += f"  daemon: {r['daemon'].get('summary') or '?'}"
         lim = signin_limit(r["provider"], r["account"])
         if lim is not None:
             line += f"  {signin_limit_text(lim)}" + ("  SIGN IN AGAIN SOON" if 0 < lim - time.time() <= SIGNIN_WARN_DAYS[0] * 86400 else "")
