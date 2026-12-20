@@ -611,9 +611,12 @@ def boot_ms(stat: str = "/proc/stat") -> int | None:
 # gives each card an entry of its own (headed by its name, with its provider's icon) in the app's `programs.json`.
 # Entries someone else wrote are never changed; the ones shoal wrote are listed in a hidden file beside it.
 PROGRAM_ICONS = {"claude": ("icons/claude.svg", False), "codex": ("icons/codex.svg", False),
-                 "opencode": ("icons/opencode.svg", True), "muse": ("icons/muse.svg", True)}
+                 "opencode": ("icons/opencode.svg", True), "muse": ("icons/muse.svg", True),
+                 "google": ("shoal-icons/google.svg", False)}
 PROGRAMS_OWNED = ".shoal-programs.json"
 BADGED_ICONS = "shoal-icons"  # the app's own icons/ is Herdr's to write; badged copies go beside it
+# Providers whose icon shoal ships itself (not bundled in Herdr's icons/), copied into BADGED_ICONS on first use.
+SHIPPED_ICONS = {"google": os.path.join(PKG, "ui", "assets", "google.svg")}
 
 
 def program_key(ecosystem: str, account: str = "") -> str:
@@ -661,16 +664,48 @@ def badged_svg(svg: str, badge: str) -> str:
     return svg[:start] + f'<g transform="scale({GLYPH_SCALE})">' + svg[start:end] + "</g>" + mark + svg[end:]
 
 
+def _ensure_shipped_icon(ecosystem: str, dry_run: bool = False) -> None:
+    """Copy a shoal-shipped provider icon into the app's home on first use (or when updated)."""
+    src = SHIPPED_ICONS.get(ecosystem)
+    if not src or dry_run:
+        return
+    dst = os.path.join(app_home(), PROGRAM_ICONS[ecosystem][0])
+    try:
+        with open(src) as fh:
+            want = fh.read()
+    except OSError:
+        return
+    try:
+        with open(dst) as fh:
+            if fh.read() == want:
+                return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst + ".tmp", "w") as fh:
+        fh.write(want)
+    os.replace(dst + ".tmp", dst)
+
+
 def badged_icon(ecosystem: str, badge: str, dry_run: bool = False) -> str:
     """The app-relative path of the provider's icon with a badge, written into the app's home on first use; the plain
     icon when the shipped one cannot be read."""
+    _ensure_shipped_icon(ecosystem, dry_run)
     icon = PROGRAM_ICONS[ecosystem][0]
     rel = f"{BADGED_ICONS}/{ecosystem}-{re.sub(r'[^A-Za-z0-9]', '', badge) or 'x'}.svg"
-    try:
-        with open(os.path.join(app_home(), icon)) as fh:
-            want = badged_svg(fh.read(), badge)
-    except OSError:
+    raw = ""
+    for src in (os.path.join(app_home(), icon), SHIPPED_ICONS.get(ecosystem) or ""):
+        if not src:
+            continue
+        try:
+            with open(src) as fh:
+                raw = fh.read()
+            break
+        except OSError:
+            continue
+    if not raw:
         return icon
+    want = badged_svg(raw, badge)
     dst = os.path.join(app_home(), rel)
     try:
         with open(dst) as fh:
@@ -708,6 +743,7 @@ def install_programs(programs: dict, dry_run: bool = False) -> list[str]:
         if eco not in PROGRAM_ICONS or app in PROGRAM_ICONS or (app in table and app not in owned):
             continue
         icon, tint = PROGRAM_ICONS[eco]
+        _ensure_shipped_icon(eco, dry_run)
         if badge:  # a second account's card: its provider's icon with the account's badge
             icon = badged_icon(eco, badge, dry_run)
         want = {"name": app, "icon": icon, "tint": tint, "tile": "#1c1d21", "color": "#ffffff"}

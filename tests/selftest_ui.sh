@@ -4672,6 +4672,13 @@ assert d["programs"]["core"] == {"name": "my own core"} and d["programs"]["lazyg
 assert ui_app.install_programs({"up": "codex"}) == [], "unchanged: nothing written"
 assert ui_app.install_programs({"up": "claude"}) == ["card icon up: claude"], "a handoff to another provider follows"
 assert json.load(open(os.path.join(home, "programs.json")))["programs"]["up"]["icon"] == "icons/claude.svg"
+assert ui_app.install_programs({"gcard": "google", "gcard2": "google#2"}) == [
+    "card icon gcard: google", "card icon gcard2: google (account badge 2)"]
+dg = json.load(open(os.path.join(home, "programs.json")))
+assert dg["programs"]["gcard"]["icon"] == "shoal-icons/google.svg", dg
+assert dg["programs"]["gcard2"]["icon"] == "shoal-icons/google-2.svg", dg
+assert os.path.isfile(os.path.join(home, "shoal-icons/google.svg"))
+assert "scale(0.74)" in open(os.path.join(home, "shoal-icons/google-2.svg")).read()
 open(os.path.join(home, "programs.json"), "w").write("{not json")
 assert ui_app.install_programs({"up": "codex"}) == ["programs.json does not read as JSON: card icons left as they are"]
 PY_PROGRAMS

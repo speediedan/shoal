@@ -595,7 +595,7 @@ test("New role: a new session as a role of the shoal, previewed first", () => {
   assert.equal(f.values.dryRun, true, "it starts a session: preview first");
   assert.match(M.validate("add-role", { shoal: A }, f), /role name/i);
   for (const [k, v] of [["slug", "lifecycle"], ["title", "role lifecycle"], ["doc", "/docs/lifecycle/plan_state.md"]]) f = M.setValue(f, k, v);
-  assert.equal(M.validate("add-role", { shoal: A }, f), "pick claude or codex or opencode or muse");
+  assert.equal(M.validate("add-role", { shoal: A }, f), "pick claude or codex or opencode or muse or google");
   f = M.setValue(M.setValue(M.setValue(f, "ecosystem", "claude"), "model", "claude-opus-5-5"), "effort", "high");
   f = M.setValue(M.setValue(f, "host", "lane-b"), "fill", "assigned");
   assert.equal(M.validate("add-role", { shoal: A }, f), null);
