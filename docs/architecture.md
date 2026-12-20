@@ -86,6 +86,8 @@ to match against), so a group can work from other trackers or a plain file.
 | return wakes | `shoal/offline_return.py` (`offline off`, `offline status`) | always | a return's wakes in a detached process, seen by a watcher between its ticks, a few resumes at a time per host, timed (section 4) |
 | session watcher | `shoal/ledger_watch.py` (`ledger-watch`) | always (work-only waking with `workwake`) | wakes its own session |
 | health quorum | `shoal/health.py` (`health`, timers `health-a` and `health-b`) | `health` | detect and recover stalled roles, dead watchers, stale waits |
+| daily context snapshot | `shoal/context_cost.py`, `shoal/spend_usage.py` (`context-report --snapshot`) | `features.health.context_snapshot` (default on), or by hand | one v3 file per host per completed UTC day with deduplicated call rates, fresh context and the cost share of each tool class. Reads local transcripts and token stores |
+| spend trend | `shoal/spend_trend.py` (`context-report --trend`) | on demand | reads v2 and v3 snapshots, aggregates by host, day and harness, and compares each role on the latest day with its earlier daily median |
 | session wake | `Backend.wake` in `shoal/backends.py`, one implementation per harness | always | put a wake in front of one role's session (section 7) |
 | job units | `shoal/jobs.py` (`job run`, `wait`, `status`, `stop`) | always (brief guidance with `jobs`) | long local work outside the harness |
 | pool placement | `shoal/pool.py` (pure planner), `shoal/pool_cli.py` (`pool probe`, `pool status`, `pool expire`, `pool plan`, `job run --place`) | always (queue transfers with `placement`) | place CI jobs across this host and its `[hosts]` routes by predicted queue wait (section 6) |
@@ -1474,6 +1476,7 @@ and a failure of it is retried as below.
 | `harness-missing` | a harness CLI this host's roles need resolves nowhere (`config.harness_missing`), one per CLI | page 30 |
 | `job-throttled` | a job of the group on this host whose own cgroup's `full` memory pressure averages 50% or more over 60 s (`jobs.throttled_jobs`), one per job run; a WARN line when first seen | page 30 |
 | `claude-daemon` | a Claude account the group's roles use on this host whose daemon, or a session of it, carries a Herdr terminal's `HC_SCOPE` (`claude_daemon.exposure`), one per account and daemon | page 10 |
+| `spend-check` | once yesterday's UTC snapshot exists, compare local roles with the previous seven calendar days. A metric needs three measured days. Cost per call, first context or a SHOAL coordination share (by 5 points of the role's cost at least) must exceed its median by `features.health.spend_creep_pct` (25%), or cost per active session-hour must exceed its median by 50%. `features.health.spend_check` defaults on | one note per host and day to the first operator seat, with all crossing roles, current and median values, and the driver. A note wakes no session |
 
 **A failed restart stays due.** Every restart the quorum or `shoal handoff` runs (`context_restart`) first resolves
 each harness CLI it needs (the old provider's for a Claude stop, the new provider's for the launch) and waits for one
