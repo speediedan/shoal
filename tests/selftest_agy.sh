@@ -507,4 +507,74 @@ finally:
         os.environ.pop("SHOAL_CONFIG", None)
 print("accounts and signin watch ok")
 PY
+echo "== 9 health, context/handover, park, detach, reconcile, role_time, prune, doctor, host_memory"
+python3 - "$S" <<'PY' || fail "step 4 integrations"
+import datetime, json, os, sys, time
+sys.path.insert(0, os.environ["SHOALD"])
+S = sys.argv[1]
+import agy_harness as agy, context, detach, doctor, health, host_memory, park, prune, reconcile, role_time_adapters as rta, roles, upgrade
+
+assert doctor.ECOSYSTEM_TOOLS["google"] == "agy"
+assert "agy" in host_memory.CLIENTS
+assert "selftest_agy.sh" in upgrade.SELFTESTS
+assert "google" in prune.HARNESSES and prune.mode_for("google", False) == "purge"
+
+# Create a synthetic Google conversation with transcript + tool_calls + high context
+cid = "22222222-2222-4222-8222-222222222222"
+logs_dir = os.path.join(S, "agy-data", "brain", cid, ".system_generated", "logs")
+os.makedirs(logs_dir, exist_ok=True)
+os.makedirs(os.path.join(S, "agy-data", "conversations"), exist_ok=True)
+open(os.path.join(S, "agy-data", "conversations", f"{cid}.pb"), "wb").write(b"pbdata")
+tr = os.path.join(logs_dir, "transcript.jsonl")
+with open(tr, "w") as fh:
+    fh.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                         "created_at": "2026-12-20T02:00:00Z", "content": "hi"}) + "\n")
+    fh.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                         "created_at": "2026-12-20T02:05:00Z", "model": "gemini-helium-xhigh",
+                         "input_tokens": 20000, "cache_read_tokens": 310000, "output_tokens": 50,
+                         "tool_calls": [{"name": "run_command"}, {"name": "read_file"}]}) + "\n")
+
+role = roles.Role(slug="g1", ecosystem="google", title="G1", session=cid, model="gemini-helium-xhigh")
+spec = roles.ShoalSpec(sid="s4", dir=S + "/ws", features={"health": {"context_restart_k": 300}}, roles=[role])
+
+# Context gauge and compaction warning
+assert context.tokens(role) == 330000, context.tokens(role)
+assert context.over(spec, role) == (330, 300), context.over(spec, role)
+assert context.compaction_k("google") == 480
+spec_hi = roles.ShoalSpec(sid="s4", dir=S + "/ws", features={"health": {"context_restart_k": 500}}, roles=[role])
+assert context.above_compaction(spec_hi) == ["g1 500k"], context.above_compaction(spec_hi)
+
+# Health between-turns, park, role_time_adapters
+assert health.session_between_turns(role, {}, S + "/ws") is True
+assert park.session_held(role, S + "/ws") is False
+assert park._session_active_min(role) is not None and park._session_active_min(role) < 5
+native, _ms, errs = rta.probe_native(spec, [role])
+assert not errs and native["g1"]["state"] in ("absent", "between"), (native, errs)
+
+# Detach matching (interactive vs headless -p vs agy-tail)
+assert detach.client_form(["agy", "--conversation", cid], "google", (cid,)) == f"agy --conversation {cid}"
+assert detach.client_form(["/usr/bin/agy", "-r", cid], "google", (cid,)) == f"agy --conversation {cid}"
+assert detach.client_form(["agy", f"--resume={cid}"], "google", (cid,)) == f"agy --conversation {cid}"
+assert detach.client_form(["agy", "-p=hi", "--conversation", cid], "google", (cid,)) == ""
+assert detach.client_form(["python3", "cli.py", "agy-tail", "--session", cid], "google", (cid,)) == ""
+
+# Reconcile transcript and tool_calls_since (created_at)
+assert reconcile.transcript("google", cid) == tr
+since = datetime.datetime(2026, 12, 20, 2, 1, 0, tzinfo=datetime.timezone.utc)
+assert reconcile.tool_calls_since("google", tr, since) == 2
+
+# Prune candidate discovery
+old = time.time() - 200000
+os.utime(tr, (old, old))
+os.utime(os.path.join(S, "agy-data", "brain", cid), (old, old))
+os.utime(os.path.join(S, "agy-data", "conversations", f"{cid}.pb"), (old, old))
+w = prune.World.__new__(prune.World)
+w.origin = lambda name, ids: ("role", "s4", "g1", 1) if cid in ids else ("", "", "", 0)
+w.wanted = lambda c: True
+w.protected = lambda ids, name: ""
+w.bound_to = lambda ids: 0
+listed, cands = prune.google_candidates(w, min_age=3600)
+assert listed >= 1 and any(c.session == cid and c.verdict == "prune" for c in cands), (listed, cands)
+print("step 4 integrations ok")
+PY
 echo "SELFTEST AGY OK ($S)"

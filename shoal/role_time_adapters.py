@@ -407,12 +407,10 @@ def probe_native(spec, roles, now=None):
             continue
         t0 = time.perf_counter()
         try:
-            if role.ecosystem == "muse":
-                import muse as muse_h
-                out[role.slug] = _probe_lock_harness(muse_h, role, now, "muse")
-            elif role.ecosystem == "codex":
-                import codex_harness as codex_h
-                out[role.slug] = _probe_lock_harness(codex_h, role, now, "codex")
+            import exec_harness
+            mod = exec_harness.module_for(role.ecosystem)
+            if mod is not None:
+                out[role.slug] = _probe_lock_harness(mod, role, now, role.ecosystem)
             elif role.ecosystem == "opencode":
                 out[role.slug] = _probe_opencode(spec, role, now)
             else:

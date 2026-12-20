@@ -460,11 +460,9 @@ def _session_active_min(role) -> float | None:
             return (time.time() - os.path.getmtime(path)) / 60 if path else None
         except OSError:
             return None
-    if role.ecosystem == "muse":
-        import muse as harness
-    elif role.ecosystem == "codex":
-        import codex_harness as harness
-    else:
+    import exec_harness
+    harness = exec_harness.module_for(role.ecosystem)
+    if harness is None:
         return None
     age = harness.activity_age(role.session)
     return age / 60 if age is not None else None
@@ -577,8 +575,9 @@ def cmd_unpark(a) -> int:
 def session_held(role, repo_dir: str = "") -> bool:
     """True when a non-Claude role's session is held by a running turn or an attached client. Nothing can stop one from
     here (`context_restart` stops only Claude), so its old turn would keep writing as the role beside a new session."""
+    import exec_harness
     import ledger_watch
-    if role.ecosystem in ("muse", "codex"):
+    if exec_harness.is_exec(role.ecosystem):
         return ledger_watch.muse_session_busy(role.session, role.ecosystem)
     if role.ecosystem == "opencode":
         return ledger_watch.session_busy(role.session, repo_dir)
