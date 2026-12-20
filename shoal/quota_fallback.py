@@ -242,10 +242,7 @@ def group_key(provider: str, model: str = "") -> str:
 
 def _call_outlook(outlooks, provider: str, extra: float = 0.0, model: str = "") -> dict:
     if model and accounts.quota_bucket(provider, model):
-        try:
-            return outlooks(provider, extra, model=model)
-        except TypeError:
-            pass
+        return outlooks(provider, extra, model=model)
     return outlooks(provider, extra)
 
 
