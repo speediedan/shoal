@@ -10,7 +10,7 @@ from contextlib import closing
 
 from context_cost import spend_metrics, tool_class
 
-PROVIDERS = ("codex", "muse", "opencode", "google")  # google has no per-call reader yet: always listed as unmeasured
+PROVIDERS = ("codex", "muse", "opencode", "google")
 
 
 def _object(value) -> dict:
@@ -180,14 +180,70 @@ def _opencode_call(stamp, usage, tools):
     return (t, context, total, tools) if total else None
 
 
+def _unquote(value):
+    if isinstance(value, str) and len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            return json.loads(value)
+        except ValueError:
+            pass
+    return value
+
+
+def _google_tool(tc: dict) -> str:
+    args = _object(tc.get("args"))
+    norm = {}
+    for k, v in args.items():
+        norm[k] = _unquote(v)
+    if "command" not in norm and "CommandLine" in norm:
+        norm["command"] = norm["CommandLine"]
+    if "path" not in norm and "Path" in norm:
+        norm["path"] = norm["Path"]
+    return tool_class(str(tc.get("name") or tc.get("tool_name") or ""), norm)
+
+
+def _google(path):
+    """Read Google Antigravity `transcript.jsonl` (durable, timestamped, and complete; `run.jsonl` lacks step
+    timestamps and only covers shoal-launched turns). `input_tokens` excludes `cache_read_tokens`; cumulative
+    `result` lines are never counted as calls. Repeated `step_index` entries merge under their first timestamp
+    with the latest token counts and tool calls."""
+    calls: dict = {}
+    order = []
+    for n, d in enumerate(_records(path)):
+        if d.get("event") == "result" or str(d.get("type") or "").upper() == "RESULT":
+            continue
+        t = _time(d.get("created_at"))
+        if t is None:
+            continue
+        cin, cr, cout = _count(d, "input_tokens"), _count(d, "cache_read_tokens"), _count(d, "output_tokens")
+        if cin is None and cr is None and cout is None:
+            yield t, None, None, None
+            continue
+        new, cached, out = cin or 0, cr or 0, cout or 0
+        context = new + cached
+        total = context + out
+        if not total:
+            yield t, None, None, None
+            continue
+        tools = tuple(_google_tool(tc) for tc in (d.get("tool_calls") or ()) if isinstance(tc, dict))
+        idx = d.get("step_index")
+        key = idx if type(idx) is int else ("row", n)
+        if key in calls:
+            calls[key] = (calls[key][0], context, total, tools)
+        else:
+            calls[key] = (t, context, total, tools)
+            order.append(key)
+    for key in order:
+        yield calls[key]
+
+
 def _usage(harness, session, since, until):
     from reconcile import transcript
-    if harness in ("codex", "muse"):
+    if harness in ("codex", "muse", "google"):
         path = transcript(harness, session)
         if path and os.path.getmtime(path) < since.timestamp():
             yield _time(os.path.getmtime(path)), None, None, None  # unread: its last record is before the window
         elif path:
-            yield from (_codex(path) if harness == "codex" else _muse(path))
+            yield from {"codex": _codex, "muse": _muse, "google": _google}[harness](path)
     elif harness == "opencode":
         yield from _opencode(session, since, until)
 

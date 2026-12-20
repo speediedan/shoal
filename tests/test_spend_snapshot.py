@@ -41,6 +41,7 @@ class Snapshot(unittest.TestCase):
         env = {"SHOAL_DATA_ROOT": tmp.name, "SHOAL_LEDGER_DIR": tmp.name, "SHOAL_SERVER": "host-a",
                "SHOAL_CONFIG": str(self.root / "host.toml"), "SHOAL_CODEX_HOME": str(self.root / "codex"),
                "SHOAL_MUSE_DATA": str(self.root / "muse"),
+               "SHOAL_AGY_DATA": str(self.root / "agy"), "SHOAL_AGY_STATE": str(self.root / "agy-state"),
                "OPENCODE_DB": str(self.root / "opencode.db"), "XDG_CONFIG_HOME": tmp.name}
         for guard in (patch.dict(os.environ, env),
                       patch.object(cost, "claude_dirs", return_value=[str(self.root / "claude")]),
@@ -87,10 +88,11 @@ class Snapshot(unittest.TestCase):
     def test_snapshot_includes_available_harness_usage_and_unknowns(self):
         codex = "a0000000-0000-4000-8000-000000000001"
         muse = "b0000000-0000-4000-8000-000000000002"
+        google = "c0000000-0000-4000-8000-000000000003"
         opencode = "ses_0123456789"
         roles = [Role("a", "codex", session=codex), Role("b", "muse", session=muse),
                  Role("c", "opencode", session=opencode), Role("d", "codex", session="missing"),
-                 Role("e", "claude", session="abba0000")]
+                 Role("e", "claude", session="abba0000"), Role("g", "google", session=google)]
         spec = ShoalSpec(sid="alpha", dir=str(self.root), incarnation=1, roles=roles)
         write(self.root / "codex" / "sessions" / "2026" / "01" / "10" / f"rollout-test-{codex}.jsonl", [
             {"type": "session_meta", "timestamp": START.isoformat()},
@@ -116,6 +118,14 @@ class Snapshot(unittest.TestCase):
                         json.dumps({"tokens": {"input": 100, "output": 500, "cache": {"read": 900}}})))
             db.execute("INSERT INTO session_part VALUES (?, ?, ?, ?)", ("m", opencode, "tool",
                        json.dumps({"name": "bash", "state": {"input": {"command": "sleep 3"}}})))
+        write(self.root / "agy" / "brain" / google / ".system_generated" / "logs" / "transcript.jsonl", [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": START.isoformat()},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-test",
+             "created_at": START.isoformat(), "input_tokens": 200, "cache_read_tokens": 800, "output_tokens": 500,
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"gh pr view 1"'}}]},
+            {"event": "result", "result": {"status": "SUCCESS",
+             "usage": {"input_tokens": 99999, "cache_read_tokens": 99999, "output_tokens": 99999}}},
+        ])
         project = self.root / "claude" / "projects" / "fixture"
         write(project / "abba0000.jsonl", [claude(START, "one")])
         write(project / "abba0000" / "subagents" / "agent-fixture.jsonl", [claude(START, "two")])
@@ -123,12 +133,13 @@ class Snapshot(unittest.TestCase):
         doc = json.loads(Path(path).read_text())
         self.assertEqual(doc["v"], 3)
         rows = {r["harness"]: r for r in doc["sessions"] if r["measured"]}
-        self.assertEqual(set(rows), {"claude", "codex", "muse", "opencode"})
-        for provider in ("codex", "muse", "opencode"):
+        self.assertEqual(set(rows), {"claude", "codex", "google", "muse", "opencode"})
+        for provider in ("codex", "google", "muse", "opencode"):
             row = rows[provider]
             self.assertEqual((row["calls"], row["calls_per_hour"], row["cost_per_call_k"], row["first_ctx_k"]), (1, 1, 1.5, 1))
             self.assertEqual(row["unit"], "tokens")
         self.assertEqual(rows["codex"]["by_tool"]["shoal next"], 1)
+        self.assertEqual(rows["google"]["by_tool"]["gh"], 1)
         self.assertEqual(rows["opencode"]["by_tool"]["sleep"], 1)
         self.assertEqual(rows["muse"]["by_tool"]["shoal show"], 1)
         [child] = [r for r in doc["sessions"] if r["kind"] == "subagent"]
@@ -159,6 +170,58 @@ class Snapshot(unittest.TestCase):
         calls = [c for c in _opencode(session, START, END) if c[2] is not None]
         self.assertEqual([c[3] for c in calls], [("shoal release",), ()])
         self.assertEqual([c[2] for c in calls], [1500, 1500])
+
+    def test_google_deduplicates_steps_skips_cumulative_result_and_respects_window(self):
+        from spend_usage import sessions as other_sessions
+        google = "c0000000-0000-4000-8000-000000000004"
+        path = self.root / "agy" / "brain" / google / ".system_generated" / "logs" / "transcript.jsonl"
+        write(path, [
+            # Step 1 began before the window and was rewritten inside it: stays before the window.
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-test",
+             "created_at": (START - dt.timedelta(seconds=30)).isoformat(),
+             "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-test",
+             "created_at": (START + dt.timedelta(seconds=5)).isoformat(),
+             "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 200},
+            # Step 2 repeated inside the window: counts once with latest counts and tools.
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-test",
+             "created_at": (START + dt.timedelta(minutes=1)).isoformat(),
+             "input_tokens": 300, "cache_read_tokens": 700, "output_tokens": 100},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-test",
+             "created_at": (START + dt.timedelta(minutes=1, seconds=2)).isoformat(),
+             "input_tokens": 300, "cache_read_tokens": 700, "output_tokens": 500,
+             "tool_calls": [
+                 {"name": "run_command", "args": {"CommandLine": '"shoal next --shoal alpha"'}},
+                 {"name": "read_file", "args": {"Path": '"/tmp/notes.md"'}},
+             ]},
+            # Compaction call (CHECKPOINT) in the window counts too.
+            {"step_index": 3, "type": "CHECKPOINT", "source": "SYSTEM",
+             "created_at": (START + dt.timedelta(hours=1)).isoformat(),
+             "input_tokens": 400, "cache_read_tokens": 600, "output_tokens": 500},
+            # Cumulative result lines in either shape must never be counted as calls.
+            {"event": "result", "created_at": (START + dt.timedelta(hours=1)).isoformat(),
+             "result": {"status": "SUCCESS", "usage": {"input_tokens": 50000, "cache_read_tokens": 50000, "output_tokens": 5000}}},
+            {"type": "RESULT", "created_at": (START + dt.timedelta(hours=1)).isoformat(),
+             "input_tokens": 50000, "cache_read_tokens": 50000, "output_tokens": 5000},
+            # Step 4 starts at END (outside [START, END)): not counted in this window.
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-test",
+             "created_at": END.isoformat(),
+             "input_tokens": 900, "cache_read_tokens": 100, "output_tokens": 50},
+        ])
+        spec = ShoalSpec(sid="alpha", dir=str(self.root), incarnation=1,
+                         roles=[Role("g", "google", session=google)])
+        [row] = other_sessions({spec.sid: spec}, START, END)
+        self.assertTrue(row["measured"])
+        self.assertEqual(row["calls"], 2)
+        self.assertEqual(row["active_hours"], 2)
+        self.assertEqual(row["spend_tokens"], 3000)
+        self.assertIsNone(row["first_ctx_k"])
+        self.assertAlmostEqual(row["by_tool"]["shoal next"], 0.25)
+        self.assertAlmostEqual(row["by_tool"]["documents"], 0.25)
+        self.assertAlmostEqual(row["by_tool"]["other"], 0.5)
+        # Second window starting at END sees only step 4 (and still not fresh).
+        [after] = other_sessions({spec.sid: spec}, END, END + dt.timedelta(hours=1))
+        self.assertEqual((after["calls"], after["spend_tokens"], after["first_ctx_k"]), (1, 1050, None))
 
 
 if __name__ == "__main__":

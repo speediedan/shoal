@@ -251,7 +251,8 @@ The first health run on each host after midnight UTC writes yesterday's v3 snaps
 `<data_root>/_context/<server>-<YYYY-MM-DD>.json` (`features.health.context_snapshot`, default on; `context-report
 --snapshot` by hand). Daily snapshots keep even one-call sessions and include Claude subagent spend under the parent role.
 The fresh-context metric uses main sessions. For tracked roles and saved local seats, the snapshot also reads Codex
-rollout usage, Muse completed-model events and OpenCode's message store. Where there is no usable per-call record in
+rollout usage, Muse completed-model events, OpenCode's message store and Google Antigravity's `transcript.jsonl`.
+Where there is no usable per-call record in
 the window, the session is listed as **not measured**; one whose records all lie outside it was idle and is left
 out. Native counts are labeled as raw tokens. Claude's rates use its cost weights.
 
