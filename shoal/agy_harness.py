@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Google Antigravity CLI (`agy`) as a shoal harness: ONE `agy -p` PROCESS PER WAKE.
+"""Google Antigravity CLI (`agy`) as a shoal harness: ONE `agy --input-format stream-json` PROCESS PER WAKE.
 
 The same exec-per-wake design as Muse and Codex (shoal/muse.py, shoal/codex_harness.py, shoal/exec_harness.py):
 conversations are durable on disk, the server's prompt cache survives across processes, an idle role costs no
@@ -10,14 +10,16 @@ Like Codex, `agy` mints the conversation id itself and prints it on the first `s
 (`new-<hex>`); the runner reads `conversation_id` from that first event, hard-links the turn's lock into the
 conversation's own state directory (the same inode, so it reads busy from then on), switches `run.jsonl` there,
 and `create_session` returns once the id is known. Later turns pass `--conversation <id>` (never `-c`, which
-resolves by working directory).
+resolves by working directory). The prompt is sent on stdin as one `{"event":"user","message":{"content":...}}`
+line under `--input-format stream-json` and stdin is closed, so prompts stay off the process table and are not
+bounded by Linux's 128 KiB single-argument limit.
 
 State per conversation lives in `<state root>/<conversation id>/` (default /tmp/shoal-agy-<uid>):
   lock          flock held by the process running a turn (the caller takes it; the runner inherits it)
   run.jsonl     every JSONL event `agy --output-format stream-json` printed, all turns appended
   run.err       its stderr
   last.json     the latest turn: started, ended, rc, terminal (completed|failed), reason, text, error
-  prompt-*.txt  the prompts passed to `-p`
+  prompt-*.txt  the prompts sent on stdin as stream-json user events
 
 Permissions and environment: unattended turns pass `--dangerously-skip-permissions`. Every `agy` call prepares
 its environment through `accounts.cli_env` (`accounts.CLI_ENV["google"]`): dropping `SSH_CONNECTION`,
@@ -39,6 +41,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -68,6 +71,7 @@ HEADLESS_DENIED_RE = re.compile(
     r"|tool call denied by pre-tool hook:)",
     re.I,
 )
+HEADLESS_FLAGS = ("-p", "--print", "--prompt", "--input-format", "--output-format")
 PRINT_FLAGS = ("-p", "--print", "--prompt")
 CONV_FLAGS = ("--conversation", "-r", "--resume")
 CONV_EXTS = (".db", ".pb")
@@ -183,11 +187,16 @@ def turn_env(account: str | None = None, session: str = "") -> dict:
     return env
 
 
-def _is_print_argv(argv: list[str]) -> bool:
+def is_headless_argv(argv: list[str]) -> bool:
+    """True when `agy`'s argument tail selects headless mode (`-p`/`--print`/`--prompt`, or
+    `--input-format`/`--output-format` print mode). Never matched as an interactive client."""
     for arg in argv:
-        if arg in PRINT_FLAGS or any(arg.startswith(f + "=") for f in PRINT_FLAGS):
+        if arg in HEADLESS_FLAGS or any(arg.startswith(f + "=") for f in HEADLESS_FLAGS):
             return True
     return False
+
+
+_is_print_argv = is_headless_argv
 
 
 def _conv_in_argv(argv: list[str], session: str) -> bool:
@@ -201,7 +210,8 @@ def _conv_in_argv(argv: list[str], session: str) -> bool:
 
 def attached_client(session: str) -> int:
     """Pid of an interactive `agy --conversation <id>` (or `-r` / `--resume`) client holding the conversation,
-    else 0. Headless print turns (`-p` / `--print` / `--prompt`) are never matched as interactive clients."""
+    else 0. Headless turns (`-p` / `--print` / `--prompt` / `--input-format` / `--output-format`) are never
+    matched as interactive clients."""
     if not session:
         return 0
     me = os.getpid()
@@ -218,7 +228,7 @@ def attached_client(session: str) -> int:
         for i in (0, 1):
             if len(argv) > i + 1 and os.path.basename(argv[i]) == "agy":
                 rest = argv[i + 1:]
-                if not _is_print_argv(rest) and _conv_in_argv(rest, session):
+                if not is_headless_argv(rest) and _conv_in_argv(rest, session):
                     return int(p)
                 break
     return 0
@@ -305,10 +315,12 @@ def signed_out_hint(session: str) -> str:
     return exec_harness.signed_out_hint(last_run(session))
 
 
-def run_argv(session: str, repo_dir: str, prompt: str, model: str = "", effort: str = "") -> list[str]:
-    """The command for one `agy` turn. Uses `-p=<prompt>` so prompts starting with `-` are never parsed as
-    flags, passes no `--effort` (encoded into the model id), and never passes `-c`."""
-    argv = [agy_bin(), f"-p={prompt}", "--output-format", "stream-json", "--dangerously-skip-permissions"]
+def run_argv(session: str, repo_dir: str, model: str = "", effort: str = "") -> list[str]:
+    """The command for one `agy` turn; the prompt arrives on stdin as one `stream-json` user event
+    (`--input-format stream-json`), never in argv (keeps prompts off the process table and avoids Linux's
+    128 KiB single-argument limit). Passes no `--effort` (encoded into the model id) and never passes `-c`."""
+    argv = [agy_bin(), "--input-format", "stream-json", "--output-format", "stream-json",
+            "--dangerously-skip-permissions"]
     m = resolve_model(model, effort)
     if m:
         argv += ["--model", m]
@@ -318,6 +330,10 @@ def run_argv(session: str, repo_dir: str, prompt: str, model: str = "", effort: 
     if extra:
         argv += shlex.split(extra)
     return argv
+
+
+def _stream_input_line(prompt: str) -> str:
+    return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
 
 
 def start_run(session: str, repo_dir: str, prompt: str, model: str = "", effort: str = "",
@@ -440,7 +456,8 @@ def _denied_in_result(res: dict) -> str:
 
 
 def cmd_agy_run(a) -> int:
-    """The runner: one `agy -p` turn, its `stream-json` events appended to `run.jsonl`, result to `last.json`."""
+    """The runner: one `agy --input-format stream-json` turn, its `stream-json` events appended to `run.jsonl`,
+    result to `last.json`."""
     key = a.key
     d = sdir(key, create=True)
     session = a.session or ""
@@ -466,16 +483,31 @@ def cmd_agy_run(a) -> int:
     cur = d
     try:
         prompt = open(a.prompt_file).read()
-        argv = run_argv(session, a.dir, prompt, a.model, a.effort)
+        argv = run_argv(session, a.dir, a.model, a.effort)
         err = open(os.path.join(d, "run.err"), "a")
         err_from = err.tell()
-        err.write(f"--- {start} agy --output-format stream-json"
+        err.write(f"--- {start} agy --input-format stream-json --output-format stream-json"
                   + (f" --conversation {session}" if session else "") + " ...\n")
         err.flush()
         import backends
         backends.harness_exe("agy")
-        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, text=True,
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True,
                              cwd=a.dir if os.path.isdir(a.dir) else None, env=turn_env())
+
+        def _feed_stdin(pipe, payload: str) -> None:
+            try:
+                pipe.write(payload)
+                pipe.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        feeder = threading.Thread(target=_feed_stdin, args=(p.stdin, _stream_input_line(prompt)), daemon=True)
+        feeder.start()
         out = open(os.path.join(d, "run.jsonl"), "a")
         for line in p.stdout:
             try:
@@ -515,6 +547,7 @@ def cmd_agy_run(a) -> int:
                     msg = _error_text(res.get("error")) or str(res.get("message") or resp or status or "error")
                     terminal = {"terminal": "failed", "reason": msg[:500], "text": resp or "".join(streamed)}
         rc = p.wait()
+        feeder.join(timeout=2)
         err.close()
         try:
             ep = os.path.join(d, "run.err")

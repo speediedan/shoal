@@ -103,7 +103,7 @@ def grants_block(role: Role, spec=None, view=None) -> str:
 HEADLESS_INFO = {
     "muse": ("Muse", "muse exec"),
     "codex": ("Codex", "codex exec"),
-    "google": ("Google Antigravity", "agy -p"),
+    "google": ("Google Antigravity", "agy --input-format stream-json"),
 }
 HEADLESS = tuple(HEADLESS_INFO)  # turns are headless exec processes: no terminal, no question tool (watch_clause)
 

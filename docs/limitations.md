@@ -207,7 +207,7 @@ These predate the SHOAL extraction. Each is tracked, and none blocks a single-ho
   through `agy conversations clean --yes`; a Claude job removed while a stopped copy shares its conversation relies on
   the re-stop check, as a reset does. Automatic pruning is opt-in until it has run two clean weeks.
 - **Google Antigravity terms and account enforcement** ([`google.md`](google.md)). Antigravity's written terms permit
-  running the unmodified CLI in headless print mode (`agy -p`) while prohibiting token extraction, raw model proxying,
+  running the unmodified CLI in headless print mode (`agy --input-format stream-json` / `agy -p`) while prohibiting token extraction, raw model proxying,
   and account sharing or pooling. Community discussions have also noted that automated abuse detection on consumer
   plans may still restrict unattended background traffic; operators should confirm their plan's conditions and keep a
   fallback provider configured if uninterrupted availability is required.

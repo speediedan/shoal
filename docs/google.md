@@ -1,15 +1,18 @@
 # Google Antigravity as a harness
 
-Google Antigravity (`agy`) runs a shoal role as **one `agy -p` process per wake** (`ecosystem = "google"`,
+Google Antigravity (`agy`) runs a shoal role as **one `agy --input-format stream-json` process per wake** (`ecosystem = "google"`,
 adapter `shoal/agy_harness.py`, shared exec-per-wake helpers in `shoal/exec_harness.py`). Conversations are
 durable on disk and the server's prompt cache survives across processes, so an idle role costs no process and
 no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake exec:<conversation-id>`).
+Sidecars are run by the Antigravity app only, not by the CLI, so shoal's watcher stays a user unit.
+Subagents and background tasks live inside one turn. The SSH page is about the app's remote window, not about
+the CLI.
 
 ## How it compares with the other harnesses
 
 | | Claude | opencode | Muse | Codex | Google Antigravity |
 | --- | --- | --- | --- | --- | --- |
-| a turn | the live background session | the live server session | one `muse exec` process | one `codex exec` process | one `agy -p` process |
+| a turn | the live background session | the live server session | one `muse exec` process | one `codex exec` process | one `agy --input-format stream-json` process |
 | session id | minted by Claude | minted by server | minted by shoal (UUIDv7) | minted on first event (`thread.started`) | minted on first event (`init`) |
 | who runs the watcher | the role (`--wake direct`) | the role (`--wake send:<id>`) | **shoal** (`--wake exec:<id>`) | **shoal** (`--wake exec:<id>`) | **shoal** (`--wake exec:<id>`) |
 | busy | `claude agents --json` | `openchamber session status` | per-session lock + client check | per-session lock + client check | per-session lock + client check |
@@ -18,13 +21,15 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
 
 ## Turn lifecycle
 
-1. **First turn (`create_session`):** starts `agy -p=<prompt> --output-format stream-json --dangerously-skip-permissions`
-   under a temporary state key (`new-<hex>`) holding its `lock`. The runner reads `conversation_id` from the first
+1. **First turn (`create_session`):** starts
+   `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions` under a temporary state
+   key (`new-<hex>`) holding its `lock`, writes one `{"event":"user","message":{"content":...}}` line on stdin and
+   closes stdin (so the prompt never appears in argv or `/proc/<pid>/cmdline` and is not bounded by Linux's 128 KiB
+   single-argument limit). The runner reads `conversation_id` from the first
    event (`{"event":"init","conversation_id":"<uuid>",...}`), hard-links `lock` into `<state root>/<id>/lock` (same
    inode, so the conversation reads busy from that moment), switches `run.jsonl` there, and returns the id.
 2. **Later turns (`start_run`):** passes `--conversation <id>` (never `-c`, which resolves by working directory) and
-   uses `-p=<prompt>` so prompts beginning with `-` are never parsed as flags. Each wake passes the spec's model and
-   effort.
+   sends the prompt on stdin as one `stream-json` user event. Each wake passes the spec's model and effort.
 3. **Model and effort:** Antigravity model ids encode effort directly (`gemini-helium-xhigh`, `gemini-4-neon-high`).
    `agy_harness.resolve_model` accepts both `(model, effort)` and `model@effort` (including `[accounts.models]` entries
    such as `google:gemini-helium-xhigh@xhigh`), resolves to one `--model` id, and never passes `--effort`. Orchestrator
@@ -45,8 +50,9 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
    they do not pollute `last.json` errors or sign-in status lines.
 5. **Quota and sign-out detection:** quota failures surface through `quota_hint` and `reconcile.limit_stop`. Signed-out
    turns record a sign-in failure in `accounts` (`source="turn"`) so balancing and the sign-in watch see it at once.
-6. **Background tasks:** `schedule`, daemons and CLI background tasks end with the `agy -p` process. Long work runs in
-   `shoal job run` units and roles wait on `queue --wait ... --target job:<name>` (the same rule as Codex and Muse).
+6. **Background tasks:** subagents and background tasks live inside one turn; `schedule`, daemons and CLI background
+   tasks end with the `agy` process. Long work runs in `shoal job run` units and roles wait on
+   `queue --wait ... --target job:<name>` (the same rule as Codex and Muse).
 
 ## Context gauge and compaction
 
@@ -98,8 +104,8 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
   `--resume`) holds the conversation, and deletes through `agy conversations clean --yes <id>` (Antigravity has no
   archive API, so `prune` always purges, as for Claude).
 - **Interactive observation and detach:** `shoal agy-tail --session <id>` follows `run.jsonl` read-only without taking
-  the turn lock; interactive `agy --conversation <id>` is detected separately from headless `agy -p` turns by
-  `agy_harness.attached_client` and `shoal detach`.
+  the turn lock; interactive `agy --conversation <id>` is detected separately from headless turns (`-p` / `--print` /
+  `--prompt` / `--input-format` / `--output-format`) by `agy_harness.attached_client` and `shoal detach`.
 
 ## State and environment
 
@@ -135,7 +141,14 @@ each cleaned afterward with `agy conversations clean --yes`):
    `tool_calls: [...]` to `brain/<uuid>/.system_generated/logs/transcript.jsonl`.
 4. **Prompt flag and compaction override (turn 4):** bare `-p` does not read stdin (`flag needs an argument: -p`),
    while `-p=<prompt>` with `AGY_CLI_AUTO_COMPACT_OVERRIDE=500K` succeeded cleanly.
-5. **Non-turn probes:** `agy usage --json` returned both `Gemini Models` and `Claude and GPT models` groups when signed
+5. **Stream-json stdin turns and cross-process cache (2-turn live test):** `agy --input-format stream-json
+   --output-format stream-json --dangerously-skip-permissions --model gemini-helium-low` with one
+   `{"event":"user","message":{"content":...}}` line on stdin followed by EOF emitted the exact same `init`,
+   `step_update`, and `result` events (`status: "SUCCESS"`, exit 0) without exposing the prompt in argv. Resuming the
+   same conversation in a second process with `--conversation <uuid>` honoured the conversation (`num_turns: 2`,
+   recalled the turn-1 token) and still read the server prompt cache (`input_tokens: 2449`, `cache_read_tokens: 13703`
+   in `step_update.usage`).
+6. **Non-turn probes:** `agy usage --json` returned both `Gemini Models` and `Claude and GPT models` groups when signed
    in and exited 1 (`Error: Please sign in to view account usage.`) under an empty `HOME`; `agy login --status` exited
    0 when signed in (with a harmless keyring warning on stderr) and exited 1 (`Error: not signed in`) under an empty
    `HOME`; `agy login --no-browser` printed an `https://accounts.google.com/o/oauth2/auth?...` link followed by

@@ -86,17 +86,29 @@ if a[:2] == ["conversations", "clean"]:
 prompt = ""
 cid = ""
 model = ""
+input_fmt = ""
 i = 0
 while i < len(a):
     if a[i].startswith("-p="):
         prompt = a[i][3:]
     elif a[i] == "-p" and i + 1 < len(a):
         prompt = a[i + 1]; i += 1
+    elif a[i] == "--input-format" and i + 1 < len(a):
+        input_fmt = a[i + 1]; i += 1
+    elif a[i].startswith("--input-format="):
+        input_fmt = a[i].split("=", 1)[1]
     elif a[i] == "--conversation" and i + 1 < len(a):
         cid = a[i + 1]; i += 1
     elif a[i] == "--model" and i + 1 < len(a):
         model = a[i + 1]; i += 1
     i += 1
+if input_fmt == "stream-json":
+    raw_in = sys.stdin.read()
+    lines_in = [ln for ln in raw_in.splitlines() if ln.strip()]
+    assert len(lines_in) == 1, f"expected 1 NDJSON line on stdin, got {len(lines_in)}"
+    msg = json.loads(lines_in[0])
+    assert msg.get("event") == "user", msg
+    prompt = str((msg.get("message") or {}).get("content") or "")
 
 mode = os.environ.get("FAKE_AGY_MODE", "ok")
 if mode == "keyring_warn":
@@ -224,12 +236,13 @@ assert last.get("error") == "", f"keyring warning leaked into error: {last}"
 assert "stub: the first brief" in last["text"], last
 call = [json.loads(l) for l in open(S + "/agy-calls.jsonl")][0]
 a = call["argv"]
+assert "--input-format" in a and a[a.index("--input-format") + 1] == "stream-json", a
 assert "--output-format" in a and a[a.index("--output-format") + 1] == "stream-json", a
 assert "--dangerously-skip-permissions" in a, a
 assert "--effort" not in a, f"must never pass --effort: {a}"
 assert "-c" not in a and "--continue" not in a, a
 assert "--model" in a and a[a.index("--model") + 1] == "gemini-helium-xhigh", a
-assert any(x == "-p=the first brief" for x in a), a
+assert not any("the first brief" in x or x.startswith("-p") for x in a), f"prompt must stay off argv: {a}"
 assert call["gemini_key"] is None, "GEMINI_API_KEY leaked into turn"
 assert call["ssh"] == {}, f"SSH vars leaked into turn: {call['ssh']}"
 assert call["no_update"] == "true", call
@@ -278,9 +291,19 @@ assert not agy.busy(cid)
 calls = [json.loads(l) for l in open(S + "/agy-calls.jsonl")]
 a = calls[-1]["argv"]
 assert "--conversation" in a and a[a.index("--conversation") + 1] == cid, a
-assert "-p=-leading-dash prompt" in a, a
+assert "--input-format" in a and a[a.index("--input-format") + 1] == "stream-json", a
+assert not any("-leading-dash prompt" in x for x in a), f"prompt must stay off argv: {a}"
 assert "status:idle" in agy.status_line(cid) and "last:completed" in agy.status_line(cid)
 assert "stub: -leading-dash prompt" in agy.messages(cid, 5), agy.messages(cid, 5)
+# Prompts larger than Linux's 128 KiB single-argument limit succeed over stream-json stdin
+big_prompt = "BIG-" + ("x" * 160000)
+agy.start_run(cid, S + "/ws", big_prompt, model="gemini-helium-low")
+for _ in range(100):
+    if not agy.busy(cid):
+        break
+    time.sleep(0.1)
+last_big = agy.last_run(cid)
+assert last_big["terminal"] == "completed" and last_big["rc"] == 0 and "stub: BIG-" in last_big["text"], last_big
 print("resume and lock ok")
 PY
 
@@ -351,7 +374,7 @@ assert accounts.signed_out("google"), "signed-out turn must record sign-in failu
 print("error cases ok")
 PY
 
-echo "== 5 attached interactive client holds conversation (headless -p does not), runner exits 75"
+echo "== 5 attached interactive client holds conversation (headless -p and stream-json do not), runner exits 75"
 cat > "$S/agy-client" <<'PY'
 #!/usr/bin/env python3
 import time
@@ -368,6 +391,16 @@ import agy_harness as agy
 assert not agy.attached_client(sys.argv[1]), "headless -p counted as attached client"
 PY
 kill $HEADLESS_PID 2>/dev/null; wait $HEADLESS_PID 2>/dev/null
+
+"$S/bin/agy" --input-format stream-json --output-format stream-json --conversation "$SIDA" & HEADLESS2_PID=$!
+sleep 0.3
+python3 - "$SIDA" <<'PY' || { kill $HEADLESS2_PID 2>/dev/null; fail "headless stream-json must not count as attached"; }
+import os, sys
+sys.path.insert(0, os.environ["SHOALD"])
+import agy_harness as agy
+assert not agy.attached_client(sys.argv[1]), "headless stream-json counted as attached client"
+PY
+kill $HEADLESS2_PID 2>/dev/null; wait $HEADLESS2_PID 2>/dev/null
 
 "$S/bin/agy" --conversation "$SIDA" & CLI_PID=$!
 sleep 0.4
@@ -450,7 +483,7 @@ spec = roles.ShoalSpec(sid="t", dir=S + "/ws", features={"jobs": True},
                        roles=[roles.Role(slug="r1", ecosystem="google", title="R1", doc=S + "/ws/doc.md",
                                          model="gemini-helium-xhigh", effort="xhigh")])
 b = briefs.brief_for(spec.roles[0], spec)
-assert "HEADLESS TURNS (Google Antigravity)" in b and "`agy -p`" in b, b
+assert "HEADLESS TURNS (Google Antigravity)" in b and "`agy --input-format stream-json`" in b, b
 assert "--wake exec:<your-session-id>" in b, b
 assert "Never run `job wait`" in b, b
 assert "you never prompt" in b, b
@@ -746,11 +779,13 @@ assert park._session_active_min(role) is not None and park._session_active_min(r
 native, _ms, errs = rta.probe_native(spec, [role])
 assert not errs and native["g1"]["state"] in ("absent", "between"), (native, errs)
 
-# Detach matching (interactive vs headless -p vs agy-tail)
+# Detach matching (interactive vs headless -p / stream-json vs agy-tail)
 assert detach.client_form(["agy", "--conversation", cid], "google", (cid,)) == f"agy --conversation {cid}"
 assert detach.client_form(["/usr/bin/agy", "-r", cid], "google", (cid,)) == f"agy --conversation {cid}"
 assert detach.client_form(["agy", f"--resume={cid}"], "google", (cid,)) == f"agy --conversation {cid}"
 assert detach.client_form(["agy", "-p=hi", "--conversation", cid], "google", (cid,)) == ""
+assert detach.client_form(["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--conversation", cid], "google", (cid,)) == ""
+assert detach.client_form(["agy", "--input-format=stream-json", "--conversation", cid], "google", (cid,)) == ""
 assert detach.client_form(["python3", "cli.py", "agy-tail", "--session", cid], "google", (cid,)) == ""
 
 # Reconcile transcript and tool_calls_since (created_at)

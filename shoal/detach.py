@@ -107,8 +107,9 @@ def client_form(argv: list[str], ecosystem: str, ids: tuple[str, ...]) -> str:
                 and "--no-session-log" not in rest):
             return f"{b} resume {hit}"
         if ecosystem == "google" and b == "agy":
+            import agy_harness
             tail = argv[i + 1:]
-            if any(x in ("-p", "--print", "--prompt") or x.startswith(("-p=", "--print=", "--prompt=")) for x in tail):
+            if agy_harness.is_headless_argv(tail):
                 return ""
             conv = next((x for x in _after(tail, ("--conversation", "-r", "--resume")) if x in ids), "")
             if not conv:

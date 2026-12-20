@@ -15,8 +15,9 @@
   no daemon (shoal/muse.py has the design). Shoal itself runs the role's persistent watcher.
 - CodexBackend (Codex CLI threads): the same shape as Muse, one `codex exec` (resume) process per wake
   (shoal/codex_harness.py has the design; the thread id is minted by Codex on the first turn).
-- GoogleBackend (Google Antigravity conversations): the same exec-per-wake shape, one `agy -p` process
-  per wake (shoal/agy_harness.py has the design; the conversation id is minted by `agy` on the first turn).
+- GoogleBackend (Google Antigravity conversations): the same exec-per-wake shape, one
+  `agy --input-format stream-json` process per wake (shoal/agy_harness.py has the design; the conversation id is
+  minted by `agy` on the first turn).
 """
 from __future__ import annotations
 
@@ -1912,7 +1913,7 @@ class MuseBackend(_ExecBackend):
 
 class GoogleBackend(_ExecBackend):
     """Google Antigravity (`agy`): a session is a conversation id minted on its first turn, and each turn is
-    one `agy -p` process (shoal/agy_harness.py)."""
+    one `agy --input-format stream-json` process (shoal/agy_harness.py)."""
     ecosystem = "google"
     supports_accounts = True
 
