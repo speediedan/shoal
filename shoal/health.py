@@ -2079,7 +2079,7 @@ def quota_condition(spec: ShoalSpec, role, q: dict, auto: bool, offline: bool = 
     import quota_fallback
     model = effort = ""
     try:
-        fb = fallback_pick(role, offline)
+        fb = fallback_pick(role, offline, sid=spec.sid)
         # a role with a set changes provider only as a fallback: for share it moves among its provider's accounts
         pick = (fb["provider"], fb["account"], fb["why"], fb["kind"]) if fb else \
             balance_pick(spec, role, bool(accounts.pin_of(role)) or role.slug in quota_fallback.sets())
@@ -2172,7 +2172,7 @@ def fallback_observe(state: dict, specs: list) -> None:
     state["fallback_short"] = now_short
 
 
-def fallback_pick(role, offline: bool) -> dict | None:
+def fallback_pick(role, offline: bool, *, sid: str = "") -> dict | None:
     """quota_fallback.pick with this run's inputs; None outside a run (no record of how long a provider was short)."""
     import quota_fallback as qf
     if "specs" not in _BALANCE or _BALANCE.get("off"):
@@ -2184,8 +2184,18 @@ def fallback_pick(role, offline: bool) -> dict | None:
     if home and home not in (role.ecosystem, "opencode"):  # away: what it would add to its home's burn, as a role there now
         n = sum(v for (p, _a), v in counts.items() if p == home)
         extra = fallback_outlook(home, model=home_model)["high"] / max(n, 1)
-    return qf.pick(role, offline, fallback_outlook, lambda k: (age_min(short[k]) or 0.0) if short.get(k) else -1.0,
-                   role_burn=extra)
+    short_rate = 0.0
+    try:
+        short_rate = qf.role_short_rate(role, time.time(), None, counts=counts,
+                                        per=_BALANCE.get("per"), load=_BALANCE.get("load"), sid=sid)
+    except Exception:  # noqa: BLE001 - missing snapshot leaves only the target's own burn
+        pass
+    reasons: list[str] = []
+    got = qf.pick(role, offline, fallback_outlook, lambda k: (age_min(short[k]) or 0.0) if short.get(k) else -1.0,
+                  role_burn=extra, role_short_rate=short_rate, reasons=reasons)
+    if got is None and reasons:
+        _BALANCE.setdefault("fallback_reasons", {})[role.slug] = reasons
+    return got
 
 
 def balance_pick(spec: ShoalSpec, role, pinned: bool) -> tuple[str, str, str, str] | None:
@@ -3248,6 +3258,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             acts.append(("health", "balance", f"skipped ({str(exc)[:80]})"))
     cbusy = claude_busy()
     conds = evaluate(spec, view, cbusy)
+    for slug_, why_ in sorted((_BALANCE.get("fallback_reasons") or {}).items()):
+        acts.append((slug_, "quota-fallback", f"NOTE stayed ({'; '.join(why_)})"))
     conds += restart_retries(spec, spec_path, conds, cbusy, state, acts, dry_run)
     conds += harness_checks(spec)
     conds += claude_daemon_checks(spec)
@@ -3816,6 +3828,9 @@ def check_quota_fallback(ecosystem: str, session: str, dry_run: bool = False) ->
         q = view.current_queue(role.slug) or {}
         c = quota_condition(spec, role, q, auto, offline)
         if c is None:
+            why = (_BALANCE.get("fallback_reasons") or {}).get(role.slug) or []
+            if why:
+                print(f"{iso()} quota-fallback: {role.slug} stayed ({'; '.join(why)})")
             return 0
         kind = c.get("kind", "share")
         hold = balance_hold(kind, c["slug"], work_state, False)

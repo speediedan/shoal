@@ -2434,7 +2434,10 @@ account sets `HOME`).
     week and burning about 40% a day, the other at 97% with 3.4 days to its reset.
   - **The move** (`pick`, through the quota handoff's path and quiet boundaries, at most one per quorum run). A provider
     short for 60 min (`fallback_short` in the health state), or with nothing left, sends the role to the first other
-    entry of its set that can take it (`share_min_room_pct` of room), with that entry's model and effort. A spent 5 h
+    entry of its set that can take it (`share_min_room_pct` of room, and whose short window lasts at least
+    `[accounts] fallback_min_window_min`, default 90 min, or until it resets, at its present burn plus the moved role's
+    recent rate), with that entry's model and effort. When an entry is skipped for its short window, the next entry is
+    checked; with none left the role stays where it is and the reason is reported. A spent 5 h
     window alone moves no role off its home; it does send a role away from the provider it fell back to. The role
     returns once its home, at the HIGH end of the burn and with the role's own added, would reach relief with a quarter
     to spare, and not within `quota_cooldown_min` of its last move.

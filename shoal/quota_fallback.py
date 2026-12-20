@@ -30,6 +30,7 @@ RETURN_PCT = 25  # a role returns home only when home, with the role on it, has 
 EXTREME_H = 6  # the provider runs dry within this many hours: extreme pressure
 MEANINGFUL_RESET = 0.5  # the reset that counts as relief gives back at least this share of its account
 SAME_RESET_S = 1800  # two readings of one window name its reset within this
+FALLBACK_MIN_WINDOW_MIN = 90  # a target's short window must last this long (or until reset) at present + added burn
 
 
 def _table() -> dict:
@@ -77,6 +78,12 @@ def problems() -> list[str]:
 def fallback_online() -> bool:
     """`[accounts] fallback_online = true`: moves between providers run while the maintainer is online too."""
     return _table().get("fallback_online") is True
+
+
+def fallback_min_window_min() -> float:
+    """`[accounts] fallback_min_window_min`: minimum minutes a target account's short window (under a day) must last
+    at its present burn plus the moved role's rate, or until it resets (default 90; 0 disables)."""
+    return accounts._num_setting("fallback_min_window_min", FALLBACK_MIN_WINDOW_MIN, 0.0, 1440.0)
 
 
 def default_set() -> list[dict]:
@@ -207,17 +214,132 @@ def free_model(model: str) -> bool:
         return False
 
 
-def _account(entry: dict, now: float, snap: list | None) -> str | None:
+def _short_window_rate_pct_min(name: str, minutes: float, used: float, left_s: float | None,
+                               key: str, now: float, samples=None) -> float:
+    """Percent-per-minute burn of one short window: from `samples` if two short-window readings exist, else from
+    the window's own elapsed time (`used / elapsed_min`). 0 when unknown."""
+    if samples is not None:
+        got = [s for s in (samples(key) if callable(samples) else samples) or []
+               if s.get("t") is not None and s["t"] <= now]
+        if len(got) >= 2:
+            span_min = (now - got[0]["t"]) / 60.0
+            if span_min > 0:
+                rise = 0.0
+                hit = False
+                for a, b in zip(got, got[1:]):
+                    for k, (u2, r2) in (b.get("w") or {}).items():
+                        if not str(k).endswith(f"/{name}"):
+                            continue
+                        was = (a.get("w") or {}).get(k)
+                        if was is None:
+                            continue
+                        hit = True
+                        same = was[1] is None or r2 is None or abs(was[1] - r2) <= SAME_RESET_S
+                        rise += max(u2 - was[0], 0.0) if same else u2
+                if hit:
+                    return rise / span_min
+    if left_s is not None and used > 0 and minutes > 0:
+        elapsed_min = max(minutes - left_s / 60.0, 0.0)
+        if elapsed_min > 0:
+            return used / elapsed_min
+    return 0.0
+
+
+def short_window_ok(usage_row: dict, key: str, acct_name: str, acct_units: float, now: float, *,
+                    bucket: str = "", role_short_rate: float = 0.0, samples=None,
+                    min_min: float | None = None) -> tuple[bool, str]:
+    """(ok, reason): True when every short window (< LONG_WINDOW_MIN) of `usage_row` lasts at least `min_min`
+    minutes (default `fallback_min_window_min()`) or until it resets, at its present burn plus `role_short_rate`
+    (in unit-percents per minute)."""
+    need = fallback_min_window_min() if min_min is None else float(min_min)
+    if need <= 0:
+        return True, ""
+    reserve = accounts.reserve_pct()
+    add_pct_min = max(role_short_rate, 0.0) / max(acct_units / accounts.BASE_UNITS, 1e-9)
+    for name, minutes, used, _free, left_s in accounts._windows(usage_row, now, bucket=bucket):
+        if not (0 < minutes < accounts.LONG_WINDOW_MIN):
+            continue
+        resets_in = None if left_s is None else left_s / 60.0
+        room_pct = max(0.0, 100.0 - reserve - used)
+        if room_pct <= 0:
+            if resets_in is not None and resets_in <= accounts.reset_grace_min():
+                continue
+            return False, (f"{acct_name} {name} window at {used:.0f}% (spent"
+                           + (f", resets in {resets_in:.0f} min" if resets_in is not None else "")
+                           + f", need {need:g} min)")
+        rate = _short_window_rate_pct_min(name, minutes, used, left_s, key, now, samples) + add_pct_min
+        if rate <= 0:
+            continue
+        spent_in = room_pct / rate
+        if spent_in < need and (resets_in is None or spent_in < resets_in):
+            return False, (f"{acct_name} {name} window at {used:.0f}% (~{spent_in:.0f} min left at {rate * 60:.0f}%/h"
+                           + (f", resets in {resets_in:.0f} min" if resets_in is not None else "")
+                           + f", need {need:g} min)")
+    return True, ""
+
+
+def role_short_rate(role, now: float, snap: list | None, samples=None, *,
+                    counts: dict | None = None, per: dict | None = None, load: dict | None = None,
+                    sid: str = "") -> float:
+    """The moved role's estimated short-window burn in unit-percents per minute, from its current account's
+    busiest short window weighted by `per[(sid, slug)] / load[(eco, acct)]` (else `1 / counts[(eco, acct)]`).
+    0 when unknown."""
+    import subscription_usage
+    eco = getattr(role, "ecosystem", "") or ""
+    acct = getattr(role, "account", "") or ""
+    if not eco or eco == "opencode":
+        return 0.0
+    key = accounts.usage_key(eco, acct)
+    rows = {r.get("provider"): r for r in (subscription_usage.snapshot([key], now=now)["accounts"]
+                                           if snap is None else snap)}
+    row = rows.get(key) or {}
+    bucket = accounts.quota_bucket(eco, getattr(role, "model", "") or "")
+    top = 0.0
+    for name, minutes, used, _free, left_s in accounts._windows(row, now, bucket=bucket):
+        if 0 < minutes < accounts.LONG_WINDOW_MIN:
+            top = max(top, _short_window_rate_pct_min(name, minutes, used, left_s, key, now, samples))
+    if top <= 0:
+        return 0.0
+    share = 0.0
+    if per and load and sid and (sid, role.slug) in per and per[(sid, role.slug)] is not None:
+        w_role = max(0.0, float(per[(sid, role.slug)]))
+        total = float(load.get((eco, acct)) or 0.0)
+        if total > 0 and w_role > 0:
+            share = min(1.0, w_role / total)
+    if share <= 0 and counts:
+        n = counts.get((eco, acct), 0)
+        if n > 0:
+            share = 1.0 / n
+    if share <= 0:
+        return 0.0
+    units = accounts.capacity(eco, acct)[0] / accounts.BASE_UNITS
+    return top * units * share
+
+
+def _account(entry: dict, now: float, snap: list | None, *, role_short_rate: float = 0.0,
+             samples=None, reasons: list[str] | None = None) -> str | None:
     """The entry's account a role may start on now ("" the provider's default), or None: an OpenCode model only while
-    it is free, another provider's account that is open, off its limit and has `share_min_room_pct` left."""
+    it is free, another provider's account that is open, off its limit, has `share_min_room_pct` left, and whose short
+    window lasts at least `fallback_min_window_min` (or until it resets)."""
+    import subscription_usage
     if entry["provider"] == "opencode":
         return "" if free_model(entry["model"]) else None
     least = accounts.share_min_room_pct() / 100
     m = entry.get("model") or ""
-    kw = {"model": m} if m and accounts.quota_bucket(entry["provider"], m) else {}
+    bucket = accounts.quota_bucket(entry["provider"], m)
+    kw = {"model": m} if m and bucket else {}
+    keys = {a: accounts.usage_key(entry["provider"], a) for a in accounts.of(entry["provider"])}
+    rows = {r.get("provider"): r for r in (subscription_usage.snapshot(list(keys.values()), now=now)["accounts"]
+                                           if snap is None else snap)}
     for r in accounts.rank(entry["provider"], now, snap, **kw):
         if r["score"] and not r["near"] and not r["signout"] and (r.get("room") or 0) >= least:
-            return r["account"]
+            key = keys.get(r["account"], entry["provider"])
+            ok, why = short_window_ok(rows.get(key) or {}, key, r["name"], r["units"], now,
+                                      bucket=bucket, role_short_rate=role_short_rate, samples=samples)
+            if ok:
+                return r["account"]
+            if reasons is not None and why:
+                reasons.append(why)
     return None
 
 
@@ -247,7 +369,8 @@ def _call_outlook(outlooks, provider: str, extra: float = 0.0, model: str = "") 
 
 
 def pick(role, offline: bool, outlooks, short_min=None, now: float | None = None, snap: list | None = None,
-         role_burn: float = 0.0) -> dict | None:
+         role_burn: float = 0.0, *, role_short_rate: float = 0.0, samples=None,
+         reasons: list[str] | None = None) -> dict | None:
     """The move between providers `role` should make now, or None: {provider, account, model, effort, why, kind}.
 
     - `fallback`: its provider will not last (`outlook.short` for HOLD_MIN, `short_min(group_key)`; not asked of the
@@ -293,7 +416,7 @@ def pick(role, offline: bool, outlooks, short_min=None, now: float | None = None
         return None
     for i in order:
         e = es[i]
-        acct = _account(e, now, snap)
+        acct = _account(e, now, snap, role_short_rate=role_short_rate, samples=samples, reasons=reasons)
         if acct is None:
             continue
         why = leave
@@ -334,5 +457,13 @@ def lines(now: float | None = None, snap: list | None = None, specs: list | None
         out.append(f"  set {slug}: " + " -> ".join(e["provider"] + (f":{e['model']}" if e["model"] else "")
                                                    + (f"@{e['effort']}" if e["effort"] else "") for e in es))
     out.append(f"  a role moves to its next entry once its home has been short for {HOLD_MIN} min"
+               f" (target short window >= {fallback_min_window_min():g} min)"
                + ("" if fallback_online() else ", only while the maintainer is offline ([accounts] fallback_online)"))
+    for slug, es in sorted(mine.items()):
+        for e in es:
+            if e["provider"] == "opencode":
+                continue
+            refused: list[str] = []
+            if _account(e, now, snap, reasons=refused) is None and refused:
+                out.append(f"  fallback {slug} -> {e['provider']}: skipped ({'; '.join(refused)})")
     return out
