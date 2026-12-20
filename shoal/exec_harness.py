@@ -168,6 +168,13 @@ def write_last(session_dir: str, last: dict) -> None:
     os.replace(tmp, os.path.join(session_dir, "last.json"))
 
 
+def strip_claude_env(env: dict) -> dict:
+    """Drop inherited Claude session identity from `env` in place and return it."""
+    for k in [k for k in env if k.startswith("CLAUDE_CODE_") or k == "CLAUDECODE"]:
+        env.pop(k)
+    return env
+
+
 def clean_turn_env(base: dict | None = None, *, drop_keys: tuple[str, ...] = (),
                    allow_api_env: str = "") -> dict:
     """Copy the environment for a turn, stripping inherited Claude session identity and (unless allowed)
@@ -176,9 +183,7 @@ def clean_turn_env(base: dict | None = None, *, drop_keys: tuple[str, ...] = (),
     if drop_keys and not (allow_api_env and config.env(allow_api_env)):
         for k in drop_keys:
             env.pop(k, None)
-    for k in [k for k in env if k.startswith("CLAUDE_CODE_") or k == "CLAUDECODE"]:
-        env.pop(k)
-    return env
+    return strip_claude_env(env)
 
 
 def status_line(ecosystem: str, session: str, *, busy_fn, attached_fn, age_fn, last_fn,

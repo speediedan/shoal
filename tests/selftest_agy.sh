@@ -19,6 +19,7 @@ exec 9>"/tmp/shoal-selftest-agy.lock"; flock -w 600 9 || { echo "SELFTEST FAIL: 
 rm -rf "$S"; mkdir -p "$S"
 trap 'shoal_scratch_exit $? "$S"' EXIT
 shoal_test_setup "$S"
+export XDG_RUNTIME_DIR="$S/run"; mkdir -p "$S/run"; chmod 700 "$S/run"  # never write live signin.json or usage cache
 export SHOAL_AGY_STATE="$S/agy-state" SHOAL_AGY_DATA="$S/agy-data" FAKE_AGY_LOG="$S/agy-calls.jsonl"
 H="python3 $SHOALD/cli.py"; export SHOALD PYTHONPATH="$SHOALD"
 fail() { echo "SELFTEST FAIL: $*" >&2; exit 1; }
@@ -33,6 +34,7 @@ open(os.environ["FAKE_AGY_LOG"], "a").write(json.dumps({
     "gemini_key": os.environ.get("GEMINI_API_KEY"),
     "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
     "compact": os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"),
+    "ssh": {k: os.environ[k] for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY") if k in os.environ},
     "claude": [k for k in os.environ if k.startswith("CLAUDE_CODE_") or k == "CLAUDECODE"],
     "cwd": os.getcwd(),
 }) + "\n")
@@ -180,12 +182,14 @@ print("model resolution ok")
 PY
 
 echo "== 2 first turn: conversation id from init event, flags, env, lock, transcript context"
+SSH_CONNECTION="1.2.3.4 1 5.6.7.8 22" SSH_CLIENT="1.2.3.4 1 22" SSH_TTY="/dev/pts/0" \
 GEMINI_API_KEY=SECRET CLAUDE_CODE_SESSION_ID=abc12345 CLAUDECODE=1 FAKE_AGY_SLEEP=1 FAKE_AGY_MODE=keyring_warn \
 python3 - "$S" <<'PY' || fail "first turn"
 import json, os, sys, time
 sys.path.insert(0, os.environ["SHOALD"])
 S = sys.argv[1]
-import agy_harness as agy
+import accounts, agy_harness as agy
+assert accounts.signin_path().startswith(S + "/run/"), f"signin_path must stay inside scratch: {accounts.signin_path()}"
 cid = agy.create_session(S + "/ws", "the first brief", model="gemini-helium", effort="xhigh")
 assert agy.UUID_RE.match(cid), cid
 open(S + "/cid1", "w").write(cid)
@@ -208,8 +212,27 @@ assert "-c" not in a and "--continue" not in a, a
 assert "--model" in a and a[a.index("--model") + 1] == "gemini-helium-xhigh", a
 assert any(x == "-p=the first brief" for x in a), a
 assert call["gemini_key"] is None, "GEMINI_API_KEY leaked into turn"
+assert call["ssh"] == {}, f"SSH vars leaked into turn: {call['ssh']}"
 assert call["no_update"] == "true", call
 assert call["claude"] == [], "Claude session identity leaked into turn"
+# Watcher, interactive client, and account overlay ordering (API key dropped AFTER account overlay)
+tenv = agy.turn_env()
+for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "GEMINI_API_KEY"):
+    assert k not in tenv, (k, tenv)
+assert tenv.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true", tenv
+acct_cfg = os.path.join(S, "acct-order.toml")
+open(acct_cfg, "w").write(f'[accounts.google-2]\nprovider = "google"\nenv = {{ HOME = "{S}/g2", GEMINI_API_KEY = "FROM_ACCT" }}\n')
+old_cfg = os.environ.get("SHOAL_CONFIG")
+os.environ["SHOAL_CONFIG"] = acct_cfg
+try:
+    e2 = agy.turn_env(account="google-2")
+    assert e2.get("HOME") == f"{S}/g2" and "GEMINI_API_KEY" not in e2, e2
+    os.environ["SHOAL_AGY_ALLOW_API_KEY"] = "1"
+    e2_allow = agy.turn_env(account="google-2")
+    assert e2_allow.get("GEMINI_API_KEY") == "FROM_ACCT", e2_allow
+finally:
+    os.environ.pop("SHOAL_AGY_ALLOW_API_KEY", None)
+    os.environ["SHOAL_CONFIG"] = old_cfg
 assert agy.context_tokens(cid) == 16000, f"expected 2400+13600=16000 (not cumulative result), got {agy.context_tokens(cid)}"
 print("first turn ok")
 PY
@@ -379,6 +402,15 @@ assert "status:idle" in be.status(cid, S + "/ws")
 assert "stub: backend brief" in be.messages(cid, S + "/ws", 5)
 argv, env = be.view_argv(cid, model="gemini-helium", effort="xhigh")
 assert "--conversation" in argv and "gemini-helium-xhigh" in argv and env.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true", (argv, env)
+for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "GEMINI_API_KEY"):
+    assert k in env and env[k] is None, f"view_argv overlay must unset {k}: {env}"
+sys.path.insert(0, os.path.join(os.environ["SHOALD"], "ui"))
+import ui_view
+cleaned = ui_view.clean_env(env, base={"SSH_CONNECTION": "1 2 3 4", "SSH_CLIENT": "1 2 3", "SSH_TTY": "/dev/pts/1",
+                                       "GEMINI_API_KEY": "k", "KEEP": "yes"})
+assert cleaned.get("KEEP") == "yes" and cleaned.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true", cleaned
+for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "GEMINI_API_KEY"):
+    assert k not in cleaned, (k, cleaned)
 assert "would delete google conversation" in be.prune(cid, dry_run=True)
 
 # Briefs: headless, no question tool, exec watcher, no background job wait
@@ -437,13 +469,32 @@ sp = accounts.signin_path()
 if os.path.exists(sp):
     os.unlink(sp)
 
-# Sign-in check (strips keyring warning) and keepalive via `agy usage --json`
+# Sign-in check (strips keyring warning), verify, quota read, and keepalive via `agy usage --json`
+# Verify SSH vars are dropped on all of them, and auto-update is off on signin/verify/prune but ON on quota/keepalive
 os.environ.pop("FAKE_AGY_SIGNED_OUT", None)
-said = accounts.signin("google")
-assert "Signed in as test@example.com" in said and "composite_token_storage" not in said, said
-assert not accounts.signed_out("google")
-ka = accounts.keepalive("google")
-assert "ok" in ka or "refreshed" in ka, ka
+for k, v in (("SSH_CONNECTION", "1 2 3 4"), ("SSH_CLIENT", "1 2 3"), ("SSH_TTY", "/dev/pts/0"),
+             ("GEMINI_API_KEY", "SECRET"), ("AGY_CLI_DISABLE_AUTO_UPDATE", "true")):
+    os.environ[k] = v
+try:
+    before_n = len(open(S + "/agy-calls.jsonl").readlines())
+    said = accounts.signin("google")
+    assert "Signed in as test@example.com" in said and "composite_token_storage" not in said, said
+    assert not accounts.signed_out("google")
+    assert accounts.verify_signin("google") is True
+    got_usage = su.google_read()
+    assert got_usage.get("status") == "SUCCESS", got_usage
+    ka = accounts.keepalive("google", min_hours=float("inf"))
+    assert "ok" in ka or "refreshed" in ka, ka
+    calls_8 = [json.loads(l) for l in open(S + "/agy-calls.jsonl").readlines()[before_n:]]
+    assert len(calls_8) == 4, calls_8
+    # [0]=signin, [1]=verify_signin -> auto-update off; [2]=google_read, [3]=keepalive -> auto-update ON
+    for c in calls_8:
+        assert c["ssh"] == {} and c["gemini_key"] is None, c
+    assert calls_8[0]["no_update"] == "true" and calls_8[1]["no_update"] == "true", calls_8[:2]
+    assert calls_8[2]["no_update"] is None and calls_8[3]["no_update"] is None, calls_8[2:]
+finally:
+    for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "GEMINI_API_KEY", "AGY_CLI_DISABLE_AUTO_UPDATE"):
+        os.environ.pop(k, None)
 assert accounts.token_hours("google") > 1000, accounts.token_hours("google")
 since = accounts.signin_since("google")
 assert since is not None and "signed in" in accounts.signin_age_text("google"), (since, accounts.signin_age_text("google"))

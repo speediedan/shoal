@@ -247,12 +247,8 @@ def read_json(path):
 def codex_read(account=""):
     """A short-lived account RPC, using Codex's own credential renewal. No thread/start. In an account's CODEX_HOME when
     one is named."""
-    env = os.environ.copy()
-    if account:
-        import accounts
-        accounts.apply("codex", account, env)
-    for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
-        env.pop(key, None)
+    import accounts
+    env = accounts.cli_env("codex", account or None, base=os.environ, allow_update=True, allow_api=False, tool_env=False)
     p = subprocess.Popen([config.harness_which("codex") or "codex", "app-server"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     replies = queue.Queue()
@@ -312,11 +308,9 @@ def codex_read(account=""):
 
 def google_read(account=""):
     """Read Google Antigravity quota through `agy usage --json` (costs zero tokens, requires a valid sign-in,
-    and refreshes the 1 h access token)."""
+    and refreshes the 1 h access token). Leaves auto-update allowed so `agy` can update itself between turns."""
     import accounts
-    env = accounts.env("google", account)
-    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-    env.pop("GEMINI_API_KEY", None)
+    env = accounts.cli_env("google", account, allow_update=True, allow_api=False)
     exe = config.harness_which("agy") or "agy"
     try:
         r = subprocess.run([exe, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,

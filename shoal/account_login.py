@@ -232,10 +232,8 @@ class Watch:
     # -- the CLI
     def spawn(self) -> None:
         base = {k: v for k, v in os.environ.items() if not DROP_ENV.match(k)}
-        env = accounts.env(self.provider, self.account, base)
+        env = accounts.cli_env(self.provider, self.account, base, allow_update=False, allow_api=False)
         env.update(TERM="xterm", NO_COLOR="1")
-        if self.provider == "google":
-            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         bin_name = accounts.cli_bin(self.provider)
         exe = config.harness_which(bin_name) or shutil.which(bin_name, path=env.get("PATH", ""))
         if not exe:

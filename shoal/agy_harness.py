@@ -19,11 +19,15 @@ State per conversation lives in `<state root>/<conversation id>/` (default /tmp/
   last.json     the latest turn: started, ended, rc, terminal (completed|failed), reason, text, error
   prompt-*.txt  the prompts passed to `-p`
 
-Permissions and environment: unattended turns pass `--dangerously-skip-permissions`. Every turn sets
-`AGY_CLI_DISABLE_AUTO_UPDATE=true`, drops `GEMINI_API_KEY` (override with SHOAL_AGY_ALLOW_API_KEY=1) and drops
-every `CLAUDE_CODE_*` variable. Model ids carry effort (`gemini-helium-xhigh`, `gemini-4-neon-high`): shoal's
-`model@effort` or `(model, effort)` resolves to one model id and passes no `--effort`. A turn that ends
-`SUCCESS` with a denied action or an empty response, or ends without a `result` event, is recorded as failed.
+Permissions and environment: unattended turns pass `--dangerously-skip-permissions`. Every `agy` call prepares
+its environment through `accounts.cli_env` (`accounts.CLI_ENV["google"]`): dropping `SSH_CONNECTION`,
+`SSH_CLIENT`, `SSH_TTY` (with any of those set, `agy` hides its stored sign-in), dropping `GEMINI_API_KEY`
+AFTER the account overlay (override on turns with `SHOAL_AGY_ALLOW_API_KEY=1`), and disabling auto-update
+(`AGY_CLI_DISABLE_AUTO_UPDATE=true`) on turns, logins, views and maintenance calls while leaving it allowed on
+quota reads and keepalive probes. Turns also drop every `CLAUDE_CODE_*` variable. Model ids carry effort
+(`gemini-helium-xhigh`, `gemini-4-neon-high`): shoal's `model@effort` or `(model, effort)` resolves to one model
+id and passes no `--effort`. A turn that ends `SUCCESS` with a denied action or an empty response, or ends
+without a `result` event, is recorded as failed.
 """
 from __future__ import annotations
 
@@ -160,16 +164,15 @@ def quota_group_for(model: str = "") -> str:
 
 
 def turn_env(account: str | None = None, session: str = "") -> dict:
-    """The environment of an `agy` turn: auto-update off, no GEMINI_API_KEY, no Claude session identity,
-    auto-compaction threshold above shoal's handover limit, and the conversation's account overlay."""
-    env = exec_harness.clean_turn_env(drop_keys=("GEMINI_API_KEY",), allow_api_env="AGY_ALLOW_API_KEY")
-    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    """The environment of an `agy` call: the conversation's account overlay first, then `accounts.cli_env`
+    (auto-update off, no SSH_* variables, no GEMINI_API_KEY unless allowed), no Claude session identity, and
+    auto-compaction threshold above shoal's handover limit."""
+    acct = account if account is not None else conversation_account(session)
+    env = accounts.cli_env("google", acct, base=os.environ, allow_update=False, allow_api=True, tool_env=False)
+    exec_harness.strip_claude_env(env)
     compact_k = getattr(config, "google_compact_k", lambda: 0)()
     if compact_k:
         env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = f"{compact_k}K"
-    acct = account if account is not None else conversation_account(session)
-    if acct is not None:
-        accounts.apply("google", acct, env)
     return env
 
 

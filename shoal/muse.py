@@ -70,10 +70,9 @@ def uuid7() -> str:
 
 
 def turn_env() -> dict:
-    env = exec_harness.clean_turn_env(drop_keys=("META_API_KEY",), allow_api_env="MUSE_ALLOW_API_KEY")
-    env["MUSE_NO_AUTO_UPDATE"] = "1"   # a pinned binary: an hourly self-update must not change a running shoal
-    env["MUSE_LOGIN"] = "0"            # never open a browser login from an unattended turn: fail fast
-    return env
+    import accounts
+    env = accounts.cli_env("muse", None, base=os.environ, allow_update=False, allow_api=True, tool_env=False)
+    return exec_harness.strip_claude_env(env)
 
 
 def attached_client(session: str) -> int:

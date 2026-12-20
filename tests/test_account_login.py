@@ -363,6 +363,9 @@ class Login(Base):
         gdir.mkdir(parents=True, exist_ok=True)
         (BIN / "agy").write_text(f"""#!{sys.executable}
 import json, os, sys
+for bad in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "GEMINI_API_KEY"):
+    assert bad not in os.environ, f"{{bad}} leaked into agy login: {{os.environ.get(bad)}}"
+assert os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true", os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")
 if sys.argv[1:3] == ["login", "--status"]:
     if os.path.exists({str(gdir / 'antigravity-oauth-token-unified')!r}):
         print("Signed in as synthetic@example.com (Google OAuth).", flush=True)
@@ -383,18 +386,24 @@ sys.exit(1)
 """)
         (BIN / "agy").chmod(0o755)
         try:
-            rc, out = run("--account", "google", "--dry-run")
-            self.assertEqual(rc, 0, out)
-            self.assertIn("`agy login --no-browser`", out)
-            rc, out = run("--account", "google")
-            self.assertEqual(rc, 0, out)
-            self.assertIn(glink, out)
-            self.assertIn("`shoal accounts login --account google --code -`", out)
-            rc, out = run("--account", "google", "--code", "-", stdin=gcode)
-            self.assertEqual(rc, 0, out)
-            self.assertIn("account google on testhost: signed in again", out)
-            self.assertIsNotNone(accounts.signin_since("google"))
-            self.assertFalse(accounts.signed_out("google"))
+            with mock.patch.dict(os.environ, {
+                "SSH_CONNECTION": "1.2.3.4 1 5.6.7.8 22",
+                "SSH_CLIENT": "1.2.3.4 1 22",
+                "SSH_TTY": "/dev/pts/0",
+                "GEMINI_API_KEY": "secret",
+            }):
+                rc, out = run("--account", "google", "--dry-run")
+                self.assertEqual(rc, 0, out)
+                self.assertIn("`agy login --no-browser`", out)
+                rc, out = run("--account", "google")
+                self.assertEqual(rc, 0, out)
+                self.assertIn(glink, out)
+                self.assertIn("`shoal accounts login --account google --code -`", out)
+                rc, out = run("--account", "google", "--code", "-", stdin=gcode)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("account google on testhost: signed in again", out)
+                self.assertIsNotNone(accounts.signin_since("google"))
+                self.assertFalse(accounts.signed_out("google"))
         finally:
             (BIN / "agy").unlink(missing_ok=True)
 

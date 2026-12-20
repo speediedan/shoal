@@ -514,19 +514,38 @@ for line in sys.stdin:
         self.assertEqual(u.summary(doc, compact=True), "gg 5/1/-")
         self.assertIn("google/gemini", u.render_table(doc))
         self.assertIn("google/3p", u.render_table(doc))
-        # google_read through a fake agy binary: success and signed-out failure
+        # google_read through a fake agy binary: drops SSH vars & GEMINI_API_KEY, leaves updates ON, writes signin in tmp
+        import accounts
+        self.assertTrue(str(accounts.signin_path()).startswith(self.tmp.name))
         fake = Path(self.tmp.name) / "agy"
+        env_log = Path(self.tmp.name) / "agy-env.json"
         fake.write_text(f"""#!{sys.executable}
 import json, os, sys
+open({str(env_log)!r}, "w").write(json.dumps({{
+    "ssh": [k for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY") if k in os.environ],
+    "gemini_key": os.environ.get("GEMINI_API_KEY"),
+    "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+}}))
 if os.environ.get("FAKE_AGY_OUT"):
     print("Error: Please sign in to view account usage.", file=sys.stderr)
     sys.exit(1)
 print(json.dumps({payload!r}))
 """)
         fake.chmod(0o700)
-        with patch.dict(os.environ, {"SHOAL_AGY_BIN": str(fake)}):
+        with patch.dict(os.environ, {
+            "SHOAL_AGY_BIN": str(fake),
+            "SSH_CONNECTION": "1.2.3.4 1 5.6.7.8 22",
+            "SSH_CLIENT": "1.2.3.4 1 22",
+            "SSH_TTY": "/dev/pts/0",
+            "GEMINI_API_KEY": "secret",
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        }):
             got = u.google_read()
             self.assertEqual(got["status"], "SUCCESS")
+            seen = json.loads(env_log.read_text())
+            self.assertEqual(seen["ssh"], [])
+            self.assertIsNone(seen["gemini_key"])
+            self.assertIsNone(seen["no_update"])
             with patch.dict(os.environ, {"FAKE_AGY_OUT": "1"}):
                 with self.assertRaisesRegex(u.UsageError, "not signed in on this host"):
                     u.google_read()

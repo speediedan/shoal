@@ -36,10 +36,70 @@ STATE_SUBDIRS = {"google": os.path.join(".gemini", "antigravity-cli")}
 CLI_BINS = {"claude": "claude", "codex": "codex", "google": "agy"}
 ROW_KEY = "_account"  # the account a listed Claude row came from (absent for the default account)
 
+# Per-provider CLI environment rules shared by every call (turns, watchers, quota reads, keepalive, sign-in
+# checks, logins, prune, interactive clients, and view_argv overlays):
+#   drop:          variables always stripped (`agy` hides its stored sign-in when SSH_* is set)
+#   api_keys:      API key variables stripped unless `allow_api` is True and `config.env(allow_api_env)` is set
+#   allow_api_env: config.env(...) name that keeps `api_keys`
+#   set:           variables always set
+#   no_update:     variables set when `allow_update=False` and dropped when `allow_update=True`
+CLI_ENV: dict[str, dict] = {
+    "google": {
+        "drop": ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"),
+        "api_keys": ("GEMINI_API_KEY",),
+        "allow_api_env": "AGY_ALLOW_API_KEY",
+        "no_update": {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+    },
+    "codex": {
+        "api_keys": ("OPENAI_API_KEY", "CODEX_API_KEY"),
+        "allow_api_env": "CODEX_ALLOW_API_KEY",
+    },
+    "muse": {
+        "api_keys": ("META_API_KEY",),
+        "allow_api_env": "MUSE_ALLOW_API_KEY",
+        "set": {"MUSE_LOGIN": "0"},
+        "no_update": {"MUSE_NO_AUTO_UPDATE": "1"},
+    },
+}
+
 
 def cli_bin(provider: str) -> str:
     """The CLI executable name for `provider`."""
     return CLI_BINS.get(provider, provider)
+
+
+def cli_env_overlay(provider: str, *, allow_update: bool = False, allow_api: bool = True) -> dict[str, str | None]:
+    """Per-provider environment overlay (`None` removes a variable, a string sets it) from `CLI_ENV`.
+    When `allow_api` is True, the provider's `allow_api_env` config variable may keep its API keys; when False
+    (probes, logins), API keys are always dropped. When `allow_update` is True, `no_update` variables are dropped
+    so the CLI can self-update between turns."""
+    spec = CLI_ENV.get(provider) or {}
+    out: dict[str, str | None] = {k: None for k in spec.get("drop") or ()}
+    allow_var = spec.get("allow_api_env") or ""
+    if not (allow_api and allow_var and config.env(allow_var)):
+        for k in spec.get("api_keys") or ():
+            out[k] = None
+    for k, v in (spec.get("set") or {}).items():
+        out[k] = v
+    for k, v in (spec.get("no_update") or {}).items():
+        out[k] = None if allow_update else v
+    return out
+
+
+def cli_env(provider: str, account: str | None = "", base: dict | None = None, *,
+            allow_update: bool = False, allow_api: bool = True, tool_env: bool = True) -> dict[str, str]:
+    """Environment for calling `provider`'s CLI: starts from `config.tool_env(base)` (or a copy of `base` /
+    `os.environ` when `tool_env=False`), applies `account`'s overlay when `account is not None`, then applies
+    `cli_env_overlay` so dropped variables and API keys are removed AFTER the account's own variables."""
+    e = config.tool_env(base) if tool_env else dict(os.environ if base is None else base)
+    if account is not None:
+        apply(provider, account, e)
+    for k, v in cli_env_overlay(provider, allow_update=allow_update, allow_api=allow_api).items():
+        if v is None:
+            e.pop(k, None)
+        else:
+            e[k] = v
+    return e
 
 
 def declared() -> dict[str, dict]:
@@ -312,10 +372,7 @@ def signin(provider: str, account: str = "") -> str:
     argv = SIGNIN.get(provider)
     if not argv:
         return ""
-    e = env(provider, account)
-    if provider == "google":
-        e["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        e.pop("GEMINI_API_KEY", None)
+    e = cli_env(provider, account, allow_update=False, allow_api=False)
     exe = config.harness_which(argv[0]) or shutil.which(argv[0], path=e.get("PATH", ""))
     if not exe:
         return f"{argv[0]} is not on this host's tool path"
@@ -347,10 +404,7 @@ def verify_signin(provider: str, account: str = "") -> bool:
     argv = SIGNIN.get(provider)
     if not argv:
         return False
-    e = env(provider, account)
-    if provider == "google":
-        e["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        e.pop("GEMINI_API_KEY", None)
+    e = cli_env(provider, account, allow_update=False, allow_api=False)
     exe = config.harness_which(argv[0]) or shutil.which(argv[0], path=e.get("PATH", ""))
     if not exe:
         return False
@@ -579,9 +633,7 @@ def _keepalive_google(account: str, min_hours: float) -> str:
         return f"fresh ({before:.1f} h left)"
     if min_hours != float("inf") and not due_by_interval and before is None and last_ka > 0:
         return f"fresh (checked {(time.time() - last_ka) / 3600:.1f} h ago)"
-    e = env("google", account)
-    e["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-    e.pop("GEMINI_API_KEY", None)
+    e = cli_env("google", account, allow_update=True, allow_api=False)
     exe = config.harness_which("agy") or shutil.which("agy", path=e.get("PATH", ""))
     if not exe:
         return "agy is not on this host's tool path"

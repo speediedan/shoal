@@ -1931,12 +1931,13 @@ class GoogleBackend(_ExecBackend):
             raise UnsupportedError("google create needs the role brief text")
         return agy.create_session(repo_dir, brief, model=model, effort=effort, account=self.account or None)
 
-    def view_argv(self, session_id: str, model: str = "", effort: str = "") -> tuple[list[str], dict[str, str]]:
+    def view_argv(self, session_id: str, model: str = "", effort: str = "") -> tuple[list[str], dict[str, str | None]]:
         import agy_harness as agy
         acct = agy.conversation_account(session_id)
-        env = {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+        env: dict[str, str | None] = {}
         if acct is not None:
             env.update(view_env("google", acct))
+        env.update(accounts.cli_env_overlay("google", allow_update=False, allow_api=True))
         return agy.view_argv(session_id, model, effort), env
 
     def prune(self, session: str, job: str = "", mode: str = "archive", dry_run: bool = False) -> str:

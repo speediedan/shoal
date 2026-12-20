@@ -2219,8 +2219,11 @@ account sets `HOME`).
   per account and labels each row (`_account`). A Codex thread is found by its rollout (`codex_harness.thread_account`),
   and a Google Antigravity conversation by its store (`agy_harness.conversation_account`).
 - **Calls run in the account.** Every call on an existing session (resume, stop, respawn, `rm`, logs, attach, a Codex
-  turn) runs with the overlay of the account that holds it; a new session starts in the account it was made for
+  or Google turn) runs with the overlay of the account that holds it; a new session starts in the account it was made for
   (`backends.get(ecosystem, account)`); a reset keeps its account. The default account's environment drops any variable
+  naming another declared account. Provider CLI calls share `accounts.cli_env` (`accounts.CLI_ENV`): dropped variables
+  (such as `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY` for `agy`) and API keys are removed after the account overlay, and
+  auto-update is disabled during turns and logins while left allowed for Google quota reads and keepalive probes.
   naming another account, so a command run from inside a second account's session still reaches the default's.
 - **Jobs run in the account of the role that starts them.** systemd starts a unit without the caller's environment, so a
   provider CLI called inside a job used to run on the default account whatever the role was on (2026-12-19: about 1,000

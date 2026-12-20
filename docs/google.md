@@ -59,7 +59,8 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
 ## Accounts, usage, keepalive and sign-in watch
 
 - **Quota meter (`subscription_usage.google_read`):** runs `agy usage --json` (costs zero tokens, requires a valid
-  sign-in, and refreshes the 1 h access token). Normalizes both quota groups with the Gemini group first
+  sign-in, and refreshes the 1 h access token). Leaves auto-update allowed so `agy` can self-update between turns on
+  hosts where only shoal runs it. Normalizes both quota groups with the Gemini group first
   (`google/gemini`, `google/3p`) and `5h` before `week`; missing `reset_time` on an unused window stays `None` (counted
   fresh in `accounts.headroom`). Compact status-bar name: `gg`.
 - **Plan units (`accounts.PLAN_UNITS["google"]`):** `pro = 20`, `ultra = 125` (configurable in `[accounts.capacity]`).
@@ -68,7 +69,8 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
   link, mails it to the maintainer, and accepts the authorization code via `--code -` on stdin.
 - **Provider-neutral keepalive and sign-in watch:** `accounts.KEEPALIVE_PROBES["google"]` runs `agy usage --json` on
   each host when the access token is near expiry or at least every `keepalive_interval_h` hours (default 2 h,
-  works for both file and OS keyring storage). `accounts.note_signin` records `signed_in_at` when a sign-in is made
+  works for both file and OS keyring storage), leaving auto-update allowed so the CLI can update itself between turns.
+  `accounts.note_signin` records `signed_in_at` when a sign-in is made
   and preserves it across refreshes and failures so any fixed sign-in lifetime is visible. When any watched account on
   a host is signed out or a refresh fails, `health.signin_watch_pages` mails the operator seat first and escalates to
   the maintainer if unanswered, with the exact login command and sign-in age.
@@ -96,8 +98,13 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
 - `SHOAL_AGY_BIN` (default lookup: PATH, tool path, `~/.local/bin/agy`, looked up afresh on every turn),
   `SHOAL_AGY_DATA` (override `~/.gemini/antigravity-cli`), `SHOAL_AGY_ARGS` (extra flags on turns),
   `SHOAL_AGY_VIEW_ARGS` (override interactive flags), `SHOAL_AGY_MODEL` (default interactive model),
-  `SHOAL_AGY_ALLOW_API_KEY=1` (otherwise `GEMINI_API_KEY` is stripped from every turn). Every turn sets
-  `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+  `SHOAL_AGY_ALLOW_API_KEY=1` (otherwise `GEMINI_API_KEY` is stripped after applying the account overlay).
+- **Shared CLI environment (`accounts.cli_env`, `accounts.CLI_ENV["google"]`):** every `agy` call (turns, watcher,
+  quota read, keepalive, sign-in check, verify, login, prune, interactive client, and `view_argv` overlay) strips
+  `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` because `agy` hides its stored sign-in when any SSH session variable is
+  present. Auto-update stays disabled (`AGY_CLI_DISABLE_AUTO_UPDATE=true`) for turns, logins, views, sign-in checks
+  and pruning, and stays allowed for quota reads (`agy usage --json`) and keepalive probes so `agy` can self-update
+  between turns on hosts where only shoal runs it.
 
 ## Live CLI verification
 

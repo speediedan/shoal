@@ -87,6 +87,20 @@ assert a[a.index("-C") + 1] == S + "/ws", a
 assert a[-1] == "-" and call["stdin"] == "the first brief", call
 assert call["openai"] is None and call["codex_key"] is None, "an API key leaked into the turn"
 assert call["claude"] == [], "Claude session identity leaked into the turn"
+# API keys are stripped AFTER the account overlay is applied (unless SHOAL_CODEX_ALLOW_API_KEY=1)
+acct_cfg = os.path.join(S, "codex-acct.toml")
+open(acct_cfg, "w").write(f'[accounts.codex-2]\nprovider = "codex"\nenv = {{ CODEX_HOME = "{S}/c2", OPENAI_API_KEY = "FROM_ACCT", CODEX_API_KEY = "FROM_ACCT" }}\n')
+old_cfg = os.environ.get("SHOAL_CONFIG")
+os.environ["SHOAL_CONFIG"] = acct_cfg
+try:
+    e2 = cx.turn_env(account="codex-2")
+    assert e2.get("CODEX_HOME") == f"{S}/c2" and "OPENAI_API_KEY" not in e2 and "CODEX_API_KEY" not in e2, e2
+    os.environ["SHOAL_CODEX_ALLOW_API_KEY"] = "1"
+    e2_allow = cx.turn_env(account="codex-2")
+    assert e2_allow.get("OPENAI_API_KEY") == "FROM_ACCT" and e2_allow.get("CODEX_API_KEY") == "FROM_ACCT", e2_allow
+finally:
+    os.environ.pop("SHOAL_CODEX_ALLOW_API_KEY", None)
+    os.environ["SHOAL_CONFIG"] = old_cfg
 print("first turn ok")
 PY
 
