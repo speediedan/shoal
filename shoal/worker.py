@@ -609,7 +609,8 @@ def cmd_next(a) -> int:
         out.append(f"RESCAN PASSED {st['rescan_utc']}, proven by shoal ({proven[1]}): no need to re-verify; you are "
                    "woken when it changes")
     elif st.get("state") == "waiting" and st.get("rescan_utc") and st["rescan_utc"] < now_iso():
-        out.append(f"RESCAN EXPIRED {st['rescan_utc']}: your {st.get('sub')} wait is unproven; re-verify it"
+        out.append(f"RESCAN EXPIRED {st['rescan_utc']}: your {st.get('sub')} wait is unproven"
+                   + (f" ({proven[1]})" if proven and proven[1] else "") + "; re-verify it"
                    + (" and re-raise the prompted ask" if st.get("sub", "").startswith("user-") else "")
                    + ", then write a fresh `queue --wait` (or pivot to the next unblocked item)")
     offers = [o for o in view.queue(slug) if item_key(o["item"]) not in {item_key(x) for x in [active] + nxt if x}]

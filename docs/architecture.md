@@ -503,7 +503,10 @@ role of the program using GPUs for other work (that stays a rule by mail).
 - a passed rescan wakes the model only when shoal cannot prove the wait itself (`state.wait_proven`, used by
   health's `wait-expired`, `heartbeat` and the `next` line). A wait on a target is proven while its provider answers
   pending; a user wait while its ask is open in the latest queue and the maintainer has not written to the role
-  since (the answer, or the return from offline, wakes it). Unknown is never proven, and nothing is proven past
+  since (the answer, or the return from offline, wakes it). Unknown is never proven, a job that went silent
+  (`job run --stall-min`) proves nothing until it writes again, since its unit stays active while it hangs
+  (`jobs.stalled_since`; the scanner notes a `resumed` record, which is no alert), the wake and `next` say why the wait
+  is unproven, and nothing is proven past
   `proven_max_min` (default 1440) since the wait was written, so a sound wait still gets one look a day. `next` says
   `RESCAN PASSED ..., proven by shoal` instead of `RESCAN EXPIRED`. Recorded blockers follow the same rule
   (`blockers.check`): another role's open, takeable item and an upstream or lease target its provider answers

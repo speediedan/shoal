@@ -899,7 +899,23 @@ def job_alerts(sid: str, unit: str, meta: dict | None = None, rstate: dict | Non
 
 def new_alerts(sid: str, unit: str, meta: dict, alerts: list[dict]) -> list[dict]:
     seen = alert_seen(sid, unit, (meta or {}).get("started_utc", ""))
-    return [x for x in alerts if x["n"] > seen]
+    return [x for x in alerts if x["n"] > seen and x.get("kind") != "resumed"]
+
+
+def stalled_since(sid: str, slug: str, ref: str) -> str:
+    """When the job `ref` of role `slug` went silent, as its newest alert record says ("" when that is no stall, when
+    the job writes again (the scanner's `resumed` record), when it has none, or when nothing can be read)."""
+    try:
+        unit = ref.removesuffix(".service") if ref.startswith("shoal-") else find_unit(sid, slug, ref)
+        with open(paths(sid, unit)["meta"]) as fh:
+            meta = json.load(fh)
+        if not isinstance(meta, dict) or not (meta.get("alert") or {}).get("stall_min"):
+            return ""
+        host = job_host(sid, unit)
+        alerts = job_alerts(sid, unit, meta, remote_state_cached(host, unit) if host else None)
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return str(alerts[-1].get("ts", "")) if alerts and alerts[-1].get("kind") == "stall" else ""
 
 
 def alert_text(rec: dict) -> str:
@@ -2309,9 +2325,11 @@ def _status_alerts(m: dict, alerts: list[dict]) -> str:
         return ""
     what = ", ".join(x for x in (f"re={spec['re']!r}" if spec.get("re") else "",
                                  f"stall={spec['stall_min']:g} min" if spec.get("stall_min") else "") if x)
+    again = f"; writing again since {alerts[-1].get('ts', '')}" if alerts and alerts[-1].get("kind") == "resumed" else ""
+    alerts = [x for x in alerts if x.get("kind") != "resumed"]
     if not alerts:
         return f"\n    alerts: none ({what})"
-    return f"\n    alerts: {alerts[-1]['n']} ({what}); newest: {alert_text(alerts[-1])}"
+    return f"\n    alerts: {alerts[-1]['n']} ({what}); newest: {alert_text(alerts[-1])}{again}"
 
 
 def _stop_note(meta: dict) -> str:

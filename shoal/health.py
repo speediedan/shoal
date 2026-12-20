@@ -1499,12 +1499,14 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
             ru = st.get("rescan_utc", "")
             from state import wait_proven
             # shoal re-proves the wait itself; the model is woken only when that fails (or once a day)
-            if role_status == "waiting" and ru and parse(ru) is not None and parse(ru) < utcnow() and \
-                    not wait_proven(spec, view, slug, st, q, pending if st.get("target") == target else None)[0]:
+            ok, doubt = wait_proven(spec, view, slug, st, q, pending if st.get("target") == target else None) \
+                if role_status == "waiting" and ru and parse(ru) is not None and parse(ru) < utcnow() else (True, "")
+            if not ok:
                 ask = " Re-raise your prompted ask (question tool / AskUserQuestion) or pivot to the next unblocked item." \
                     if sub in USER_WAITS else " Re-verify the blocker (is it still pending?), then write a fresh wait or pivot."
                 out.append({"slug": slug, "condition": "wait-expired", "key": f"rescan:{ru}", "since": ru,
-                            "detail": f"{sub} wait on '{str(st.get('holder', ''))[:80]}' passed its rescan {ru} unproven.{ask}"})
+                            "detail": f"{sub} wait on '{str(st.get('holder', ''))[:80]}' passed its rescan {ru} unproven"
+                                      f"{f' ({doubt})' if doubt else ''}.{ask}"})
             from ledger import item_key
             planned = {item_key(x) for x in [q.get("active") or ""] + list(q.get("next") or []) if x}
             import blockers as _blk

@@ -100,6 +100,21 @@ class ScannerTicks(Scratch):
         self.assertEqual(sc.tick(1210.0), [])  # writing resumed: re-armed
         self.assertEqual([x["kind"] for x in sc.tick(1271.0)], ["stall"])
 
+    def test_resumed_writing_is_noted_and_is_no_alert(self):
+        sc = self.scanner(stall_min=1)
+        sc.tick(1061.0)
+        self.append("step\n")
+        sc.tick(1070.0)
+        sc.tick(1100.0)
+        recs = jobs.read_alerts(self.alert)
+        self.assertEqual([(x["n"], x["kind"]) for x in recs], [(1, "stall"), (1, "resumed")], "noted once")
+        with mock.patch.object(jobs, "alert_seen", return_value=0):
+            self.assertEqual([x["kind"] for x in jobs.new_alerts("s", "u", {}, recs)], ["stall"])
+        line = jobs._status_alerts({"alert": {"stall_min": 1}}, recs)
+        self.assertIn("alerts: 1 (", line)
+        self.assertIn("writing again since", line)
+        self.assertEqual([x["n"] for x in sc.tick(1131.0)], [2], "the number goes on from the last alert")
+
     def test_progress_only_under_a_stall_path_is_not_a_stall(self):
         out = os.path.join(self.t, "out")
         os.makedirs(os.path.join(out, "fit33"))
