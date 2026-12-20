@@ -2098,6 +2098,17 @@ must meet its contract, and a deferral holds it. The launch adds what is held th
 that comes or a longer time restarts nobody. `next` shows what is pending and what is held. A role changes its own only,
 and a standalone seat's list stays in the host config.
 
+For Google Antigravity (`agy`) roles (`shoal/agy_mcp.py`), `agy` has no per-process MCP switch: every session on one
+home reads `<home>/.gemini/config/mcp_config.json`. `[agy_mcp] managed` in the host config lists the server names shoal
+may switch; any other server in the file is never touched, and an empty or unset list disables the feature. Holds live
+in `<agy state root>/mcp-holds.json` (locked with `fcntl.flock` on `mcp-holds.lock`), keyed by `<shoal id>/<role>` with
+`servers`, `account` and `at`. `set_holds` replaces a role's entry; `sync` drops expired holds and empty entries, then
+calls `agy mcp enable` or `agy mcp disable` (with that account's `turn_env`) only when a managed server's state in the
+JSON file differs. It never raises: any failure prints a one-line warning to stderr. No restart is ever requested for a
+Google role because every turn is a new `agy` process. `shoal mcp add|drop` writes the same `mcp-servers` ledger event
+and, for a local role, calls `set_holds` and `sync` at once (for a remote role, the switch follows at its next launch);
+launching a Google role refreshes its entry from the ledger via `mcp_servers.at_launch` and syncs.
+
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on
 2026-12-03 by a research role whose handover at its fixed limit could land inside a decide-and-submit window, and

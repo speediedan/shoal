@@ -749,6 +749,8 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
                       f"{hinfo['id_origin']}) and arm `ledger-watch --wake exec:<session>`")
                 role.session = f"{hinfo['dry_prefix']}_DRYRUN_{role.slug}"
             else:
+                if role.ecosystem == "google":
+                    _mcp_servers.at_launch(spec, role, led)
                 try:
                     role.session = be.create(f"{role.title}-r{role.seq}", spec.dir, brief=text, name=role.tag,
                                              model=role.model, effort=role.effort)

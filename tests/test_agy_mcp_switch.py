@@ -236,5 +236,175 @@ class AgyMcpModuleTest(AgyMcpBase):
             self.assertFalse(_read_on(cfg2)["personal"], "unmanaged server stays off")
 
 
+class GoogleMcpCliTest(AgyMcpBase):
+    def setUp(self):
+        super().setUp()
+        import agy_mcp
+        import briefs
+        import health
+        import mcp_servers
+        import roles
+        from ledger import Ledger, View
+        self.agy_mcp = agy_mcp
+        self.briefs = briefs
+        self.health = health
+        self.mcp_servers = mcp_servers
+        self.Ledger = Ledger
+        self.View = View
+
+        self.ws = os.path.join(self.tmp, "ws")
+        self.lroot = os.path.join(self.tmp, "ledger")
+        os.makedirs(self.ws)
+        os.makedirs(os.path.join(self.lroot, "shoals", "sg1", "ledger"))
+        import subprocess
+        subprocess.run(["git", "init", "-q"], cwd=self.lroot, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.lroot, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.lroot, check=True)
+        self.doc = os.path.join(self.ws, "plan_state.md")
+        with open(self.doc, "w") as fh:
+            fh.write("# Plan\n\nLast updated: 2026-12-20T00:00:00Z\n")
+        self.role = roles.Role(
+            slug="g1", ecosystem="google", title="Google Role", doc=self.doc,
+            session="11111111-1111-4111-8111-111111111111", server="testhost",
+        )
+        self.role2 = roles.Role(
+            slug="g2", ecosystem="google", title="Google Role 2", doc=self.doc,
+            session="22222222-2222-4222-8222-222222222222", server="testhost",
+        )
+        self.remote = roles.Role(
+            slug="gr", ecosystem="google", title="Remote Google Role", doc=self.doc,
+            session="33333333-3333-4333-8333-333333333333", server="otherhost",
+        )
+        self.spec = roles.ShoalSpec(
+            sid="sg1", dir=self.ws, ledger={"dir": self.lroot},
+            roles=[self.role, self.role2, self.remote],
+        )
+        self.spec_path = os.path.join(self.lroot, "shoals", "sg1", "shoal.json")
+        self.spec.save(self.spec_path)
+        self.managed = ["sheets", "docs"]
+        p1 = patch.object(config, "server", lambda: "testhost")
+        p2 = patch.object(config, "file_values", lambda: {"agy_mcp": {"managed": self.managed}})
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
+
+    def mcp(self, *args, slug="g1"):
+        import argparse
+        ap = argparse.ArgumentParser()
+        self.mcp_servers.add_parser(ap.add_subparsers(dest="cmd"))
+        a = ap.parse_args(["mcp", *args, "--shoal", self.spec.sid, "--spec", self.spec_path,
+                           "--ledger-dir", self.lroot, "--slug", slug, "--no-sync"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = a.func(a)
+        return rc, buf.getvalue()
+
+    def view(self):
+        return self.View(self.Ledger(self.spec.sid, root=self.lroot, sync=False), self.spec)
+
+    def test_add_drop_list_local_switches_immediately_and_never_requests_restart(self):
+        rc, out = self.mcp("list")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("sheets", out)
+        self.assertIn("docs", out)
+
+        rc, out = self.mcp("add", "sheets", "--why", "read table", "--for", "6h")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("on for this host from your next turn", out)
+        self.assertIn("mcp drop sheets", out)
+        self.assertIn("it goes off at", out)
+        self.assertNotIn("restart", out.lower())
+        self.assertTrue(_read_on(self.cfg)["sheets"])
+        self.assertFalse(_read_on(self.cfg)["docs"])
+        self.assertTrue(_read_on(self.cfg)["personal"])
+
+        # Never pending / never triggers health MCP restart
+        v = self.view()
+        self.assertEqual(self.mcp_servers.pending(v, self.role), [])
+        self.assertEqual(self.health._mcp_wanted(v, self.role), [])
+        lines = "\n".join(self.mcp_servers.lines(v, self.role, self.spec.sid))
+        self.assertNotIn("PENDING", lines)
+        self.assertNotIn("restart", lines.lower())
+        self.assertIn("sheets", lines)
+        self.assertIn("read table", lines)
+        self.assertIn("mcp drop", lines)
+        self.assertIn("docs", lines)
+        self.assertIn("mcp add", lines)
+
+        rc, jout = self.mcp("list", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(jout)
+        self.assertEqual(data["managed"], ["sheets", "docs"])
+        self.assertIn("sheets", data["added"])
+        self.assertEqual(data["pending"], [])
+
+        # Second role adds sheets; first role drops it -> still on
+        self.assertEqual(self.mcp("add", "sheets", "--why", "second", "--keep", slug="g2")[0], 0)
+        self.assertEqual(self.mcp("drop", "sheets", slug="g1")[0], 0)
+        self.assertTrue(_read_on(self.cfg)["sheets"])
+
+        # Last drop switches off
+        rc, out = self.mcp("drop", "sheets", slug="g2")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(_read_on(self.cfg)["sheets"])
+        self.assertTrue(_read_on(self.cfg)["personal"])
+
+    def test_remote_role_writes_event_without_local_switch(self):
+        rc, out = self.mcp("add", "sheets", "--why", "remote work", slug="gr")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("otherhost", out)
+        self.assertIn("next launch", out)
+        self.assertFalse(_read_on(self.cfg)["sheets"])
+        self.assertEqual(self.calls(), [])
+        self.assertIn("sheets", self.mcp_servers.held(self.view(), "gr"))
+
+    def test_validation_refusals_and_empty_managed(self):
+        for args, rc, msg in (
+            (("add", "personal", "--why", "x"), 2, "manages no Google MCP server 'personal'"),
+            (("add", "sheets"), 2, "--why"),
+            (("add", "sheets", "--why", "x", "--for", "later"), 2, "--for 'later'"),
+            (("add",), 2, "name a server"),
+        ):
+            with self.subTest(args=args):
+                got, out = self.mcp(*args)
+                self.assertEqual(got, rc, out)
+                self.assertIn(msg, out)
+        self.assertEqual(self.view().mcp, {})
+
+        self.managed = []
+        rc, out = self.mcp("add", "sheets", "--why", "x")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.view().mcp, {})
+        self.assertNotIn("MCP SERVERS", self.briefs.brief_for(self.role, self.spec))
+        self.assertEqual(self.mcp_servers.lines(self.view(), self.role, self.spec.sid), [])
+
+    def test_brief_and_at_launch_refresh_from_ledger(self):
+        text = self.briefs.brief_for(self.role, self.spec)
+        self.assertIn("MCP SERVERS:", text)
+        self.assertIn("sheets", text)
+        self.assertIn("docs", text)
+        self.assertIn("off unless added", text)
+        self.assertIn(f"mcp add <name> --shoal {self.spec.sid} --slug g1 --why", text)
+        self.assertIn("--for <n>h", text)
+        self.assertIn("next turn", text)
+        self.assertIn("mcp drop <name>", text)
+
+        # Simulate an add written on another host (or by operator --by) directly in the ledger
+        led = self.Ledger(self.spec.sid, root=self.lroot, sync=False)
+        led.append("shoal", "system", event="mcp-servers", role="g1",
+                   servers={"sheets": {"until": "2999-01-01T00:00:00Z", "why": "op", "at": "2026-12-20T00:00:00Z", "session": ""}},
+                   set_by="user", note="add sheets")
+        self.assertFalse(_read_on(self.cfg)["sheets"])
+        extra = self.mcp_servers.at_launch(self.spec, self.role, led)
+        self.assertEqual(extra, ())
+        self.assertTrue(_read_on(self.cfg)["sheets"])
+
+        # Drop in ledger and relaunch -> switches off
+        led.append("shoal", "system", event="mcp-servers", role="g1", servers={}, set_by="user", note="drop sheets")
+        self.mcp_servers.at_launch(self.spec, self.role, led)
+        self.assertFalse(_read_on(self.cfg)["sheets"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -80,7 +80,9 @@ them. Your brief names them, and `shoal mcp list --shoal <id> --slug <you>` prin
 `shoal mcp add <name> --why "<for what>"` with `--for <n>h`, or `--keep` when it is a standing duty (a spreadsheet you keep up
 to date). Write in your start doc what you will do with it and end your turn with `queue --idle --restart-ready`, or your wait
 plus `--restart-ready`: you are restarted from the doc with it loaded, and later restarts keep it. `shoal mcp drop <name>` when
-the work is done. Other harnesses load every server of their host.
+the work is done. For a Google Antigravity role, managed servers stay off for that home until added: `shoal mcp add <name>`
+switches one on from your next turn with no restart (end with a short wait if you need it now), and `shoal mcp drop <name>`
+turns it off once no other role holds it. Other harnesses load every server of their host.
 
 ## Vocabulary
 
