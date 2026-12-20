@@ -15,6 +15,7 @@ a busy one: 88 moves in a week, 55 of them back within 6 h. Here, with synthetic
 """
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import datetime
 import json
 import os

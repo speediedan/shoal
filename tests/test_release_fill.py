@@ -5,6 +5,8 @@ who has each item; an umbrella ranks below claimable rows; a `github-label` sour
 board lacks, after the board, marked unboarded; `claimed` reads an offer its addressee declined, and a holder's handoff,
 as `next` does; a done on an issue the digest shows open says what it blocks; mail from inside a role's session must
 name its writer. (`queue --pass` taking an item as `next` names it is in selftest_h4.)"""
+
+import selftest_env  # noqa: F401
 import argparse
 import datetime
 import json

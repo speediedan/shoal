@@ -110,6 +110,7 @@ def read_local(now: float | None = None) -> dict | None:
 
 def write_marker(rec: dict) -> None:
     p = marker_path()
+    config.guard_write(p)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p + ".tmp", "w") as fh:
         json.dump(rec, fh, indent=1)

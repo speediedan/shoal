@@ -1,4 +1,6 @@
 """CI wait by repository on recorded fixtures: no GitHub, Azure, network or clock access."""
+
+import selftest_env  # noqa: F401
 import json
 import os
 from pathlib import Path

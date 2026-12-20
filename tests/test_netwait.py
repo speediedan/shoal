@@ -4,6 +4,7 @@
 is a stand-in, or a listener on this host."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import os

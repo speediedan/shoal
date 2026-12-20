@@ -1,4 +1,6 @@
 """Hermetic controls for wait-target providers and the validity wake: no tool is ever run."""
+
+import selftest_env  # noqa: F401
 import os
 from pathlib import Path
 import subprocess

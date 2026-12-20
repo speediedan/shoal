@@ -304,6 +304,7 @@ def write_slice(dry_run: bool = False) -> int:
     if dry_run:
         print(f"[dry-run] {path}\n{text}", end="")
         return 0
+    config.guard_write(path)
     os.makedirs(d, exist_ok=True)
     with open(path + ".tmp", "w") as fh:
         fh.write(text)

@@ -2156,6 +2156,7 @@ def cmd_config(a) -> int:
             print(new)
             return 0
         if new != (open(path).read() if os.path.exists(path) else None):
+            config.guard_write(path)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             open(path + ".tmp", "w").write(new)
             os.replace(path + ".tmp", path)
@@ -2176,6 +2177,7 @@ def cmd_config(a) -> int:
     if a.dry_run:
         print(new)
         return 0
+    config.guard_write(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.exists(path):
         import shutil
@@ -2258,6 +2260,7 @@ def install_local(a) -> int:
         print("[dry-run] plugin link, enable the server and the feeder, ui open")
         return 0
     if reload_:
+        config.guard_write(conf)
         os.makedirs(os.path.dirname(conf), exist_ok=True)
         open(conf + ".tmp", "w").write(new)
         os.replace(conf + ".tmp", conf)
@@ -2267,6 +2270,8 @@ def install_local(a) -> int:
     if "config: ok" not in (said.splitlines() or [""])[0]:
         print(f"herdr-install: herdr rejects {conf}: {said[:300]}")
         return 1
+    if changed:
+        config.guard_write(unitdir)
     os.makedirs(unitdir, exist_ok=True)
     for n in changed:
         open(os.path.join(unitdir, n), "w").write(units[n])
@@ -2308,6 +2313,7 @@ def cmd_install(a) -> int:
     steps.append(("plugin link", lambda: subprocess.run([herdr, "plugin", "link", PLUGIN_DIR], check=False).returncode))
     for name, kind in (("shoal-herdr.service", "server"), ("shoal-ui-feed.service", "feed")):
         def w(name=name, kind=kind):
+            config.guard_write(os.path.join(unitdir, name))
             os.makedirs(unitdir, exist_ok=True)
             open(os.path.join(unitdir, name), "w").write(unit_text(kind))
             return 0

@@ -9,6 +9,8 @@ Covers: the link captured, printed and mailed whole; a login finished by a paste
 new limit as the only success; a refused code; a timeout and an early end that leave the old credentials byte for byte;
 one login per account; --dry-run; the refusals; the code and the link in no argv, log or file, the code in no message;
 and the page: a login only when opted in, once per account and limit, the manual command when it fails or is off."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json

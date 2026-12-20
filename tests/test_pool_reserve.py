@@ -2,6 +2,8 @@
 shoal/health.py). A fake lease helper with real flock semantics stands in for the host's (one lock file per device,
 a background holder per hold, `--timeout 0` tries once); devices, lease files and cgroup files live under a temp
 root. No GPU, systemd, network or ssh."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import importlib

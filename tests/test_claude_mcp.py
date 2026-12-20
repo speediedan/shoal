@@ -3,6 +3,8 @@
 options, which the job records, so a wake announces those servers only.
 
 Synthetic throughout: a fake launcher and a scratch home, no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json

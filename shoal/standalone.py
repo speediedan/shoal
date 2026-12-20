@@ -9,6 +9,12 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import config  # noqa: E402
 
 
 def standalone_path() -> str:
@@ -38,6 +44,7 @@ def load_standalone(raw: bool = False) -> list[dict]:
 
 def save_standalone(entries: list[dict]) -> None:
     p = standalone_path()
+    config.guard_write(p)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     tmp = p + ".tmp"
     with open(tmp, "w") as fh:

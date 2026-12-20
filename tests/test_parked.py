@@ -6,6 +6,8 @@ Measured 2026-12-06: two roles came back when their parks' end time passed, and 
 one plain message about the automatic ones, the spec saying a relaunched role is back before its loop is proved, a launch
 that fails keeping its park, a park made while a restart runs standing, and the finding for a parked role with a live
 session or watcher. A scratch ledger repository; every harness is replaced."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json

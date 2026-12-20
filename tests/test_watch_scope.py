@@ -5,6 +5,8 @@ Measured 2026-12-02: every Claude watcher on two hosts sat in `shoal-claude-daem
 
 The user manager is never called: busctl is a stub that records its argv, and the cgroup reads come from a stand-in.
 Every file lands in a scratch dir."""
+
+import selftest_env  # noqa: F401
 import argparse
 import io
 import os

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """The Board tab's read model (`shoal ui board`) and the digest's board history, on synthetic digests. No board reads."""
+
+import selftest_env  # noqa: F401
 import json
 import os
 from pathlib import Path

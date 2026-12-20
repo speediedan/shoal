@@ -84,6 +84,8 @@ How SHOAL starts a session, sends it a prompt and wakes it:
 | Codex (`codex`) | first `codex exec` turn with the brief (thread id from first event) | shoal-managed watcher (`--wake exec:<id>`) starting one `codex exec resume` turn per wake |
 | Google Antigravity (`google`, [`google.md`](google.md)) | first `agy --input-format stream-json` turn with the brief on stdin (conversation id from `init` event) | shoal-managed watcher (`--wake exec:<id>`) starting one `agy --input-format stream-json --conversation <id>` turn per wake |
 
+When an exec-per-wake turn (Muse, Codex, Google) ends on a provider usage limit (`exec_harness.quota_hint`), the runner releases its turn lock and asks `shoal quota-fallback-check` in the background to run `health.py`'s quota fallback check for that role alone under the same lock and rules.
+
 ## Semantic matcher model routes
 
 Free models through `opencode run`, then the configured paid tiers. See `architecture.md`.

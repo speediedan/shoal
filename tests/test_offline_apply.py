@@ -3,6 +3,8 @@
 and `offline off` itself, its wakes and GitHub reads a few at a time with the record still first (here with `--wait`, or
 `on`: the wakes in the command; tests/test_offline_return.py has the detached ones). Synthetic: no live ledger, session
 or GitHub."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import os

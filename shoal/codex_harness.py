@@ -334,6 +334,7 @@ def cmd_codex_run(a) -> int:
         _write_last(d, last)  # the temporary key's own record, so create_session sees the end
     if held is not None:
         held.close()
+    exec_harness.maybe_request_quota_fallback("codex", session, last, pattern=QUOTA_RE)
     return rc
 
 

@@ -11,6 +11,8 @@ ledger, a fake agents row, scratch task files; no harness CLI is run and nothing
 The artifact-watch state is built from how Claude Code 2.1.332 writes it (`artifact_watch` in `kinds`, the watch in both
 `tasks` and `drainableMonitors`, no `fan` entry), not copied from a job's state file: the session's own was pruned before
 it could be read."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import datetime

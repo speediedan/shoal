@@ -1,5 +1,7 @@
 """CI pool placement: the pure planner (shoal/pool.py) and the stage/wrap builders of pool_cli.py, on
 synthetic N-host fixtures. No GPU, network, ssh or systemd access; the staging test uses local git only."""
+
+import selftest_env  # noqa: F401
 import os
 from pathlib import Path
 import shlex

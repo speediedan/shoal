@@ -3,6 +3,7 @@
 budget returns `partial` with candidates withheld, never a timeout."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json

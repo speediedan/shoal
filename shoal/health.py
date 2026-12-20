@@ -1669,9 +1669,19 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                 qh = quota_condition(spec, role, q, auto, view.user_offline() is not None)
                 if qh is not None:
                     out.append(qh)
+        # a turn the provider cut off at its usage limit leaves the status `active`, so the boundary above never sees it:
+        # the fallback is asked here too, on every run until the role has moved or works again
+        cut_off = None
+        if role_status == "active" and between and limit_ended(role):
+            cut_off = quota_condition(spec, role, q, __import__("context").mode(spec, slug) == "auto",
+                                      view.user_offline() is not None)
+            if cut_off is not None:
+                out.append(cut_off)
         # continuation: a turn that ended while the status says active (architecture doc §3.2)
         cont = continuation_cfg(spec)
-        if cont is not None and role_status == "active" and between:
+        if cut_off is not None:
+            continue_done = True  # the move starts the new session on the item: no wake beside it
+        elif cont is not None and role_status == "active" and between:
             last = view.last_by.get(slug, "")
             act = q.get("active") or "(no active item)"
             out.append({"slug": slug, "condition": "turn-ended-active", "key": f"stop:{last}", "since": iso(),
@@ -2064,6 +2074,17 @@ def stale_worker_upkeep(spec: ShoalSpec, acts: list, dry_run: bool = False, stat
                                                 + be.respawn(job, dry_run) + " (no turn)"))
 
 
+def limit_ended(role) -> bool:
+    """Whether the role's last exec turn (Codex, Muse, Google) ended on its provider's usage limit."""
+    if role is None or not role.session or role.ecosystem not in ("codex", "muse", "google"):
+        return False
+    try:
+        from backends import get as get_backend
+        return bool(get_backend(role.ecosystem).quota_paused(role.session))
+    except Exception:  # noqa: BLE001 - no record of the turn: not known to have ended so
+        return False
+
+
 def quota_condition(spec: ShoalSpec, role, q: dict, auto: bool, offline: bool = False) -> dict | None:
     """`[accounts] quota_handoff`: the quota-handoff condition for a local role at a quiet boundary, or None. The role is
     handed over as a context restart is: in `auto` context mode at any quiet boundary once its start doc meets its
@@ -2079,7 +2100,7 @@ def quota_condition(spec: ShoalSpec, role, q: dict, auto: bool, offline: bool = 
     import quota_fallback
     model = effort = ""
     try:
-        fb = fallback_pick(role, offline)
+        fb = fallback_pick(role, offline, sid=spec.sid)
         # a role with a set changes provider only as a fallback: for share it moves among its provider's accounts
         pick = (fb["provider"], fb["account"], fb["why"], fb["kind"]) if fb else \
             balance_pick(spec, role, bool(accounts.pin_of(role)) or role.slug in quota_fallback.sets())
@@ -2172,7 +2193,7 @@ def fallback_observe(state: dict, specs: list) -> None:
     state["fallback_short"] = now_short
 
 
-def fallback_pick(role, offline: bool) -> dict | None:
+def fallback_pick(role, offline: bool, *, sid: str = "") -> dict | None:
     """quota_fallback.pick with this run's inputs; None outside a run (no record of how long a provider was short)."""
     import quota_fallback as qf
     if "specs" not in _BALANCE or _BALANCE.get("off"):
@@ -2184,8 +2205,18 @@ def fallback_pick(role, offline: bool) -> dict | None:
     if home and home not in (role.ecosystem, "opencode"):  # away: what it would add to its home's burn, as a role there now
         n = sum(v for (p, _a), v in counts.items() if p == home)
         extra = fallback_outlook(home, model=home_model)["high"] / max(n, 1)
-    return qf.pick(role, offline, fallback_outlook, lambda k: (age_min(short[k]) or 0.0) if short.get(k) else -1.0,
-                   role_burn=extra)
+    short_rate = 0.0
+    try:
+        short_rate = qf.role_short_rate(role, time.time(), None, counts=counts,
+                                        per=_BALANCE.get("per"), load=_BALANCE.get("load"), sid=sid)
+    except Exception:  # noqa: BLE001 - missing snapshot leaves only the target's own burn
+        pass
+    reasons: list[str] = []
+    got = qf.pick(role, offline, fallback_outlook, lambda k: (age_min(short[k]) or 0.0) if short.get(k) else -1.0,
+                  role_burn=extra, role_short_rate=short_rate, reasons=reasons)
+    if got is None and reasons:
+        _BALANCE.setdefault("fallback_reasons", {})[role.slug] = reasons
+    return got
 
 
 def balance_pick(spec: ShoalSpec, role, pinned: bool) -> tuple[str, str, str, str] | None:
@@ -2327,6 +2358,7 @@ def signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool = False, spec
     is offline: the page waits for the return, and the link would be dead by then; the next page starts it instead."""
     out = []
     folder = os.path.dirname(accounts.signin_path())
+    config.guard_write(os.path.join(folder, "signin_limit_paged.json"))
     try:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         lock = open(os.path.join(folder, "signin_limit_paged.lock"), "w")
@@ -2407,6 +2439,7 @@ def signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool = False, spec
     per host in `signin_paged.json` beside `signin.json`, clearing once the account signs in again."""
     out = []
     folder = os.path.dirname(accounts.signin_path())
+    config.guard_write(os.path.join(folder, "signin_paged.json"))
     try:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         lock = open(os.path.join(folder, "signin_paged.lock"), "w")
@@ -3246,6 +3279,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             acts.append(("health", "balance", f"skipped ({str(exc)[:80]})"))
     cbusy = claude_busy()
     conds = evaluate(spec, view, cbusy)
+    for slug_, why_ in sorted((_BALANCE.get("fallback_reasons") or {}).items()):
+        acts.append((slug_, "quota-fallback", f"NOTE stayed ({'; '.join(why_)})"))
     conds += restart_retries(spec, spec_path, conds, cbusy, state, acts, dry_run)
     conds += harness_checks(spec)
     conds += claude_daemon_checks(spec)
@@ -3748,6 +3783,103 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     return 0
 
 
+def find_role_by_session(ecosystem: str, session: str):
+    """(spec, spec_path, role) for the local live role running `(ecosystem, session)`, else None."""
+    if not session:
+        return None
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui"))
+    import ui_status
+    for path in ui_status.discover(config.ledger_dir()):
+        try:
+            spec = ShoalSpec.load(path)
+        except (OSError, ValueError):
+            continue
+        for role in spec.roles:
+            if role.ecosystem == ecosystem and role.session == session and is_local(role, spec):
+                return spec, path, role
+    return None
+
+
+def check_quota_fallback(ecosystem: str, session: str, dry_run: bool = False) -> int:
+    """Run the quota fallback check for one local role right after an exec turn ends on a usage limit.
+
+    Uses the same decision and action path as `run()` (`balance_observe`, `quota_condition`, `balance_hold`,
+    `context_restart`, `balance_moved`), under the same `health.lock` and rules (model set, pins, offline
+    setting, one move at a time). Leaves `health.json` untouched when nothing moves."""
+    if not session or not accounts.quota_handoff_on():
+        return 0
+    found = find_role_by_session(ecosystem, session)
+    if found is None:
+        return 0
+    spec, spec_path, role = found
+    sdir = state_dir(spec.sid)
+    os.makedirs(sdir, exist_ok=True)
+    lock = open(os.path.join(sdir, "health.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return 0
+    try:
+        spath = os.path.join(sdir, "health.json")
+        try:
+            orig_state = json.load(open(spath))
+            orig_state = orig_state if isinstance(orig_state, dict) else {}
+        except (OSError, ValueError):
+            orig_state = {}
+        from ledger import Ledger, View
+        led = Ledger(spec.sid, root=spec.ledger_dir)
+        led.pull()
+        view = View(led, spec)
+        if view.freeze() is not None:
+            return 0
+        if not dry_run:
+            try:
+                accounts.refresh_readings()
+            except Exception:  # noqa: BLE001 - fall back to cached readings
+                pass
+        work_state = json.loads(json.dumps(orig_state))
+        _BALANCE.clear()
+        try:
+            balance_observe(work_state)
+        except Exception:  # noqa: BLE001 - no balancing inputs: stay put
+            return 0
+        offline = view.user_offline() is not None
+        auto = __import__("context").mode(spec, role.slug) == "auto"
+        q = view.current_queue(role.slug) or {}
+        c = quota_condition(spec, role, q, auto, offline)
+        if c is None:
+            why = (_BALANCE.get("fallback_reasons") or {}).get(role.slug) or []
+            if why:
+                print(f"{iso()} quota-fallback: {role.slug} stayed ({'; '.join(why)})")
+            return 0
+        kind = c.get("kind", "share")
+        hold = balance_hold(kind, c["slug"], work_state, False)
+        if hold:
+            return 0
+        ch = context_restart(spec, spec_path, role, dry_run, tuple(c.get("extra") or ()))
+        if ch.startswith("FAILED"):
+            print(f"{iso()} quota-fallback: {role.slug} -> {ch}")
+            return 1
+        print(f"{iso()} quota-fallback: {role.slug} -> {ch}; {c['detail']}")
+        if not dry_run:
+            balance_moved(orig_state, c["slug"], kind, c.get("from", ""), f"{spec.sid}/{c['slug']}")
+            config.guard_write(spath)
+            with open(spath + ".tmp", "w") as fh:
+                json.dump(orig_state, fh, indent=1)
+            os.replace(spath + ".tmp", spath)
+            try:
+                from watchers import shoal_emit
+                shoal_emit(spec.sid, "health", "script", "watch_event", kind="health", slug=role.slug,
+                           note=f"quota-handoff (turn-end) -> {ch}; {c['detail']}", tier="T2")
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
+    finally:
+        _BALANCE.clear()
+        lock.close()
+
+
 def cmd_health(a) -> int:
     path = a.spec or find_spec(a.sid)
     spec = ShoalSpec.load(path)
@@ -3761,3 +3893,9 @@ def add_parsers(sub) -> None:
     p.add_argument("--instance", choices=["a", "b"], default="a")
     p.add_argument("--dry-run", action="store_true", help="evaluate and print actions; wake and page nobody")
     p.set_defaults(func=cmd_health)
+    p = sub.add_parser("quota-fallback-check",
+                       help="(internal) run the quota fallback check for one role after a usage-limit turn")
+    p.add_argument("--ecosystem", required=True)
+    p.add_argument("--session", required=True)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=lambda a: check_quota_fallback(a.ecosystem, a.session, dry_run=a.dry_run))

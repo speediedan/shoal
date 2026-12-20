@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic handoff sequencing and durable action-worker checks. No live sessions or ledgers."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import datetime
 import io

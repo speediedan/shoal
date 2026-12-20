@@ -162,6 +162,7 @@ def usage_ecosystem(key: str) -> str:
 
 def save_ui_config(d: dict) -> None:
     p = ui_config_path()
+    config.guard_write(p)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p + f".{os.getpid()}.tmp", "w") as fh:
         json.dump(d, fh, indent=1)
@@ -247,6 +248,7 @@ def claude_rows_cached(max_age_s: float = ROWS_MAX_AGE_S) -> tuple[float, list[d
     got = fresh()
     if got is not None:
         return got
+    config.guard_write(p)
     try:
         os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
         with open(p + ".lock", "w") as lk:
@@ -805,6 +807,7 @@ def cache_path() -> str:
 
 def write_cache(doc: dict) -> None:
     p = cache_path()
+    config.guard_write(p)
     try:
         os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
         tmp = p + f".{os.getpid()}.tmp"

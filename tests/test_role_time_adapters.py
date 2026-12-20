@@ -1,6 +1,8 @@
 """Role time adapters on a synthetic ledger clone: no network, no live harness, no provider call.
 Ledger events are written as raw JSONL exactly as the writers append them; blocker ages are
 relative to the real clock because blockers.check reads it."""
+
+import selftest_env  # noqa: F401
 import datetime as dt
 import fcntl
 import json

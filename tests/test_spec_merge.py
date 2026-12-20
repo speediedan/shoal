@@ -8,6 +8,8 @@ save changed the role's session relative to its base, so the 3-way merge saw a b
 writer's value: the role went back to the failed session, the incarnation went back one, and the previous
 generation's end time and the current generation record were rewritten. The next restart then reused a generation
 number. Synthetic ids and a scratch git repository only."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import copy
 import dataclasses

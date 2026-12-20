@@ -4,6 +4,8 @@ every two minutes: a short outage, a real one, a flapping host, this host offlin
 still writes, a maintenance window, a seat held by its limit, a wake that never lands, the wake cap, the second and third
 takeover of a day. Then `observe` and `tick` on a scratch ledger with a stub ssh and a stub wake: one wake, the ledger
 records, the fence, the hand-back message. No model is called, no real host, unit or seat is touched."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json

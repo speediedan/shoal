@@ -223,6 +223,26 @@ def quota_hint(last: dict, pattern: re.Pattern = QUOTA_RE,
     return (m.group(1).strip() if m else "") or "reset time unknown"
 
 
+def maybe_request_quota_fallback(ecosystem: str, session: str, last: dict, *,
+                                 pattern: re.Pattern = QUOTA_RE,
+                                 reset_re: str = r"(?:resets?|try again) (?:at |in |after )?([^.\n|]{0,40})",
+                                 dry_run: bool = False) -> bool:
+    """When an exec turn ends on a provider usage limit, spawn health's `quota-fallback-check` for this
+    role in the background (same lock, rules and decision as health runs). Returns True when requested."""
+    if not session or not quota_hint(last, pattern=pattern, reset_re=reset_re):
+        return False
+    if dry_run:
+        return True
+    try:
+        from backends import spawn_detached
+        argv = [sys.executable, CLI, "quota-fallback-check", "--ecosystem", ecosystem, "--session", session]
+        spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=config.tool_env())
+        return True
+    except Exception:  # noqa: BLE001 - never break the turn runner
+        return False
+
+
 def signed_out_hint(last: dict) -> str:
     """'' or the sign-out line from a failed last turn."""
     if last.get("terminal") not in ("failed", "error") and last.get("rc") in (0, None):

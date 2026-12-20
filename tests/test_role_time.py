@@ -1,4 +1,6 @@
 """Role time accounting on synthetic snapshots: no ledger, harness, network or clock access."""
+
+import selftest_env  # noqa: F401
 import json
 import os
 from pathlib import Path

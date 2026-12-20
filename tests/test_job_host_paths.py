@@ -3,6 +3,8 @@ result files under `~/shoal-jobs` here, and its meta lives on the launching host
 this host must read those files (shoal/jobs.py host_paths), so a clean finish is never read as a kill (measured
 2026-12-01: a chain that ended rc=0 read `UNIT-GONE-NO-STATUS`, `(no log)`, exit 1, and its wait target
 `unverifiable, no rc file`). systemd is never called and ssh runs a local shell; every file lands in a scratch dir."""
+
+import selftest_env  # noqa: F401
 import argparse
 import io
 import json

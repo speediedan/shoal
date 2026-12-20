@@ -340,6 +340,8 @@ def cmd_muse_run(a) -> int:
     _write_last(d, last)
     if held is not None:
         held.close()
+    exec_harness.maybe_request_quota_fallback("muse", a.session, last, pattern=QUOTA_RE,
+                                              reset_re=r"resets? (?:at |in )?([^.\n|]{0,40})")
     return rc
 
 

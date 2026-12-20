@@ -2434,10 +2434,23 @@ account sets `HOME`).
     week and burning about 40% a day, the other at 97% with 3.4 days to its reset.
   - **The move** (`pick`, through the quota handoff's path and quiet boundaries, at most one per quorum run). A provider
     short for 60 min (`fallback_short` in the health state), or with nothing left, sends the role to the first other
-    entry of its set that can take it (`share_min_room_pct` of room), with that entry's model and effort. A spent 5 h
+    entry of its set that can take it (`share_min_room_pct` of room, and whose short window lasts at least
+    `[accounts] fallback_min_window_min`, default 90 min, or until it resets, at its present burn plus the moved role's
+    recent rate), with that entry's model and effort. When an entry is skipped for its short window, the next entry is
+    checked; with none left the role stays where it is and the reason is reported, unless its own provider can
+    take no session now: then 30 min are enough. A spent 5 h
     window alone moves no role off its home; it does send a role away from the provider it fell back to. The role
     returns once its home, at the HIGH end of the burn and with the role's own added, would reach relief with a quarter
     to spare, and not within `quota_cooldown_min` of its last move.
+  - **Turn-end trigger on exec harnesses** (`exec_harness.maybe_request_quota_fallback`, `health.check_quota_fallback`).
+    When a Codex, Muse or Google Antigravity turn ends on a usage limit (`exec_harness.quota_hint`), the runner
+    releases the turn lock and spawns `shoal quota-fallback-check --ecosystem <eco> --session <id>` in the background.
+    That runs the same `health.py` decision (`balance_observe`, `quota_condition`, `balance_hold`, `context_restart`,
+    `balance_moved`) for that role only, under `health.lock`, with the same model-set, pin, offline and one-move rules.
+    If nothing moves, `health.json` stays untouched.
+    A turn cut off this way leaves the role's status `active`, which the quiet boundary above does not cover, so
+    `evaluate` asks the same decision for such a role on every later run too (`limit_ended`): the first check can
+    still read a window just short of spent. Measured 2026-12-20: a role sat 21 min through ten health runs.
   - **One role at a time, on every host.** Each change of provider, by hand or automatic, is recorded on the role
     (`provider_moved` {from, to, at}), and the spec travels with the ledger. The burn is measured from the newest such
     move onto or off the provider, so a second role waits about 4 h for a rate that shows what the first move did.
@@ -2508,6 +2521,21 @@ is the only coordination path (no host-to-host connection is needed for correctn
   role gets a card and `shoal view` attaches over ssh (a fast failure retries every 30 s rather than taking
   an exclusive attach over); `doctor` checks each route. Without one, `shoal view`, a stale card and the
   asks popup refuse to try (answer a remote role by mail).
+- **Test write guard** (`SHOAL_TEST_GUARD`, `config.guard_write`, `tests/selftest_env.py`,
+  `tests/selftest_lib.sh`). Both `selftest_lib.sh` and `tests/selftest_env.py` (imported first by
+  every `tests/test_*.py`, enforced by `tests/test_test_guard.py`) record `SHOAL_TEST_REAL_HOME` and
+  any pre-existing live XDG, harness or host-config paths in `SHOAL_TEST_PROTECTED`, redirect `HOME`,
+  the XDG directories and `SHOAL_*` state paths into a fresh scratch directory, clear inherited
+  `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and export `SHOAL_TEST_GUARD=1`. As a second line of defense,
+  shared write helpers (`standalone.save_standalone`, `ui_status.save_ui_config`, `ui_status.write_cache`,
+  `ui_status.claude_rows_cached`, `accounts._write_signin_doc`, `subscription_usage.collect`,
+  `health.signin_limit_pages` and `signin_watch_pages`, `jobs.ensure_slice`, `claude_daemon.write_slice`,
+  `priority.write_marker`, `ui_app.save_opened`, `ui_launch.remember`, `ui_runs.root`, and `ui_herdr`
+  config and unit writers) call `config.guard_write(path)`, which resolves symlinks and raises
+  `config.TestGuardError` (a `RuntimeError`, never swallowed by `except OSError:`) for any write under
+  the real home's config, state, cache, share or harness homes, `/run/user/<uid>`,
+  `/tmp/shoal-ui-<uid>`, the repository's `config/host.toml` or `config/usage.env`, or any path in
+  `SHOAL_TEST_PROTECTED`.
 - **Clocks.** Events are stamped by the writer's clock, the fold orders by them and conditions are ages:
   `doctor` fails a host that is not NTP-synchronized.
 - **Per host:** `install-systemd` installs this host's set (health and lanes for its roles; the board digest on home

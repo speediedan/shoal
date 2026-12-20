@@ -1,4 +1,6 @@
 """Hermetic regression controls for account meters, not model token counters."""
+
+import selftest_env  # noqa: F401
 import fcntl
 import json
 import os

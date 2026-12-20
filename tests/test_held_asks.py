@@ -9,6 +9,8 @@ or asks-on-return, listed as held (deferred by the maintainer) with its text, an
 opened again when they ask for it. And a role in Needs you for its asks always shows their text.
 
 Synthetic throughout: a scratch ledger, fake sessions, no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import datetime
