@@ -12,7 +12,8 @@ of its chain ran on). The scanner writes one JSON line per alert to the job's al
 `match`: new log lines (only those written after the job started) matched `--alert-re` (Python `re.search`); one alert
 per poll however many lines matched, with the first of them and the count. `stall`: nothing was written to the log or
 under any `--stall-paths` (files' and directories' mtimes, walked to a bounded depth) for `--stall-min` minutes; it fires
-once per quiet spell and re-arms when writing resumes. `job wait` turns a new alert into a JOB-ALERT verdict and the
+once per quiet spell and re-arms when writing resumes, which a `resumed` record notes: it carries the stall's number and
+is no alert (it wakes nobody), and it lets a wait on the job count as proven again (jobs.stalled_since). `job wait` turns a new alert into a JOB-ALERT verdict and the
 ledger watcher wakes the role waiting on the job (jobs.py, ledger_watch.py). The job keeps running either way.
 
 Standard library only, and self-contained: a job on another host runs a copy written beside its log. It never touches
@@ -93,6 +94,11 @@ class Scanner:
         except OSError:
             return 0
 
+    def _note(self, rec: dict) -> None:
+        """A record that is no alert: it repeats the last alert's number, so nothing new is reported or counted."""
+        with open(self.alert, "a") as fh:
+            fh.write(json.dumps({"n": self.n, "ts": now_iso(), **rec}) + "\n")
+
     def _write(self, rec: dict) -> dict:
         self.n += 1
         rec = {"n": self.n, "ts": now_iso(), **rec}
@@ -148,6 +154,7 @@ class Scanner:
                                         "paths": [self.log] + self.paths}))
             elif idle < self.stall_s and self.stalled:
                 self.stalled = False  # writing resumed: the next quiet spell alerts again
+                self._note({"kind": "resumed"})
         return out
 
 

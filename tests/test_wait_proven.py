@@ -60,6 +60,7 @@ class WaitProven(unittest.TestCase):
             for host in ("", "hostb"):
                 for spec, alerts, proven in (({"stall_min": 12}, [match, stall], False),
                                              ({"stall_min": 12}, [stall, dict(match, n=3)], True),
+                                             ({"stall_min": 12}, [stall, {"n": 2, "ts": ago(40), "kind": "resumed"}], True),
                                              ({"stall_min": 12}, [], True), ({"re": "x"}, [match], True), (None, [], True)):
                     with open(meta, "w") as fh:
                         json.dump({"alert": spec} if spec else {}, fh)
