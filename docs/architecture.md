@@ -3847,7 +3847,11 @@ Read-only views (`next`, `status`, `conditions`, `asks`, `queue`, `upgrade`, `ro
 The Actions dialog's **Handoff** defaults to `handoff --prepare`. `handoff_flow.py` requests a role's own
 restart-ready queue checkpoint through a woken ledger message, waits for a new checkpoint and a quiet
 session, then calls the ordinary unforced handoff gate. It follows the restart log until a replacement
-session is recorded. Saved standalone seats use `handoff --session`: the current session refreshes its
+session is recorded. If a role's session changes while waiting and the spec's generation record shows a
+restart of that same role on the same provider, account and host (its own context handover or restart,
+not an unrecorded swap or a handoff elsewhere), `handoff_flow.py` says so, follows the new session, asks
+it for the checkpoint if it is not restart-ready, and continues within the same total time limit, at
+most twice (`MAX_SESSION_FOLLOWS`). Any other session change stops the handoff as before. Saved standalone seats use `handoff --session`: the current session refreshes its
 start doc and finishes its turn before retirement and creation of its replacement. The saved seat label,
 doc, viewer settings and space remain; provider-specific model defaults are not copied across providers.
 Preview binds the current session id, and a changed seat is refused. A missing checkpoint times out.
