@@ -2198,6 +2198,7 @@ generic default.
 | `[handover] standalone_k`, `operator_k` | (file only) | 300 each: a saved standalone seat's context handover limit in thousands of tokens, and an operator seat's (a label in `[offline] operator_seats`); a seat's own `ui handover --k` wins ([`handover.md`](handover.md)) |
 | `[handover] claude_compact_k` | (file only) | 600: the auto-compact window, in thousands of tokens, of every Claude session shoal starts (`claude --autocompact`); 0 leaves Claude Code's own (section 7, "Compaction window") |
 | `[handover] google_compact_k` | (file only) | 480: the auto-compact threshold, in thousands of tokens, passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE` to every Google Antigravity turn; 0 leaves the CLI default (section 7, "Compaction window") |
+| `[google] remote_control` | `SHOAL_AGY_REMOTE_CONTROL` | `true`: pass `--remote-control` when attaching an interactive `agy` client (headless turns never pass it); `false` or `0` omits it ([`google.md`](google.md)) |
 | `[claude_mcp.servers] <short name>` | (file only) | none: a name for a server known by URL only, for the lists and for `shoal mcp add` |
 | `[claude_mcp] default`, `[claude_mcp.sessions] <slug or label>` | (file only) | none: the MCP servers a Claude session shoal starts may load, by name or URL pattern; `"all"` for every one (section 7, "MCP servers of a session") |
 
