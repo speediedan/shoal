@@ -1,6 +1,8 @@
 """The host's memory as a whole (shoal/host_memory.py): the rule that says a host is about to stall, which job the
 guard stops for it and when it stops none, the sessions' units against their limits, and what health reports. On a fake
 cgroup tree and /proc; nothing real is stopped."""
+
+import selftest_env  # noqa: F401
 import json
 import os
 from pathlib import Path

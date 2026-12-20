@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Capacious fill: a pass lapses by its class and at a fill change; a role short of candidates gets back what it passed
 on as out of lane or blocked; candidates fill their limit with weaker rows after the strong ones."""
+
+import selftest_env  # noqa: F401
 import datetime
 import os
 from pathlib import Path

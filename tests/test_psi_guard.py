@@ -3,6 +3,8 @@
 slice's full memory pressure has held at or above the threshold for the whole window, at most once per cooldown, never
 anything outside the slice, and not at all with `[jobs] psi_guard = false`; the job's `wait` then names the guard in
 its verdict, and the role and the operator are told. Nothing real is stopped: systemctl is a stub that only logs."""
+
+import selftest_env  # noqa: F401
 import argparse
 import io
 import json

@@ -1,4 +1,6 @@
 """The protocol skill stays one page: eleven rules (docs/decisions.md), and the brief adds no second copy of them."""
+
+import selftest_env  # noqa: F401
 import os
 import re
 import unittest

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic local usage stores and Claude tool attribution in a daily snapshot."""
 
+import selftest_env  # noqa: F401
 import datetime as dt
 import json
 import os

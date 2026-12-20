@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Waits and blockers shoal proves itself, research windows, and the agents list's derived state. Synthetic only."""
+
+import selftest_env  # noqa: F401
 import datetime
 import os
 from pathlib import Path

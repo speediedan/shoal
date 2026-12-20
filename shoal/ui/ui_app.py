@@ -1517,6 +1517,7 @@ def load_opened() -> dict:
 
 def save_opened(opened: dict) -> None:
     p = _state_path()
+    config.guard_write(p)
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p + ".tmp", "w") as fh:

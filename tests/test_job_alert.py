@@ -3,6 +3,8 @@ unit wrapper that runs it beside the command, `job wait`'s JOB-ALERT verdict and
 state read, and the watcher's wake for a role waiting on the job (shoal/ledger_watch.py). The cases follow a role's
 planted cases for its own chain watch (a fault line, a pool out-of-memory retry, a stall, progress only under an output
 dir, failure lines from before the job started). systemd is never called; every file lands in a scratch dir."""
+
+import selftest_env  # noqa: F401
 import argparse
 import io
 import json

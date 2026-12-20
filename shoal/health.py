@@ -2327,6 +2327,7 @@ def signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool = False, spec
     is offline: the page waits for the return, and the link would be dead by then; the next page starts it instead."""
     out = []
     folder = os.path.dirname(accounts.signin_path())
+    config.guard_write(os.path.join(folder, "signin_limit_paged.json"))
     try:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         lock = open(os.path.join(folder, "signin_limit_paged.lock"), "w")
@@ -2407,6 +2408,7 @@ def signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool = False, spec
     per host in `signin_paged.json` beside `signin.json`, clearing once the account signs in again."""
     out = []
     folder = os.path.dirname(accounts.signin_path())
+    config.guard_write(os.path.join(folder, "signin_paged.json"))
     try:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         lock = open(os.path.join(folder, "signin_paged.lock"), "w")

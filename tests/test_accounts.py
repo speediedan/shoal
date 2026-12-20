@@ -8,6 +8,7 @@ it was made for, and the default account is reached even from inside the second 
 each call ran in; HOME is a scratch directory, so the default account is `$HOME/.claude`. Synthetic ids only."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import json
 import os
 import subprocess

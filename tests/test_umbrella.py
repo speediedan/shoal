@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """An umbrella licenses no work on its rows: `next` names each row's holder, a row claimed under another lane's active
 umbrella mails that lane, open PRs that close a queued item are named, and `shoal claimed` answers who holds what."""
+
+import selftest_env  # noqa: F401
 import datetime
 import os
 from pathlib import Path

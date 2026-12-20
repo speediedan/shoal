@@ -523,6 +523,7 @@ def collect(providers, *, force=False, fetcher=None, now=None, bridge=None, peer
     is used; `peers=False` asks no other host (`ui usage --no-peers`, the form a peer is asked in). The account is the same on every host, so a fresher direct reading there is the account's reading."""
     now = time.time() if now is None else now
     path = cache_path()
+    config.guard_write(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(str(path) + ".lock", "a") as lock:
         try:

@@ -1,6 +1,8 @@
 """Azure agent rotation for research reservations (shoal/agent_rotation.py): a reservation takes this host's agent out
 of rotation and its end restores exactly what was removed; a build waiting here on a reserved resource is re-queued.
 A fake lease helper and an in-memory Azure; no network, no GPU."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import importlib
 import io

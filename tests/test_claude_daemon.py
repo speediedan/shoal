@@ -1,6 +1,8 @@
 """The durable Claude daemon service (shoal/claude_daemon.py): 2026-11-25, two Claude daemons started by clients in Herdr
 terminals carried the terminals' HC_SCOPE, and closing them ended every session on their accounts. No real Claude and no
 user systemd here: a stub `claude`, stand-in processes for daemons, a scratch account directory."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json

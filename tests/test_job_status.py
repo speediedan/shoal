@@ -1,6 +1,8 @@
 """`shoal job status` lists the jobs that run now and the recent ones, not every job the shoal ever recorded: one systemctl
 call a host finds the running ones, and only the listed jobs on another host cost an ssh read each (measured 2026-12-17: 1,880
 records, one ssh read after another, no answer in two minutes). systemd and ssh are never called."""
+
+import selftest_env  # noqa: F401
 import argparse
 import datetime
 import io

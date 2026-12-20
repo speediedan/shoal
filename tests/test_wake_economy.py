@@ -8,6 +8,8 @@ repeated: 1.8x to 2.3x high); the watcher emitted `ledger-wake` before deliverin
 attempts as wakes; and §13 "wasted wakes" counted any ledger write as action, flagging 0.8% against a measured 25%.
 
 Synthetic throughout: scratch transcripts, a scratch ledger, fake sessions, no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import datetime as dt

@@ -4,6 +4,8 @@
 Measured 2026-12-16: nine pushes reached the maintainer's phone in two hours and one of them needed them.
 
 Synthetic throughout: a scratch ledger, fake sessions, no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import json
 import os
 import sys

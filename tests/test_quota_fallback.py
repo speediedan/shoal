@@ -7,6 +7,7 @@ last with it; a set of one never moves; a role without a set moves only offline 
 """
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import os
 import sys
 import tempfile

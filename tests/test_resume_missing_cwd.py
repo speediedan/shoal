@@ -1,6 +1,8 @@
 """A Claude session whose directory is gone: shoal restores the directory as a detached worktree of the shoal's dir and
 resumes there, or fails naming the missing directory (2026-11-21: fts-core deleted the worktree its session started in,
 and every wake failed with "Workspace not trusted ... could not be resolved on disk")."""
+
+import selftest_env  # noqa: F401
 import os
 from pathlib import Path
 import shutil

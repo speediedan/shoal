@@ -1,5 +1,7 @@
 """Cross-host imbalance over compatible demand, with the pool planner's functions faked: no hosts,
 probes or network."""
+
+import selftest_env  # noqa: F401
 from pathlib import Path
 import sys
 import unittest

@@ -1,4 +1,6 @@
 """Regressions for terminal replies, PNG lifecycle and non-overlapping splash layout."""
+
+import selftest_env  # noqa: F401
 import base64
 import io
 import os

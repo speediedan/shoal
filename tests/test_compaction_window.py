@@ -6,6 +6,8 @@ near 367k, so a 400k handover limit never fired, and `context-report` neither sh
 really start at.
 
 Synthetic throughout: a fake launcher, scratch transcripts and telemetry, no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import datetime as dt
 import json
 import os

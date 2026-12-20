@@ -16,6 +16,7 @@
 Synthetic paths and ids only."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import json
 import os
 import subprocess

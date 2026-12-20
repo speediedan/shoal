@@ -7,6 +7,8 @@ Measured 2026-12-19: a group whose repositories belong to another owner than the
 handoff one of them then declined stayed open, and kept everyone else off the item.
 
 Synthetic throughout: a scratch ledger, no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import os

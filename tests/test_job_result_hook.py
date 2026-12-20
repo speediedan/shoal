@@ -10,6 +10,8 @@ became `$$$$SERVICE_RESULT`, systemd collapsed it to `$$SERVICE_RESULT`, and /bi
 systemd is never called: a small model of its command-line expansion (`$$` -> `$`, `${NAME}`, a whole-word `$NAME`)
 and of that reload stands in for it, ssh runs a local bash (the remote login shell), and systemd-run and systemctl
 are stubs that record their argv. Every file lands in a scratch dir."""
+
+import selftest_env  # noqa: F401
 import argparse
 import io
 import os

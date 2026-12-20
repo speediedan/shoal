@@ -1,4 +1,6 @@
 """Synthetic host/lease observations: no GPU, network or systemd access."""
+
+import selftest_env  # noqa: F401
 import copy
 import json
 from pathlib import Path

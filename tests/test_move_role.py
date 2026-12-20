@@ -5,6 +5,8 @@ Two scratch shoals in one ledger repository, every harness replaced. Covers what
 the dry run writing nothing, the refusals, an interruption before every step and inside every write with the re-run that
 finishes it (never two live copies, nothing written twice), a job that ends after its role moved, and the blocker entries a
 role has answered by finishing or passing the item (View.blocked_by)."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import hashlib
 import io

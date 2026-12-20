@@ -2,6 +2,7 @@
 """Real CLI retirement on isolated repositories: trust, ordering, locks, routed workers and partial-failure retry."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import fcntl
 import hashlib
 import json

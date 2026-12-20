@@ -2,6 +2,8 @@
 """`next` marks all unread mail read, so it hides none of it (found 2026-12-17: a role with seven unread messages was shown
 five; a lead's request was one of the two left out, marked read and never seen, and a GPU stood idle until another seat asked).
 Covers worker.mail_lines; selftest_h4.sh covers the request that stays listed, through the CLI, until it is answered."""
+
+import selftest_env  # noqa: F401
 from pathlib import Path
 import sys
 import unittest

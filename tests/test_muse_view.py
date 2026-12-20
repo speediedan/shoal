@@ -1,4 +1,6 @@
 """Role observation must neither hold a session nor hide progress or trap the terminal."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import fcntl
 import io

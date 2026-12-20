@@ -6,6 +6,8 @@ Covers `shoal detach` (which process is a client, what is ended, the role's own 
 record of the client at the question, health's `question-attached` finding and its page to the operator seats, and the
 note `offline on` prints. Synthetic throughout: a fake process table, a fake host route, a fake offline record; nothing
 is signalled and no harness or ssh is run."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import datetime
 import io

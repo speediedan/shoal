@@ -3,6 +3,8 @@ written once per host, its shell twin for a job started over ssh, the `result=oo
 (`--no-swap`, the default for a research GPU job), fitting a job inside the slice (its caps, the usage check on a
 declared `--memory-gib`) and the slice's own MemorySwapMax=0 (`[jobs] slice_swap`). systemd is never called:
 systemctl and systemd-run are mocked or stubbed, cgroup reads use a fake tree, and every file lands in a scratch dir."""
+
+import selftest_env  # noqa: F401
 import argparse
 import io
 import json

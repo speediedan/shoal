@@ -6,6 +6,8 @@ Measured 2026-12-02: a role outside the Looped Lens program took a 4090 through 
 request for it waited, and another queued a 16 GB suite beside a 57-75 GB training job.
 
 Every file lands in a scratch dir (host config, data root, ledger clone, XDG config); no other host is called."""
+
+import selftest_env  # noqa: F401
 import io
 import json
 import os

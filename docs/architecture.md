@@ -2508,6 +2508,21 @@ is the only coordination path (no host-to-host connection is needed for correctn
   role gets a card and `shoal view` attaches over ssh (a fast failure retries every 30 s rather than taking
   an exclusive attach over); `doctor` checks each route. Without one, `shoal view`, a stale card and the
   asks popup refuse to try (answer a remote role by mail).
+- **Test write guard** (`SHOAL_TEST_GUARD`, `config.guard_write`, `tests/selftest_env.py`,
+  `tests/selftest_lib.sh`). Both `selftest_lib.sh` and `tests/selftest_env.py` (imported first by
+  every `tests/test_*.py`, enforced by `tests/test_test_guard.py`) record `SHOAL_TEST_REAL_HOME` and
+  any pre-existing live XDG, harness or host-config paths in `SHOAL_TEST_PROTECTED`, redirect `HOME`,
+  the XDG directories and `SHOAL_*` state paths into a fresh scratch directory, clear inherited
+  `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and export `SHOAL_TEST_GUARD=1`. As a second line of defense,
+  shared write helpers (`standalone.save_standalone`, `ui_status.save_ui_config`, `ui_status.write_cache`,
+  `ui_status.claude_rows_cached`, `accounts._write_signin_doc`, `subscription_usage.collect`,
+  `health.signin_limit_pages` and `signin_watch_pages`, `jobs.ensure_slice`, `claude_daemon.write_slice`,
+  `priority.write_marker`, `ui_app.save_opened`, `ui_launch.remember`, `ui_runs.root`, and `ui_herdr`
+  config and unit writers) call `config.guard_write(path)`, which resolves symlinks and raises
+  `config.TestGuardError` (a `RuntimeError`, never swallowed by `except OSError:`) for any write under
+  the real home's config, state, cache, share or harness homes, `/run/user/<uid>`,
+  `/tmp/shoal-ui-<uid>`, the repository's `config/host.toml` or `config/usage.env`, or any path in
+  `SHOAL_TEST_PROTECTED`.
 - **Clocks.** Events are stamped by the writer's clock, the fold orders by them and conditions are ages:
   `doctor` fails a host that is not NTP-synchronized.
 - **Per host:** `install-systemd` installs this host's set (health and lanes for its roles; the board digest on home
