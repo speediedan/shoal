@@ -1203,6 +1203,14 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   **One device, one reservation.** The pick skips every device another live reservation lists, even when the helper
   reports it free, and the grant is committed under the reservations lock only when no other live record names one
   of its devices or `cpu-heavy`, so a second request for a held device waits (or times out), whichever role asks.
+  Before granting a waiting reservation on a host, `_gpu_proc_guard` reads compute processes on the picked cards
+  (`resource_usage.gpu_processes`: `nvidia-smi --query-compute-apps` for NVIDIA, KFD proc sysfs and DRM fdinfo for
+  AMD). If a process using more than 1 GiB belongs to a unit or session of the reservation that just ended on that
+  card (`_pool/last-ended.json`) or to any role other than the one being granted, the grant is held, `pool status`
+  names which process of whom it waits for, and that owner is told once through the reservation message path. The
+  hold lasts at most 10 minutes per process (`GPU_PROC_HOLD_S`); then the grant proceeds and says the process is
+  still there (`granted_with_procs`). Unattributed processes and unreadable cards never hold a grant, CI leases and
+  grants are untouched, and no process is ever killed.
   Each hold runs in its own `systemd-run --user --scope` where a user manager is reachable (`SHOAL_HOLD_SCOPE=0`
   turns it off): measured 2026-11-25, a hold taken from inside a launcher job unit died with that unit seconds
   later, the reservation was dropped as "holder gone" while its research job ran on, and the next reservation was
