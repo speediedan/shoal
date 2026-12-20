@@ -480,9 +480,9 @@ def run_viewer(harness: str, session: str, label: str, job: str = "", model: str
         import accounts
         import claude_daemon
         claude_daemon.ensure(accounts.env_account("claude", env))
-    run_cwd = cwd if cwd and os.path.isdir(cwd) else None
+    run_kw = {"cwd": cwd} if cwd and os.path.isdir(cwd) else {}
     started = time.time()
-    r = subprocess.run(argv, env=env, cwd=run_cwd)
+    r = subprocess.run(argv, env=env, **run_kw)
     for _ in range(REATTACH_MAX):
         if ended_by_term(r.returncode):
             break  # ended on purpose (`kill`, or the quorum while the maintainer is offline): never reattached
