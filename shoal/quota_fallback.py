@@ -233,23 +233,40 @@ def entries_for(role, offline: bool, extreme: bool) -> list[dict]:
     return []
 
 
+def group_key(provider: str, model: str = "") -> str:
+    """Per-run key for `provider` and `model`: `<provider>` when the provider has no quota groups, else
+    `<provider>/<bucket>` so two groups of the same provider never mix state."""
+    b = accounts.quota_bucket(provider, model)
+    return f"{provider}/{b}" if b else provider
+
+
+def _call_outlook(outlooks, provider: str, extra: float = 0.0, model: str = "") -> dict:
+    if model and accounts.quota_bucket(provider, model):
+        try:
+            return outlooks(provider, extra, model=model)
+        except TypeError:
+            pass
+    return outlooks(provider, extra)
+
+
 def pick(role, offline: bool, outlooks, short_min=None, now: float | None = None, snap: list | None = None,
          role_burn: float = 0.0) -> dict | None:
     """The move between providers `role` should make now, or None: {provider, account, model, effort, why, kind}.
 
-    - `fallback`: its provider will not last (`outlook.short` for HOLD_MIN, `short_min(provider)`; not asked of the
+    - `fallback`: its provider will not last (`outlook.short` for HOLD_MIN, `short_min(group_key)`; not asked of the
       set's last entry, which has nothing behind it) or has nothing left (`dry`), or the provider it fell back to can
       take no session now, or its free model stopped being free: to the first other entry that can take it. One that
       only will not last never sends it back to a provider it left within `quota_cooldown_min`.
     - `return`: it is away from an earlier entry that would last, with the role's own burn (`role_burn`) on it, with
       RETURN_PCT to spare; not within `quota_cooldown_min` of its last move.
 
-    `outlooks(provider, extra)` gives an outlook. While the maintainer is online nothing moves unless
+    `outlooks(provider, extra[, model=...])` gives an outlook. While the maintainer is online nothing moves unless
     `fallback_online`. An explicit handoff to a provider that is not its home keeps the role there."""
     now = time.time() if now is None else now
     if not offline and not fallback_online():
         return None
-    here = {} if role.ecosystem == "opencode" else outlooks(role.ecosystem, 0.0)
+    here_model = getattr(role, "model", "") or ""
+    here = {} if role.ecosystem == "opencode" else _call_outlook(outlooks, role.ecosystem, 0.0, here_model)
     es = entries_for(role, offline, bool(here.get("extreme") or here.get("dry")))
     names = [e["provider"] for e in es]
     if len(es) < 2 or role.ecosystem not in names:
@@ -259,11 +276,12 @@ def pick(role, offline: bool, outlooks, short_min=None, now: float | None = None
     if pin and pin != names[0] and role.slug in sets():
         return None
     short = False
+    short_key = group_key(role.ecosystem, here_model)
     if role.ecosystem == "opencode":
         leave = "" if free_model(role.model or es[at]["model"]) else f"{role.model or es[at]['model']} is no longer free"
     elif here.get("dry") or (at > 0 and here.get("read") and not here["open"]):
         leave = f"no {role.ecosystem} account has quota left" + ("" if here.get("dry") else " now")
-    elif at < len(es) - 1 and here.get("short") and (short_min is None or short_min(role.ecosystem) >= HOLD_MIN):
+    elif at < len(es) - 1 and here.get("short") and (short_min is None or short_min(short_key) >= HOLD_MIN):
         short = True
         leave = f"{role.ecosystem} will not last until its next reset ({here['why']})"
     else:
@@ -284,7 +302,7 @@ def pick(role, offline: bool, outlooks, short_min=None, now: float | None = None
         why = leave
         if not leave:
             if e["provider"] != "opencode":
-                o = outlooks(e["provider"], role_burn)
+                o = _call_outlook(outlooks, e["provider"], role_burn, e.get("model") or "")
                 doubt = not o.get("hours") or o["hours"] < MIN_SPAN_H or o.get("relief_h") is None or \
                     o["high"] * o["relief_h"] / 24 * (1 + RETURN_PCT / 100) > o["left"]
                 if doubt:
@@ -298,16 +316,23 @@ def pick(role, offline: bool, outlooks, short_min=None, now: float | None = None
 
 
 def lines(now: float | None = None, snap: list | None = None, specs: list | None = None) -> list[str]:
-    """What `shoal accounts` says about the sets: the outlook of each provider a role can fall back from, each role's
-    set, and which sets are ignored and why."""
+    """What `shoal accounts` says about the sets: the outlook of each provider (or provider/group) a role can fall back
+    from, each role's set, and which sets are ignored and why."""
     now = time.time() if now is None else now
     mine, out = sets(), [f"  [accounts.models] IGNORED {p}" for p in problems()]
     if not mine and not default_set():
         return out
     specs = accounts.live_specs() if specs is None else specs
-    for p in sorted({e["provider"] for es in mine.values() for e in es[:-1]} - {"opencode"}):
-        o = outlook(p, now, snap, changed_at(p, specs))
-        out.append(f"  fallback {p}: {'WILL NOT LAST' if o['short'] else 'dry' if o['dry'] else 'ok'} ({o['why']})")
+    watch: dict[str, tuple[str, str]] = {}
+    for es in mine.values():
+        for e in es[:-1]:
+            p, m = e["provider"], e.get("model") or ""
+            if p != "opencode":
+                watch.setdefault(group_key(p, m), (p, m))
+    for key in sorted(watch):
+        p, m = watch[key]
+        o = outlook(p, now, snap, changed_at(p, specs), model=m)
+        out.append(f"  fallback {key}: {'WILL NOT LAST' if o['short'] else 'dry' if o['dry'] else 'ok'} ({o['why']})")
     for slug, es in sorted(mine.items()):
         out.append(f"  set {slug}: " + " -> ".join(e["provider"] + (f":{e['model']}" if e["model"] else "")
                                                    + (f"@{e['effort']}" if e["effort"] else "") for e in es))

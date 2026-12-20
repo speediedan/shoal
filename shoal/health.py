@@ -2130,24 +2130,39 @@ def balance_observe(state: dict) -> str:
     return (f"{', '.join(f'{k} since {v}' for k, v in sorted(over.items()))} over its share" if over else "")
 
 
-def fallback_outlook(provider: str, extra: float = 0.0) -> dict:
+def fallback_outlook(provider: str, extra: float = 0.0, *, model: str = "") -> dict:
     """quota_fallback.outlook for this run: measured since a role last moved onto or off the provider."""
     import quota_fallback as qf
-    return qf.outlook(provider, since=qf.changed_at(provider, _BALANCE.get("specs") or []), extra=extra)
+    kw = {"model": model} if model and accounts.quota_bucket(provider, model) else {}
+    return qf.outlook(provider, since=qf.changed_at(provider, _BALANCE.get("specs") or []), extra=extra, **kw)
 
 
 def fallback_observe(state: dict, specs: list) -> None:
-    """Once per run: since when each provider some role can fall back from has been short (state["fallback_short"]),
-    which a fallback needs for quota_fallback.HOLD_MIN."""
+    """Once per run: since when each provider (or provider/group when a provider has quota groups) some role can
+    fall back from has been short (state["fallback_short"]), which a fallback needs for quota_fallback.HOLD_MIN."""
     import quota_fallback as qf
     _BALANCE["specs"] = specs
     prev, now_short = state.get("fallback_short") or {}, {}
-    watch = {e["provider"] for es in qf.sets().values() for e in es[:-1]}
+    watch: dict[str, tuple[str, str]] = {}
+    mine = qf.sets()
+    for slug, es in mine.items():
+        for e in es[:-1]:
+            p, m = e["provider"], e.get("model") or ""
+            if p != "opencode":
+                watch.setdefault(qf.group_key(p, m), (p, m))
+        from_provs = {e["provider"] for e in es[:-1]}
+        for s in specs:
+            for r in s.roles:
+                if r.slug == slug and r.session and r.ecosystem in from_provs and r.ecosystem != "opencode":
+                    watch.setdefault(qf.group_key(r.ecosystem, r.model or ""), (r.ecosystem, r.model or ""))
     if qf.default_set():  # a role with no set may fall back too, offline under extreme pressure
-        watch |= {r.ecosystem for s in specs for r in s.roles if r.session}
-    for p in watch - {"opencode"}:
-        if fallback_outlook(p)["short"]:
-            now_short[p] = prev.get(p) or iso()
+        for s in specs:
+            for r in s.roles:
+                if r.session and r.ecosystem != "opencode":
+                    watch.setdefault(qf.group_key(r.ecosystem, r.model or ""), (r.ecosystem, r.model or ""))
+    for key, (p, m) in watch.items():
+        if fallback_outlook(p, model=m)["short"]:
+            now_short[key] = prev.get(key) or iso()
     state["fallback_short"] = now_short
 
 
@@ -2157,12 +2172,13 @@ def fallback_pick(role, offline: bool) -> dict | None:
     if "specs" not in _BALANCE or _BALANCE.get("off"):
         return None
     short, counts = _BALANCE["state"].get("fallback_short") or {}, _BALANCE["counts"]
-    home = (qf.sets().get(role.slug) or [{}])[0].get("provider")
+    home_entry = (qf.sets().get(role.slug) or [{}])[0]
+    home, home_model = home_entry.get("provider"), home_entry.get("model") or ""
     extra = 0.0
     if home and home not in (role.ecosystem, "opencode"):  # away: what it would add to its home's burn, as a role there now
         n = sum(v for (p, _a), v in counts.items() if p == home)
-        extra = fallback_outlook(home)["high"] / max(n, 1)
-    return qf.pick(role, offline, fallback_outlook, lambda p: (age_min(short[p]) or 0.0) if short.get(p) else -1.0,
+        extra = fallback_outlook(home, model=home_model)["high"] / max(n, 1)
+    return qf.pick(role, offline, fallback_outlook, lambda k: (age_min(short[k]) or 0.0) if short.get(k) else -1.0,
                    role_burn=extra)
 
 

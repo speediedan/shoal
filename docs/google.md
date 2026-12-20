@@ -74,9 +74,10 @@ the CLI.
   sign-in, and refreshes the 1 h access token). Leaves auto-update allowed so `agy` can self-update between turns on
   hosts where only shoal runs it. Normalizes both quota groups with the Gemini group first
   (`google/gemini`, `google/3p`) and `5h` before `week`; missing `reset_time` on an unused window stays `None` (counted
-  fresh in `accounts.headroom`). Balancing reads only the quota group that the role's model (or `[provider_defaults.google]`,
-  defaulting to `gemini` when no model is known) draws from, via `accounts.QUOTA_BUCKET_HOOKS` (`agy_harness.quota_group_for`),
-  so a spent Claude and GPT (`3p`) group does not make a Gemini session look out of quota. Compact status-bar name: `gg`.
+  fresh in `accounts.headroom`). Balancing and quota fallback read only the quota group that the role's or entry's
+  model (or `[provider_defaults.google]`, defaulting to `gemini` when no model is known) draws from, via
+  `accounts.QUOTA_BUCKET_HOOKS` (`agy_harness.quota_group_for`), keeping per-run fallback hold state separate per group,
+  so a spent Claude and GPT (`3p`) group does not make a Gemini session look out of quota and vice versa. Compact status-bar name: `gg`.
 - **Plan units (`accounts.PLAN_UNITS["google"]`):** `pro = 20`, `ultra = 125` (configurable in `[accounts.capacity]`).
 - **Sign-in check and detached login:** `shoal accounts --check` runs `agy login --status`; `shoal accounts login
   --account google` runs `agy login --no-browser` in a detached unit, captures the `https://accounts.google.com/...`
