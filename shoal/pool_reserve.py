@@ -909,7 +909,7 @@ def _tell_proc_owner(rec: dict, uuid: str, attr: dict, pid: int, mib: float) -> 
 def _gpu_proc_guard(rec: dict, picks: list[dict], gpu_procs: dict[str, list[dict]],
                     now: float | None = None, proc: str = "/proc") -> tuple[str, list[str]]:
     """Before granting `picks` to waiting `rec`, hold if any readable compute process using > 1 GiB belongs to
-    the reservation that just ended on that card or to any role other than `rec['for']`.
+    a role other than `rec['for']`, the one whose reservation just ended on that card included.
     Returns `(hold_reason, expired_proc_notes)`. Never kills any process."""
     now = time.time() if now is None else now
     uuids = [str(p["uuid"]) for p in picks if p.get("kind") == "device" and p.get("uuid")]
@@ -939,11 +939,12 @@ def _gpu_proc_guard(rec: dict, picks: list[dict], gpu_procs: dict[str, list[dict
                 continue
             if mib <= GPU_PROC_MIN_MIB:
                 continue
-            attr = _proc_owner(pid, uid, last_ended, proc=proc)
-            if attr is None:
+            try:
+                attr = _proc_owner(pid, uid, last_ended, proc=proc)
+            except Exception:  # noqa: BLE001 - the process ended while it was read, or cannot be read
                 continue
-            if not attr["from_ended"] and attr["owner"] == rec.get("for"):
-                continue
+            if attr is None or attr["owner"] == rec.get("for"):
+                continue  # its own process: a role may carry work from one reservation into its next
             pkey = f"{pid}:{_proc_start_at(pid, proc)}"
             entry = dict(prev_waits.get(pkey) or {
                 "first_ts": now, "pid": pid, "uuid": uid, "owner": attr["owner"],
@@ -1031,7 +1032,10 @@ def _acquire(rec: dict, items: list[dict], lease_cmd: str, gpus: dict, timeout_m
                         picks, why = pick(items, gpus, resource_usage.lease_observation(lease_cmd), d, rid)
                     expired_notes: list[str] = []
                     if picks is not None:
-                        hold_why, expired_notes = _gpu_proc_guard(rec, picks, resource_usage.gpu_processes())
+                        try:
+                            hold_why, expired_notes = _gpu_proc_guard(rec, picks, resource_usage.gpu_processes())
+                        except Exception:  # noqa: BLE001 - a card that cannot be read never holds a grant
+                            hold_why = ""
                         if hold_why:
                             picks = None
                             why = hold_why
@@ -1086,7 +1090,8 @@ def release(rid: str, reason: str = "released") -> dict | None:
         rec = d.get(rid)
         if rec is not None and state_of(rec) == "held":
             d.pop(rid)
-            _record_ended(rec)
+            with contextlib.suppress(Exception):  # only names the last holder; a release goes on without it
+                _record_ended(rec)
             for h in rec.get("holds") or []:
                 _release_hold(lease_cmd, h)
             _save(d)

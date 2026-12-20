@@ -1214,13 +1214,19 @@ class GpuProcessHoldTests(unittest.TestCase):
             self.assertEqual((why, exp), ("", []))
             self.assertEqual(told, [])
 
-            # Same role's non-ended process on a card where r1 did NOT end does not hold
-            why, exp = pr._gpu_proc_guard(rec, [{"kind": "device", "uuid": "GPU-big"}],
-                                          {"GPU-big": [{"pid": 1005, "vram_mib": 4096.0, "vendor": "nvidia"}]},
-                                          now=1010.0, proc=str(self.proc))
-            self.assertEqual((why, exp), ("", []))
+            # A role's own processes never hold its own request, its just ended reservation's job included
+            own = [{"pid": 1001, "vram_mib": 20480.0, "vendor": "nvidia"},
+                   {"pid": 1005, "vram_mib": 4096.0, "vendor": "nvidia"}]
+            self.assertEqual(pr._gpu_proc_guard(rec, picks, {"GPU-small": own}, now=1010.0, proc=str(self.proc)),
+                             ("", []))
+            rec["for"] = "s/c"
 
-            # Ended reservation's unit (1001, same role s/a!) AND another role (1002, s/b) BOTH hold; told ONCE each
+            # A process that ends while it is read holds nothing
+            self.assertEqual(pr._gpu_proc_guard(rec, picks, {"GPU-small": [
+                {"pid": 4242, "vram_mib": 20480.0, "vendor": "amd"}]}, now=1010.0, proc=str(self.proc)), ("", []))
+            self.assertEqual(told, [])
+
+            # The ended reservation's unit (1001, s/a) and another role's session (1002, s/b) both hold; told once each
             gpu_procs = {"GPU-small": [
                 {"pid": 1001, "vram_mib": 20480.0, "vendor": "nvidia"},
                 {"pid": 1002, "vram_mib": 4096.0, "vendor": "nvidia"},

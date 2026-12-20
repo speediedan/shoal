@@ -1205,8 +1205,8 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   of its devices or `cpu-heavy`, so a second request for a held device waits (or times out), whichever role asks.
   Before granting a waiting reservation on a host, `_gpu_proc_guard` reads compute processes on the picked cards
   (`resource_usage.gpu_processes`: `nvidia-smi --query-compute-apps` for NVIDIA, KFD proc sysfs and DRM fdinfo for
-  AMD). If a process using more than 1 GiB belongs to a unit or session of the reservation that just ended on that
-  card (`_pool/last-ended.json`) or to any role other than the one being granted, the grant is held, `pool status`
+  AMD). If a process using more than 1 GiB belongs to another role than the one being granted (its unit, its
+  session, or the job of the reservation that just ended on that card, `_pool/last-ended.json`), the grant is held, `pool status`
   names which process of whom it waits for, and that owner is told once through the reservation message path. The
   hold lasts at most 10 minutes per process (`GPU_PROC_HOLD_S`); then the grant proceeds and says the process is
   still there (`granted_with_procs`). Unattributed processes and unreadable cards never hold a grant, CI leases and
