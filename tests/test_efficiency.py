@@ -1,4 +1,6 @@
 """CI efficiency snapshot on synthetic fixtures: no GitHub, network or clock access."""
+
+import selftest_env  # noqa: F401
 import gzip
 import json
 import os

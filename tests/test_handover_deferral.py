@@ -9,6 +9,8 @@ quiet boundary, as without one. It is recorded in the role's handover state and 
 
 Synthetic throughout: a scratch ledger, a fake session and context size, a stub `job:` provider, no harness CLI, no
 systemd, no network."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import datetime

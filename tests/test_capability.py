@@ -3,6 +3,8 @@
 (checked again at read time), task kind validation, and `show` reading every group in one ledger repository.
 
 Synthetic throughout: scratch ledger repositories, scratch specs, no remote, no network."""
+
+import selftest_env  # noqa: F401
 import argparse
 import atexit
 import contextlib

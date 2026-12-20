@@ -778,12 +778,14 @@ def _signin_doc() -> dict:
 
 def _write_signin_doc(doc: dict) -> None:
     import json
+    p = signin_path()
+    config.guard_write(p)
     try:
-        os.makedirs(os.path.dirname(signin_path()), mode=0o700, exist_ok=True)
-        tmp = signin_path() + f".{os.getpid()}.tmp"
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        tmp = p + f".{os.getpid()}.tmp"
         with open(tmp, "w") as fh:
             json.dump(doc, fh)
-        os.replace(tmp, signin_path())
+        os.replace(tmp, p)
     except OSError:
         pass
 

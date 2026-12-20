@@ -15,6 +15,7 @@ Synthetic shoal id, role, hosts and jobs; unit and remote state, watcher livenes
 function boundaries, so no systemctl, ssh or pool read runs."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import datetime
 import json
 import os

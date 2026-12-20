@@ -55,9 +55,11 @@ def last_choice() -> str:
 
 
 def remember(choice: str) -> None:
+    p = state_path()
+    config.guard_write(p)
     try:
-        os.makedirs(os.path.dirname(state_path()), exist_ok=True)
-        open(state_path(), "w").write(choice + "\n")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(choice + "\n")
     except OSError:
         pass
 

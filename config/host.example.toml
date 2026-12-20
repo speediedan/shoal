@@ -248,6 +248,7 @@
 # quota_cooldown_min = 360 # a role moved for share is not moved for share again sooner (default 360, was 60)
 # pin = ["<role-slug>"]    # roles balancing keeps on their own provider
 # fallback_online = true   # [accounts.models] moves run while you are online too (default: only while offline)
+# fallback_min_window_min = 90  # target account's short window (5 h) must last this long or until reset (0 disables)
 # fallback = ["codex"]     # offline, a role with no set may go here when its provider is within 6 h of empty
 # [accounts.capacity]      # what each plan buys, in units where a Claude Max plan is 100 (Codex Plus 18, Pro 125)
 # claude = "max"           # a default account by its provider's name; a plan, a number, or { plan = "plus", units = 20 }

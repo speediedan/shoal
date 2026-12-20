@@ -822,6 +822,65 @@ def gpu_watch() -> dict:
     return out
 
 
+class TestGuardError(RuntimeError):
+    """Raised when a guarded test tries to write to a live user, harness, runtime or host-config path."""
+
+
+_HARNESS_DOTDIRS = (".claude", ".codex", ".gemini", ".muse", ".opencode", ".openchamber", ".agents", ".nvm")
+_HARNESS_DOTPREFIXES = (".claude-", ".codex-", ".gemini-", ".muse-")
+
+
+def _real_home() -> str:
+    h = env("TEST_REAL_HOME")
+    if h:
+        return h
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:  # noqa: BLE001 - fallback when passwd entry is absent
+        return ""
+
+
+def _canon(path: str) -> str:
+    return os.path.realpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _within(target: str, root: str) -> bool:
+    r = _canon(root)
+    return target == r or target.startswith(r + os.sep)
+
+
+def guard_write(path) -> None:
+    """Under SHOAL_TEST_GUARD=1, refuse writes to the real home's config, state, cache, share, harness homes,
+    the live runtime directory, the live /tmp/shoal-ui-<uid> fallback or the repository host config. Raises
+    TestGuardError (not OSError, so callers ignoring OSError cannot swallow it). No-op when unset."""
+    if env("TEST_GUARD").lower() not in ("1", "true", "yes"):
+        return
+    target = _canon(str(path))
+    uid = os.getuid()
+    real_home = _real_home()
+    if real_home:
+        rh = _canon(real_home)
+        for sub in (".config", ".local/share", ".local/state", ".cache", ".claude.json"):
+            p = os.path.join(rh, sub)
+            if _within(target, p):
+                raise TestGuardError(f"test guard refused write to {target} (protected: {p})")
+        if target.startswith(rh + os.sep):
+            seg = target[len(rh) + 1:].split(os.sep, 1)[0]
+            if seg in _HARNESS_DOTDIRS or seg.startswith(_HARNESS_DOTPREFIXES):
+                p = os.path.join(rh, seg)
+                raise TestGuardError(f"test guard refused write to {target} (protected harness home: {p})")
+    for p in (os.path.join(REPO_DIR, "config", "host.toml"),
+              os.path.join(REPO_DIR, "config", "usage.env"),
+              f"/run/user/{uid}",
+              f"/tmp/shoal-ui-{uid}"):
+        if _within(target, p):
+            raise TestGuardError(f"test guard refused write to {target} (protected: {p})")
+    for extra in env("TEST_PROTECTED").split(os.pathsep):
+        if extra and _within(target, extra):
+            raise TestGuardError(f"test guard refused write to {target} (protected: {extra})")
+
+
 def summary() -> dict:
     """Every resolved setting (doctor prints it)."""
     return {"config_file": config_path() + ("" if os.path.isfile(config_path()) else " (absent)"),

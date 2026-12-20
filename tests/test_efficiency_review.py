@@ -1,4 +1,6 @@
 """CI efficiency review on synthetic snapshot rows: no GitHub, network, model or clock access."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import io

@@ -20,6 +20,7 @@
 Synthetic docs shaped like long-running roles' start docs; no real content, paths or ids."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import datetime
 import json
 import os

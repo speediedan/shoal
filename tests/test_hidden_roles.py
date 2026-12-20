@@ -6,6 +6,8 @@ person had. Five roles were unparked over the next two days and none had a card:
 that were not in the agents list. Covers: that state healing by itself; a person's close respected at every later sync, and
 said; a role unparked after it getting its own card back, not the closed ones; the record the app's status bar reads; and
 the overview and status lines. An in-memory app and core stand in for `herdr-app` and `hc`."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json

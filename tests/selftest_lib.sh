@@ -36,10 +36,46 @@ shoal_scratch_exit() {
 shoal_test_setup() {
   local s=$1
   local v
+  local real_home="${SHOAL_TEST_REAL_HOME:-$HOME}"
+  if [ -z "${SHOAL_TEST_REAL_HOME:-}" ]; then
+    local pw_home
+    pw_home=$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)
+    [ -n "$pw_home" ] && real_home="$pw_home"
+  fi
+  export SHOAL_TEST_REAL_HOME="$real_home"
+  # Keep user site-packages reachable (e.g. tomli on Python 3.10) before moving HOME.
+  if [ -z "${PYTHONUSERBASE:-}" ]; then
+    local py_ub
+    py_ub=$(python3 -m site --user-base 2>/dev/null || true)
+    [ -n "$py_ub" ] && export PYTHONUSERBASE="$py_ub"
+  fi
+  # Record live XDG, harness account and host config paths before redirecting them, so guard_write refuses them.
+  local prot="${SHOAL_TEST_PROTECTED:-}" p
+  for v in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR CLAUDE_CONFIG_DIR CODEX_HOME SHOAL_CONFIG; do
+    p="${!v:-}"
+    case "$p" in
+      ""|"$s"|"$s/"*) ;;
+      *) prot="${prot:+$prot:}$p" ;;
+    esac
+  done
+  [ -n "$prot" ] && export SHOAL_TEST_PROTECTED="$prot"
+  unset CLAUDE_CONFIG_DIR CODEX_HOME
   for v in LEDGER_DIR LEDGER_REPO TOOL_PATH CLI LEASE_CMD PSI_OUT BOARD_FIXTURE SPEC CONFIG DATA_ROOT; do
     unset "SHOAL_$v"
   done
   unset GPU_LEASE_CMD
+  mkdir -p "$s/home" "$s/xdg/config" "$s/xdg/data" "$s/xdg/state" "$s/xdg/cache" "$s/run"
+  chmod 700 "$s/run"
+  if [ ! -e "$s/home/.gitconfig" ]; then
+    printf '[user]\n\tname = selftest\n\temail = selftest@example.invalid\n' > "$s/home/.gitconfig"
+  fi
+  export HOME="$s/home"
+  export XDG_CONFIG_HOME="$s/xdg/config"
+  export XDG_DATA_HOME="$s/xdg/data"
+  export XDG_STATE_HOME="$s/xdg/state"
+  export XDG_CACHE_HOME="$s/xdg/cache"
+  export XDG_RUNTIME_DIR="$s/run"
+  export SHOAL_TEST_GUARD=1
   # the harness that runs a suite must not leak into it: a Claude session id rebinds watchers, and a
   # systemd INVOCATION_ID changes how `claude` is launched; a Claude background job exports the away
   # summary setting a viewer sets itself, so the viewer's env_extra would read empty

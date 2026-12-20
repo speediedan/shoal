@@ -4,6 +4,7 @@ ledger, units, scratch state and data. `ssh`, `systemctl` and the board are fake
 outside the scratch directory is touched."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import gzip
 import json
 import os

@@ -7,6 +7,7 @@ last with it; a set of one never moves; a role without a set moves only offline 
 """
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import os
 import sys
 import tempfile
@@ -273,4 +274,100 @@ gsnap, gsmp = g_world(gem=(10, 48, 2), tp=(10, 48, 2))
 got_ret = health.fallback_pick(r_3p_away, False)
 check(got_ret and (got_ret["provider"], got_ret["model"], got_ret["kind"]) == ("google", "claude-opus-5-5-high", "return"),
       f"3p role must return once 3p lasts: {got_ret}")
+
+# ---- short window guard (`fallback_min_window_min`, default 90) ------------------------------------------------------
+qf.outlook = real_outlook
+accounts.rank = real_rank
+configure("fallback_online = true", SETS + 'multi = ["claude:m-home@xhigh", "codex:m-codex@high", "google:g@high"]\n')
+check(qf.fallback_min_window_min() == 90.0, f"default fallback_min_window_min is 90: {qf.fallback_min_window_min()}")
+
+
+def row5(acct: str, used: float, left_h: float, five: float, five_left_h: float, bucket: str = "") -> dict:
+    return {"provider": acct, "stale": False, "error": "", "rows": [{"bucket": bucket or acct, "windows": [
+        {"name": "5h", "used_percent": five, "resets_at": NOW + five_left_h * H, "minutes": 300},
+        {"name": "week", "used_percent": used, "resets_at": NOW + left_h * H, "minutes": 10080}]}]}
+
+
+def sw_world(codex_five: float, codex_left_h: float, google_five: float = 10, google_left_h: float = 2):
+    spec_ = {"claude": (10, 160, 40), "claude-2": (97, 82, 0), "codex": (21, 110, 0), "google": (21, 110, 0)}
+    rows = [
+        row("claude", 10, 160, 0),
+        row("claude-2", 97, 82, 0),
+        row5("codex", 21, 110, codex_five, codex_left_h),
+        row5("google", 21, 110, google_five, google_left_h, bucket="gemini"),
+    ]
+    return rows, lambda key: ramp(key, *spec_[key]) if key in spec_ else []
+
+
+# The 2026-12-19 shape: codex at 73% of its 5 h window with 2 h to reset (~62 min left < 90) -> skipped!
+sw_snap, sw_smp = sw_world(73, 2.0)
+reasons: list[str] = []
+got_sw = qf.pick(role("data"), False, lambda p, extra=0.0: qf.outlook(p, NOW, sw_snap, 0.0, sw_smp, extra),
+                 lambda p: 61.0, NOW, sw_snap, reasons=reasons)
+check(got_sw is None and reasons and "73%" in reasons[0] and "need 90 min" in reasons[0],
+      f"target at 73% 5h (~62 min left) must be refused with reason: got={got_sw} reasons={reasons}")
+# In `shoal accounts` lines(), the refusal reason appears too
+sw_lines = qf.lines(NOW, sw_snap, [])
+check(any("skipped" in ln and "73%" in ln for ln in sw_lines), f"lines() must show short-window refusal: {sw_lines}")
+
+# A target with 73% used in 60 min (4 h left, ~21 min until spent) is refused, and the next entry (google) is picked
+sw_snap2, sw_smp2 = sw_world(73, 4.0, google_five=10, google_left_h=2.0)
+reasons2: list[str] = []
+got_next = qf.pick(role("multi"), False, lambda p, extra=0.0: qf.outlook(p, NOW, sw_snap2, 0.0, sw_smp2, extra),
+                   lambda p: 61.0, NOW, sw_snap2, reasons=reasons2)
+check(got_next and got_next["provider"] == "google" and reasons2 and "codex" in reasons2[0],
+      f"must skip codex and pick google when codex short window is spent too soon: got={got_next} reasons={reasons2}")
+
+# Resets BEFORE it runs out (73% in 240 min, 60 min to reset, ~82 min until spent) -> allowed!
+sw_snap3, sw_smp3 = sw_world(73, 1.0)
+got_reset = qf.pick(role("data"), False, lambda p, extra=0.0: qf.outlook(p, NOW, sw_snap3, 0.0, sw_smp3, extra),
+                    lambda p: 61.0, NOW, sw_snap3)
+check(got_reset and got_reset["provider"] == "codex",
+      f"target resetting before its short window runs out must be allowed: {got_reset}")
+
+# With the moved role's own recent rate added, a target that alone would last is refused
+sw_snap4, sw_smp4 = sw_world(40, 2.0)  # alone: 58% left / (40/180) = 261 min >= 90
+got_alone = qf.pick(role("data"), False, lambda p, extra=0.0: qf.outlook(p, NOW, sw_snap4, 0.0, sw_smp4, extra),
+                    lambda p: 61.0, NOW, sw_snap4, role_short_rate=0.0)
+check(got_alone and got_alone["provider"] == "codex", f"alone codex lasts > 90 min: {got_alone}")
+reasons4: list[str] = []
+# role adds 0.2 unit-%/min (~1.11 %/min on 18-unit codex plus) -> 58 / 1.33 = 43.5 min < 90 -> refused
+got_with_role = qf.pick(role("data"), False, lambda p, extra=0.0: qf.outlook(p, NOW, sw_snap4, 0.0, sw_smp4, extra),
+                        lambda p: 61.0, NOW, sw_snap4, role_short_rate=0.2, reasons=reasons4)
+check(got_with_role is None and reasons4 and "codex" in reasons4[0],
+      f"with moved role's rate added, codex must be refused: got={got_with_role} reasons={reasons4}")
+
+# role_short_rate derives the role's share from the source account's short window and spend weights
+src_snap = [row5("claude", 10, 160, 60, 2.0)]  # 60% in 180 min = 0.333 %/min on 100-unit claude
+r_rate = qf.role_short_rate(role("data", "claude"), NOW, src_snap,
+                            counts={("claude", ""): 2}, per={("s1", "data"): 3.0}, load={("claude", ""): 6.0}, sid="s1")
+check(abs(r_rate - (60.0 / 180.0) * 0.5) < 1e-6, f"role_short_rate weighted by spend share: {r_rate}")
+
+# A role whose own provider can take no session now takes a shorter spell elsewhere, but not a very short one
+def stranded(claude_five: float, here_five: float):
+    spec_ = {"claude": (10, 160, 8), "claude-2": (97, 82, 0), "codex": (21, 110, 0)}
+    rows = [row("claude", 10, 160, claude_five), row("claude-2", 97, 82, 0), row5("codex", 21, 110, here_five, 2.0)]
+    smp = lambda key: ramp(key, *spec_[key]) if key in spec_ else []  # noqa: E731
+    why: list[str] = []
+    return qf.pick(role("data", "codex", provider_moved=iso_old), False,
+                   lambda p, extra=0.0: qf.outlook(p, NOW, rows, 0.0, smp, extra), lambda p: 0.0, NOW, rows,
+                   reasons=why), why
+
+
+got_str, why_str = stranded(75, 100)  # home: ~55 min left at its present burn, 2 h to the reset
+check(got_str and got_str["provider"] == "claude" and got_str["kind"] == "fallback" and why_str,
+      f"a spent provider is left for one that lasts 55 min: {got_str} {why_str}")
+check(stranded(75, 50)[0] is None, "with room where it is, the 90 minutes hold for a return too")
+check(stranded(90, 100)[0] is None, "a window gone in a quarter of an hour is no place to go")
+
+# Configuring fallback_min_window_min = 30 allows the 62-min case; = 0 disables the guard
+configure("fallback_online = true\nfallback_min_window_min = 30", SETS)
+check(qf.fallback_min_window_min() == 30.0, "fallback_min_window_min reads host config")
+got_30 = qf.pick(role("data"), False, lambda p, extra=0.0: qf.outlook(p, NOW, sw_snap, 0.0, sw_smp, extra),
+                 lambda p: 61.0, NOW, sw_snap)
+check(got_30 and got_30["provider"] == "codex", f"with min=30, ~62 min left is allowed: {got_30}")
+configure("fallback_online = true\nfallback_min_window_min = 0", SETS)
+check(qf.pick(role("data"), False, lambda p, extra=0.0: qf.outlook(p, NOW, sw_snap2, 0.0, sw_smp2, extra),
+              lambda p: 61.0, NOW, sw_snap2), "with min=0, short-window guard is off")
+
 print("test_quota_fallback ok")

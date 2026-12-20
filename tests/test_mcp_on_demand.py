@@ -3,6 +3,8 @@
 doc to load it, every later start has it until it is dropped or ends, and nothing changes where no list is set.
 
 Synthetic throughout: the scratch shoal of test_handover_deferral.py, no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json

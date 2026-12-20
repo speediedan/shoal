@@ -8,6 +8,8 @@ and the role had replaced both asks at the same numbers three minutes after an e
 
 Synthetic throughout: a scratch ledger, a fake Claude session (the watcher's session checks and delivery are replaced
 at the function boundary), no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import datetime

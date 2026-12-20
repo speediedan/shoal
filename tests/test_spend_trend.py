@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Daily spend baselines, version compatibility and one quiet operator note."""
 
+import selftest_env  # noqa: F401
 import contextlib
 import datetime as dt
 import io

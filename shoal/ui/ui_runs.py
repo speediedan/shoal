@@ -15,8 +15,10 @@ import time
 
 
 def root() -> str:
+    import config
     import ui_status
     path = os.path.join(os.path.dirname(ui_status.cache_path()), "act-runs")
+    config.guard_write(path)
     os.makedirs(path, mode=0o700, exist_ok=True)
     return path
 

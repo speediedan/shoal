@@ -8,6 +8,8 @@ Covers the row's word for a question (health.claude_row_question, claude_questio
 (claude_session_hold, question_stays, through_question and its token), the delivery with no transcript question id,
 and health's `question-held` finding. Synthetic throughout: a scratch ledger, a fake agents row, a scratch transcript
 with no AskUserQuestion entry; no harness CLI is run and nothing is stopped."""
+
+import selftest_env  # noqa: F401
 import datetime
 import json
 import os

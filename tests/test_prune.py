@@ -10,6 +10,7 @@ SHOAL_CODEX_BIN, OpenChamber's HTTP API is SHOAL_FAKE_OPENCHAMBER_API (a request
 from SHOAL_FAKE_SESSIONS. Synthetic ids only."""
 from __future__ import annotations
 
+import selftest_env  # noqa: F401
 import fcntl
 import glob
 import json

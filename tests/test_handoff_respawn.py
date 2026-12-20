@@ -8,6 +8,8 @@ provider default as it was hours earlier, and wake turns on Codex threads kept a
 - a wake turn on a Codex thread runs on the role's model and effort (`ledger_watch.fire`);
 - the handoff request asks the role to end its in-session background tasks.
 The re-stop rounds of `retire` are in selftest_ui."""
+
+import selftest_env  # noqa: F401
 import os
 from pathlib import Path
 import sys

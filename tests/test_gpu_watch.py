@@ -10,6 +10,8 @@ the L4 escalation as the only request to the operator, the daily caps, dedupe, n
 features.workwake, stale samples, a maintenance window, expiry, a dry run that sends nothing, the report, and the
 timer that `on` writes and `off` removes. No model is called and no real systemd unit is touched
 (SHOAL_SYSTEMD_USER_DIR redirects the unit files; no systemctl runs)."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import datetime

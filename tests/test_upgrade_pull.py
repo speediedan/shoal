@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """`shoal upgrade --pull` fast-forwards the checkout shoal runs from: current, behind, dirty, diverged, no upstream."""
+
+import selftest_env  # noqa: F401
 import os
 from pathlib import Path
 import subprocess

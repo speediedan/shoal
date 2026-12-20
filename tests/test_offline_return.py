@@ -7,6 +7,8 @@ Measured 2026-12-06: the app's `offline off` took 26.5 s for two shoals, one aft
 their request files until each watcher's 120 s tick (a median of about 100 s from the record to the role).
 
 Synthetic: two scratch shoals in a scratch clone with a bare remote, fake wakes that take time, no session, no network."""
+
+import selftest_env  # noqa: F401
 import argparse
 import contextlib
 import io

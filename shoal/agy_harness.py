@@ -710,6 +710,7 @@ def cmd_agy_run(a) -> int:
             accounts.note_signin("google", acct, False, bad, "turn")
     if held is not None:
         held.close()
+    exec_harness.maybe_request_quota_fallback("google", session, last, pattern=QUOTA_RE)
     return rc
 
 

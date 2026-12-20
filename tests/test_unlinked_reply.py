@@ -6,6 +6,8 @@ Measured 2026-12-16: five pages sent at a return named requests that had all bee
 before, and the next two pages named requests whose recipient had answered without the link.
 
 Synthetic throughout: a scratch ledger, fake sessions, no harness CLI, no network."""
+
+import selftest_env  # noqa: F401
 import contextlib
 import datetime
 import io

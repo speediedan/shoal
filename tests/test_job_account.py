@@ -1,5 +1,7 @@
 """A job unit spends its role's own account: systemd starts it without the caller's environment, so a provider CLI called in
 it used to run on the provider's default account, and nothing named the job (2026-12-19). systemd and ssh are never called."""
+
+import selftest_env  # noqa: F401
 import argparse
 import os
 from pathlib import Path

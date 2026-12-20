@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """`ledger_pull_min`: the graph feed's pull of a ledger clone behind its remote moves it once, then reports it current
 (a host that runs no role has nothing else that pulls). Local bare repository only."""
+
+import selftest_env  # noqa: F401
 import subprocess
 import sys
 import tempfile

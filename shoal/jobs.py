@@ -245,6 +245,7 @@ def ensure_slice(high: str, mx: str, unit_dir: str = "", reload: bool | None = N
         cur = None
     if cur is not None and (cur == text or not cur.startswith(SLICE_MARK)):
         return JOBS_SLICE
+    config.guard_write(path)
     try:
         os.makedirs(d, exist_ok=True)
         tmp = f"{path}.tmp.{os.getpid()}"
