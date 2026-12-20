@@ -41,9 +41,10 @@ the CLI.
    - the process exits without emitting a `result` event (interrupted turn),
    - `result.status` is not `SUCCESS`,
    - `result.status` is `SUCCESS` but a structured denial field (`result.denied_actions`, a step with `state`
-     `DENIED`/`REJECTED` or `error.type` in `DENIED_ERROR_TYPES`) or the CLI's own headless auto-denial / pre-tool-hook
-     stderr notice appears (ordinary command failures whose output or stderr say "Permission denied" or "Operation not
-     permitted" do NOT fail a `SUCCESS` turn),
+     `DENIED`/`REJECTED`, `error.type` in `DENIED_ERROR_TYPES`, or a step error message saying the CLI cannot ask a
+     user for approval / confirmation required) or the CLI's own headless auto-denial / pre-tool-hook stderr notice
+     appears anywhere in the turn's stderr (lone hint lines and ordinary command failures whose output or stderr say
+     "Permission denied" or "Operation not permitted" do NOT fail a `SUCCESS` turn),
    - `result.status` is `SUCCESS` with an empty response,
    - the CLI exits non-zero.
    Harmless keyring-fallback warnings on stderr (`composite_token_storage.go ... falling back to file`) are stripped so
@@ -105,7 +106,8 @@ the CLI.
   archive API, so `prune` always purges, as for Claude).
 - **Interactive observation and detach:** `shoal agy-tail --session <id>` follows `run.jsonl` read-only without taking
   the turn lock; interactive `agy --conversation <id>` is detected separately from headless turns (`-p` / `--print` /
-  `--prompt` / `--input-format` / `--output-format`) by `agy_harness.attached_client` and `shoal detach`.
+  `--prompt` / `--input-format stream-json` / `--output-format stream-json|json`) by `agy_harness.attached_client` and
+  `shoal detach`.
 
 ## State and environment
 

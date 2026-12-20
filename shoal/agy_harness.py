@@ -61,17 +61,25 @@ TAIL_BYTES = 1048576
 EFFORT_SUFFIXES = ("none", "low", "medium", "high", "xhigh", "max")
 KEYRING_WARN_RE = re.compile(r"composite_token_storage\.go:\d+\].*falling back to file", re.I)
 # Structured `error.type` values indicating a CLI permission refusal (never ordinary tool/command errors)
-DENIED_ERROR_TYPES = frozenset({"permission_denied", "action_denied", "approval_denied", "tool_denied"})
-# The CLI's own headless soft-denial and pre-tool-hook notice wording (from `agy` printmode):
-# never match ordinary command stderr/output such as "Permission denied" or "Operation not permitted"
-HEADLESS_DENIED_RE = re.compile(
-    r"(headless mode cannot prompt for,\s*so\s+.+?\s+auto-denied"
-    r"|Add an allow-rule under permissions\.allow in settings\.json"
-    r"|re-run with --dangerously-skip-permissions to auto-approve all tools"
+DENIED_ERROR_TYPES = frozenset({
+    "permission_denied", "permissiondenied", "action_denied", "approval_denied",
+    "tool_denied", "user_denied", "policy_denied", "denied",
+})
+# The CLI's own headless auto-denial and pre-tool-hook stderr notice wording (requires the auto-denial clause
+# itself, never a lone hint line or ordinary command stderr such as "Permission denied")
+STDERR_DENIED_RE = re.compile(
+    r"(?:that headless mode cannot prompt for,\s*so\s+.+?\s+auto-denied"
     r"|tool call denied by pre-tool hook:)",
     re.I,
 )
-HEADLESS_FLAGS = ("-p", "--print", "--prompt", "--input-format", "--output-format")
+# Structured step_update error message wording emitted by `agy` when headless mode refuses a tool call
+DENIED_MSG_RE = re.compile(
+    r"(?:tool call denied automatically: confirmation required"
+    r"|was denied automatically: this session cannot ask a user for approval"
+    r"|that headless mode cannot prompt for,\s*so\s+.+?\s+auto-denied"
+    r"|tool call denied by pre-tool hook:)",
+    re.I,
+)
 PRINT_FLAGS = ("-p", "--print", "--prompt")
 CONV_FLAGS = ("--conversation", "-r", "--resume")
 CONV_EXTS = (".db", ".pb")
@@ -188,15 +196,20 @@ def turn_env(account: str | None = None, session: str = "") -> dict:
 
 
 def is_headless_argv(argv: list[str]) -> bool:
-    """True when `agy`'s argument tail selects headless mode (`-p`/`--print`/`--prompt`, or
-    `--input-format`/`--output-format` print mode). Never matched as an interactive client."""
-    for arg in argv:
-        if arg in HEADLESS_FLAGS or any(arg.startswith(f + "=") for f in HEADLESS_FLAGS):
+    """True when `agy`'s argument tail selects headless mode (`-p`/`--print`/`--prompt`,
+    `--input-format stream-json`, or `--output-format stream-json|json`). Never matched as an interactive client."""
+    for i, arg in enumerate(argv):
+        if arg in PRINT_FLAGS or any(arg.startswith(f + "=") for f in PRINT_FLAGS):
+            return True
+        if arg == "--input-format" and i + 1 < len(argv) and argv[i + 1] == "stream-json":
+            return True
+        if arg == "--input-format=stream-json":
+            return True
+        if arg == "--output-format" and i + 1 < len(argv) and argv[i + 1] in ("stream-json", "json"):
+            return True
+        if arg in ("--output-format=stream-json", "--output-format=json"):
             return True
     return False
-
-
-_is_print_argv = is_headless_argv
 
 
 def _conv_in_argv(argv: list[str], session: str) -> bool:
@@ -210,8 +223,8 @@ def _conv_in_argv(argv: list[str], session: str) -> bool:
 
 def attached_client(session: str) -> int:
     """Pid of an interactive `agy --conversation <id>` (or `-r` / `--resume`) client holding the conversation,
-    else 0. Headless turns (`-p` / `--print` / `--prompt` / `--input-format` / `--output-format`) are never
-    matched as interactive clients."""
+    else 0. Headless turns (`-p` / `--print` / `--prompt` / `--input-format stream-json` /
+    `--output-format stream-json|json`) are never matched as interactive clients."""
     if not session:
         return 0
     me = os.getpid()
@@ -427,15 +440,59 @@ def _denied_in_step(su: dict) -> str:
         return f"action denied ({tname})"
     for field in (su.get("error"), tinfo.get("error")):
         if isinstance(field, dict):
-            et = str(field.get("type") or "").strip().lower()
+            et = str(field.get("type") or "").strip().lower().replace("-", "_").replace(" ", "_")
             msg = str(field.get("message") or "").strip()
             if et in DENIED_ERROR_TYPES:
                 return f"action denied ({tname}: {et})" + (f": {msg[:180]}" if msg else "")
-            if msg and HEADLESS_DENIED_RE.search(msg):
+            if msg and DENIED_MSG_RE.search(msg):
                 return f"action denied ({tname}): {msg[:200]}"
-        elif isinstance(field, str) and HEADLESS_DENIED_RE.search(field):
+        elif isinstance(field, str) and DENIED_MSG_RE.search(field):
             return f"action denied ({tname}): {field.strip()[:200]}"
     return ""
+
+
+def _scan_turn_stderr(path: str, start_offset: int, *, tail_bytes: int = 2000,
+                      chunk_size: int = 65536) -> tuple[str, str]:
+    """Read one turn's stderr from `start_offset` in bounded chunks. Returns `(err_tail, denied)` where
+    `err_tail` is the cleaned last `tail_bytes` and `denied` is the first CLI auto-denial notice anywhere
+    in the turn's stderr (or '')."""
+    denied = ""
+    tail_buf = b""
+    carry = b""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(start_offset)
+            while True:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                if len(chunk) >= tail_bytes:
+                    tail_buf = chunk[-tail_bytes:]
+                else:
+                    tail_buf = (tail_buf + chunk)[-tail_bytes:]
+                if not denied:
+                    buf = carry + chunk
+                    parts = buf.split(b"\n")
+                    carry = parts.pop()
+                    for raw_ln in parts:
+                        ln = raw_ln.decode(errors="replace")
+                        if not ln.startswith("--- ") and STDERR_DENIED_RE.search(ln):
+                            denied = f"action denied: {ln.strip()[:200]}"
+                            break
+                    if not denied and len(carry) > chunk_size:
+                        ln = carry.decode(errors="replace")
+                        if not ln.startswith("--- ") and STDERR_DENIED_RE.search(ln):
+                            denied = f"action denied: {ln.strip()[:200]}"
+                        carry = carry[-512:]
+            if not denied and carry:
+                ln = carry.decode(errors="replace")
+                if not ln.startswith("--- ") and STDERR_DENIED_RE.search(ln):
+                    denied = f"action denied: {ln.strip()[:200]}"
+    except OSError:
+        return "", ""
+    raw_err = tail_buf.decode(errors="replace")
+    raw_lines = [ln for ln in raw_err.splitlines() if not ln.startswith("--- ")]
+    return _clean_stderr("\n".join(raw_lines)), denied
 
 
 def _denied_in_result(res: dict) -> str:
@@ -549,16 +606,9 @@ def cmd_agy_run(a) -> int:
         rc = p.wait()
         feeder.join(timeout=2)
         err.close()
-        try:
-            ep = os.path.join(d, "run.err")
-            with open(ep, "rb") as fh:
-                fh.seek(max(err_from, os.path.getsize(ep) - 2000))
-                raw_err = fh.read().decode(errors="replace")
-            # drop our own separator line and harmless keyring warnings
-            raw_lines = [ln for ln in raw_err.splitlines() if not ln.startswith("--- ")]
-            err_tail = _clean_stderr("\n".join(raw_lines))
-        except OSError:
-            pass
+        err_tail, err_denied = _scan_turn_stderr(os.path.join(d, "run.err"), err_from)
+        if not denied and err_denied:
+            denied = err_denied
     except OSError as exc:
         err_tail = f"cannot run {agy_bin()}: {exc}"
     finally:
@@ -567,11 +617,6 @@ def cmd_agy_run(a) -> int:
     text = (terminal.get("text") or "".join(streamed) or "")
     term = terminal.get("terminal") or ""
     reason = terminal.get("reason") or ""
-    if not denied and err_tail:
-        for ln in err_tail.splitlines():
-            if HEADLESS_DENIED_RE.search(ln):
-                denied = f"action denied: {ln.strip()[:200]}"
-                break
     if not term:
         # Interrupted turn: process exited without emitting a `result` event
         term = "failed"

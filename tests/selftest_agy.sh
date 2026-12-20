@@ -144,6 +144,23 @@ if mode == "denied_stderr":
     ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "ok"}})
     sys.exit(0)
 
+if mode == "denied_stderr_buried":
+    sys.stderr.write("the run_command tool(s) required approval that headless mode cannot prompt for, so they were auto-denied.\n")
+    sys.stderr.write(("subsequent diagnostic stderr line\n") * 200)
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "ok"}})
+    sys.exit(0)
+
+if mode == "lone_hint_stderr":
+    sys.stderr.write("Add an allow-rule under permissions.allow in settings.json\n")
+    sys.stderr.write("re-run with --dangerously-skip-permissions to auto-approve all tools\n")
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "ok"}})
+    sys.exit(0)
+
+if mode == "denied_cannot_ask":
+    ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "error": {"type": "tool_error", "message": "run_command was denied automatically: this session cannot ask a user for approval"}}})
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "Could not run command."}})
+    sys.exit(0)
+
 if mode == "cmd_perm_denied":
     # Ordinary failed shell command whose output, error message, and stderr say Permission denied / Operation not permitted
     ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "error": {"type": "command_error", "message": "Operation not permitted"}, "tool_info": {"name": "run_command", "output": "cat: /root/secret: Permission denied\nssh: Permission denied (publickey)\n"}}})
@@ -207,8 +224,26 @@ assert agy.resolve_model("gemini-helium-xhigh@xhigh", "") == "gemini-helium-xhig
 assert agy.resolve_model("gemini-4-neon@high", "") == "gemini-4-neon-high"
 assert agy.resolve_model("gemini-pro-orchestrator", "high") == "gemini-pro-orchestrator"
 assert agy.resolve_model("", "high") == ""
-assert agy.quota_group_for("gemini-helium-xhigh") == "gemini"
-assert agy.quota_group_for("claude-opus-5-5-high") == "3p"
+assert not hasattr(agy, "_is_print_argv"), "_is_print_argv alias should be removed"
+# Headless argv detection: only -p/--print/--prompt, --input-format stream-json, --output-format stream-json|json
+assert agy.is_headless_argv(["-p", "hi"])
+assert agy.is_headless_argv(["--print=hi"])
+assert agy.is_headless_argv(["--prompt", "hi"])
+assert agy.is_headless_argv(["--input-format", "stream-json"])
+assert agy.is_headless_argv(["--input-format=stream-json"])
+assert agy.is_headless_argv(["--output-format", "stream-json"])
+assert agy.is_headless_argv(["--output-format=stream-json"])
+assert agy.is_headless_argv(["--output-format", "json"])
+assert agy.is_headless_argv(["--output-format=json"])
+assert not agy.is_headless_argv(["--conversation", "abc", "--input-format=text"])
+assert not agy.is_headless_argv(["--conversation", "abc", "--input-format", "text"])
+assert not agy.is_headless_argv(["--conversation", "abc", "--output-format", "text"])
+assert not agy.is_headless_argv(["--conversation", "abc", "--output-format=text"])
+assert not agy.is_headless_argv(["--conversation", "abc", "--input-format", "json"])
+import detach
+assert detach.client_form(["agy", "--conversation", "cid1", "--input-format=text"], "google", ("cid1",)) == "agy --conversation cid1"
+assert detach.client_form(["agy", "--conversation", "cid1", "--output-format", "text"], "google", ("cid1",)) == "agy --conversation cid1"
+assert detach.client_form(["agy", "--conversation", "cid1", "--output-format=json"], "google", ("cid1",)) == ""
 print("model resolution ok")
 PY
 
@@ -350,6 +385,20 @@ assert "write_file" in (last.get("reason") or ""), last
 last = run("denied_stderr")
 assert last["terminal"] == "failed" and last["rc"] != 0, last
 assert "denied" in (last.get("reason") or "").lower(), last
+
+# Real auto-denial notice buried before > 2 KB of further stderr -> still failed
+last = run("denied_stderr_buried")
+assert last["terminal"] == "failed" and last["rc"] != 0, last
+assert "denied" in (last.get("reason") or "").lower(), last
+
+# Lone hint lines on stderr without the auto-denial clause -> must NOT fail a SUCCESS turn
+last = run("lone_hint_stderr")
+assert last["terminal"] == "completed" and last["rc"] == 0, f"lone hint line failed turn: {last}"
+
+# Structured step error whose message says the CLI cannot ask a user for approval -> failed
+last = run("denied_cannot_ask")
+assert last["terminal"] == "failed" and last["rc"] != 0, last
+assert "cannot ask a user for approval" in (last.get("reason") or "").lower(), last
 
 # Non-SUCCESS terminal status (CANCELED) with structured error object -> failed with clean reason
 last = run("canceled")
@@ -692,6 +741,9 @@ assert accounts.near_limit(row, now) == "", accounts.near_limit(row, now)
 assert accounts.room(row, now) > 0.8, accounts.room(row, now)
 
 # Explicit Claude/GPT model on Google reads the 3p group instead
+assert accounts.quota_bucket("google", "gemini-helium-xhigh") == "gemini"
+assert accounts.quota_bucket("google", "claude-opus-5-5-high") == "3p"
+assert accounts.quota_bucket("google", "gpt-6-luna") == "3p"
 h_3p, why_3p = accounts.headroom(row, now, model="claude-opus-5-5-high")
 assert h_3p == 0.0 and "3p" in why_3p, (h_3p, why_3p)
 assert accounts.near_limit(row, now, model="claude-opus-5-5-high") != ""
