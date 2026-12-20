@@ -3750,6 +3750,100 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     return 0
 
 
+def find_role_by_session(ecosystem: str, session: str):
+    """(spec, spec_path, role) for the local live role running `(ecosystem, session)`, else None."""
+    if not session:
+        return None
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui"))
+    import ui_status
+    for path in ui_status.discover(config.ledger_dir()):
+        try:
+            spec = ShoalSpec.load(path)
+        except (OSError, ValueError):
+            continue
+        for role in spec.roles:
+            if role.ecosystem == ecosystem and role.session == session and is_local(role, spec):
+                return spec, path, role
+    return None
+
+
+def check_quota_fallback(ecosystem: str, session: str, dry_run: bool = False) -> int:
+    """Run the quota fallback check for one local role right after an exec turn ends on a usage limit.
+
+    Uses the same decision and action path as `run()` (`balance_observe`, `quota_condition`, `balance_hold`,
+    `context_restart`, `balance_moved`), under the same `health.lock` and rules (model set, pins, offline
+    setting, one move at a time). Leaves `health.json` untouched when nothing moves."""
+    if not session or not accounts.quota_handoff_on():
+        return 0
+    found = find_role_by_session(ecosystem, session)
+    if found is None:
+        return 0
+    spec, spec_path, role = found
+    sdir = state_dir(spec.sid)
+    os.makedirs(sdir, exist_ok=True)
+    lock = open(os.path.join(sdir, "health.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return 0
+    try:
+        spath = os.path.join(sdir, "health.json")
+        try:
+            orig_state = json.load(open(spath))
+            orig_state = orig_state if isinstance(orig_state, dict) else {}
+        except (OSError, ValueError):
+            orig_state = {}
+        from ledger import Ledger, View
+        led = Ledger(spec.sid, root=spec.ledger_dir)
+        led.pull()
+        view = View(led, spec)
+        if view.freeze() is not None:
+            return 0
+        if not dry_run:
+            try:
+                accounts.refresh_readings()
+            except Exception:  # noqa: BLE001 - fall back to cached readings
+                pass
+        work_state = json.loads(json.dumps(orig_state))
+        _BALANCE.clear()
+        try:
+            balance_observe(work_state)
+        except Exception:  # noqa: BLE001 - no balancing inputs: stay put
+            return 0
+        offline = view.user_offline() is not None
+        auto = __import__("context").mode(spec, role.slug) == "auto"
+        q = view.current_queue(role.slug) or {}
+        c = quota_condition(spec, role, q, auto, offline)
+        if c is None:
+            return 0
+        kind = c.get("kind", "share")
+        hold = balance_hold(kind, c["slug"], work_state, False)
+        if hold:
+            return 0
+        ch = context_restart(spec, spec_path, role, dry_run, tuple(c.get("extra") or ()))
+        if ch.startswith("FAILED"):
+            print(f"{iso()} quota-fallback: {role.slug} -> {ch}")
+            return 1
+        print(f"{iso()} quota-fallback: {role.slug} -> {ch}; {c['detail']}")
+        if not dry_run:
+            balance_moved(orig_state, c["slug"], kind, c.get("from", ""), f"{spec.sid}/{c['slug']}")
+            config.guard_write(spath)
+            with open(spath + ".tmp", "w") as fh:
+                json.dump(orig_state, fh, indent=1)
+            os.replace(spath + ".tmp", spath)
+            try:
+                from watchers import shoal_emit
+                shoal_emit(spec.sid, "health", "script", "watch_event", kind="health", slug=role.slug,
+                           note=f"quota-handoff (turn-end) -> {ch}; {c['detail']}", tier="T2")
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
+    finally:
+        _BALANCE.clear()
+        lock.close()
+
+
 def cmd_health(a) -> int:
     path = a.spec or find_spec(a.sid)
     spec = ShoalSpec.load(path)
@@ -3763,3 +3857,9 @@ def add_parsers(sub) -> None:
     p.add_argument("--instance", choices=["a", "b"], default="a")
     p.add_argument("--dry-run", action="store_true", help="evaluate and print actions; wake and page nobody")
     p.set_defaults(func=cmd_health)
+    p = sub.add_parser("quota-fallback-check",
+                       help="(internal) run the quota fallback check for one role after a usage-limit turn")
+    p.add_argument("--ecosystem", required=True)
+    p.add_argument("--session", required=True)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=lambda a: check_quota_fallback(a.ecosystem, a.session, dry_run=a.dry_run))

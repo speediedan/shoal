@@ -2438,6 +2438,12 @@ account sets `HOME`).
     window alone moves no role off its home; it does send a role away from the provider it fell back to. The role
     returns once its home, at the HIGH end of the burn and with the role's own added, would reach relief with a quarter
     to spare, and not within `quota_cooldown_min` of its last move.
+  - **Turn-end trigger on exec harnesses** (`exec_harness.maybe_request_quota_fallback`, `health.check_quota_fallback`).
+    When a Codex, Muse or Google Antigravity turn ends on a usage limit (`exec_harness.quota_hint`), the runner
+    releases the turn lock and spawns `shoal quota-fallback-check --ecosystem <eco> --session <id>` in the background.
+    That runs the same `health.py` decision (`balance_observe`, `quota_condition`, `balance_hold`, `context_restart`,
+    `balance_moved`) for that role only, under `health.lock`, with the same model-set, pin, offline and one-move rules.
+    If nothing moves, `health.json` stays untouched.
   - **One role at a time, on every host.** Each change of provider, by hand or automatic, is recorded on the role
     (`provider_moved` {from, to, at}), and the spec travels with the ledger. The burn is measured from the newest such
     move onto or off the provider, so a second role waits about 4 h for a rate that shows what the first move did.
