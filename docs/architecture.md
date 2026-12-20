@@ -2235,6 +2235,7 @@ generic default.
 | `[google] remote_control` | `SHOAL_AGY_REMOTE_CONTROL` | `true`: pass `--remote-control` when attaching an interactive `agy` client (headless turns never pass it); `false` or `0` omits it ([`google.md`](google.md)) |
 | `[claude_mcp.servers] <short name>` | (file only) | none: a name for a server known by URL only, for the lists and for `shoal mcp add` |
 | `[claude_mcp] default`, `[claude_mcp.sessions] <slug or label>` | (file only) | none: the MCP servers a Claude session shoal starts may load, by name or URL pattern; `"all"` for every one (section 7, "MCP servers of a session") |
+| `[agy_mcp] managed` | (file only) | none: MCP server names shoal may switch on and off for Google Antigravity roles (`shoal/agy_mcp.py`); empty or unset turns the feature off |
 
 **Provider accounts** (`shoal/accounts.py`). An account is a way to run one provider's CLI: the same CLI with an
 environment overlay (`[accounts.claude-2] provider = "claude"`, `env = { CLAUDE_CONFIG_DIR = "~/.claude-2" }`). Every
