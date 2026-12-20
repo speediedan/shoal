@@ -965,11 +965,15 @@ if sys.argv[1:3] == ["server", "status"]:
         print("Status: stopped")
         sys.exit(1)
     auth = "ok" if mode == "ok" else "not signed in"
-    print(f"Status: running\\nMode: remote-control\\nAuth: {{auth}}\\nActive turns: 0")
+    print("Status: running")
+    print("Mode: remote-control")
+    print("Auth: " + auth)
+    print("Active turns: 0")
     sys.exit(0)
 """)
 os.chmod(daemon_stub, 0o700)
 old_bin = os.environ.get("SHOAL_AGY_BIN")
+old_fake = os.environ.pop("SHOAL_FAKE_SESSIONS", None)
 os.environ["SHOAL_AGY_BIN"] = daemon_stub
 os.environ["SSH_CONNECTION"] = "1.2.3.4 1 5.6.7.8 22"
 try:
@@ -992,6 +996,8 @@ try:
 finally:
     os.environ.pop("FAKE_DAEMON", None)
     os.environ.pop("SSH_CONNECTION", None)
+    if old_fake is not None:
+        os.environ["SHOAL_FAKE_SESSIONS"] = old_fake
     if old_bin is None:
         os.environ.pop("SHOAL_AGY_BIN", None)
     else:
@@ -999,7 +1005,7 @@ finally:
 
 # Standalone seats: discovery (skipping subagents), states (idle/question/your-turn/dismissed/working),
 # context gauge, watchdog activity, and app restart plan
-import sqlite3, ui_app, ui_herdr, handover, seat_watchdog
+import backends, sqlite3, ui_app, ui_herdr, handover, seat_watchdog
 seat_xdg = os.path.join(S, "seat-xdg")
 seat_herdr = os.path.join(S, "seat-herdr")
 seat_led = os.path.join(S, "seat-ledgers")
