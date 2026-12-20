@@ -52,12 +52,6 @@ import config  # noqa: E402
 # cost weights relative to one base input token (Anthropic prompt caching): cache read 0.1, 1 h cache write 2.0, 5 m cache
 # write 1.25, uncached input 1.0; output 5.0 (the Opus/Sonnet/Haiku output-to-input price ratio)
 WEIGHTS = {"read": 0.1, "w1h": 2.0, "w5m": 1.25, "in": 1.0, "out": 5.0}
-
-
-def weighted_cost(new: int = 0, cached: int = 0, output: int = 0, w1h: int = 0, w5m: int = 0) -> float:
-    """Cost-equivalent of one call or window in base input tokens, using WEIGHTS."""
-    W = WEIGHTS
-    return W["in"] * new + W["read"] * cached + W["out"] * output + W["w1h"] * w1h + W["w5m"] * w5m
 CACHE_TTL_S = 3600
 COLD_MIN_CTX = 20000
 FRESH_CTX = 75000  # a fresh session's first context (brief plus start doc) where none was measured (`measured_fresh`)
@@ -74,6 +68,12 @@ TOOL_CLASSES = (
     ("documents", r"\.md\b|\bdi-sync\b", r"\.md$|^skill$", False),
     ("other", "", "", False),
 )
+
+
+def weighted_cost(new: int = 0, cached: int = 0, output: int = 0, w1h: int = 0, w5m: int = 0) -> float:
+    """Cost-equivalent of one call or window in base input tokens, using WEIGHTS."""
+    W = WEIGHTS
+    return W["in"] * new + W["read"] * cached + W["out"] * output + W["w1h"] * w1h + W["w5m"] * w5m
 
 
 def tool_class(name: str, args: dict) -> str:
