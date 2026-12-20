@@ -2682,7 +2682,8 @@ finally:
     else:
         _os.environ["SHOAL_FAKE_SESSIONS"] = _fs
 _loop = _inspect.getsource(_uv._standalone_loop)
-assert 'harness in ("claude", "muse", "codex", "opencode")' in _loop, "an OpenCode seat's card reports its session"
+import backends as _be_check
+assert 'harness in _be.ecosystems()' in _loop and {"claude", "muse", "codex", "opencode", "google"} <= set(_be_check.ecosystems()), "every ecosystem's seat card reports its session"
 # 2026-12-11: the seat watchdog, the safety net behind a seat's own wake path. Mail to ext:<label> that came after the
 # seat's last activity and waited past the grace wakes it once; a turn with no activity past the hang limit and a harness
 # that does not answer raise an alert, which puts the seat's row in needs you until it clears
