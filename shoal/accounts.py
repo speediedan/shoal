@@ -803,7 +803,7 @@ def note_signin(provider: str, account: str, ok: bool, why: str, source: str, no
         return
     prev_since = prev.get("signed_in_at")
     if ok:
-        if source == "login" or (prev and not prev.get("ok")) or not prev_since:
+        if source == "login" or (prev and prev.get("ok") is False and prev.get("kind") != "refresh_failed") or not prev_since:
             signed_in_at = now
         else:
             signed_in_at = prev_since
@@ -826,13 +826,17 @@ def note_signin(provider: str, account: str, ok: bool, why: str, source: str, no
 
 def _note_keepalive_probe_failure(provider: str, account: str, why: str, now: float | None = None) -> int:
     """Record a non-sign-out keepalive probe failure in the account's `signin.json` record and return the
-    consecutive failure count. The first failure leaves the account usable (`ok` stays True, no page); the
-    second in a row records a failure with `kind='refresh_failed'`."""
+    consecutive failure count. If the account is already recorded as signed out (`ok` is False and `kind` is
+    not `refresh_failed`), keep that sign-out record untouched until a probe succeeds. Otherwise the first
+    failure leaves the account usable (`ok` stays True, no page); the second in a row records a failure with
+    `kind='refresh_failed'`."""
     import time
     now = time.time() if now is None else now
     k = f"{provider}/{account or ''}"
     doc = _signin_doc()
     prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
+    if prev.get("ok") is False and prev.get("kind") != "refresh_failed":
+        return int(prev.get("probe_failures") or 0)
     count = int(prev.get("probe_failures") or 0) + 1
     if count < 2 and prev.get("ok", True):
         entry = dict(prev)

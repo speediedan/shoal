@@ -2422,7 +2422,8 @@ def _signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: 
             continue
         since = accounts.signin_since(eco, acct)
         kind = str(fail.get("kind") or "signed_out")
-        episode = f"{since:.0f}:{kind}" if since else f"fail:{kind}:{int(float(fail.get('at') or 0))}"
+        base_ep = f"{since:.0f}" if since else f"fail:{int(float(fail.get('at') or 0))}"
+        episode = f"{base_ep}:refresh_failed" if kind == "refresh_failed" else base_ep
         prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
         if prev.get("episode") == episode:
             continue
