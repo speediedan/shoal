@@ -2245,8 +2245,9 @@ account sets `HOME`).
   probes on each health tick. Every sign-in observation records when the sign-in was made (`signed_in_at` in
   `signin.json`, preserved across refreshes and failures) so any fixed sign-in lifetime shows itself when a refresh
   fails. Provider-neutral `health.signin_watch_pages` mails the operator seat first (and escalates to the maintainer if
-  unanswered) as soon as any watched account on a host is signed out or a refresh fails, naming the exact login command
-  and the sign-in age (`signin_paged.json` dedupes per host and episode).
+  unanswered) when any watched account on a host is signed out (noted at once on sign-out wording) or fails two
+  consecutive keepalive probes (counted in the same `signin.json` record and paged as "refresh failed", not "signed
+  out"), naming the exact login command and the sign-in age (`signin_paged.json` dedupes per host and episode).
 - **A sign-in that failed.** A usage reading is not a sign-in. Measured 2026-12-01 on a host with two Claude accounts:
   the default account's login had expired for good (`claude -p` in its config dir: "Failed to authenticate: this login
   reached its time limit and cannot be renewed"; a session launched on it printed only "Login reached its time limit ·

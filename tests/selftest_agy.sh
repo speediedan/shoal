@@ -52,6 +52,9 @@ if a[:2] == ["usage", "--json"]:
     if os.environ.get("FAKE_AGY_SIGNED_OUT"):
         sys.stderr.write("Error: Please sign in to view account usage.\n")
         sys.exit(1)
+    if os.environ.get("FAKE_AGY_NET_ERR"):
+        sys.stderr.write("Error: dial tcp: i/o timeout\n")
+        sys.exit(1)
     tok = os.path.join(data_dir, "antigravity-oauth-token-unified")
     os.makedirs(data_dir, exist_ok=True)
     open(tok, "w").write(json.dumps({"token": {"expiry": "2099-01-01T00:00:00.123456789Z"}}))
@@ -529,14 +532,7 @@ assert since is not None and "signed in" in accounts.signin_age_text("google"), 
 # Second immediate keepalive skips cleanly (fresh within interval)
 assert accounts.keepalive("google").startswith("fresh "), accounts.keepalive("google")
 
-# Failure during keepalive records signed-out while keeping signed_in_at so lifetime shows
-os.environ["FAKE_AGY_SIGNED_OUT"] = "1"
-ka_fail = accounts.keepalive("google", min_hours=float("inf"))
-assert "not refreshed" in ka_fail and "agy login --no-browser" in ka_fail, ka_fail
-assert accounts.signed_out("google")
-assert accounts.signin_since("google") == since, "signed_in_at must persist across failure"
-
-# Provider-neutral sign-in watch: mails operator seat first, then escalates to maintainer
+# Setup scratch ledger/spec for sign-in watch checks
 import subprocess
 lroot = os.path.join(S, "watch-ledger")
 os.makedirs(os.path.join(lroot, "shoals", "sw1", "ledger"), exist_ok=True)
@@ -557,28 +553,71 @@ user_pages = []
 orig_deliver = health.deliver_page
 health.deliver_page = lambda sp_, txt: user_pages.append(txt) or "test-channel"
 try:
+    # Single non-sign-out probe failure (network error): NOT signed out, NOT paged, count kept in same record
+    os.environ["FAKE_AGY_NET_ERR"] = "1"
+    ka_net1 = accounts.keepalive("google", min_hours=float("inf"))
+    assert "refresh failed" in ka_net1 and "1st failure" in ka_net1, ka_net1
+    assert not accounts.signed_out("google"), "one failed probe must not mark signed out"
+    rec1 = json.load(open(sp))["google/"]
+    assert rec1.get("probe_failures") == 1 and rec1.get("ok") is True and rec1.get("signed_in_at") == since, rec1
+    assert health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path) == []
+
+    # A success resets the consecutive failure count back to 0
+    os.environ.pop("FAKE_AGY_NET_ERR", None)
+    ka_ok = accounts.keepalive("google")  # pending_retry ensures it probes even within interval
+    assert "ok" in ka_ok or "refreshed" in ka_ok, ka_ok
+    assert not json.load(open(sp))["google/"].get("probe_failures")
+
+    # Two consecutive non-sign-out failures -> failure noted and paged as "refresh failed", NOT "signed out"
+    os.environ["FAKE_AGY_NET_ERR"] = "1"
+    accounts.keepalive("google", min_hours=float("inf"))
+    assert not accounts.signed_out("google"), "first failure after reset must still not mark failed"
+    ka_net2 = accounts.keepalive("google")  # 2nd in a row
+    assert "refresh failed" in ka_net2 and "2 consecutive" in ka_net2, ka_net2
+    assert accounts.signed_out("google"), "2nd consecutive failure must mark account unavailable"
+    assert accounts.signin_since("google") == since, "signed_in_at must persist across refresh failure"
+    ch_rf = health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path)
+    assert len(ch_rf) == 1 and "page seat op-seat" in ch_rf[0], ch_rf
+    led = ledger.Ledger("sw1", root=lroot, sync=False)
+    view = ledger.View(led, spec)
+    rf_msgs = [m for m in view.msgs if m.get("to") == "ext:op-seat"]
+    assert len(rf_msgs) == 1 and "refresh failed" in rf_msgs[-1]["text"] and "signed out" not in rf_msgs[-1]["text"].lower(), rf_msgs[-1]["text"]
+
+    # Recover, then explicit sign-out wording marks signed out AT ONCE on 1st probe and pages as "signed out"
+    os.environ.pop("FAKE_AGY_NET_ERR", None)
+    accounts.keepalive("google", min_hours=float("inf"))
+    assert health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path) == []
+    since2 = accounts.signin_since("google")
+    os.environ["FAKE_AGY_SIGNED_OUT"] = "1"
+    ka_fail = accounts.keepalive("google", min_hours=float("inf"))
+    assert "not refreshed" in ka_fail and "agy login --no-browser" in ka_fail, ka_fail
+    assert accounts.signed_out("google")
+    assert accounts.signin_since("google") == since2, "signed_in_at must persist across failure"
+
+    # Provider-neutral sign-in watch: mails operator seat first, then escalates to maintainer
     ch = health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path)
     assert len(ch) == 1 and "page seat op-seat" in ch[0], ch
     # Deduped on repeat
     assert health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path) == []
-    # Check operator seat mail carries exact login command and sign-in age
-    led = ledger.Ledger("sw1", root=lroot, sync=False)
-    view = ledger.View(led, spec)
+    # Check operator seat mail carries exact login command, "signed out", and sign-in age
+    view = ledger.View(ledger.Ledger("sw1", root=lroot, sync=False), spec)
     op_msgs = [m for m in view.msgs if m.get("to") == "ext:op-seat"]
-    assert len(op_msgs) == 1, op_msgs
-    msg = op_msgs[0]["text"]
-    assert "shoal accounts login --account google" in msg and "agy login --no-browser" in msg, msg
+    assert len(op_msgs) == 2, op_msgs
+    msg = op_msgs[-1]["text"]
+    assert "signed out:" in msg and "shoal accounts login --account google" in msg and "agy login --no-browser" in msg, msg
     assert "signed in " in msg, msg
     # Age the operator page past operator_page_min -> escalates to maintainer
-    state["operator_pages"][0]["ts"] = "2020-01-01T00:00:00Z"
+    state["operator_pages"][-1]["ts"] = "2020-01-01T00:00:00Z"
     esc = health.escalate_operator_pages(spec, view, state, set(), dry_run=False)
-    assert len(esc) == 1 and len(user_pages) == 1, (esc, user_pages)
-    assert "account google on testhost" in user_pages[0], user_pages[0]
+    assert len(esc) >= 1 and len(user_pages) >= 1, (esc, user_pages)
+    assert "account google on testhost" in user_pages[-1], user_pages[-1]
     # Signing in again clears the paged episode
     os.environ.pop("FAKE_AGY_SIGNED_OUT", None)
     assert "ok" in accounts.keepalive("google", min_hours=float("inf")) or "refreshed" in accounts.keepalive("google", min_hours=float("inf"))
     assert health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path) == []
 finally:
+    os.environ.pop("FAKE_AGY_NET_ERR", None)
+    os.environ.pop("FAKE_AGY_SIGNED_OUT", None)
     health.deliver_page = orig_deliver
     if old_cfg is not None:
         os.environ["SHOAL_CONFIG"] = old_cfg

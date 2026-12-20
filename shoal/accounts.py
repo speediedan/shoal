@@ -619,7 +619,10 @@ def _keepalive_claude(account: str, min_hours: float) -> str:
 
 def _keepalive_google(account: str, min_hours: float) -> str:
     """Refresh Google Antigravity's sign-in through `agy usage --json` (costs zero tokens, validates sign-in,
-    and refreshes the 1 h access token whether stored in the OS keyring or in the token file)."""
+    and refreshes the 1 h access token whether stored in the OS keyring or in the token file).
+    Notes sign-out immediately only when the CLI's output says signed out; any other failure (timeout, network
+    error, non-zero exit without sign-out wording) is counted in `signin.json` and only recorded as a failure
+    (`kind="refresh_failed"`) on the second consecutive failure."""
     import json
     import shutil
     import subprocess
@@ -627,11 +630,12 @@ def _keepalive_google(account: str, min_hours: float) -> str:
     before = token_hours("google", account)
     rec = _signin_doc().get(f"google/{account or ''}")
     last_ka = float(rec.get("keepalive_at") or 0) if isinstance(rec, dict) and rec.get("ok") else 0.0
+    pending_retry = isinstance(rec, dict) and int(rec.get("probe_failures") or 0) > 0
     interval_s = keepalive_interval_h() * 3600
     due_by_interval = (time.time() - last_ka) >= interval_s
-    if min_hours != float("inf") and not due_by_interval and before is not None and before >= min_hours:
+    if min_hours != float("inf") and not pending_retry and not due_by_interval and before is not None and before >= min_hours:
         return f"fresh ({before:.1f} h left)"
-    if min_hours != float("inf") and not due_by_interval and before is None and last_ka > 0:
+    if min_hours != float("inf") and not pending_retry and not due_by_interval and before is None and last_ka > 0:
         return f"fresh (checked {(time.time() - last_ka) / 3600:.1f} h ago)"
     e = cli_env("google", account, allow_update=True, allow_api=False)
     exe = config.harness_which("agy") or shutil.which("agy", path=e.get("PATH", ""))
@@ -641,8 +645,9 @@ def _keepalive_google(account: str, min_hours: float) -> str:
         r = subprocess.run([exe, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=30, env=e)
     except (OSError, subprocess.SubprocessError) as exc:
-        note_signin("google", account, False, f"keepalive failed ({exc.__class__.__name__})", "keepalive")
-        return f"keepalive failed ({exc.__class__.__name__})"
+        why = f"keepalive failed ({exc.__class__.__name__})"
+        n = _note_keepalive_probe_failure("google", account, why)
+        return f"refresh failed ({why}; {'1st failure' if n < 2 else f'{n} consecutive failures'})"
     out = _strip_keyring_warn((r.stdout or "") + "\n" + (r.stderr or ""))
     ok = False
     if r.returncode == 0:
@@ -657,10 +662,14 @@ def _keepalive_google(account: str, min_hours: float) -> str:
         if before is not None and after is not None:
             return f"refreshed: {before:.1f} -> {after:.1f} h"
         return "ok (via agy usage)"
+    bad = signed_out_line(out)
+    if bad:
+        note_signin("google", account, False, bad, "keepalive")
+        return f"not refreshed ({bad}): sign in again (`{signin_remedy('google', account)}`)"
     said = out.splitlines()
-    why = signed_out_line(out) or (said[-1][:160] if said else f"rc={r.returncode}")
-    note_signin("google", account, False, why, "keepalive")
-    return f"not refreshed ({why}): sign in again (`{signin_remedy('google', account)}`)"
+    why = said[-1][:160] if said else f"rc={r.returncode}"
+    n = _note_keepalive_probe_failure("google", account, why)
+    return f"refresh failed ({why}; {'1st failure' if n < 2 else f'{n} consecutive failures'})"
 
 
 KEEPALIVE_PROBES = {"claude": _keepalive_claude, "google": _keepalive_google}
@@ -767,11 +776,23 @@ def _signin_doc() -> dict:
         return {}
 
 
-def note_signin(provider: str, account: str, ok: bool, why: str, source: str, now: float | None = None) -> None:
+def _write_signin_doc(doc: dict) -> None:
+    import json
+    try:
+        os.makedirs(os.path.dirname(signin_path()), mode=0o700, exist_ok=True)
+        tmp = signin_path() + f".{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            json.dump(doc, fh)
+        os.replace(tmp, signin_path())
+    except OSError:
+        pass
+
+
+def note_signin(provider: str, account: str, ok: bool, why: str, source: str, now: float | None = None, *,
+                kind: str = "", probe_failures: int = 0) -> None:
     """Keep what a CLI just said about an account's sign-in, plus when the sign-in was made (`signed_in_at`, so a
     fixed lifetime shows itself on failure) and when the last keepalive succeeded (`keepalive_at`). An answer from
     the sign-in report, which reads only local state, does not clear a failure a real call found within the TTL."""
-    import json
     import time
     now = time.time() if now is None else now
     k = f"{provider}/{account or ''}"
@@ -788,7 +809,11 @@ def note_signin(provider: str, account: str, ok: bool, why: str, source: str, no
             signed_in_at = prev_since
     else:
         signed_in_at = prev_since
-    entry = {"ok": bool(ok), "why": "" if ok else (why or "sign-in failed")[:200], "source": source, "at": now}
+    entry: dict = {"ok": bool(ok), "why": "" if ok else (why or "sign-in failed")[:200], "source": source, "at": now}
+    if not ok and kind:
+        entry["kind"] = kind
+    if not ok and probe_failures:
+        entry["probe_failures"] = int(probe_failures)
     if signed_in_at:
         entry["signed_in_at"] = signed_in_at
     if ok and source in ("keepalive", "usage", "login"):
@@ -796,14 +821,30 @@ def note_signin(provider: str, account: str, ok: bool, why: str, source: str, no
     elif prev.get("keepalive_at"):
         entry["keepalive_at"] = prev["keepalive_at"]
     doc[k] = entry
-    try:
-        os.makedirs(os.path.dirname(signin_path()), mode=0o700, exist_ok=True)
-        tmp = signin_path() + f".{os.getpid()}.tmp"
-        with open(tmp, "w") as fh:
-            json.dump(doc, fh)
-        os.replace(tmp, signin_path())
-    except OSError:
-        pass
+    _write_signin_doc(doc)
+
+
+def _note_keepalive_probe_failure(provider: str, account: str, why: str, now: float | None = None) -> int:
+    """Record a non-sign-out keepalive probe failure in the account's `signin.json` record and return the
+    consecutive failure count. The first failure leaves the account usable (`ok` stays True, no page); the
+    second in a row records a failure with `kind='refresh_failed'`."""
+    import time
+    now = time.time() if now is None else now
+    k = f"{provider}/{account or ''}"
+    doc = _signin_doc()
+    prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
+    count = int(prev.get("probe_failures") or 0) + 1
+    if count < 2 and prev.get("ok", True):
+        entry = dict(prev)
+        entry["ok"] = True
+        entry["probe_failures"] = count
+        entry["probe_error"] = (why or "refresh failed")[:200]
+        entry["probe_at"] = now
+        doc[k] = entry
+        _write_signin_doc(doc)
+        return count
+    note_signin(provider, account, False, why, "keepalive", now=now, kind="refresh_failed", probe_failures=count)
+    return count
 
 
 def signin_since(provider: str, account: str = "") -> float | None:

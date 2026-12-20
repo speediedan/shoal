@@ -75,10 +75,13 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
 - **Provider-neutral keepalive and sign-in watch:** `accounts.KEEPALIVE_PROBES["google"]` runs `agy usage --json` on
   each host when the access token is near expiry or at least every `keepalive_interval_h` hours (default 2 h,
   works for both file and OS keyring storage), leaving auto-update allowed so the CLI can update itself between turns.
-  `accounts.note_signin` records `signed_in_at` when a sign-in is made
+  A probe notes sign-out immediately only when the CLI's output says signed out; any other failure (timeout, network
+  error, or non-zero exit without sign-out wording) increments `probe_failures` in the same `signin.json` record and
+  only takes the account out of balancing and pages (as "refresh failed", not "signed out") on the second failure in a
+  row. `accounts.note_signin` records `signed_in_at` when a sign-in is made
   and preserves it across refreshes and failures so any fixed sign-in lifetime is visible. When any watched account on
-  a host is signed out or a refresh fails, `health.signin_watch_pages` mails the operator seat first and escalates to
-  the maintainer if unanswered, with the exact login command and sign-in age.
+  a host is signed out or fails two consecutive refreshes, `health.signin_watch_pages` mails the operator seat first
+  and escalates to the maintainer if unanswered, with the exact login command and sign-in age.
 - **Multiple accounts:** `agy` has no config-directory flag, so a declared second Google account uses a separate `HOME`
   overlay (`[accounts.<name>] provider = "google"`, `env = { HOME = "<dir>" }`); state lives under
   `<HOME>/.gemini/antigravity-cli`.

@@ -2420,7 +2420,8 @@ def _signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: 
                 changed = True
             continue
         since = accounts.signin_since(eco, acct)
-        episode = f"{since:.0f}" if since else f"fail:{int(float(fail.get('at') or 0))}"
+        kind = str(fail.get("kind") or "signed_out")
+        episode = f"{since:.0f}:{kind}" if since else f"fail:{kind}:{int(float(fail.get('at') or 0))}"
         prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
         if prev.get("episode") == episode:
             continue
@@ -2432,7 +2433,10 @@ def _signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: 
             cmd = f"`{account_login.command(eco, acct)}` (or by hand: {remedy})"
         else:
             cmd = remedy
-        text = f"{who}: signed out or refresh failed: {why}" + (f"; {age}" if age else "") + f". Sign in again: {cmd}"
+        if kind == "refresh_failed":
+            text = f"{who}: refresh failed: {why}" + (f"; {age}" if age else "") + f". Re-authenticate if needed: {cmd}"
+        else:
+            text = f"{who}: signed out: {why}" + (f"; {age}" if age else "") + f". Sign in again: {cmd}"
         out.append(page_operator(spec, text, state, dry_run, ladder=f"signin|{eco}|{acct}"))
         doc[k] = {"episode": episode, "paged": iso()}
         changed = True
