@@ -1290,7 +1290,7 @@ claude = {'sessionId':'cl-seat', 'pid':123, 'id':'job-123', 'name':'claude-seat'
 with patch.object(backends.ClaudeBackend, '_agents', return_value=[claude]), \
      patch.object(ui_herdr, 'role_slugs', return_value={'worker'}), \
      patch.object(ui_herdr.subprocess, 'run', return_value=types.SimpleNamespace(stdout='{}', returncode=0)), \
-     patch.object(ui_sessions, 'stored_sessions', side_effect=lambda h: codex if h == 'codex' else muse):
+     patch.object(ui_sessions, 'stored_sessions', side_effect=lambda h: {'codex': codex, 'muse': muse}.get(h, [])):
     cands = ui_herdr.candidates_standalone({'role-id'})
 assert [(e['harness'], e['session']) for e in cands] == [('claude', 'cl-seat'), ('codex', 'cd-seat'), ('codex', 'named-exec'),
                                                      ('muse', 'mu-seat')], cands
@@ -1310,7 +1310,7 @@ assert backends.Backend().sessions() == [], 'unsupported discovery does not brea
 with patch.object(backends.ClaudeBackend, '_agents', return_value=[]), \
      patch.object(ui_herdr, 'role_slugs', return_value=set()), \
      patch.object(ui_herdr.subprocess, 'run', return_value=types.SimpleNamespace(stdout='{}', returncode=0)), \
-     patch.object(ui_sessions, 'stored_sessions', side_effect=[codex, RuntimeError('listing failed')]):
+     patch.object(ui_sessions, 'stored_sessions', side_effect=[codex, RuntimeError('listing failed'), []]):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf): available = ui_herdr.candidates_standalone({'role-id'})
     assert available[0]['harness'] == 'codex' and 'muse sessions unavailable' in buf.getvalue()
