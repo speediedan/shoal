@@ -183,12 +183,12 @@ def quota_group_for(model: str = "") -> str:
 
 
 def turn_env(account: str | None = None, session: str = "") -> dict:
-    """The environment of an `agy` call: the conversation's account overlay first, then `accounts.cli_env`
-    (auto-update off, no SSH_* variables, no GEMINI_API_KEY unless allowed), no Claude session identity, and
-    auto-compaction threshold above shoal's handover limit."""
+    """The environment of an `agy` call: inherited Claude session identity is stripped before the account overlay,
+    then `accounts.cli_env` applies the account overlay and strips SSH_* variables and GEMINI_API_KEY (unless
+    allowed) after it, disables auto-update, and sets the auto-compaction threshold above shoal's handover limit."""
+    base = exec_harness.strip_claude_env(dict(os.environ))
     acct = account if account is not None else conversation_account(session)
-    env = accounts.cli_env("google", acct, base=os.environ, allow_update=False, allow_api=True, tool_env=False)
-    exec_harness.strip_claude_env(env)
+    env = accounts.cli_env("google", acct, base=base, allow_update=False, allow_api=True, tool_env=False)
     compact_k = getattr(config, "google_compact_k", lambda: 0)()
     if compact_k:
         env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = f"{compact_k}K"

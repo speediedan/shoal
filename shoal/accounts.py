@@ -372,7 +372,7 @@ def signin(provider: str, account: str = "") -> str:
     argv = SIGNIN.get(provider)
     if not argv:
         return ""
-    e = cli_env(provider, account, allow_update=False, allow_api=False)
+    e = cli_env(provider, account, allow_update=False, allow_api=(provider != "google"))
     exe = config.harness_which(argv[0]) or shutil.which(argv[0], path=e.get("PATH", ""))
     if not exe:
         return f"{argv[0]} is not on this host's tool path"
@@ -404,7 +404,7 @@ def verify_signin(provider: str, account: str = "") -> bool:
     argv = SIGNIN.get(provider)
     if not argv:
         return False
-    e = cli_env(provider, account, allow_update=False, allow_api=False)
+    e = cli_env(provider, account, allow_update=False, allow_api=(provider != "google"))
     exe = config.harness_which(argv[0]) or shutil.which(argv[0], path=e.get("PATH", ""))
     if not exe:
         return False

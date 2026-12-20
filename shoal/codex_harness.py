@@ -106,10 +106,10 @@ def thread_account(session: str) -> str | None:
 def turn_env(account: str | None = None, session: str = "") -> dict:
     """The environment of a Codex call. With accounts declared, a call for a known thread runs in the account that
     holds it, a new thread in the account named; otherwise the inherited CODEX_HOME stands (a runner inherits the one
-    its starter chose). API keys and Claude session identity are stripped AFTER the account overlay."""
+    its starter chose). Inherited Claude session identity is stripped before the account overlay, and API keys after it."""
+    base = exec_harness.strip_claude_env(dict(os.environ))
     acct = account if account is not None else thread_account(session)
-    env = accounts.cli_env("codex", acct, base=os.environ, allow_update=False, allow_api=True, tool_env=False)
-    return exec_harness.strip_claude_env(env)
+    return accounts.cli_env("codex", acct, base=base, allow_update=False, allow_api=True, tool_env=False)
 
 
 def attached_client(session: str) -> int:

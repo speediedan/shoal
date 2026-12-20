@@ -91,6 +91,19 @@ for _ in range(100):
     time.sleep(0.1)
 assert json.loads(open(os.environ["FAKE_MUSE_LOG"]).readlines()[-1])["key"] == "SECRET-KEY", "override ignored"
 del os.environ["SHOAL_MUSE_ALLOW_API_KEY"], os.environ["META_API_KEY"]
+# Final turn_env matches 959006d: strips CLAUDECODE/CLAUDE_CODE_* and META_API_KEY (unless allowed),
+# sets MUSE_NO_AUTO_UPDATE=1 and MUSE_LOGIN=0, and leaves unrelated vars (such as SSH_TTY) intact
+os.environ.update(META_API_KEY="SECRET-KEY", CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="leak", SSH_TTY="/dev/pts/0")
+try:
+    me = muse.turn_env()
+    assert me.get("MUSE_NO_AUTO_UPDATE") == "1" and me.get("MUSE_LOGIN") == "0", me
+    assert "META_API_KEY" not in me and "CLAUDECODE" not in me and "CLAUDE_CODE_SESSION_ID" not in me, me
+    assert me.get("SSH_TTY") == "/dev/pts/0", me
+    os.environ["SHOAL_MUSE_ALLOW_API_KEY"] = "1"
+    assert muse.turn_env().get("META_API_KEY") == "SECRET-KEY"
+finally:
+    for k in ("META_API_KEY", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "SSH_TTY", "SHOAL_MUSE_ALLOW_API_KEY"):
+        os.environ.pop(k, None)
 msgs = be.messages(sid, S, limit=5)
 assert "stub: the first brief" in msgs and "stub: second" in msgs, msgs
 open(S + "/sid1", "w").write(sid)
