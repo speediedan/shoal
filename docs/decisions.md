@@ -578,7 +578,12 @@ its lead, the most capable model) writes one, and never on its own work. Each (m
 one rule: a fault on a deciding result narrows the kind, so every result is read by a stronger model; K clean results
 in a row (default 5) widen it to sampled, one result in M read (default 4); a later fault narrows it again; a fault
 on a result that was not deciding means every result is read until K clean in a row. `shoal capability show` reads
-the events of every group in the ledger repository. This change records and shows; enforcement at hand-out is the
+the events of every group in the ledger repository. Optional `--since` and `--until` on `record` (with `--subject`)
+attach the role's measured session spend (`new`, `cached`, `output`, `calls`, `minutes`, and optional cache-write
+counts) from the same per-provider readers the spend snapshot uses; `shoal capability value` joins those costs with
+success per task kind and `model@effort` in the spend check's single weighted unit (`context_cost.weighted_cost`),
+with optional plan week share and dollars from `[accounts.week_units]` and `[accounts.usd_month]`, and never prints a
+rate from fewer than five costed results. This change records, shows and prices; enforcement at hand-out is the
 next step, after review (architecture doc, section 5, "Capability record").
 
 **Why.** One group kept this by hand in a markdown file: a scope table per role (tasks kept, tasks narrowed or

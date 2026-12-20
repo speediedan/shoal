@@ -67,6 +67,11 @@ the CLI.
   `[handover] google_compact_k` (default `480`, written as `480K`; `0` leaves the CLI default) so shoal's handover
   fires before the CLI compacts on its own. `context.above_compaction` warns when a role's handover limit is at or
   above `google_compact_k`.
+- Daily spend snapshots (`shoal/spend_usage.py`) read `transcript.jsonl` per call (durable and timestamped; `run.jsonl`
+  lacks step timestamps and only covers shoal-launched turns), counting `input_tokens + cache_read_tokens + output_tokens`,
+  merging repeated `step_index` entries under their first timestamp with the latest counts and tool calls, never
+  counting cumulative `result` lines, and normalizing capitalized JSON-quoted tool arguments (`CommandLine`, `Path`)
+  for tool attribution.
 
 ## Accounts, usage, keepalive and sign-in watch
 

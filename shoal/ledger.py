@@ -22,7 +22,7 @@ Grammar (every line: ts, by, type, id; the rest per type):
                                                stall-suspect|server-respawned|starved|hold
   state    state [sub holder rescan_utc monitor note session host]   row state
   system   event [note]                        ledger-init|generation-*|shoal-retired|shoal-unretired
-  capability model task result [effort deciding subject evidence note]
+  capability model task result [effort deciding subject evidence note cost]
                                                one sampled check of a model's work (capability.py):
                                                result=clean|fault; by the group's assessor or user only
 

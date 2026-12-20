@@ -3,8 +3,10 @@
 "Capability is recorded per model, by the group's assessor").
 
     shoal capability record --shoal H --by ASSESSOR [--model M] [--effort E] --task KIND --result clean|fault
-                            [--deciding] [--subject ROLE] [--evidence REF] --note TEXT [--dry-run]
+                            [--deciding] [--subject ROLE] [--since UTC [--until UTC]] [--evidence REF] --note TEXT
+                            [--dry-run]
     shoal capability show [--model M] [--task KIND] [--shoal H [--all-groups]] [--json]
+    shoal capability value [--task KIND] [--model M] [--shoal H [--all-groups]] [--json]
 
 One sampled check is one `capability` event in the group's own ledger, written only by the group's assessor
 (`features.capabilities.assessor`, a role slug or a list of them) or by `user`. A role never records a check on its own
@@ -24,9 +26,12 @@ The state of one (model, effort, task kind), from its records in time order (`st
 """
 from __future__ import annotations
 
+import datetime as dt
 import glob
 import json
+import math
 import os
+from statistics import median
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,6 +42,8 @@ RESULTS = ("clean", "fault")
 STATES = ("unproven", "second-read", "narrowed", "sampled")
 WIDEN_AFTER = 5   # clean results in a row that widen a kind to `sampled`
 SAMPLE_EVERY = 4  # once sampled, one result in this many is read
+MIN_VALUE_SAMPLES = 5  # fewer results with a cost: print counts and values marked too few, never a rate
+WEEKS_PER_MONTH = 4.345
 
 
 # ---- settings ----------------------------------------------------------------------------------
@@ -193,6 +200,143 @@ def collect(root: str, sids: list[str] | None = None, pinned: dict | None = None
     return out, read
 
 
+# ---- cost and value ----------------------------------------------------------------------------
+
+def _parse_utc(raw: str) -> dt.datetime | None:
+    try:
+        parsed = dt.datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _fmt_utc(t: dt.datetime) -> str:
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _cost_table(key: str) -> dict[str, float]:
+    """Read an optional positive numeric map from `[accounts.<key>]` in host config."""
+    accts = config.file_values().get("accounts")
+    raw = accts.get(key) if isinstance(accts, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        if isinstance(v, bool):
+            continue
+        try:
+            num = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num) and num > 0:
+            out[str(k)] = num
+    return out
+
+
+def _valid_cost(c) -> bool:
+    if not isinstance(c, dict):
+        return False
+    for k in ("new", "cached", "output", "calls", "minutes"):
+        v = c.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            return False
+    return c["calls"] > 0
+
+
+def cost_units(cost: dict) -> float:
+    """Weighted base-input token cost of a recorded `cost` block, reusing context_cost.weighted_cost."""
+    from context_cost import weighted_cost
+    w1h = int(cost.get("w1h") or 0)
+    w5m = int(cost.get("w5m") or 0)
+    new_base = max(0, int(cost.get("new") or 0) - w1h - w5m)
+    return weighted_cost(new=new_base, cached=int(cost.get("cached") or 0),
+                         output=int(cost.get("output") or 0), w1h=w1h, w5m=w5m)
+
+
+def _measure_cost(spec, role, since: dt.datetime, until: dt.datetime) -> tuple[dict | None, str]:
+    """(cost dict or None, human note). Never raises on missing local transcripts."""
+    import accounts
+    from roles import host_of, is_local
+    import spend_usage
+    if not is_local(role, spec):
+        return None, f"cost not recorded: {role.slug} lives on {host_of(role, spec)}, not this host"
+    usage = spend_usage.role_usage(spec, role.slug, since, until)
+    if not usage or not usage.get("calls"):
+        return None, (f"cost not recorded: no measured calls for {role.slug} in "
+                      f"{_fmt_utc(since)} to {_fmt_utc(until)}")
+    cost = dict(usage, since=_fmt_utc(since), until=_fmt_utc(until))
+    if role.ecosystem:
+        cost["account"] = accounts.name(role.ecosystem, role.account)
+    note = (f"cost: {cost['new']} new, {cost['cached']} cached, {cost['output']} out, "
+            f"{cost['calls']} call(s), {cost['minutes']:g} min ({_fmt_utc(since)} to {_fmt_utc(until)})")
+    return cost, note
+
+
+def value_table(records: list[dict], *, week_units: dict[str, float] | None = None,
+                usd_month: dict[str, float] | None = None, min_samples: int = MIN_VALUE_SAMPLES) -> list[dict]:
+    """Per (task, model, effort): counts, clean share, median token/time/cost values, and optional plan week share
+    and USD when `cost_samples >= min_samples`. Fewer than `min_samples` results with a cost never carry a rate."""
+    w_map = _cost_table("week_units") if week_units is None else week_units
+    u_map = _cost_table("usd_month") if usd_month is None else usd_month
+    groups: dict[tuple[str, str, str], list[dict]] = {}
+    for e in records:
+        model, effort, task = key_of(e)
+        groups.setdefault((task, model, effort), []).append(e)
+    rows = []
+    for (task, model, effort), evs in sorted(groups.items()):
+        results = len(evs)
+        clean = sum(1 for e in evs if e.get("result") == "clean")
+        costed = [e["cost"] for e in evs if _valid_cost(e.get("cost"))]
+        n_cost = len(costed)
+        rated = n_cost >= min_samples
+        row = {
+            "task": task,
+            "model": model,
+            "effort": effort,
+            "model_effort": f"{model}@{effort}" if effort else model,
+            "results": results,
+            "clean": clean,
+            "share_clean": (clean / results) if (rated and results) else None,
+            "cost_samples": n_cost,
+            "rated": rated,
+            "status": "ok" if rated else ("too few for a rate" if n_cost else "no cost"),
+            "median_new": None,
+            "median_cached": None,
+            "median_output": None,
+            "median_minutes": None,
+            "median_cost_units": None,
+            "week_share": None,
+            "usd": None,
+        }
+        if costed:
+            units_list = [cost_units(c) for c in costed]
+            row["median_new"] = median(c["new"] for c in costed)
+            row["median_cached"] = median(c["cached"] for c in costed)
+            row["median_output"] = median(c["output"] for c in costed)
+            row["median_minutes"] = round(float(median(c["minutes"] for c in costed)), 2)
+            row["median_cost_units"] = round(float(median(units_list)), 1)
+            if rated:
+                week_shares = []
+                usds = []
+                for c, u in zip(costed, units_list):
+                    acct = str(c.get("account") or "")
+                    wu = w_map.get(acct)
+                    if wu:
+                        ws = u / wu
+                        week_shares.append(ws)
+                        um = u_map.get(acct)
+                        if um:
+                            usds.append(ws * (um / WEEKS_PER_MONTH))
+                if week_shares:
+                    row["week_share"] = round(float(median(week_shares)), 6)
+                if usds:
+                    row["usd"] = round(float(median(usds)), 4)
+        rows.append(row)
+    return rows
+
+
 # ---- CLI ---------------------------------------------------------------------------------------
 
 def _fmt_row(r: dict) -> str:
@@ -200,6 +344,32 @@ def _fmt_row(r: dict) -> str:
     last = f"{lf['ts']} {lf['note']}" if lf else "-"
     return (f"{r['model']:<22} {r['effort'] or '-':<7} {r['task']:<16} {r['samples']:>7} {r['clean']:>5} {r['faults']:>6} "
             f"{r['streak']:>6}  {r['state']:<11} {r['reads']:<12} {last}")
+
+
+def _fmt_tok(val) -> str:
+    if val is None:
+        return "-"
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.2f}M"
+    if val >= 1000:
+        return f"{val / 1000:.1f}k"
+    return f"{val:g}"
+
+
+def _fmt_value_row(r: dict) -> str:
+    clean_pct = f"{100 * r['share_clean']:.0f}%" if r["share_clean"] is not None else "-"
+    mins = "-" if r["median_minutes"] is None else f"{r['median_minutes']:g}"
+    wk = f"{100 * r['week_share']:.2f}%" if r["week_share"] is not None else "-"
+    usd = f"${r['usd']:.2f}" if r["usd"] is not None else "-"
+    status = "" if r["rated"] else r["status"]
+    return (f"{r['task']:<16} {r['model_effort']:<28} {r['clean']}/{r['results']:<5} {clean_pct:>6} "
+            f"{r['cost_samples']:>6} {_fmt_tok(r['median_new']):>8} {_fmt_tok(r['median_cached']):>9} "
+            f"{_fmt_tok(r['median_output']):>8} {mins:>7} {_fmt_tok(r['median_cost_units']):>9} "
+            f"{wk:>7} {usd:>7}  {status}")
+
+
+VALUE_HEADER = (f"{'task':<16} {'model@effort':<28} {'clean/n':<7} {'clean%':>6} {'cost_n':>6} {'med_new':>8} "
+                f"{'med_cache':>9} {'med_out':>8} {'med_min':>7} {'units':>9} {'week%':>7} {'usd':>7}  status")
 
 
 HEADER = (f"{'model':<22} {'effort':<7} {'task':<16} {'samples':>7} {'clean':>5} {'faults':>6} {'streak':>6}  "
@@ -246,6 +416,29 @@ def cmd_record(a) -> int:
     if not a.note.strip():
         print("ERROR: say what was checked (`--note`) (nothing written)")
         return 1
+    since_raw = (getattr(a, "since", "") or "").strip()
+    until_raw = (getattr(a, "until", "") or "").strip()
+    if until_raw and not since_raw:
+        print("ERROR: --until requires --since (nothing written)")
+        return 1
+    cost = None
+    cost_note = ""
+    if since_raw:
+        if not subject:
+            print("ERROR: --since requires --subject <role> (nothing written)")
+            return 1
+        since = _parse_utc(since_raw)
+        if since is None:
+            print(f"ERROR: invalid UTC time for --since: {since_raw!r} (use ISO 8601 with Z or offset) (nothing written)")
+            return 1
+        until = _parse_utc(until_raw) if until_raw else dt.datetime.now(dt.timezone.utc)
+        if until is None:
+            print(f"ERROR: invalid UTC time for --until: {until_raw!r} (use ISO 8601 with Z or offset) (nothing written)")
+            return 1
+        if until <= since:
+            print("ERROR: --until must be after --since (nothing written)")
+            return 1
+        cost, cost_note = _measure_cost(spec, role, since, until)
     led = Ledger(spec.sid, root=a.ledger_dir or spec.ledger_dir, sync=not a.no_sync)
     if not led.exists():
         print(f"ERROR: no ledger for {spec.sid} at {led.ldir}")
@@ -253,7 +446,7 @@ def cmd_record(a) -> int:
     if led.sync:
         led.pull()
     fields = dict(model=model, effort=effort or None, task=a.task, result=a.result, deciding=True if a.deciding else None,
-                  subject=subject or None, evidence=a.evidence or None, note=a.note.strip())
+                  subject=subject or None, evidence=a.evidence or None, note=a.note.strip(), cost=cost)
     k, m = widen_after(spec), sample_every(spec)
     have = [e for e in View(led, spec).capability_events if key_of(e) == (model, effort, a.task)]
     label = f"{model}{'/' + effort if effort else ''} {a.task}"
@@ -262,6 +455,8 @@ def cmd_record(a) -> int:
         after = state_of(have + [probe], k)
         print(f"[dry-run] would record by {by}: {label} {a.result}{' (deciding)' if a.deciding else ''}"
               f"{' on ' + subject if subject else ''}: {a.note.strip()}")
+        if cost_note:
+            print(f"[dry-run] {cost_note}")
         print(f"[dry-run] {label} in {spec.sid}: {state_of(have, k)['state']} -> {after['state']} "
               f"(reads {reads(after['state'], m)})")
         return 0
@@ -272,6 +467,8 @@ def cmd_record(a) -> int:
         return 1
     after = state_of(have + [ev], k)
     print(f"capability {ev['id']}: {label} {a.result}{' (deciding)' if a.deciding else ''}")
+    if cost_note:
+        print(cost_note)
     print(f"{label} in {spec.sid}: {after['state']} ({after['clean']} clean, {after['faults']} fault(s), "
           f"streak {after['streak']}; reads {reads(after['state'], m)}). `shoal capability show` reads every group")
     return 0
@@ -316,9 +513,45 @@ def cmd_show(a) -> int:
     return 0
 
 
+def cmd_value(a) -> int:
+    from ledger import sync_pull, has_remote
+    from roles import ShoalSpec, find_spec
+    spec, pinned = None, {}
+    if a.sid:
+        try:
+            spec = ShoalSpec.load(find_spec(a.sid, a.spec))
+        except OSError as exc:
+            print(f"ERROR: no spec for {a.sid}: {exc}")
+            return 1
+        pinned[spec.sid] = spec
+    root = a.ledger_dir or (spec.ledger_dir if spec is not None else "") or config.ledger_dir()
+    if not a.no_sync and os.path.isdir(root) and has_remote(root):
+        sync_pull(root)
+    sids = [spec.sid] if spec is not None and not a.all_groups else None
+    records, read = collect(root, sids, pinned)
+    if a.model:
+        records = [e for e in records if key_of(e)[0] == a.model]
+    if a.task:
+        records = [e for e in records if key_of(e)[2] == a.task]
+    rows = value_table(records)
+    if a.json:
+        print(json.dumps({"groups": read, "min_samples": MIN_VALUE_SAMPLES, "weeks_per_month": WEEKS_PER_MONTH,
+                          "rows": rows}, indent=2))
+        return 0
+    print(f"capability value: {len(read)} group(s), {len(records)} record(s) (rates require >= {MIN_VALUE_SAMPLES} "
+          f"results with a cost; units are weighted base-input tokens)")
+    if not rows:
+        print("no records" + (" match" if a.model or a.task else ""))
+        return 0
+    print(VALUE_HEADER)
+    for r in rows:
+        print(_fmt_value_row(r))
+    return 0
+
+
 def add_parsers(sub) -> None:
     p = sub.add_parser("capability", help="the per-model capability record: sampled checks and the task kinds each "
-                                          "model has proven (record: the assessor; show: read-only)")
+                                          "model has proven (record: the assessor; show, value: read-only)")
     csub = p.add_subparsers(dest="capability_cmd", required=True)
 
     q = csub.add_parser("record", help="record one sampled check of a model's work (the group's assessor, or user)")
@@ -332,6 +565,8 @@ def add_parsers(sub) -> None:
     q.add_argument("--result", required=True, choices=RESULTS)
     q.add_argument("--deciding", action="store_true", help="the result decided something: a fault narrows the kind")
     q.add_argument("--subject", default="", help="the role whose work was checked")
+    q.add_argument("--since", default="", help="UTC start time (ISO 8601) to attach --subject's session spend")
+    q.add_argument("--until", default="", help="UTC end time (ISO 8601, default now) for --since")
     q.add_argument("--evidence", default="", help="a link or id for what was checked")
     q.add_argument("--note", required=True, help="what was checked and what was found")
     q.add_argument("--no-sync", action="store_true")
@@ -349,3 +584,14 @@ def add_parsers(sub) -> None:
     q.add_argument("--json", action="store_true")
     q.add_argument("--no-sync", action="store_true")
     q.set_defaults(func=cmd_show)
+
+    q = csub.add_parser("value", help="per task kind and model@effort: clean share, median tokens, minutes and weighted cost")
+    config.add_id_arg(q, default="", help="only this group's records (with --all-groups: every group's records)")
+    q.add_argument("--spec", default="")
+    q.add_argument("--ledger-dir", default="")
+    q.add_argument("--all-groups", action="store_true")
+    q.add_argument("--model", default="")
+    q.add_argument("--task", default="")
+    q.add_argument("--json", action="store_true")
+    q.add_argument("--no-sync", action="store_true")
+    q.set_defaults(func=cmd_value)

@@ -102,15 +102,15 @@ def _transcripts(since: float, owners: dict):
 
 
 def cost_eq(usage: dict) -> float:
-    """The cost-equivalent of one call's usage (context_cost.WEIGHTS)."""
-    from context_cost import WEIGHTS as W
+    """The cost-equivalent of one call's usage (context_cost.weighted_cost)."""
+    from context_cost import weighted_cost
     cc = usage.get("cache_creation") or {}
     w_all = int(usage.get("cache_creation_input_tokens") or 0)
     w1h, w5m = int(cc.get("ephemeral_1h_input_tokens") or 0), int(cc.get("ephemeral_5m_input_tokens") or 0)
     if not (w1h or w5m):
         w1h = w_all  # older records carry only the total
-    return (W["read"] * int(usage.get("cache_read_input_tokens") or 0) + W["w1h"] * w1h + W["w5m"] * w5m
-            + W["in"] * int(usage.get("input_tokens") or 0) + W["out"] * int(usage.get("output_tokens") or 0))
+    return weighted_cost(int(usage.get("input_tokens") or 0), int(usage.get("cache_read_input_tokens") or 0),
+                         int(usage.get("output_tokens") or 0), w1h, w5m)
 
 
 def read_new(path: str, rec: dict) -> None:

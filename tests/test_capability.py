@@ -18,11 +18,15 @@ import sys
 import tempfile
 import unittest
 
+from unittest.mock import patch
+
 PACKAGE = Path(__file__).resolve().parents[1] / "shoal"
 sys.path[:0] = [str(PACKAGE)]
 SCRATCH = tempfile.mkdtemp(prefix="shoal-capability-")
 atexit.register(shutil.rmtree, SCRATCH, True)
 os.environ["SHOAL_DATA_ROOT"] = os.path.join(SCRATCH, "data")
+os.environ["SHOAL_SERVER"] = "host-a"
+os.environ["SHOAL_CONFIG"] = os.path.join(SCRATCH, "host.toml")
 os.environ.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
                   GIT_COMMITTER_EMAIL="t@example.invalid", GIT_CONFIG_GLOBAL=os.devnull)
 for k in ("SHOAL_SLUG", "SHOAL_SPEC", "CLAUDE_CODE_SESSION_ID", "SHOAL_SELF_SESSION", "CLAUDE_JOB_DIR"):
@@ -220,6 +224,168 @@ class Groups(unittest.TestCase):
         led.append("lead", "capability", _commit=False, model="model-b", task="review", result="fault", note="x")
         records, _ = cap.collect(self.root)
         self.assertEqual(records, [], "lead assesses group one, not group two")
+
+    def test_record_since_attaches_cost_or_explains_when_absent(self):
+        import datetime as dt
+        t0 = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+        t1 = t0 + dt.timedelta(minutes=5)
+        agy_dir = os.path.join(self.root, "agy")
+        sess = "d0000000-0000-4000-8000-000000000001"
+        tr = Path(agy_dir) / "brain" / sess / ".system_generated" / "logs" / "transcript.jsonl"
+        tr.parent.mkdir(parents=True, exist_ok=True)
+        tr.write_text("".join(json.dumps(x) + "\n" for x in [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": t0.isoformat(),
+             "input_tokens": 1000, "cache_read_tokens": 2000, "output_tokens": 100},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": t1.isoformat(),
+             "input_tokens": 500, "cache_read_tokens": 3000, "output_tokens": 200},
+        ]))
+        roles = [
+            Role(slug="lead", ecosystem="claude", title="lead", doc="/x/lead.md", fill="assigned", model="model-a"),
+            Role(slug="worker", ecosystem="google", title="worker", doc="/x/worker.md", fill="assigned",
+                 model="model-b", effort="high", session=sess),
+            Role(slug="remote", ecosystem="google", title="remote", doc="/x/remote.md", fill="assigned",
+                 model="model-b", effort="high", session=sess, server="other-host"),
+        ]
+        spec = ShoalSpec(sid="three", dir=self.root, roles=roles,
+                         ledger={"repo": "example.invalid/l.git", "dir": self.root},
+                         features={"capabilities": {"assessor": "lead"}})
+        sp = spec_path(self.root, "three")
+        spec.save(sp)
+        os.makedirs(os.path.join(os.path.dirname(sp), "ledger"), exist_ok=True)
+        self.specs["three"] = sp
+        with patch.dict(os.environ, {"SHOAL_AGY_DATA": agy_dir, "SHOAL_AGY_STATE": os.path.join(self.root, "agy-st")}):
+            # Validation errors
+            rc, out = self.record("three", "lead", "--model", "model-b", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T10:00:00Z", "--note", "no subject")
+            self.assertEqual(rc, 1)
+            self.assertIn("--since requires --subject", out)
+            rc, out = self.record("three", "lead", "--subject", "worker", "--task", "review", "--result", "clean",
+                                  "--until", "2026-12-01T10:10:00Z", "--note", "no since")
+            self.assertEqual(rc, 1)
+            self.assertIn("--until requires --since", out)
+            rc, out = self.record("three", "lead", "--subject", "worker", "--task", "review", "--result", "clean",
+                                  "--since", "not-a-time", "--note", "bad time")
+            self.assertEqual(rc, 1)
+            rc, out = self.record("three", "lead", "--subject", "worker", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T10:10:00Z", "--until", "2026-12-01T10:00:00Z", "--note", "rev")
+            self.assertEqual(rc, 1)
+            # Without --since: unchanged, no cost field
+            rc, out = self.record("three", "lead", "--subject", "worker", "--task", "review", "--result", "clean",
+                                  "--note", "plain")
+            self.assertEqual(rc, 0, out)
+            # Dry run with cost prints cost and writes nothing extra
+            rc, out = self.record("three", "lead", "--subject", "worker", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z",
+                                  "--note", "dry", "--dry-run")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("cost: 1500 new, 5000 cached, 300 out, 2 call(s), 5 min", out)
+            # Measured window writes cost automatically
+            rc, out = self.record("three", "lead", "--subject", "worker", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z",
+                                  "--note", "with cost")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("cost: 1500 new, 5000 cached, 300 out", out)
+            # Empty window records without cost and says so
+            rc, out = self.record("three", "lead", "--subject", "worker", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T11:00:00Z", "--until", "2026-12-01T12:00:00Z",
+                                  "--note", "empty")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("no measured calls", out)
+            # Remote role records without cost and says so
+            rc, out = self.record("three", "lead", "--subject", "remote", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z",
+                                  "--note", "remote")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("lives on other-host", out)
+        evs = self.events("three")
+        self.assertEqual(len(evs), 4)
+        self.assertNotIn("cost", evs[0])
+        self.assertEqual(evs[1]["cost"]["new"], 1500)
+        self.assertEqual(evs[1]["cost"]["cached"], 5000)
+        self.assertEqual(evs[1]["cost"]["output"], 300)
+        self.assertEqual(evs[1]["cost"]["calls"], 2)
+        self.assertEqual(evs[1]["cost"]["minutes"], 5.0)
+        self.assertEqual(evs[1]["cost"]["account"], "google")
+        self.assertNotIn("cost", evs[2])
+        self.assertNotIn("cost", evs[3])
+        # Old View and show handle mixed events without error
+        view = View(Ledger("three", root=self.root, sync=False), spec)
+        self.assertEqual(len(view.capability_events), 4)
+        self.assertEqual(lint(view), [])
+        rc, out = self.run_cli("capability", "show", "--ledger-dir", self.root, "--shoal", "three", "--spec", sp,
+                               "--no-sync", "--json")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["rows"][0]["samples"], 4)
+
+    def test_value_command_enforces_min_samples_and_uses_optional_plan_tables(self):
+        from context_cost import weighted_cost
+        led = Ledger("one", root=self.root, sync=False)
+        # 4 costed samples for review / model-b@high: fewer than 5 -> too few for a rate
+        for i in range(4):
+            led.append("lead", "capability", _commit=False, model="model-b", effort="high", task="review",
+                       result="clean", note=f"r{i}",
+                       cost={"new": 1000 * (i + 1), "cached": 10000, "output": 200, "calls": 2,
+                             "minutes": 2.0 + i, "account": "google"})
+        # 5 costed samples for capture / model-a (claude with w1h cache write): rated
+        # median cost = new=1500 (1000 w1h + 500 base), cached=20000, output=300
+        # weighted_cost(500, 20000, 300, w1h=1000) = 500 + 2000 + 1500 + 2000 = 6000
+        for i in range(5):
+            led.append("lead", "capability", _commit=False, model="model-a", task="capture",
+                       result="clean" if i < 4 else "fault", note=f"c{i}",
+                       cost={"new": 1500, "cached": 20000, "output": 300, "w1h": 1000,
+                             "calls": 3, "minutes": 4.0 + i, "account": "claude"})
+        # 1 uncosted sample for review / model-c
+        led.append("lead", "capability", _commit=False, model="model-c", task="review", result="clean", note="u0")
+        expected_units = weighted_cost(new=500, cached=20000, output=300, w1h=1000)
+        cfg_file = Path(self.root) / "host.toml"
+        cfg_file.write_text("[accounts.week_units]\nclaude = 600000\n[accounts.usd_month]\nclaude = 43.45\n")
+        with patch.dict(os.environ, {"SHOAL_CONFIG": str(cfg_file)}):
+            rc, out = self.run_cli("capability", "value", "--ledger-dir", self.root, "--no-sync", "--json")
+            self.assertEqual(rc, 0, out)
+            doc = json.loads(out)
+            by_key = {(r["task"], r["model_effort"]): r for r in doc["rows"]}
+            few = by_key[("review", "model-b@high")]
+            self.assertFalse(few["rated"])
+            self.assertEqual((few["results"], few["clean"], few["cost_samples"]), (4, 4, 4))
+            self.assertEqual(few["status"], "too few for a rate")
+            self.assertIsNone(few["share_clean"])
+            self.assertIsNone(few["week_share"])
+            self.assertIsNone(few["usd"])
+            self.assertEqual(few["median_new"], 2500)
+            self.assertEqual(few["median_minutes"], 3.5)
+            rated = by_key[("capture", "model-a")]
+            self.assertTrue(rated["rated"])
+            self.assertEqual((rated["results"], rated["clean"], rated["cost_samples"]), (5, 4, 5))
+            self.assertAlmostEqual(rated["share_clean"], 0.8)
+            self.assertAlmostEqual(rated["median_cost_units"], expected_units)
+            self.assertAlmostEqual(rated["week_share"], expected_units / 600000)
+            self.assertAlmostEqual(rated["usd"], (expected_units / 600000) * (43.45 / 4.345))
+            nocost = by_key[("review", "model-c")]
+            self.assertFalse(nocost["rated"])
+            self.assertEqual(nocost["status"], "no cost")
+            self.assertIsNone(nocost["median_cost_units"])
+            # Human output marks fewer than 5 as too few for a rate and filters by --task / --model
+            rc, txt = self.run_cli("capability", "value", "--ledger-dir", self.root, "--no-sync")
+            self.assertEqual(rc, 0, txt)
+            self.assertIn("too few for a rate", txt)
+            self.assertIn("80%", txt)
+            self.assertIn("1.00%", txt)
+            self.assertIn("$0.10", txt)
+            rc, filt = self.run_cli("capability", "value", "--ledger-dir", self.root, "--no-sync",
+                                    "--task", "capture", "--model", "model-a", "--json")
+            self.assertEqual(rc, 0, filt)
+            self.assertEqual(len(json.loads(filt)["rows"]), 1)
+        # Without optional plan tables, week_share and usd are omitted (None)
+        empty_cfg = Path(self.root) / "empty.toml"
+        empty_cfg.write_text("")
+        with patch.dict(os.environ, {"SHOAL_CONFIG": str(empty_cfg)}):
+            rc, out = self.run_cli("capability", "value", "--ledger-dir", self.root, "--no-sync",
+                                   "--task", "capture", "--json")
+            self.assertEqual(rc, 0, out)
+            row = json.loads(out)["rows"][0]
+            self.assertTrue(row["rated"])
+            self.assertIsNone(row["week_share"])
+            self.assertIsNone(row["usd"])
 
 
 if __name__ == "__main__":

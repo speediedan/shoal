@@ -67,7 +67,7 @@ to match against), so a group can work from other trackers or a plain file.
 | host config | `shoal/config.py`, `config/host.toml` | always | every host-specific value (section 8) |
 | spec | `shoals/<id>/shoal.json` in the ledger repository (`shoal/roles.py`, `shoal/layout.py`) | always | roles, sources, repos, `features`, generation history |
 | ledger | `shoals/<id>/ledger/<writer>.jsonl` (`shoal/ledger.py`, `shoal/ledger_cli.py`) | always | all traffic between roles; one writer per file |
-| capability record | `shoal/capability.py` (`capability record`, `capability show`) | always (`features.capabilities` names the assessor and kinds) | sampled checks of each model's work as `capability` ledger events, and the state each (model, effort, task kind) has reached, read across every group in the ledger repository (section 5) |
+| capability record | `shoal/capability.py` (`capability record`, `capability show`, `capability value`) | always (`features.capabilities` names the assessor and kinds) | sampled checks of each model's work as `capability` ledger events (with optional session cost from `--since`/`--until`), the state each (model, effort, task kind) has reached, and task cost/value across every group in the ledger repository (section 5) |
 | role start doc | each role's `plan_state.md` | always | mission, current state, next steps, `grants-needed`, a `Last updated` stamp, a short header (the contract: [`start-doc.md`](start-doc.md); `shoal doc-check`, `shoal doc-head`); contract v2's advisory warnings (incarnation tags older than the previous incarnation, a dead monitor pid or a finished `job:` monitor, the live-doc budget `[tiers] doc_max_bytes`) |
 | doc-trim | `shoal/doctrim.py` (`doc-trim`) | every relaunch of a role (`shoal/tidy.py`); on demand | deterministic, no model: moves a start doc's incarnation blocks older than the previous incarnation to its companion log between `doc-trim begin/end` markers, one pointer line per moved span; never the header, a fixed section or a section's own heading (opt-in `--bullets`: also a fixed section's old list items, never from mission or grants-needed, never a section's only item, in decisions only those marked superseded or retired; each kept one listed with its reason); the pointers and the log restore the original byte for byte ([`start-doc.md`](start-doc.md)) |
 | RUNNING block | `shoal/runblock.py` (`doc-check --refresh-running`) | on demand (the role's checkpoint) | rewrites only the lines between a start doc's `shoal:running` markers from the role's job records (unit state here, or the cached remote read with a 5 s timeout, in parallel), its ledger watcher sidecar and liveness, and its pool reservations (here and each pool host's probe, same timeout); `--create-running` adds the block under the doc's Running heading or as a new `## Running` section; doc-trim never moves it ([`start-doc.md`](start-doc.md)) |
@@ -86,7 +86,7 @@ to match against), so a group can work from other trackers or a plain file.
 | return wakes | `shoal/offline_return.py` (`offline off`, `offline status`) | always | a return's wakes in a detached process, seen by a watcher between its ticks, a few resumes at a time per host, timed (section 4) |
 | session watcher | `shoal/ledger_watch.py` (`ledger-watch`) | always (work-only waking with `workwake`) | wakes its own session |
 | health quorum | `shoal/health.py` (`health`, timers `health-a` and `health-b`) | `health` | detect and recover stalled roles, dead watchers, stale waits |
-| daily context snapshot | `shoal/context_cost.py`, `shoal/spend_usage.py` (`context-report --snapshot`) | `features.health.context_snapshot` (default on), or by hand | one v3 file per host per completed UTC day with deduplicated call rates, fresh context and the cost share of each tool class. Reads local transcripts and token stores |
+| daily context snapshot | `shoal/context_cost.py`, `shoal/spend_usage.py` (`context-report --snapshot`) | `features.health.context_snapshot` (default on), or by hand | one v3 file per host per completed UTC day with deduplicated call rates, fresh context and the cost share of each tool class. Reads local transcripts and token stores (Claude, Codex, Muse, OpenCode and Google) |
 | spend trend | `shoal/spend_trend.py` (`context-report --trend`) | on demand | reads v2 and v3 snapshots, aggregates by host, day and harness, and compares each role on the latest day with its earlier daily median |
 | session wake | `Backend.wake` in `shoal/backends.py`, one implementation per harness | always | put a wake in front of one role's session (section 7) |
 | job units | `shoal/jobs.py` (`job run`, `wait`, `status`, `stop`) | always (brief guidance with `jobs`) | long local work outside the harness |
@@ -611,10 +611,17 @@ with the model, where any later group that places it can read it. Design and alt
 [`decisions.md`](decisions.md#capability-is-recorded-per-model-by-the-groups-assessor).
 
 - **One check, one event.** `shoal capability record --shoal <id> --by <assessor> --model <m> [--effort <e>]
-  --task <kind> --result clean|fault [--deciding] [--subject <role>] [--evidence <ref>] --note "<what>"` appends a
-  `capability` event (`model effort task result deciding subject evidence note`) to the group's own ledger.
-  `--model` may be left out when `--subject` names a role whose model the spec records; its effort comes with it.
-  `--dry-run` prints the record and the state it would leave.
+  --task <kind> --result clean|fault [--deciding] [--subject <role>] [--since <UTC> [--until <UTC>]]
+  [--evidence <ref>] --note "<what>"` appends a
+  `capability` event (`model effort task result deciding subject evidence note`, plus optional `cost`) to the group's
+  own ledger. `--model` may be left out when `--subject` names a role whose model the spec records; its effort comes
+  with it. With `--since` (and optional `--until`, default now) and `--subject`, `shoal` reads that role's local
+  sessions through the same spend readers (`spend_usage.role_usage`) across every provider (Claude, Codex, Muse,
+  OpenCode, Google) and attaches `cost` (`new`, `cached`, `output`, `calls`, `minutes`, `since`, `until`, `account`,
+  plus optional `w1h` and `w5m` for Claude cache writes). When the window has no measured call or the role lives on
+  another host, the event is recorded without `cost` and the command says so. Without `--since`, the event is
+  unchanged; old ledger readers ignore the extra field. `--dry-run` prints the record, cost note and state it would
+  leave.
 - **Who writes.** Only `user` or the group's assessor (`features.capabilities.assessor`, a role slug, or a list
   of them so that a former assessor's records still count), and never on its own work (`--subject` equal to
   `--by`). Inside a role's session, only the assessor's session may record. The verb refuses the rest, and
@@ -640,6 +647,13 @@ with the model, where any later group that places it can read it. Design and alt
   streak, the last fault (time and note) and the state. Without `--shoal` it applies the defaults; `--shoal
   <id>` shows only that group's records under its K and M, and `--all-groups` with it applies that group's
   K and M to every group's records (the view the group would act on).
+- **Cost and value.** `shoal capability value [--task <kind>] [--model <m>] [--json]` groups the honoured events by
+  task kind and `model@effort`, reporting result count, clean count, clean share, median `new`, `cached` and `output`
+  tokens, median minutes, and median cost in one unit across providers (`context_cost.weighted_cost`). When the host
+  config supplies `[accounts.week_units]` and `[accounts.usd_month]` for the recorded account, it also prints the
+  share of that plan's week and the dollar equivalent (`usd_month / 4.345`). Fewer than five results with a cost
+  print the count and the observed median values marked `too few for a rate`, never a rate. Deterministic, no model
+  call.
 - **Designed, not built.** Enforcement at hand-out: `offer --task <kind>` prints the receiving role's model
   state for the kind and refuses a `narrowed` kind without `--override`; `next` tells the receiving role
   whether its result will be read and by whom (every result, or one in M). The assessor's brief would name

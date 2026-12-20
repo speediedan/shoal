@@ -38,7 +38,7 @@ Subcommands:
   claude-daemon  run each Claude account's daemon as a durable systemd --user service (claude_daemon.py).
   capability    the per-model capability record (capability.py): `record` one
                 sampled check (the group's assessor or user), `show` per model and
-                task kind over every group (read-only).
+                task kind, `value` cost and clean share over every group (read-only).
   spec absolutize-docs   rewrite relative role docs to absolute paths under --base.
   spec sources           list, add or remove the boards a live shoal draws on (a GitHub project, a label).
   ledger verbs  offer | withdraw | claim | release | done | msg | show | fill |

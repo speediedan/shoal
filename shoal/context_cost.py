@@ -70,6 +70,12 @@ TOOL_CLASSES = (
 )
 
 
+def weighted_cost(new: int = 0, cached: int = 0, output: int = 0, w1h: int = 0, w5m: int = 0) -> float:
+    """Cost-equivalent of one call or window in base input tokens, using WEIGHTS."""
+    W = WEIGHTS
+    return W["in"] * new + W["read"] * cached + W["out"] * output + W["w1h"] * w1h + W["w5m"] * w5m
+
+
 def tool_class(name: str, args: dict) -> str:
     command = str(args.get("command") or args.get("cmd") or "") if isinstance(args, dict) else ""
     path = str(args.get("file_path") or args.get("path") or args.get("filePath") or "") if isinstance(args, dict) else ""
@@ -386,8 +392,8 @@ def summarize(calls: list[tuple], days: float, turns: list[dt.datetime] | None =
     # difference in context on every later call, so a session no larger than a fresh one has no payback
     h = 0.5 * ctx_now + W["w1h"] * fresh
     gain = ctx_now - fresh
-    spend = spend_metrics([(c[0], c[1], W["read"] * c[2] + W["w1h"] * c[3] + W["w5m"] * c[4]
-                            + W["in"] * c[5] + W["out"] * c[6], c[8] if len(c) > 8 else None)
+    spend = spend_metrics([(c[0], c[1], weighted_cost(c[5], c[2], c[6], c[3], c[4]),
+                            c[8] if len(c) > 8 else None)
                            for c in calls], first_in_window)
     return {
         **spend, "calls_per_day": round(len(calls) / max(days, 1 / 24), 1),
