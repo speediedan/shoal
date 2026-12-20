@@ -40,7 +40,7 @@ class Snapshot(unittest.TestCase):
         self.root = Path(tmp.name)
         env = {"SHOAL_DATA_ROOT": tmp.name, "SHOAL_LEDGER_DIR": tmp.name, "SHOAL_SERVER": "host-a",
                "SHOAL_CONFIG": str(self.root / "host.toml"), "SHOAL_CODEX_HOME": str(self.root / "codex"),
-               "SHOAL_MUSE_DATA": str(self.root / "muse"), "GEMINI_CLI_HOME": tmp.name,
+               "SHOAL_MUSE_DATA": str(self.root / "muse"),
                "OPENCODE_DB": str(self.root / "opencode.db"), "XDG_CONFIG_HOME": tmp.name}
         for guard in (patch.dict(os.environ, env),
                       patch.object(cost, "claude_dirs", return_value=[str(self.root / "claude")]),
@@ -87,7 +87,6 @@ class Snapshot(unittest.TestCase):
     def test_snapshot_includes_available_harness_usage_and_unknowns(self):
         codex = "a0000000-0000-4000-8000-000000000001"
         muse = "b0000000-0000-4000-8000-000000000002"
-        gemini = "c0000000-0000-4000-8000-000000000003"
         opencode = "ses_0123456789"
         roles = [Role("a", "codex", session=codex), Role("b", "muse", session=muse),
                  Role("c", "opencode", session=opencode), Role("d", "codex", session="missing"),
@@ -109,10 +108,6 @@ class Snapshot(unittest.TestCase):
                            "tool_calls": [{"name": "bash", "args": '{"command":"shoal show"}'}]})]
         write(self.root / "muse" / "2026" / "01" / "10" / muse / "session.jsonl", [
             {"retained_frame": True, "children": [{"record_json": json.dumps(r)} for r in muse_records]}])
-        write(self.root / ".gemini" / "tmp" / "fixture" / "chats" / f"session-test-{gemini[:8]}.jsonl", [
-            {"sessionId": gemini, "startTime": START.isoformat()},
-            {"type": "gemini", "id": "reply", "timestamp": START.isoformat(),
-             "tokens": {"input": 1000, "total": 1500}, "toolCalls": [{"name": "run_shell_command", "args": {"command": "gh status"}}]}])
         with sqlite3.connect(os.environ["OPENCODE_DB"]) as db:
             db.executescript("CREATE TABLE session_v2(id); CREATE TABLE session_message(id, session_id, type, time_created, data);"
                              "CREATE TABLE session_part(message_id, session_id, type, data);")
@@ -128,20 +123,26 @@ class Snapshot(unittest.TestCase):
         doc = json.loads(Path(path).read_text())
         self.assertEqual(doc["v"], 3)
         rows = {r["harness"]: r for r in doc["sessions"] if r["measured"]}
-        self.assertEqual(set(rows), {"claude", "codex", "muse", "opencode", "google"})
-        for provider in ("codex", "muse", "opencode", "google"):
+        self.assertEqual(set(rows), {"claude", "codex", "muse", "opencode"})
+        for provider in ("codex", "muse", "opencode"):
             row = rows[provider]
             self.assertEqual((row["calls"], row["calls_per_hour"], row["cost_per_call_k"], row["first_ctx_k"]), (1, 1, 1.5, 1))
             self.assertEqual(row["unit"], "tokens")
         self.assertEqual(rows["codex"]["by_tool"]["shoal next"], 1)
         self.assertEqual(rows["opencode"]["by_tool"]["sleep"], 1)
-        self.assertEqual(rows["google"]["by_tool"]["gh"], 1)
         self.assertEqual(rows["muse"]["by_tool"]["shoal show"], 1)
         [child] = [r for r in doc["sessions"] if r["kind"] == "subagent"]
         self.assertEqual((child["shoal"], child["slug"], child["first_ctx_k"]), ("alpha", "e", None))
         [missing] = [r for r in doc["sessions"] if not r["measured"]]
         self.assertEqual(missing["slug"], "d")
         self.assertNotIn("cost_per_call_k", missing)
+        # the same sessions a day later: their stores are readable and hold nothing for that day, so they were idle
+        path = cost.write_snapshot(START.date() + dt.timedelta(days=1), spec=spec)
+        self.assertEqual([r["slug"] for r in json.loads(Path(path).read_text())["sessions"]], ["d"])
+        for old in (self.root / "codex" / "sessions").rglob("*.jsonl"):
+            os.utime(old, (START.timestamp(), START.timestamp()))
+        path = cost.write_snapshot(START.date() + dt.timedelta(days=2), spec=spec)
+        self.assertEqual([r["slug"] for r in json.loads(Path(path).read_text())["sessions"]], ["d"])
 
     def test_opencode_v1_counts_each_step_once(self):
         session = "ses_0123456789"

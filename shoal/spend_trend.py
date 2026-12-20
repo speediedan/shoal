@@ -15,6 +15,7 @@ from context_cost import TOOL_CLASSES, WEIGHTS, _slug
 DAYS = 8
 CREEP_PCT = 25
 HOUR_PCT = 50
+SHARE_POINTS = 5  # a coordination share also grows by this much of the role's cost: 0.3% to 0.6% is no news
 MIN_HISTORY = 3
 METRICS = ("cost_per_hour_m", "calls_per_hour", "cost_per_call_k", "first_ctx_k", "one_tool_share")
 COORDINATION = tuple(label for label, _, _, coordination in TOOL_CLASSES if coordination)
@@ -144,7 +145,11 @@ def increases(role: dict, pct: float = CREEP_PCT) -> list[tuple]:
                   ("first context k", now["first_ctx_k"], base["first_ctx_k"], "first_ctx_k", pct)]
     if now.get("by_tool") is not None and base.get("by_tool") is not None:
         candidates += [(f"{label} share %", now["by_tool"][label] * 100, base["by_tool"][label] * 100, "by_tool", pct)
-                       for label in COORDINATION]
+                       for label in COORDINATION
+                       if now["by_tool"][label] - base["by_tool"][label] >= SHARE_POINTS / 100]
+        whole = [sum(d["by_tool"][label] for label in COORDINATION) * 100 for d in (now, base)]
+        if len(candidates) == 3 and whole[0] - whole[1] >= SHARE_POINTS:  # spread over several commands
+            candidates.append(("coordination share %", *whole, "by_tool", pct))
     return [(label, value, middle) for label, value, middle, key, limit in candidates
             if samples[key] >= MIN_HISTORY and value is not None and middle is not None
             and value > middle * (1 + limit / 100)]
@@ -157,8 +162,12 @@ def alert(role: dict, pct: float = CREEP_PCT) -> str:
     now, base = role["current"], role["median"]
     calls, old_calls = now["calls_per_hour"], base["calls_per_hour"]
     cost, old_cost = now["cost_per_call_k"], base["cost_per_call_k"]
-    flat_cost = abs(cost - old_cost) <= old_cost * pct / 100
-    kind = "more work" if calls > old_calls and flat_cost else "dearer work"
+    if cost > old_cost * (1 + pct / 100):
+        kind = "dearer work"
+    elif any(label == "M/hour" for label, _, _ in drivers):
+        kind = "more work"
+    else:
+        kind = "same cost per call, spent differently"
     detail = ", ".join(f"{label} {value:.4g} vs {middle:.4g}" for label, value, middle in drivers)
     return (f"{role['slug']}@{role['shoal']} ({role['harness']}, {role['unit']}): {kind}, {detail}. "
             f"Calls/hour {calls:.4g} vs {old_calls:.4g}, k/call {cost:.4g} vs {old_cost:.4g}.")

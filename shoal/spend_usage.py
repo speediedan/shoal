@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import glob
 import json
 import os
 import sqlite3
@@ -11,7 +10,7 @@ from contextlib import closing
 
 from context_cost import spend_metrics, tool_class
 
-PROVIDERS = ("codex", "muse", "opencode", "google")
+PROVIDERS = ("codex", "muse", "opencode", "google")  # google has no per-call reader yet: always listed as unmeasured
 
 
 def _object(value) -> dict:
@@ -181,89 +180,27 @@ def _opencode_call(stamp, usage, tools):
     return (t, context, total, tools) if total else None
 
 
-def _google_chat(path):
-    """The session header and message stream for a current journal or its legacy JSON form."""
-    if path.endswith(".json"):
-        try:
-            with open(path, errors="replace") as fh:
-                doc = _object(json.load(fh))
-        except (OSError, ValueError):
-            return {}, iter(())
-        return doc, iter(doc.get("messages") or [])
-    records = _records(path)
-    return next(records, {}), records
-
-
-def _google(path, session):
-    doc, records = _google_chat(path)
-    if doc.get("sessionId") != session:
-        return
-    if (t := _time(doc.get("startTime"))) is not None:
-        yield t, None, None, None
-    replies = {}
-    for d in records:
-        d = _object(d)
-        mid = d.get("id")
-        if d.get("type") == "gemini" and mid:
-            replies[mid] = d
-        elif d.get("type") == "message_update" and mid in replies:
-            replies[mid].update(_object(d.get("updates")))
-        elif (t := _time(d.get("timestamp"))) is not None:
-            yield t, None, None, None
-    for d in replies.values():
-        t = _time(d.get("timestamp"))
-        usage = d.get("tokens")
-        total = _count(usage, "total")
-        if t is not None and total:
-            tools = tuple(tool_class(str(b.get("name") or ""), _object(b.get("args")))
-                          for b in map(_object, d.get("toolCalls") or ()))
-            yield t, _count(usage, "input"), total, tools
-
-
-def _google_paths(since, until):
-    """Gemini CLI sessions live outside Shoal's role roster. Discover their ids from the chat headers."""
-    root = os.path.join(os.environ.get("GEMINI_CLI_HOME") or os.path.expanduser("~"), ".gemini", "tmp")
-    paths = set(glob.glob(os.path.join(root, "*", "chats", "session-*.json*")))
-    out = {}
-    for path in sorted(paths):
-        if path.endswith(".json") and path + "l" in paths:
-            continue  # the migrated journal includes the legacy file's messages
-        try:
-            if os.path.getmtime(path) < since.timestamp():
-                continue
-        except OSError:
-            continue
-        doc, records = _google_chat(path)
-        if path.endswith(".jsonl"):
-            records.close()
-        session = doc.get("sessionId")
-        start = _time(doc.get("startTime"))
-        if isinstance(session, str) and session and (start is None or start < until):
-            out.setdefault(session, []).append(path)
-    return out
-
-
-def _usage(harness, session, since, until, google_paths):
+def _usage(harness, session, since, until):
     from reconcile import transcript
     if harness in ("codex", "muse"):
         path = transcript(harness, session)
-        if path and os.path.getmtime(path) >= since.timestamp():
+        if path and os.path.getmtime(path) < since.timestamp():
+            yield _time(os.path.getmtime(path)), None, None, None  # unread: its last record is before the window
+        elif path:
             yield from (_codex(path) if harness == "codex" else _muse(path))
     elif harness == "opencode":
         yield from _opencode(session, since, until)
-    elif harness == "google":
-        for path in google_paths:
-            yield from _google(path, session)
 
 
 def sessions(groups, since, until) -> list[dict]:
-    """Tracked local sessions with measured usage in the window, or an explicit unmeasured row."""
+    """Tracked local sessions with measured usage in the window, or an explicit unmeasured row. A session whose
+    records all lie outside the window was idle that day and is left out."""
     from roles import is_local
     from standalone import load_standalone
     owners = {}
     for spec in groups.values():
         for role in spec.roles:
-            harness = "google" if role.ecosystem == "gemini" else role.ecosystem
+            harness = role.ecosystem
             if harness not in PROVIDERS or not is_local(role, spec):
                 continue
             sessions = {role.session} if role.session else set()
@@ -278,28 +215,27 @@ def sessions(groups, since, until) -> list[dict]:
     for entry in load_standalone(raw=True):
         harness = entry.get("harness")
         session = entry.get("session")
-        if harness == "gemini":
-            harness = "google"
         if session and harness in PROVIDERS and not entry.get("host"):
             owners.setdefault((harness, session), {"name": entry.get("label") or session[:8], "kind": "standalone"})
-
-    google = _google_paths(since, until)
-    for session in google:
-        owners.setdefault(("google", session), {"name": session[:8], "kind": "standalone"})
 
     rows = []
     for (harness, session), owner in sorted(owners.items()):
         calls = []
         first = True
+        seen = active = False
         try:
-            for record in _usage(harness, session, since, until, google.get(session, ())):
+            for record in _usage(harness, session, since, until):
                 t, _, tokens, _ = record
+                seen = True
+                active = active or since <= t < until
                 if t < since:
                     first = False
                 elif t < until and tokens is not None:
                     calls.append(record)
         except OSError:
             pass  # a session can be pruned between finding its store and reading it
+        if seen and not active:
+            continue
         calls.sort(key=lambda c: c[0])
         row = {"id": session, "harness": harness, "unit": "tokens", "measured": bool(calls), **owner}
         if calls:

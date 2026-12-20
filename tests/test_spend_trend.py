@@ -95,6 +95,19 @@ class Check(HealthFixture):
         self.assertIn("more work", note["text"])
         self.assertIn("Calls/hour 10 vs 5", note["text"])
 
+    def test_small_shares_are_silent_and_the_label_follows_the_cost(self):
+        def shares(**kw):
+            return {label: kw.get(label.split()[-1].replace("/", "_"), 0) for label, *_ in context_cost.TOOL_CLASSES}
+        for i in (1, 2, 3):
+            self.snapshot(i, by_tool=shares(next=0.003, msg=0.01, other=0.987))
+        self.snapshot(0, by_tool=shares(next=0.006, msg=0.04, other=0.954))
+        self.assertEqual(spend_trend.alert(spend_trend.trend(last=DAY)["roles"][0]), "")
+        self.snapshot(0, by_tool=shares(next=0.04, msg=0.05, other=0.91), spend_tokens=80_000)
+        text = spend_trend.alert(spend_trend.trend(last=DAY)["roles"][0])
+        self.assertIn("coordination share % 9 vs 1.3", text)
+        self.assertIn("same cost per call", text)
+        self.assertNotIn("dearer", text)
+
     def test_custom_creep_threshold_and_rolling_seven_days(self):
         for i in (1, 2, 7):
             self.snapshot(i)

@@ -251,10 +251,9 @@ The first health run on each host after midnight UTC writes yesterday's v3 snaps
 `<data_root>/_context/<server>-<YYYY-MM-DD>.json` (`features.health.context_snapshot`, default on; `context-report
 --snapshot` by hand). Daily snapshots keep even one-call sessions and include Claude subagent spend under the parent role.
 The fresh-context metric uses main sessions. For tracked roles and saved local seats, the snapshot also reads Codex
-rollout usage, Muse completed-model events and OpenCode's message store. Gemini CLI sessions are discovered from the
-local chat store. Where there is no
-usable per-call record in the window, the session is listed as **not measured**. Native counts are labeled as raw
-tokens. Claude's rates use its cost weights.
+rollout usage, Muse completed-model events and OpenCode's message store. Where there is no usable per-call record in
+the window, the session is listed as **not measured**; one whose records all lie outside it was idle and is left
+out. Native counts are labeled as raw tokens. Claude's rates use its cost weights.
 
 `shoal context-report --trend [--days 8] [--json]` reads completed snapshots from the local data root and shows each
 host and day's M per hour, calls per hour, k per call, median first context and tool shares by harness. An active
@@ -266,10 +265,10 @@ After yesterday's snapshot, `features.health.spend_check` (default on) checks ea
 previous seven calendar days. Each metric needs three measured baseline days. A note is due if k per call, first
 context, or a SHOAL coordination share increases by more than `features.health.spend_creep_pct` (default 25%), or
 M per hour rises by more than 50%. The coordination shares cover `next`, `queue`, `msg`, `show`, `claim`, `release`
-and `job`/`pool`. A positive share after a measured zero median counts as an increase. The note says **more work**
-if calls per active hour rose and cost per call stayed within the configured percentage of its median. Otherwise it
-says **dearer work**. All crossings fit in one host-day note to the first operator seat, read when the seat next checks
-its mail.
+and `job`/`pool`, each one alone or else all together, and a share must also grow by at least 5 points of the role's
+cost. The note says **dearer work** if cost per call is over its limit, **more work** if only the hourly cost is, and
+otherwise names what changed at the same cost per call. All crossings fit in one host-day note to the first operator
+seat, read when the seat next checks its mail.
 
 Two regimes were measured (2026-10-22):
 - **A busy interactive session** pays 70 to 80% of its cost in warm reads, a tenth of its context on every call. A handover
