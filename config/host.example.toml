@@ -321,6 +321,13 @@
 # [claude_mcp.servers]
 # <short name> = "https://<connector host>/*"
 
+# MCP servers shoal may switch on and off for Google Antigravity (`agy`) roles (`shoal mcp add|drop|list`).
+# Because `agy` keeps MCP state per home in `<home>/.gemini/config/mcp_config.json`, a server stays on for that
+# home only while some role holds it and goes off when none does or every hold expires. Only names listed here
+# are ever touched; any other server in the file is left alone. Empty or unset: the feature is off.
+# [agy_mcp]
+# managed = ["<server>"]
+
 # The memory limit shared by every Claude session of this host's daemon services and the commands they run inline
 # (`shoal-claude.slice`, written by `shoal claude-daemon install`; run it again after a change). At the limit the kernel
 # kills the largest process, so leave the sessions (about 0.25 GiB each) plenty of room. Default 25% of the host's

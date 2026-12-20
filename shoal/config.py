@@ -420,6 +420,25 @@ def claude_mcp(name: str, extra: tuple[str, ...] | list[str] = (), resolve: bool
     return list(dict.fromkeys(y for x in out for y in short.get(x, [x])))
 
 
+def agy_mcp_managed() -> list[str]:
+    """`[agy_mcp] managed` in the host config: MCP server names shoal may switch on and off for Google Antigravity
+    roles (`shoal/agy_mcp.py`). Any other server in `<home>/.gemini/config/mcp_config.json` is never touched.
+    Empty or unset: the feature is off."""
+    v = file_values().get("agy_mcp")
+    raw = v.get("managed") if isinstance(v, dict) else None
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _warn("agy_mcp:managed", "[agy_mcp] managed is not a list: feature is off")
+        return []
+    out: list[str] = []
+    for x in raw:
+        s = str(x).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
 CLAUDE_SLICE_MAX = "25%"
 
 

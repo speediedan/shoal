@@ -44,7 +44,22 @@ def base(slug: str) -> list[str] | None:
 
 
 def at_launch(spec, role, led=None) -> tuple[str, ...]:
-    """What a launch of the role adds to its host's list; () when the ledger cannot be read (a launch never fails on it)."""
+    """What a launch of the role adds to its host's list; () when the ledger cannot be read (a launch never fails on it).
+
+    For a Google role with `[agy_mcp] managed` set, refreshes its host-local holds from the ledger and syncs so an add
+    written on another host (or by the operator with `--by`) takes effect at launch; still returns ()."""
+    if role.ecosystem == "google":
+        if not config.agy_mcp_managed():
+            return ()
+        from ledger import Ledger, View
+        import agy_mcp
+        try:
+            led = led or Ledger(spec.sid, root=spec.ledger_dir or None, sync=False)
+            agy_mcp.set_holds(spec.sid, role.slug, held(View(led, spec), role.slug), role.account)
+            agy_mcp.sync()
+        except Exception as exc:  # noqa: BLE001
+            print(f"  WARNING: the MCP servers {role.slug} added could not be refreshed ({str(exc)[:120]})")
+        return ()
     if role.ecosystem != "claude" or base(role.slug) is None:
         return ()
     from ledger import Ledger, View
@@ -68,7 +83,17 @@ def _until(d: dict) -> str:
 
 
 def brief_line(role, sid: str) -> str:
-    """For the brief of a Claude role with a list: what it has, what it can add, and how. "" for any other role."""
+    """For the brief of a Claude role with a list, or a Google role with managed servers: what it has, what it can add,
+    and how. "" for any other role."""
+    if role.ecosystem == "google":
+        managed = config.agy_mcp_managed()
+        if not managed:
+            return ""
+        return (f"\n\nMCP SERVERS: {', '.join(managed)} are off unless added (while on, every session on this home sees "
+                f"their tools). If your work needs one, add it: `{config.cli()} mcp add <name> --shoal {sid} "
+                f"--slug {role.slug} --why \"<for what>\" --for <n>h` (default {DEFAULT_H:g} h, or `--keep` for a "
+                f"standing duty). It counts from your next turn (end this turn with a short wait if you need it now). "
+                f"`mcp drop <name>` when done.\n")
     own = base(role.slug) if role.ecosystem == "claude" else None
     if own is None:
         return ""
@@ -83,7 +108,17 @@ def brief_line(role, sid: str) -> str:
 
 
 def lines(view, role, sid: str) -> list[str]:
-    """For `next`: what waits for a restart, and what the role holds beyond its host's list."""
+    """For `next`: what waits for a restart (Claude), and what the role holds beyond its host's list."""
+    if role is not None and role.ecosystem == "google":
+        managed = config.agy_mcp_managed()
+        if not managed:
+            return []
+        have = held(view, role.slug)  # the ones off are named once, in the brief: not at every wake
+        if not have:
+            return []
+        on = [f"{n} ({_until(d)}: {d.get('why', '')})" for n, d in sorted(have.items())]
+        return [f"MCP SERVERS you added (on for this host from the turn after the add): {'; '.join(on)}. Done with one: "
+                f"`{config.cli()} mcp drop <name> --shoal {sid} --slug {role.slug}`"]
     if role is None or role.ecosystem != "claude" or base(role.slug) is None:
         return []
     have, wait = held(view, role.slug), pending(view, role)
@@ -97,6 +132,84 @@ def lines(view, role, sid: str) -> list[str]:
         out.append(f"MCP SERVERS you added: {'; '.join(on)}. Done with one: `{config.cli()} mcp drop <name> --shoal {sid} "
                    f"--slug {role.slug}`")
     return out
+
+
+def _cmd_mcp_google(a, spec, role, led, view, caller: str) -> int:
+    from ledger import SYSTEM_WRITER, LedgerError
+    from roles import host_of, is_local
+    managed = config.agy_mcp_managed()
+    if not managed:
+        print(f"{role.slug}: this host manages no MCP servers for Google roles ([agy_mcp] managed is unset): "
+              f"there is nothing to add or drop")
+        return 0
+    have = held(view, role.slug)
+    if a.what == "list":
+        if a.json:
+            print(json.dumps({"managed": managed, "added": have, "pending": [], "available": managed}))
+            return 0
+        print(f"{role.slug}: managed MCP servers (off unless added): {', '.join(managed)}")
+        for n, d in sorted(have.items()):
+            print(f"  added: {n} ({_until(d)}): {d.get('why', '')}")
+        print(f"  can be added: {', '.join(n for n in managed if n not in have) or 'none'}")
+        return 0
+    names = list(dict.fromkeys(n.strip() for n in ",".join(a.names).split(",") if n.strip()))
+    if not names:
+        print("ERROR: name a server (`shoal mcp list` shows them)")
+        return 2
+    now, new = _now(), dict(have)
+    local = is_local(role, spec)
+    where = host_of(role, spec)
+    if a.what == "drop":
+        gone = [n for n in names if new.pop(n, None) is not None]
+        miss = [n for n in names if n not in gone]
+        if miss:
+            print(f"not added by {role.slug}, so nothing to drop: {', '.join(miss)}")
+        if not gone:
+            return 2
+        if local:
+            said = f"dropped {', '.join(gone)}: off for this host from the next turn once no other role holds it"
+        else:
+            said = f"dropped {', '.join(gone)}: {role.slug} runs on {where}, so the switch follows at that role's next launch"
+    else:
+        bad = [n for n in names if n not in managed]
+        if bad:
+            print(f"ERROR: this host manages no Google MCP server {', '.join(map(repr, bad))}; it manages "
+                  f"{', '.join(managed)} ([agy_mcp] managed in the host config)")
+            return 2
+        why = " ".join(a.why.split())
+        if not why:
+            print("ERROR: --why: say what the server is needed for (the next session and the operator read it)")
+            return 2
+        try:
+            until = "" if a.keep else maintenance.parse_until("+" + a.hours.lstrip("+"))
+        except ValueError:
+            print(f"ERROR: --for {a.hours!r}: give a time such as 6h or 90m")
+            return 2
+        for n in names:
+            new[n] = {"until": until, "why": why[:300], "at": now, "session": (have.get(n) or {}).get("session", role.session)}
+        if local:
+            end_txt = f"it goes off at {until}" if until else "it stays on until dropped"
+            said = (f"added {', '.join(names)} ({_until(new[names[0]])}): on for this host from your next turn: "
+                    f"end this turn with a short wait if you need it now; `mcp drop {', '.join(names)}` when done, "
+                    f"or {end_txt}")
+        else:
+            said = (f"added {', '.join(names)} ({_until(new[names[0]])}): {role.slug} runs on {where}, "
+                    f"so the switch follows at that role's next launch")
+    if a.dry_run:
+        print(f"[dry-run] {said}")
+        return 0
+    try:
+        led.append(SYSTEM_WRITER, "system", event=EVENT, role=role.slug, servers=new, set_by=a.by or caller or role.slug,
+                   note=f"{a.what} {','.join(names)}")
+    except LedgerError as exc:
+        print(f"ERROR: {exc}")
+        return 4
+    if local:
+        import agy_mcp
+        agy_mcp.set_holds(spec.sid, role.slug, new, role.account)
+        agy_mcp.sync(now)
+    print(said)
+    return 0
 
 
 def cmd_mcp(a) -> int:
@@ -119,6 +232,8 @@ def cmd_mcp(a) -> int:
         print(f"ERROR: {exc}")
         return 4
     view = View(led, spec)
+    if role.ecosystem == "google":
+        return _cmd_mcp_google(a, spec, role, led, view, caller)
     own, have = base(role.slug), held(view, role.slug)
     if role.ecosystem != "claude" or own is None:
         print(f"{role.slug}: " + (f"a {role.ecosystem} session is not limited by shoal" if role.ecosystem != "claude" else
@@ -187,7 +302,7 @@ def cmd_mcp(a) -> int:
 
 
 def add_parser(sub) -> None:
-    p = sub.add_parser("mcp", help="the MCP servers of a Claude role: list them, add one its host leaves out, drop it")
+    p = sub.add_parser("mcp", help="the MCP servers of a Claude or Google role: list, add or drop them")
     p.add_argument("what", choices=["list", "add", "drop"])
     p.add_argument("names", nargs="*", help="server names, as `mcp list` prints them")
     config.add_id_arg(p, required=True)

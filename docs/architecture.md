@@ -2098,6 +2098,21 @@ must meet its contract, and a deferral holds it. The launch adds what is held th
 that comes or a longer time restarts nobody. `next` shows what is pending and what is held. A role changes its own only,
 and a standalone seat's list stays in the host config.
 
+For Google Antigravity (`agy`) roles (`shoal/agy_mcp.py`), `agy` has no per-process MCP switch: every session on one
+home reads `<home>/.gemini/config/mcp_config.json`. `[agy_mcp] managed` in the host config lists the server names shoal
+may switch; any other server in the file is never touched, and an empty or unset list disables the feature. Holds live
+in `<agy state root>/mcp-holds.json` (locked with `fcntl.flock` on `mcp-holds.lock`), keyed by `<shoal id>/<role>` with
+`servers`, `account` and `at`. `set_holds` replaces a role's entry; `sync` drops expired holds and empty entries, then
+calls `agy mcp enable` or `agy mcp disable` (with that account's `turn_env`) only when a managed server's state in the
+JSON file differs. It never raises: any failure prints a one-line warning to stderr. No restart is ever requested for a
+Google role because every turn is a new `agy` process. `shoal mcp add|drop` writes the same `mcp-servers` ledger event
+and, for a local role, calls `set_holds` and `sync` at once (for a remote role, the switch follows at its next launch);
+launching a Google role refreshes its entry from the ledger via `mcp_servers.at_launch` and syncs, and
+`agy_harness.start_run` calls `agy_mcp.sync()` (file only, no ledger read) before spawning every turn so lapsed holds go
+off before the next process starts. A managed server is shoal's to switch: one turned on by hand, with no hold, goes
+off at the next Google turn on that home (add a hold with `shoal mcp add ... --by <label>` instead). `next` names only the
+servers the role holds; the brief names the rest once.
+
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on
 2026-12-03 by a research role whose handover at its fixed limit could land inside a decide-and-submit window, and
@@ -2235,6 +2250,7 @@ generic default.
 | `[google] remote_control` | `SHOAL_AGY_REMOTE_CONTROL` | `true`: pass `--remote-control` when attaching an interactive `agy` client (headless turns never pass it); `false` or `0` omits it ([`google.md`](google.md)) |
 | `[claude_mcp.servers] <short name>` | (file only) | none: a name for a server known by URL only, for the lists and for `shoal mcp add` |
 | `[claude_mcp] default`, `[claude_mcp.sessions] <slug or label>` | (file only) | none: the MCP servers a Claude session shoal starts may load, by name or URL pattern; `"all"` for every one (section 7, "MCP servers of a session") |
+| `[agy_mcp] managed` | (file only) | none: MCP server names shoal may switch on and off for Google Antigravity roles (`shoal/agy_mcp.py`); empty or unset turns the feature off |
 
 **Provider accounts** (`shoal/accounts.py`). An account is a way to run one provider's CLI: the same CLI with an
 environment overlay (`[accounts.claude-2] provider = "claude"`, `env = { CLAUDE_CONFIG_DIR = "~/.claude-2" }`). Every

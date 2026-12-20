@@ -428,6 +428,11 @@ def start_run(session: str, repo_dir: str, prompt: str, model: str = "", effort:
     if effort:
         argv += ["--effort", effort]
     from backends import spawn_detached
+    try:
+        import agy_mcp
+        agy_mcp.sync()
+    except Exception as exc:  # noqa: BLE001 - a turn always starts
+        print(f"shoal agy_mcp: warning: {str(exc)[:140]}", file=sys.stderr)
     log = open(os.path.join(d, "runner.log"), "a")
     try:
         spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
