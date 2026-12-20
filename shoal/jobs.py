@@ -902,6 +902,23 @@ def new_alerts(sid: str, unit: str, meta: dict, alerts: list[dict]) -> list[dict
     return [x for x in alerts if x["n"] > seen]
 
 
+def stalled_since(sid: str, slug: str, ref: str) -> str:
+    """When the job `ref` of role `slug` went silent, as its newest alert says ("" when that is no stall, when it has
+    none, or when nothing can be read). A job that writes again keeps its stall alert as the newest one until the next
+    alert: the cost is one look by its role at the rescan it set itself."""
+    unit = ref.removesuffix(".service") if ref.startswith("shoal-") else find_unit(sid, slug, ref)
+    try:
+        with open(paths(sid, unit)["meta"]) as fh:
+            meta = json.load(fh)
+        if not isinstance(meta, dict) or not (meta.get("alert") or {}).get("stall_min"):
+            return ""
+        host = job_host(sid, unit)
+        alerts = job_alerts(sid, unit, meta, remote_state_cached(host, unit) if host else None)
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return str(alerts[-1].get("ts", "")) if alerts and alerts[-1].get("kind") == "stall" else ""
+
+
 def alert_text(rec: dict) -> str:
     """One alert as words."""
     if rec.get("kind") == "stall":

@@ -48,6 +48,35 @@ class WaitProven(unittest.TestCase):
             with patch.object(providers, "resolve", return_value=(answer, "x")):
                 self.assertEqual(state.wait_proven(SPEC, View(), "role", st)[0], proven, answer)
 
+    def test_a_job_whose_newest_alert_is_a_stall_does_not_prove_the_wait(self):
+        import json
+        import tempfile
+        import jobs
+        st = {"state": "waiting", "sub": "research-proto", "target": "job:example", "ts": ago(45)}
+        stall = {"n": 2, "ts": ago(50), "kind": "stall", "idle_min": 12.0}
+        match = {"n": 1, "ts": ago(60), "kind": "match", "count": 1, "line": "x"}
+        with tempfile.TemporaryDirectory() as d:
+            meta = os.path.join(d, "meta")
+            for host in ("", "hostb"):
+                for spec, alerts, proven in (({"stall_min": 12}, [match, stall], False),
+                                             ({"stall_min": 12}, [stall, dict(match, n=3)], True),
+                                             ({"stall_min": 12}, [], True), ({"re": "x"}, [match], True), (None, [], True)):
+                    with open(meta, "w") as fh:
+                        json.dump({"alert": spec} if spec else {}, fh)
+                    remote = {"alerts": alerts} if host else {}
+                    with patch.object(providers, "resolve", return_value=(True, "active")), \
+                            patch.object(jobs, "paths", return_value={"meta": meta}), \
+                            patch.object(jobs, "find_unit", return_value="shoal-example-role-example"), \
+                            patch.object(jobs, "job_host", return_value=host), \
+                            patch.object(jobs, "remote_state_cached", return_value=remote), \
+                            patch.object(jobs, "host_paths", return_value={"alert": "a"}), \
+                            patch.object(jobs, "read_alerts", return_value=alerts):
+                        ok, why = state.wait_proven(SPEC, View(), "role", st)
+                        self.assertEqual(ok, proven, (host, spec, alerts, why))
+                        if not proven:
+                            self.assertIn("silent", why)
+                        self.assertIs(state.wait_proven(SPEC, View(), "role", st, None, True)[0], proven)
+
     def test_a_user_wait_is_proven_while_its_ask_is_open_and_unanswered(self):
         st = {"state": "waiting", "sub": "user-auth", "ts": ago(300)}
         self.assertTrue(state.wait_proven(SPEC, View(), "role", st, {"asks": ["Merge it?"]})[0])

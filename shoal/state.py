@@ -234,7 +234,9 @@ def wait_proven(spec, view, slug: str, st: dict, q: dict | None = None, pending=
     pending (`pending` when the caller already asked). A user wait is proven while its ask is open in the role's latest
     queue and the maintainer has not written to it since: the answer, or the return from offline, wakes it. Unknown is
     never proven. Past `features.waitdiscipline.proven_max_min` (PROVEN_MAX_MIN) since the wait was written nothing
-    is proven, so even a sound wait is looked at once a day. Measured 2026-11-10: 178 rescans passed in 21 days, 87 on
+    is proven, so even a sound wait is looked at once a day. A job whose newest alert is a stall proves nothing: its unit
+    stays active while it hangs (measured 2026-12-20: a role meant to restart two silent captures at its rescan, which
+    the active units proved, and both hung for an hour). Measured 2026-11-10: 178 rescans passed in 21 days, 87 on
     CI or research waits with a pending target and 77 on user waits with the ask still open, each a model turn that
     wrote the same wait again."""
     cfg = wait_discipline(spec)
@@ -268,6 +270,11 @@ def wait_proven(spec, view, slug: str, st: dict, q: dict | None = None, pending=
         pending, why = providers.resolve(target, slug, spec.sid, upstream=(sub == "upstream"))
     else:
         why = "pending"
+    if pending is True and target.startswith("job:"):
+        import jobs
+        quiet = jobs.stalled_since(spec.sid, slug, target[len("job:"):])
+        if quiet:
+            return False, f"{target} is active but silent: its stall alert of {quiet} is its newest"
     return pending is True, (f"{target} {why}" if pending is True else why)
 
 
