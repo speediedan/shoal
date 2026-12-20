@@ -2034,15 +2034,18 @@ nothing. Without this, a role whose fresh sessions already started past `context
 `time:` target was handed over by each new session in turn (measured 2026-12-15: starts of 185k to 258k, five restarts of
 one role in an hour). Until a first turn has been measured, `context_sleep_k` applies alone.
 
-**Compaction window** (`config.claude_compact_k`, `context.compaction_k`). Claude Code compacts a conversation by itself
+**Compaction window** (`config.claude_compact_k`, `config.google_compact_k`, `context.compaction_k`). Claude Code compacts a conversation by itself
 about 33k below its auto-compact window. A client update on 2026-12-14 took the default window from 1M to 400k, so
 sessions compacted near 367k: a 400k handover limit never fired, and a start doc was not refreshed for as long as its
 role ran (measured: 15 compactions of one session in a day, none in the three weeks before). `ClaudeBackend.create` now
 passes `--autocompact` with `[handover] claude_compact_k` (600k), so compaction is the safety net for one very long turn
 and the handover comes first. Claude records the option with the job and every wake reuses it. A resume that names an
 option starts a copy of the session instead, so a session that is already running gets the window only at its next
-restart. A client too old for the option is started without it. `shoal doctor --spec` warns about a Claude role whose limit is
-at or above the compaction point. A deferral may still run past that point (`context_defer_k`), and is then compacted.
+restart. A client too old for the option is started without it. For Google Antigravity (`google`, 512k context window,
+[`google.md`](google.md)), each turn sets `AGY_CLI_AUTO_COMPACT_OVERRIDE` from `[handover] google_compact_k` (480k
+default; 0 leaves the CLI default), and `context.tokens` reads per-call `input_tokens + cache_read_tokens` from
+`transcript.jsonl`. `shoal doctor --spec` warns about any Claude or Google role whose handover limit is at or above its
+compaction point. A deferral may still run past that point (`context_defer_k`), and is then compacted.
 
 **MCP servers of a session** (`config.claude_mcp`, `backends.claude_mcp_flags`). A background Claude session announces the
 tool names and instructions of every MCP server again each time it is resumed, and a role is resumed at every wake: 10k to
@@ -2200,6 +2203,7 @@ generic default.
 | `[standby] seat`, `primary`, `brief`, `also_ssh`, and the limits above | (file only) | none: this host is nobody's standby. `seat` is a saved seat here, `primary` is `<label>@<host>` with a route in `[hosts]` |
 | `[handover] standalone_k`, `operator_k` | (file only) | 300 each: a saved standalone seat's context handover limit in thousands of tokens, and an operator seat's (a label in `[offline] operator_seats`); a seat's own `ui handover --k` wins ([`handover.md`](handover.md)) |
 | `[handover] claude_compact_k` | (file only) | 600: the auto-compact window, in thousands of tokens, of every Claude session shoal starts (`claude --autocompact`); 0 leaves Claude Code's own (section 7, "Compaction window") |
+| `[handover] google_compact_k` | (file only) | 480: the auto-compact threshold, in thousands of tokens, passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE` to every Google Antigravity turn; 0 leaves the CLI default (section 7, "Compaction window") |
 | `[claude_mcp.servers] <short name>` | (file only) | none: a name for a server known by URL only, for the lists and for `shoal mcp add` |
 | `[claude_mcp] default`, `[claude_mcp.sessions] <slug or label>` | (file only) | none: the MCP servers a Claude session shoal starts may load, by name or URL pattern; `"all"` for every one (section 7, "MCP servers of a session") |
 
@@ -2209,7 +2213,8 @@ provider keeps an implicit default account, named after it and recorded as empty
 as before, call for call. SHOAL never inspects or syncs what sits behind an account and enforces no provider limit: a
 launch on an account that is not signed in fails with the provider's message. It needs one fact per provider, where an
 account keeps its state (`accounts.HOME_VARS`: Claude's `CLAUDE_CONFIG_DIR`, default `~/.claude`; Codex's `CODEX_HOME`,
-default `~/.codex`).
+default `~/.codex`; and `accounts.STATE_SUBDIRS`: Google Antigravity's `~/.gemini/antigravity-cli`, where a second
+account sets `HOME`).
 - **Where it is recorded.** A role's `account` (spec), a standalone seat's `account` (registry, and in `lineage`).
   `restart --set-account SLUG:ACCOUNT`, `add-role --account` (or `account=` in `--role`), `handoff --account`, `ui pick
   --account` set it; moving to another provider clears it unless one is named. Another host's role is checked by that
@@ -2217,10 +2222,14 @@ default `~/.codex`).
 - **Reads find the account.** A session lives in exactly one account, so every reader of a Claude job, transcript or
   daemon roster looks in each account's directory (`backends.job_base`, `claude_bases`), and a host-wide listing
   (`backends.claude_agents`: health's busy map, the cards' shared listing, prune, discovery) runs `claude agents` once
-  per account and labels each row (`_account`). A Codex thread is found by its rollout (`codex_harness.thread_account`).
+  per account and labels each row (`_account`). A Codex thread is found by its rollout (`codex_harness.thread_account`),
+  and a Google Antigravity conversation by its store (`agy_harness.conversation_account`).
 - **Calls run in the account.** Every call on an existing session (resume, stop, respawn, `rm`, logs, attach, a Codex
-  turn) runs with the overlay of the account that holds it; a new session starts in the account it was made for
+  or Google turn) runs with the overlay of the account that holds it; a new session starts in the account it was made for
   (`backends.get(ecosystem, account)`); a reset keeps its account. The default account's environment drops any variable
+  naming another declared account. Provider CLI calls share `accounts.cli_env` (`accounts.CLI_ENV`): dropped variables
+  (such as `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY` for `agy`) and API keys are removed after the account overlay, and
+  auto-update is disabled during turns and logins while left allowed for Google quota reads and keepalive probes.
   naming another account, so a command run from inside a second account's session still reaches the default's.
 - **Jobs run in the account of the role that starts them.** systemd starts a unit without the caller's environment, so a
   provider CLI called inside a job used to run on the default account whatever the role was on (2026-12-19: about 1,000
@@ -2230,17 +2239,24 @@ default `~/.codex`).
   on a host with more than one account of a provider. `shoal accounts` lists the job units calling a provider's CLI right
   now, under the account each one spends (`accounts.job_callers`, this host's processes): such calls may leave no
   transcript, so they are invisible to a search for sessions.
-- **Usage.** Each declared Claude or Codex account is a usage provider of its own, by name (`claude-2`), read with its
-  own sign-in; `usage_providers` lists each declared account after its provider. The credential override
+- **Usage.** Each declared Claude, Codex or Google account is a usage provider of its own, by name (`claude-2`), read
+  with its own sign-in; `usage_providers` lists each declared account after its provider. Google Antigravity reads its
+  two quota groups (`Gemini Models`, `Claude and GPT models`) via `agy usage --json`; balancing and quota fallback
+  select only the group the role's or entry's model draws from through `accounts.QUOTA_BUCKET_HOOKS` (defaulting to
+  `gemini` when no model is known) and keep per-run fallback hold state per group, leaving single-pool providers
+  unchanged. The credential override
   (`SHOAL_USAGE_CLAUDE_OAUTH_TOKEN`) is the default account's only.
-- **Keeping a sign-in fresh.** Claude's sign-in is a short access token (about 8 hours) and a long refresh token, and
-  only the CLI refreshes the access token, when it runs and the token is about to expire. An account no session runs
-  on (every role moved to another account, a laptop that only views) then reads `HTTP 401: login rejected` on its meter
-  within hours, although its sign-in is fine: a headless call refreshes it with no login. `shoal accounts` prints each
-  Claude account's hours left; `shoal accounts --keepalive` makes that call (`claude -p` on the smallest model, saving
-  no session) for each account whose token has lapsed or is within minutes of it; with `[accounts] keepalive = true`
-  (opt-in: about three tiny calls per account a day) the usage meter does the same before it reads. The refresh is the
-  CLI's own, so it follows how the CLI shares a token among processes; refreshing from shoal would race it.
+- **Keeping a sign-in fresh and watching for sign-outs.** Keepalive is provider-neutral (`accounts.KEEPALIVE_PROBES`):
+  Claude's probe runs a minimal `claude -p` call when its ~8 h access token is within minutes of expiry; Google
+  Antigravity's probe runs `agy usage --json` (zero tokens, refreshes its 1 h access token whether stored in a file or
+  the OS keyring) at least every `[accounts] keepalive_interval_h` hours (default 2 h). `shoal accounts --keepalive`
+  runs every due probe on the host; with `[accounts] keepalive = true`, `accounts.refresh_readings` runs the due
+  probes on each health tick. Every sign-in observation records when the sign-in was made (`signed_in_at` in
+  `signin.json`, preserved across refreshes and failures) so any fixed sign-in lifetime shows itself when a refresh
+  fails. Provider-neutral `health.signin_watch_pages` mails the operator seat first (and escalates to the maintainer if
+  unanswered) when any watched account on a host is signed out (noted at once on sign-out wording) or fails two
+  consecutive keepalive probes (counted in the same `signin.json` record and paged as "refresh failed", not "signed
+  out"), naming the exact login command and the sign-in age (`signin_paged.json` dedupes per host and episode).
 - **A sign-in that failed.** A usage reading is not a sign-in. Measured 2026-12-01 on a host with two Claude accounts:
   the default account's login had expired for good (`claude -p` in its config dir: "Failed to authenticate: this login
   reached its time limit and cannot be renewed"; a session launched on it printed only "Login reached its time limit ·
@@ -2282,17 +2298,19 @@ default `~/.codex`).
   <time> (<days> d)`, marked `SIGN IN AGAIN SOON` within 3 days.
 - **Renewing a sign-in** (`shoal accounts login --account <name>`, `account_login.py`). Only a person can renew it, in a
   browser; what kept failing was the rest: which config directory, which command, which host, and whether it worked. The
-  command starts the provider's own login (`claude auth login`) with the account's environment, without any other
+  command starts the provider's own login (`claude auth login` for Claude, `agy login --no-browser` for Google) with the
+  account's environment, without any other
   sign-in or session variable the caller has, in a transient user unit (`shoal-login-<provider>-<account>`) that
   outlives the caller. It reads the sign-in link the CLI prints, prints it, and mails it to the maintainer (one ledger
-  message to `user`, uncut) with the account and host. The CLI (read from 2.1.345's help, messages and changelog) both
-  listens on localhost for the browser's callback and takes the code the page shows, pasted at its prompt, and it ends
-  when its input closes; so it runs on a pseudo-terminal the unit holds, and `--code -` reads the code from stdin and
-  hands it in (a code as an argument is refused). When a link only comes back to localhost, the message names the port
-  and the port forward instead. The unit watches for 30 minutes (`--timeout-min`, at most 120). Success is only a stored
-  limit later than the one before by more than a minute: then the recorded sign-in failure is cleared (`note_signin`,
-  source `login`) and the new limit is mailed. A timeout, a refused code or an early end stops the login process and is
-  mailed too; shoal never writes the credentials file and reads nothing from it but the limit, so the old sign-in
+  message to `user`, uncut) with the account and host. Both CLIs take the pasted authorization code at a prompt (Claude
+  also listens on localhost for a browser callback), and end when input closes; so the CLI runs on a pseudo-terminal the
+  unit holds, and `--code -` reads the code from stdin and hands it in (a code as an argument is refused). When a link
+  only comes back to localhost, the message names the port and the port forward instead. The unit watches for 30 minutes
+  (`--timeout-min`, at most 120). For Claude, success is a stored `refreshTokenExpiresAt` later than the one before by
+  more than a minute; for Google (which stores no fixed refresh limit), success is exit 0 with an updated token file or
+  passing `agy login --status`. Either way `note_signin` records `signed_in_at` (`source="login"`), clears any failure,
+  and mails the outcome. A timeout, a refused code or an early end stops the login process and is
+  mailed too; shoal never writes credentials itself, so the old sign-in
   stands. One login runs per account (a lock the unit holds; a second call prints the running one's link and starts
   nothing). Another provider is refused with its command. The link carries one-time OAuth state and the code is a
   credential: both pass between caller and unit over a socket in a directory only the user can enter (`shoal-login/`

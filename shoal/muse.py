@@ -38,26 +38,21 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config  # noqa: E402
+import exec_harness  # noqa: E402
 
-CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli.py")
+CLI = exec_harness.CLI
 SANDBOX_FLAGS = ["--yolo"]
 QUOTA_RE = re.compile(r"(rate.?limit|usage.?limit|quota|out of credits|insufficient|too many requests|\b429\b)", re.I)
-UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-
-
-class BusyError(RuntimeError):
-    """A turn is already running for the session (its lock is held)."""
+UUID_RE = exec_harness.UUID_RE
+BusyError = exec_harness.BusyError
 
 
 def state_root() -> str:
-    return config.env("MUSE_STATE") or os.path.join(tempfile.gettempdir(), f"shoal-muse-{os.getuid()}")
+    return exec_harness.state_root("MUSE_STATE", "shoal-muse")
 
 
 def sdir(session: str, create: bool = False) -> str:
-    d = os.path.join(state_root(), session)
-    if create:
-        os.makedirs(d, exist_ok=True)
-    return d
+    return exec_harness.sdir(state_root(), session, create)
 
 
 def muse_bin() -> str:
@@ -75,16 +70,9 @@ def uuid7() -> str:
 
 
 def turn_env() -> dict:
-    env = dict(os.environ)
-    env["MUSE_NO_AUTO_UPDATE"] = "1"   # a pinned binary: an hourly self-update must not change a running shoal
-    env["MUSE_LOGIN"] = "0"            # never open a browser login from an unattended turn: fail fast
-    if not config.env("MUSE_ALLOW_API_KEY"):
-        env.pop("META_API_KEY", None)  # it outranks the subscription login and bills per token
-    # a Muse process is not the Claude session that happened to start it: an inherited id would make the
-    # role's watcher bind itself to the operator's session (measured 2026-10-15 on a live role)
-    for k in [k for k in env if k.startswith("CLAUDE_CODE_") or k == "CLAUDECODE"]:
-        env.pop(k)
-    return env
+    import accounts
+    env = accounts.cli_env("muse", None, base=os.environ, allow_update=False, allow_api=True, tool_env=False)
+    return exec_harness.strip_claude_env(env)
 
 
 def attached_client(session: str) -> int:
@@ -142,33 +130,14 @@ def attached_client(session: str) -> int:
 def busy(session: str) -> bool:
     """True while a turn holds the session's lock or an interactive client is attached. A session never
     run here, or one whose directory is gone, is not busy."""
-    if attached_client(session):
-        return True
-    lock = os.path.join(sdir(session), "lock")
-    if not os.path.exists(lock):
-        return False
-    try:
-        with open(lock, "a+") as fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(fh, fcntl.LOCK_UN)
-    except OSError:
-        return False
-    return False
+    return bool(attached_client(session)) or exec_harness.lock_busy(sdir(session))
 
 
 def last_run(session: str) -> dict:
-    try:
-        with open(os.path.join(sdir(session), "last.json")) as fh:
-            d = json.load(fh)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return exec_harness.last_run(sdir(session))
 
 
-ACTIVE_WINDOW_S = 120  # a session whose journal changed within this long is mid-turn, not just held open
+ACTIVE_WINDOW_S = exec_harness.ACTIVE_WINDOW_S  # a session whose journal changed within this long is mid-turn, not just held open
 
 
 def sessions_root() -> str:
@@ -199,16 +168,7 @@ def native_session_dir(session: str) -> str:
     return next((p for p in matches if os.path.isdir(p)), "")
 
 
-def lock_held(path: str) -> bool:
-    """True when any process holds a lock on `path`, read from /proc/locks: the check takes no lock itself, so it
-    can never make a starting turn or client fail with "already in use"."""
-    try:
-        st = os.stat(path)
-        want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
-        with open("/proc/locks") as fh:
-            return any(want in ln.split() for ln in fh)
-    except OSError:
-        return False
+lock_held = exec_harness.lock_held
 
 
 def prune_session(session: str, delete: bool = False) -> str:
@@ -267,37 +227,17 @@ def status_line(session: str) -> str:
     """`<id8> status:busy|idle|unknown ...`, the shape the opencode consumers already match on. An attached
     client adds `attached`, then `active` (the journal moved within ACTIVE_WINDOW_S) or `quiet` (it did not);
     no word means the journal could not be read."""
-    fake = None
-    try:
-        from backends import fake_sessions
-        fake = fake_sessions()
-    except Exception:  # noqa: BLE001
-        pass
-    if fake is not None and "muse" in fake:  # a fake world that names no muse sessions leaves muse real
-        return str((fake.get("muse") or {}).get(session, ""))
-    if busy(session):
-        if not attached_client(session):
-            return f"{session[:8]} status:busy"
-        age = activity_age(session)
-        return f"{session[:8]} status:busy attached" + ("" if age is None else " active" if age <= ACTIVE_WINDOW_S else " quiet")
-    last = last_run(session)
-    if not last:
-        return f"{session[:8]} status:idle never-run-here"
-    tail = f" last:{last.get('terminal') or '?'} rc:{last.get('rc')}"
-    return f"{session[:8]} status:idle{tail}"
+    return exec_harness.status_line(
+        "muse", session, busy_fn=busy, attached_fn=attached_client, age_fn=activity_age,
+        last_fn=last_run, active_window_s=ACTIVE_WINDOW_S,
+    )
 
 
 def quota_hint(session: str) -> str:
     """'' or a reset hint, from the last turn's failure. PROVISIONAL: no Muse usage-limit error has been
     seen on this host yet, so the pattern is broad; calibrate after the first real limit (plan, Phase 4)."""
-    last = last_run(session)
-    if last.get("terminal") not in ("failed", "error") and last.get("rc") in (0, None):
-        return ""
-    blob = f"{last.get('reason') or ''} {last.get('error') or ''} {last.get('text') or ''}"
-    if not QUOTA_RE.search(blob):
-        return ""
-    m = re.search(r"resets? (?:at |in )?([^.\n|]{0,40})", blob, re.I)
-    return (m.group(1).strip() if m else "") or "reset time unknown"
+    return exec_harness.quota_hint(last_run(session), pattern=QUOTA_RE,
+                                   reset_re=r"resets? (?:at |in )?([^.\n|]{0,40})")
 
 
 def run_argv(session: str, repo_dir: str, prompt_file: str, model: str = "", effort: str = "") -> list[str]:
@@ -404,10 +344,7 @@ def cmd_muse_run(a) -> int:
 
 
 def _write_last(d: str, last: dict) -> None:
-    tmp = os.path.join(d, f"last.json.{os.getpid()}.tmp")
-    with open(tmp, "w") as fh:
-        json.dump(last, fh)
-    os.replace(tmp, os.path.join(d, "last.json"))
+    exec_harness.write_last(d, last)
 
 
 def messages(session: str, limit: int = 20) -> str:
@@ -528,8 +465,7 @@ def _display_record(pl: dict, streaming: bool) -> bool:
 
 
 def _safe_text(text: str) -> str:
-    # A transcript is data. Do not replay terminal escapes, OSC commands or cursor controls.
-    return "".join(c for c in text if c in "\n\t" or (c.isprintable() and c != "\x7f"))
+    return exec_harness.safe_text(text)
 
 
 def cmd_muse_tail(a) -> int:
@@ -693,21 +629,7 @@ def cmd_muse_new(a) -> int:
 def arm_watcher(spec, role, dry_run: bool = False) -> str:
     """Shoal runs a Muse role's persistent watcher (the role never arms one): `ledger-watch --wake
     exec:<session>` starts a turn whenever there is work. ALREADY ARMED makes a second start a no-op."""
-    if dry_run:
-        return "arm (dry-run)"
-    from roles import state_dir
-    sd = state_dir(spec.sid)
-    os.makedirs(sd, exist_ok=True)
-    argv = [sys.executable, CLI, "ledger-watch", "--shoal", spec.sid, "--slug", role.slug,
-            "--wake", f"exec:{role.session}", "--session", role.session, "--interval", "120"]
-    from backends import spawn_detached
-    log = open(os.path.join(sd, f"ledger-watch-{role.slug}.log"), "a")
-    try:
-        spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                       env=turn_env())
-    finally:
-        log.close()
-    return "armed"
+    return exec_harness.arm_watcher(spec, role, turn_env(), dry_run=dry_run)
 
 
 def add_parsers(sub) -> None:

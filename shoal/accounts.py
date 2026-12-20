@@ -30,7 +30,76 @@ import config  # noqa: E402
 
 # provider -> (the variable holding an account's state directory, its default when unset)
 HOME_VARS = {"claude": ("CLAUDE_CONFIG_DIR", "~/.claude"), "codex": ("CODEX_HOME", "~/.codex")}
+# providers whose CLI takes no config-dir variable (a second account sets HOME; state lives under HOME/<subdir>)
+STATE_SUBDIRS = {"google": os.path.join(".gemini", "antigravity-cli")}
+# provider -> CLI executable name
+CLI_BINS = {"claude": "claude", "codex": "codex", "google": "agy"}
 ROW_KEY = "_account"  # the account a listed Claude row came from (absent for the default account)
+
+# Per-provider CLI environment rules shared by every call (turns, watchers, quota reads, keepalive, sign-in
+# checks, logins, prune, interactive clients, and view_argv overlays):
+#   drop:          variables always stripped (`agy` hides its stored sign-in when SSH_* is set)
+#   api_keys:      API key variables stripped unless `allow_api` is True and `config.env(allow_api_env)` is set
+#   allow_api_env: config.env(...) name that keeps `api_keys`
+#   set:           variables always set
+#   no_update:     variables set when `allow_update=False` and dropped when `allow_update=True`
+CLI_ENV: dict[str, dict] = {
+    "google": {
+        "drop": ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"),
+        "api_keys": ("GEMINI_API_KEY",),
+        "allow_api_env": "AGY_ALLOW_API_KEY",
+        "no_update": {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+    },
+    "codex": {
+        "api_keys": ("OPENAI_API_KEY", "CODEX_API_KEY"),
+        "allow_api_env": "CODEX_ALLOW_API_KEY",
+    },
+    "muse": {
+        "api_keys": ("META_API_KEY",),
+        "allow_api_env": "MUSE_ALLOW_API_KEY",
+        "set": {"MUSE_LOGIN": "0"},
+        "no_update": {"MUSE_NO_AUTO_UPDATE": "1"},
+    },
+}
+
+
+def cli_bin(provider: str) -> str:
+    """The CLI executable name for `provider`."""
+    return CLI_BINS.get(provider, provider)
+
+
+def cli_env_overlay(provider: str, *, allow_update: bool = False, allow_api: bool = True) -> dict[str, str | None]:
+    """Per-provider environment overlay (`None` removes a variable, a string sets it) from `CLI_ENV`.
+    When `allow_api` is True, the provider's `allow_api_env` config variable may keep its API keys; when False
+    (probes, logins), API keys are always dropped. When `allow_update` is True, `no_update` variables are dropped
+    so the CLI can self-update between turns."""
+    spec = CLI_ENV.get(provider) or {}
+    out: dict[str, str | None] = {k: None for k in spec.get("drop") or ()}
+    allow_var = spec.get("allow_api_env") or ""
+    if not (allow_api and allow_var and config.env(allow_var)):
+        for k in spec.get("api_keys") or ():
+            out[k] = None
+    for k, v in (spec.get("set") or {}).items():
+        out[k] = v
+    for k, v in (spec.get("no_update") or {}).items():
+        out[k] = None if allow_update else v
+    return out
+
+
+def cli_env(provider: str, account: str | None = "", base: dict | None = None, *,
+            allow_update: bool = False, allow_api: bool = True, tool_env: bool = True) -> dict[str, str]:
+    """Environment for calling `provider`'s CLI: starts from `config.tool_env(base)` (or a copy of `base` /
+    `os.environ` when `tool_env=False`), applies `account`'s overlay when `account is not None`, then applies
+    `cli_env_overlay` so dropped variables and API keys are removed AFTER the account's own variables."""
+    e = config.tool_env(base) if tool_env else dict(os.environ if base is None else base)
+    if account is not None:
+        apply(provider, account, e)
+    for k, v in cli_env_overlay(provider, allow_update=allow_update, allow_api=allow_api).items():
+        if v is None:
+            e.pop(k, None)
+        else:
+            e[k] = v
+    return e
 
 
 def declared() -> dict[str, dict]:
@@ -131,20 +200,32 @@ def apply(provider: str, account: str, e: dict) -> dict:
     if account:
         e.update((decl.get(account) or {}).get("env") or {})
         return e
+    import pwd
+    real_home = pwd.getpwuid(os.getuid()).pw_dir
     for a in of(provider)[1:]:
         for k, v in (decl[a].get("env") or {}).items():
             if e.get(k) and _same_path(e[k], v):
-                e.pop(k)
+                if k == "HOME":
+                    e[k] = real_home
+                else:
+                    e.pop(k)
     return e
 
 
 def home(provider: str, account: str = "", e: dict | None = None) -> str:
-    """The account's state directory for a provider SHOAL reads state from (HOME_VARS), "" for other providers."""
-    if provider not in HOME_VARS:
-        return ""
-    var, dflt = HOME_VARS[provider]
-    e = env(provider, account) if e is None else e
-    return e.get(var) or os.path.expanduser(dflt)
+    """The account's state directory for a provider SHOAL reads state from (HOME_VARS or STATE_SUBDIRS), '' otherwise."""
+    if provider in HOME_VARS:
+        var, dflt = HOME_VARS[provider]
+        e = env(provider, account) if e is None else e
+        return e.get(var) or os.path.expanduser(dflt)
+    if provider in STATE_SUBDIRS:
+        if not account and provider == "google":
+            over = config.env("AGY_DATA")
+            if over:
+                return os.path.expanduser(over)
+        e = env(provider, account) if e is None else e
+        return os.path.join(e.get("HOME") or os.path.expanduser("~"), STATE_SUBDIRS[provider])
+    return ""
 
 
 def homes(provider: str) -> list[tuple[str, str]]:
@@ -207,7 +288,7 @@ def job_callers(proc: str = "/proc") -> dict[tuple[str, str], dict[str, int]]:
             with open(os.path.join(proc, pid, "cmdline"), "rb") as fh:
                 argv = fh.read().decode(errors="replace").split("\0")
             base = [os.path.basename(x) for x in argv[:2]]  # argv[1] too: a CLI started as `node <path>/codex`
-            prov = next((p for p in HOME_VARS if p in base or p + ".exe" in base), "")
+            prov = next((p for p, b in CLI_BINS.items() if b in base or b + ".exe" in base), "")
             if not prov:
                 continue
             with open(os.path.join(proc, pid, "cgroup")) as fh:
@@ -219,7 +300,10 @@ def job_callers(proc: str = "/proc") -> dict[tuple[str, str], dict[str, int]]:
                 e = dict(kv.split("=", 1) for kv in fh.read().decode(errors="replace").split("\0") if "=" in kv)
         except OSError:
             continue  # ended meanwhile, or another user's
-        h = e.get(HOME_VARS[prov][0]) or os.path.expanduser(HOME_VARS[prov][1])
+        if prov in HOME_VARS:
+            h = e.get(HOME_VARS[prov][0]) or os.path.expanduser(HOME_VARS[prov][1])
+        else:
+            h = os.path.join(e.get("HOME") or os.path.expanduser("~"), STATE_SUBDIRS.get(prov, ""))
         acct = next((a for a, d in homes(prov) if _same_path(d, h)), h)  # no declared account: its directory, never the default
         units = out.setdefault((prov, acct), {})
         units[unit.group(1)] = units.get(unit.group(1), 0) + 1
@@ -268,7 +352,16 @@ def describe() -> list[dict]:
 
 
 # the provider's own sign-in report, where the harness has one (relayed, never enforced)
-SIGNIN = {"claude": ["claude", "auth", "status"], "codex": ["codex", "login", "status"]}
+SIGNIN = {
+    "claude": ["claude", "auth", "status"],
+    "codex": ["codex", "login", "status"],
+    "google": ["agy", "login", "--status"],
+}
+KEYRING_WARN_RE = re.compile(r"composite_token_storage\.go:\d+\].*falling back to file", re.I)
+
+
+def _strip_keyring_warn(text: str) -> str:
+    return "\n".join(ln for ln in (text or "").splitlines() if not KEYRING_WARN_RE.search(ln)).strip()
 
 
 def signin(provider: str, account: str = "") -> str:
@@ -279,15 +372,16 @@ def signin(provider: str, account: str = "") -> str:
     argv = SIGNIN.get(provider)
     if not argv:
         return ""
-    e = env(provider, account)
-    exe = shutil.which(argv[0], path=e.get("PATH", ""))
+    e = cli_env(provider, account, allow_update=False, allow_api=(provider != "google"))
+    exe = config.harness_which(argv[0]) or shutil.which(argv[0], path=e.get("PATH", ""))
     if not exe:
         return f"{argv[0]} is not on this host's tool path"
     try:
-        r = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=30, env=e)
+        r = subprocess.run([exe, *argv[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=e)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"no answer ({exc.__class__.__name__})"
-    out = (r.stdout + r.stderr).strip()
+    stdout = _strip_keyring_warn(r.stdout)
+    out = _strip_keyring_warn((r.stdout or "") + "\n" + (r.stderr or ""))
     try:
         d = json.loads(r.stdout)
         if isinstance(d, dict) and "loggedIn" in d:
@@ -299,36 +393,94 @@ def signin(provider: str, account: str = "") -> str:
     bad = signed_out_line(out)
     if bad or r.returncode == 0:  # an answer either way; a report that is neither is no reading
         note_signin(provider, account, not bad, bad, "auth status")
-    return (out.splitlines() or [f"rc={r.returncode}"])[-1][:160]
+    lines = (stdout or out).splitlines()
+    return (lines or [f"rc={r.returncode}"])[-1][:160]
+
+
+def verify_signin(provider: str, account: str = "") -> bool:
+    """True when the provider's sign-in probe confirms the account is signed in now."""
+    import shutil
+    import subprocess
+    argv = SIGNIN.get(provider)
+    if not argv:
+        return False
+    e = cli_env(provider, account, allow_update=False, allow_api=(provider != "google"))
+    exe = config.harness_which(argv[0]) or shutil.which(argv[0], path=e.get("PATH", ""))
+    if not exe:
+        return False
+    try:
+        r = subprocess.run([exe, *argv[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=e)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    out = _strip_keyring_warn((r.stdout or "") + "\n" + (r.stderr or ""))
+    return r.returncode == 0 and not signed_out_line(out)
 
 
 # ---- keeping a sign-in fresh ---------------------------------------------------------------------------------------
-# Claude's sign-in is a short access token (about 8 h) and a long refresh token. Only the CLI refreshes the access token,
-# and only when it runs; the usage meter reads the stored token as it is. An account no session runs on (every role moved
-# to another account, or a laptop that only views) then reads "HTTP 401: login rejected" within hours although its sign-in
-# is fine (2026-11-17: the default account after the claude-2 reseat, and both of a laptop's; a one-line headless call
-# brought each back with no login). The keepalive is that call, made by the CLI itself, so the refresh follows the CLI's
-# own handling of a token several processes share; refreshing from here would race it and could sign the account out.
+# Claude's sign-in is a short access token (about 8 h) and a long refresh token; Google Antigravity's access token lasts
+# 1 h and is refreshed by any CLI call (`agy usage --json` costs zero tokens). Only the CLI refreshes an access token,
+# and only when it runs. Each provider in KEEPALIVE_PROBES supplies its own lightweight probe so the keepalive pass and
+# sign-in watch stay provider-neutral.
 KEEPALIVE_ARGV = ["-p", "Reply with exactly: OK", "--model", "claude-haiku-5-5", "--no-session-persistence",
                   "--output-format", "text"]
 # the CLI refreshes only a token about to expire (measured 2026-11-17: with 2.5 h left a call used it as it was; expired
 # two days, a call refreshed it), so the keepalive acts then: expired, or within minutes. The meter polls every 5 min.
 KEEPALIVE_MIN_H = 0.1
+# Periodic zero-token keepalive interval (hours) for providers like Google whose token may live in an OS keyring or
+# last 1 h: runs `agy usage --json` at least every few hours on every host.
+KEEPALIVE_INTERVAL_H = 2.0
+
+
+def _parse_iso_epoch(val) -> float | None:
+    """Parse an ISO-8601 / RFC3339Nano timestamp (or numeric epoch seconds) into epoch seconds (Python 3.10 safe)."""
+    import datetime as _dt
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val) / 1000.0 if float(val) > 1e12 else float(val)
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    # Python 3.10 fromisoformat accepts at most 6 fractional digits
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    try:
+        d = _dt.datetime.fromisoformat(s)
+        return d.timestamp() if d.tzinfo else d.replace(tzinfo=_dt.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _claude_token_hours(account: str) -> float | None:
+    import json
+    import time
+    try:
+        with open(os.path.join(home("claude", account), ".credentials.json")) as fh:
+            exp = ((json.load(fh) or {}).get("claudeAiOauth") or {}).get("expiresAt")
+        return (float(exp) / 1000 - time.time()) / 3600 if exp else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _google_token_hours(account: str) -> float | None:
+    import json
+    import time
+    try:
+        with open(os.path.join(home("google", account), "antigravity-oauth-token-unified")) as fh:
+            exp = ((json.load(fh) or {}).get("token") or {}).get("expiry")
+        ts = _parse_iso_epoch(exp)
+        return (ts - time.time()) / 3600 if ts is not None else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+TOKEN_EXPIRY_READERS = {"claude": _claude_token_hours, "google": _google_token_hours}
 
 
 def token_hours(provider: str, account: str = "") -> float | None:
     """Hours until an account's stored access token expires (negative: expired); None where it keeps none in its state
     directory (another provider, a keychain, never signed in)."""
-    import json
-    import time
-    if provider != "claude":
-        return None
-    try:
-        with open(os.path.join(home(provider, account), ".credentials.json")) as fh:
-            exp = ((json.load(fh) or {}).get("claudeAiOauth") or {}).get("expiresAt")
-        return (float(exp) / 1000 - time.time()) / 3600 if exp else None
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
+    fn = TOKEN_EXPIRY_READERS.get(provider)
+    return fn(account) if fn is not None else None
 
 
 # A Claude sign-in also has a hard limit: its refresh token's `refreshTokenExpiresAt` (about 28 days after the login).
@@ -426,21 +578,22 @@ def quota_cooldown_min() -> float:
         return float(QUOTA_COOLDOWN_MIN)
 
 
-def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN_H) -> str:
-    """Refresh an account's sign-in through its CLI when its token has under `min_hours` left: one headless call on the
-    smallest model, saving no session. Says what it found and did."""
+def keepalive_interval_h() -> float:
+    """`[accounts] keepalive_interval_h`: periodic keepalive interval in hours for zero-token probes (default 2.0)."""
+    return _num_setting("keepalive_interval_h", KEEPALIVE_INTERVAL_H, 0.25, 24.0)
+
+
+def _keepalive_claude(account: str, min_hours: float) -> str:
     import shutil
     import subprocess
     import tempfile
-    if provider != "claude":
-        return "no keepalive for this provider"
-    before = token_hours(provider, account)
+    before = token_hours("claude", account)
     if before is None:
         return "no stored sign-in to keep"
     if before >= min_hours:
         return f"fresh ({before:.1f} h left)"
-    e = env(provider, account)
-    exe = shutil.which("claude", path=e.get("PATH", ""))
+    e = env("claude", account)
+    exe = config.harness_which("claude") or shutil.which("claude", path=e.get("PATH", ""))
     if not exe:
         return "claude is not on this host's tool path"
     try:
@@ -449,19 +602,128 @@ def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN
                                stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"keepalive failed ({exc.__class__.__name__})"
-    after = token_hours(provider, account)
+    after = token_hours("claude", account)
     if after is not None and after > max(before, 0) + 0.01:
-        note_signin(provider, account, True, "", "keepalive")
+        note_signin("claude", account, True, "", "keepalive")
         return f"refreshed: {before:.1f} -> {after:.1f} h"
     said = (r.stdout + r.stderr).strip().splitlines()
     if r.returncode == 0 and after is not None and after > 0:
-        note_signin(provider, account, True, "", "keepalive")
+        note_signin("claude", account, True, "", "keepalive")
         return f"still valid ({after:.1f} h left): the CLI refreshes only a token about to expire"
     bad = signed_out_line(r.stdout + r.stderr)
     if bad:  # the CLI's own call says the sign-in is gone: balancing keeps new sessions off it (signed_out)
-        note_signin(provider, account, False, bad, "keepalive")
+        note_signin("claude", account, False, bad, "keepalive")
     return f"not refreshed ({bad or (said[-1][:160] if said else f'rc={r.returncode}')}): sign in again " \
-           f"(`{signin_remedy(provider, account)}`)"
+           f"(`{signin_remedy('claude', account)}`)"
+
+
+def _keepalive_google(account: str, min_hours: float) -> str:
+    """Refresh Google Antigravity's sign-in through `agy usage --json` (costs zero tokens, validates sign-in,
+    and refreshes the 1 h access token whether stored in the OS keyring or in the token file).
+    Notes sign-out immediately only when the CLI's output says signed out; any other failure (timeout, network
+    error, non-zero exit without sign-out wording) is counted in `signin.json` and only recorded as a failure
+    (`kind="refresh_failed"`) on the second consecutive failure."""
+    import json
+    import shutil
+    import subprocess
+    import time
+    before = token_hours("google", account)
+    rec = _signin_doc().get(f"google/{account or ''}")
+    last_ka = float(rec.get("keepalive_at") or 0) if isinstance(rec, dict) and rec.get("ok") else 0.0
+    pending_retry = isinstance(rec, dict) and int(rec.get("probe_failures") or 0) > 0
+    interval_s = keepalive_interval_h() * 3600
+    due_by_interval = (time.time() - last_ka) >= interval_s
+    if min_hours != float("inf") and not pending_retry and not due_by_interval and before is not None and before >= min_hours:
+        return f"fresh ({before:.1f} h left)"
+    if min_hours != float("inf") and not pending_retry and not due_by_interval and before is None and last_ka > 0:
+        return f"fresh (checked {(time.time() - last_ka) / 3600:.1f} h ago)"
+    e = cli_env("google", account, allow_update=True, allow_api=False)
+    exe = config.harness_which("agy") or shutil.which("agy", path=e.get("PATH", ""))
+    if not exe:
+        return "agy is not on this host's tool path"
+    try:
+        r = subprocess.run([exe, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=30, env=e)
+    except (OSError, subprocess.SubprocessError) as exc:
+        why = f"keepalive failed ({exc.__class__.__name__})"
+        n = _note_keepalive_probe_failure("google", account, why)
+        return f"refresh failed ({why}; {'1st failure' if n < 2 else f'{n} consecutive failures'})"
+    out = _strip_keyring_warn((r.stdout or "") + "\n" + (r.stderr or ""))
+    ok = False
+    if r.returncode == 0:
+        try:
+            data = json.loads(r.stdout)
+            ok = isinstance(data, dict) and str(data.get("status") or "").upper() == "SUCCESS"
+        except ValueError:
+            ok = False
+    if ok:
+        note_signin("google", account, True, "", "keepalive")
+        after = token_hours("google", account)
+        if before is not None and after is not None:
+            return f"refreshed: {before:.1f} -> {after:.1f} h"
+        return "ok (via agy usage)"
+    bad = signed_out_line(out)
+    if bad:
+        note_signin("google", account, False, bad, "keepalive")
+        return f"not refreshed ({bad}): sign in again (`{signin_remedy('google', account)}`)"
+    said = out.splitlines()
+    why = said[-1][:160] if said else f"rc={r.returncode}"
+    n = _note_keepalive_probe_failure("google", account, why)
+    return f"refresh failed ({why}; {'1st failure' if n < 2 else f'{n} consecutive failures'})"
+
+
+KEEPALIVE_PROBES = {"claude": _keepalive_claude, "google": _keepalive_google}
+
+
+def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN_H) -> str:
+    """Refresh an account's sign-in through its provider's probe in KEEPALIVE_PROBES. Says what it found and did."""
+    fn = KEEPALIVE_PROBES.get(provider)
+    if fn is None:
+        return "no keepalive for this provider"
+    return fn(account, min_hours)
+
+
+def watch_accounts(providers: list[str] | None = None, extra_providers=()) -> list[tuple[str, str]]:
+    """Every (provider, account) on this host whose sign-in should be watched or kept alive: declared accounts
+    of every provider in SIGNIN, plus default accounts for providers in `providers` (else `pool()` + configured
+    `[accounts] watch_signins` + providers in KEEPALIVE_PROBES whose state directory exists on disk)."""
+    seen: list[tuple[str, str]] = []
+    provs: list[str] = []
+    if providers is not None:
+        provs.extend(providers)
+    else:
+        try:
+            provs.extend(pool())
+        except Exception:  # noqa: BLE001
+            pass
+        t = config.file_values().get("accounts")
+        ws = t.get("watch_signins") if isinstance(t, dict) else None
+        if isinstance(ws, list):
+            provs.extend(str(x) for x in ws)
+        for p in KEEPALIVE_PROBES:
+            h = home(p)
+            if h and os.path.isdir(h):
+                provs.append(p)
+    provs.extend(extra_providers)
+    for v in declared().values():
+        provs.append(v["provider"])
+    for p in dict.fromkeys(p for p in provs if p in SIGNIN):
+        for a in of(p):
+            if (p, a) not in seen:
+                seen.append((p, a))
+    return seen
+
+
+def keepalive_pass(providers: list[str] | None = None, extra_providers=()) -> list[str]:
+    """Run each due provider keepalive probe on this host (`KEEPALIVE_PROBES`) and return non-empty summaries."""
+    out = []
+    for p, a in watch_accounts(providers, extra_providers):
+        if p not in KEEPALIVE_PROBES:
+            continue
+        said = keepalive(p, a)
+        if not said.startswith(("fresh ", "no stored")):
+            out.append(f"{name(p, a)}: {said}")
+    return out
 
 
 # ---- a sign-in that failed ------------------------------------------------------------------------------------------
@@ -481,13 +743,14 @@ def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN
 SIGNIN_TTL_S = 3600
 SIGNIN_RECHECK_S = 1200
 # what the CLIs say when a sign-in is gone (never what they say about a usage limit)
-SIGNED_OUT = re.compile(r"not (?:signed|logged) in|(?:signed|logged) out|cannot be renewed|reached its time limit|"
-                        r"failed to authenticate|please run /login|invalid (?:api key|bearer token|credentials)|"
+SIGNED_OUT = re.compile(r"not (?:signed|logged) in|(?:signed|logged) out|please sign in|cannot be renewed|"
+                        r"reached its time limit|failed to authenticate|please run /login|unauthenticated|"
+                        r"invalid (?:api key|bearer token|credentials)|"
                         r"(?:oauth )?token (?:has )?(?:expired|been revoked)|login (?:has )?expired|"
                         r"(?:http|status|error)[ :]*401\b|\b401 unauthorized", re.I)  # never a bare 401 (#401 is an issue)
-STRONG_SOURCES = ("keepalive", "restart", "login")  # a real call, launch or login; the sign-in report reads the stored one only
-CRED_FILES = {"claude": ".credentials.json", "codex": "auth.json"}
-LOGIN_CMD = {"claude": "claude auth login", "codex": "codex login"}
+STRONG_SOURCES = ("keepalive", "restart", "login", "usage", "turn")  # a real server call, launch or login; auth status reads local state only
+CRED_FILES = {"claude": ".credentials.json", "codex": "auth.json", "google": "antigravity-oauth-token-unified"}
+LOGIN_CMD = {"claude": "claude auth login", "codex": "codex login", "google": "agy login --no-browser"}
 
 
 def signed_out_line(text: str) -> str:
@@ -506,25 +769,15 @@ def signin_path() -> str:
 def _signin_doc() -> dict:
     import json
     try:
-        d = json.load(open(signin_path()))
+        with open(signin_path()) as fh:
+            d = json.load(fh)
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def note_signin(provider: str, account: str, ok: bool, why: str, source: str, now: float | None = None) -> None:
-    """Keep what a CLI just said about an account's sign-in. An answer from the sign-in report, which reads only the
-    stored sign-in, does not clear a failure a real call or launch found (STRONG_SOURCES) within the TTL."""
+def _write_signin_doc(doc: dict) -> None:
     import json
-    import time
-    now = time.time() if now is None else now
-    k = f"{provider}/{account or ''}"
-    doc = _signin_doc()
-    prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
-    if ok and prev and not prev.get("ok") and prev.get("source") in STRONG_SOURCES and source not in STRONG_SOURCES \
-            and now - float(prev.get("at") or 0) < SIGNIN_TTL_S:
-        return
-    doc[k] = {"ok": bool(ok), "why": "" if ok else (why or "sign-in failed")[:200], "source": source, "at": now}
     try:
         os.makedirs(os.path.dirname(signin_path()), mode=0o700, exist_ok=True)
         tmp = signin_path() + f".{os.getpid()}.tmp"
@@ -533,6 +786,92 @@ def note_signin(provider: str, account: str, ok: bool, why: str, source: str, no
         os.replace(tmp, signin_path())
     except OSError:
         pass
+
+
+def note_signin(provider: str, account: str, ok: bool, why: str, source: str, now: float | None = None, *,
+                kind: str = "", probe_failures: int = 0) -> None:
+    """Keep what a CLI just said about an account's sign-in, plus when the sign-in was made (`signed_in_at`, so a
+    fixed lifetime shows itself on failure) and when the last keepalive succeeded (`keepalive_at`). An answer from
+    the sign-in report, which reads only local state, does not clear a failure a real call found within the TTL."""
+    import time
+    now = time.time() if now is None else now
+    k = f"{provider}/{account or ''}"
+    doc = _signin_doc()
+    prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
+    if ok and prev and not prev.get("ok") and prev.get("source") in STRONG_SOURCES and source not in STRONG_SOURCES \
+            and now - float(prev.get("at") or 0) < SIGNIN_TTL_S:
+        return
+    prev_since = prev.get("signed_in_at")
+    if ok:
+        if source == "login" or (prev and prev.get("ok") is False and prev.get("kind") != "refresh_failed") or not prev_since:
+            signed_in_at = now
+        else:
+            signed_in_at = prev_since
+    else:
+        signed_in_at = prev_since
+    entry: dict = {"ok": bool(ok), "why": "" if ok else (why or "sign-in failed")[:200], "source": source, "at": now}
+    if not ok and kind:
+        entry["kind"] = kind
+    if not ok and probe_failures:
+        entry["probe_failures"] = int(probe_failures)
+    if signed_in_at:
+        entry["signed_in_at"] = signed_in_at
+    if ok and source in ("keepalive", "usage", "login"):
+        entry["keepalive_at"] = now
+    elif prev.get("keepalive_at"):
+        entry["keepalive_at"] = prev["keepalive_at"]
+    doc[k] = entry
+    _write_signin_doc(doc)
+
+
+def _note_keepalive_probe_failure(provider: str, account: str, why: str, now: float | None = None) -> int:
+    """Record a non-sign-out keepalive probe failure in the account's `signin.json` record and return the
+    consecutive failure count. If the account is already recorded as signed out (`ok` is False and `kind` is
+    not `refresh_failed`), keep that sign-out record untouched until a probe succeeds. Otherwise the first
+    failure leaves the account usable (`ok` stays True, no page); the second in a row records a failure with
+    `kind='refresh_failed'`."""
+    import time
+    now = time.time() if now is None else now
+    k = f"{provider}/{account or ''}"
+    doc = _signin_doc()
+    prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
+    if prev.get("ok") is False and prev.get("kind") != "refresh_failed":
+        return int(prev.get("probe_failures") or 0)
+    count = int(prev.get("probe_failures") or 0) + 1
+    if count < 2 and prev.get("ok", True):
+        entry = dict(prev)
+        entry["ok"] = True
+        entry["probe_failures"] = count
+        entry["probe_error"] = (why or "refresh failed")[:200]
+        entry["probe_at"] = now
+        doc[k] = entry
+        _write_signin_doc(doc)
+        return count
+    note_signin(provider, account, False, why, "keepalive", now=now, kind="refresh_failed", probe_failures=count)
+    return count
+
+
+def signin_since(provider: str, account: str = "") -> float | None:
+    """Epoch seconds when this account's current (or just-failed) sign-in was recorded, or None."""
+    rec = _signin_doc().get(f"{provider}/{account or ''}")
+    if not isinstance(rec, dict) or not rec.get("signed_in_at"):
+        return None
+    try:
+        return float(rec["signed_in_at"])
+    except (TypeError, ValueError):
+        return None
+
+
+def signin_age_text(provider: str, account: str = "", now: float | None = None) -> str:
+    """`signed in 2026-12-20T01:50Z (3.2 d ago)` when recorded, else ''."""
+    import time
+    since = signin_since(provider, account)
+    if not since:
+        return ""
+    now = time.time() if now is None else now
+    at = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(since))
+    age = max(0.0, now - since)
+    return f"signed in {at} ({_dur(age)} ago)"
 
 
 def _cred_mtime(provider: str, account: str) -> float:
@@ -574,35 +913,39 @@ def signin_remedy(provider: str, account: str = "") -> str:
     cmd = LOGIN_CMD.get(provider)
     if not cmd:
         return f"sign {name(provider, account)} in again"
-    var = HOME_VARS[provider][0]
+    if provider in HOME_VARS:
+        var = HOME_VARS[provider][0]
+        if account:
+            return f"{var}={home(provider, account)} {cmd}"
+        return f"env -u {var} {cmd}" if several(provider) else cmd
     if account:
-        return f"{var}={home(provider, account)} {cmd}"
-    return f"env -u {var} {cmd}" if several(provider) else cmd
+        ov = (declared().get(account) or {}).get("env") or {}
+        if ov.get("HOME"):
+            return f"HOME={ov['HOME']} {cmd}"
+    return cmd
 
 
 def recheck_signins(providers: list[str] | None = None, probe=None, now: float | None = None) -> list[str]:
     """Ask the CLI again about each account whose kept sign-in failure was read SIGNIN_RECHECK_S ago or more (an account
-    with none is not asked): Claude by the keepalive's call (made whatever the token's hours), another provider by its
-    sign-in report; each answer is kept as it is read. `probe(provider, account)` stands in for the CLI. Says what each
-    said."""
+    with none is not asked): providers in KEEPALIVE_PROBES via their keepalive probe, others via their sign-in report;
+    each answer is kept as it is read. `probe(provider, account)` stands in for the CLI. Says what each said."""
     import time
     now = time.time() if now is None else now
     doc = _signin_doc()
     out = []
-    for p in (pool() if providers is None else providers):
-        for a in of(p):
-            rec = doc.get(f"{p}/{a}")
-            if not isinstance(rec, dict) or rec.get("ok") or now - float(rec.get("at") or 0) < SIGNIN_RECHECK_S:
-                continue
-            if _cred_mtime(p, a) > float(rec.get("at") or 0):
-                continue  # signed in again since: nothing to ask
-            if probe is not None:
-                said = probe(p, a)
-            elif p == "claude":
-                said = keepalive(p, a, float("inf"))
-            else:
-                said = signin(p, a)
-            out.append(f"{name(p, a)}: {said}")
+    for p, a in watch_accounts(providers):
+        rec = doc.get(f"{p}/{a}")
+        if not isinstance(rec, dict) or rec.get("ok") or now - float(rec.get("at") or 0) < SIGNIN_RECHECK_S:
+            continue
+        if _cred_mtime(p, a) > float(rec.get("at") or 0):
+            continue  # signed in again since: nothing to ask
+        if probe is not None:
+            said = probe(p, a)
+        elif p in KEEPALIVE_PROBES:
+            said = keepalive(p, a, float("inf"))
+        else:
+            said = signin(p, a)
+        out.append(f"{name(p, a)}: {said}")
     return out
 
 
@@ -647,9 +990,40 @@ def reset_grace_min() -> float:
     return _num_setting("reset_grace_min", RESET_GRACE_MIN, 0.0, 300.0)
 
 
-def _windows(usage_row: dict, now: float):
+def _google_quota_bucket(model: str = "") -> str:
+    import agy_harness
+    return agy_harness.quota_group_for(model)
+
+
+# Neutral per-provider hook: provider -> callable(model: str) -> usage bucket name (or "" for all buckets).
+# Providers with separate per-model quota groups register here; other providers read every bucket unchanged.
+QUOTA_BUCKET_HOOKS: dict[str, object] = {
+    "google": _google_quota_bucket,
+}
+
+
+def quota_bucket(provider: str, model: str = "") -> str:
+    """The usage bucket a `provider` session running `model` (else `[provider_defaults.<provider>]`) draws from,
+    or '' when every bucket in the reading applies."""
+    prov = provider_of(provider) or provider
+    fn = QUOTA_BUCKET_HOOKS.get(prov)
+    if fn is None:
+        return ""
+    m = (model or "").strip() or config.provider_default(prov)[0]
+    return str(fn(m) or "")
+
+
+def _bucket_rows(usage_row: dict, bucket: str = "", model: str = "") -> list[dict]:
+    rows = [r for r in (usage_row or {}).get("rows") or [] if isinstance(r, dict)]
+    want = bucket or quota_bucket(str((usage_row or {}).get("provider") or ""), model)
+    if not want:
+        return rows
+    return [r for r in rows if r.get("bucket") == want]
+
+
+def _windows(usage_row: dict, now: float, *, bucket: str = "", model: str = ""):
     """Each window of a usage reading: (name, minutes, percent used, free share, seconds to its reset or None)."""
-    for r in usage_row.get("rows") or []:
+    for r in _bucket_rows(usage_row, bucket=bucket, model=model):
         for w in r.get("windows") or []:
             try:
                 used, minutes = float(w["used_percent"]), float(w.get("minutes") or 0)
@@ -659,18 +1033,19 @@ def _windows(usage_row: dict, now: float):
             yield str(w.get("name") or "?"), minutes, used, max(0.0, 1 - used / 100), left
 
 
-def headroom(usage_row: dict, now: float, held: bool = False) -> tuple[float | None, str]:
+def headroom(usage_row: dict, now: float, held: bool = False, *,
+             bucket: str = "", model: str = "") -> tuple[float | None, str]:
     """(score, its binding window) of one usage reading (subscription_usage.snapshot's row): None when it has no fresh
     reading. `held`: the score that shares out roles already running (`shares`): over the windows of a day or more
     (every window when it reports none), and a window inside its reset grace counts fresh even within the reserve, since
     its roles ride it out. Without it, the score a new session is placed by: every window binds."""
     if not usage_row or usage_row.get("stale") or usage_row.get("error"):
         return None, "no fresh reading"
-    for r in usage_row.get("rows") or []:
+    for r in _bucket_rows(usage_row, bucket=bucket, model=model):
         if r.get("blocked"):
             return 0.0, f"{r.get('bucket') or '?'}: limit reached"
     res, grace = reserve_pct() / 100, reset_grace_min() * 60
-    ws = [w for w in _windows(usage_row, now) if w[1] > 0]
+    ws = [w for w in _windows(usage_row, now, bucket=bucket, model=model) if w[1] > 0]
     if held and any(w[1] >= LONG_WINDOW_MIN for w in ws):
         ws = [w for w in ws if w[1] >= LONG_WINDOW_MIN]
     best: tuple[float, str] | None = None
@@ -692,18 +1067,18 @@ def headroom(usage_row: dict, now: float, held: bool = False) -> tuple[float | N
     return best if best is not None else (None, "no window reported")
 
 
-def room(usage_row: dict, now: float) -> float | None:
+def room(usage_row: dict, now: float, *, bucket: str = "", model: str = "") -> float | None:
     """The share of its longest windows an account has left to spend above the reserve (0 to 1), the least over its
     windows of a day or more (every window when it reports none); a window inside its reset grace counts fresh. None
     when it has no fresh reading. `headroom` is a rate (what is left over the time left), so an account a few hours
     before its reset with 1% left scores like a fresh one; this is the amount, which a share move also needs."""
     if not usage_row or usage_row.get("stale") or usage_row.get("error"):
         return None
-    for r in usage_row.get("rows") or []:
+    for r in _bucket_rows(usage_row, bucket=bucket, model=model):
         if r.get("blocked"):
             return 0.0
     res, grace = reserve_pct() / 100, reset_grace_min() * 60
-    ws = [w for w in _windows(usage_row, now) if w[1] > 0]
+    ws = [w for w in _windows(usage_row, now, bucket=bucket, model=model) if w[1] > 0]
     if any(w[1] >= LONG_WINDOW_MIN for w in ws):
         ws = [w for w in ws if w[1] >= LONG_WINDOW_MIN]
     vals = [1 - res if left is None or left <= grace else max(free - res, 0.0) for _, _, _, free, left in ws]
@@ -714,7 +1089,7 @@ def _dur(s: float) -> str:
     return f"{s / 86400:.1f} d" if s >= 86400 else f"{s / 3600:.1f} h" if s >= 3600 else f"{int(s / 60)} min"
 
 
-def rank(provider: str, now: float | None = None, snap: list | None = None) -> list[dict]:
+def rank(provider: str, now: float | None = None, snap: list | None = None, *, model: str = "") -> list[dict]:
     """The provider's accounts on this host, best first: [{account, name, score, binding, units, plan, weighted, held,
     near, signout}] from the cached usage readings (no read here: `shoal ui usage --refresh` refreshes them); an account
     with no fresh reading last. `weighted` is the score times units over BASE_UNITS, `held` that of
@@ -723,18 +1098,19 @@ def rank(provider: str, now: float | None = None, snap: list | None = None) -> l
     import time
     import subscription_usage
     now = time.time() if now is None else now
+    b = quota_bucket(provider, model)
     keys = [usage_key(provider, a) for a in of(provider)]
     rows = {r.get("provider"): r for r in (subscription_usage.snapshot(keys, now=now)["accounts"] if snap is None else snap)}
     out = []
     for a in of(provider):
         row = rows.get(usage_key(provider, a)) or {}
-        score, why = headroom(row, now)
-        held = headroom(row, now, held=True)[0]
+        score, why = headroom(row, now, bucket=b)
+        held = headroom(row, now, held=True, bucket=b)[0]
         units, plan = capacity(provider, a)
         out.append({"account": a, "name": name(provider, a), "score": score, "binding": why, "units": units,
                     "plan": plan, "weighted": None if score is None else score * units / BASE_UNITS,
-                    "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now),
-                    "room": room(row, now),
+                    "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now, bucket=b),
+                    "room": room(row, now, bucket=b),
                     "signout": signed_out(provider, a)})
     # ties (two fresh 5 h windows bind alike) go to the account whose longer windows lose the most quota unused
     return sorted(out, key=lambda r: (r["weighted"] is None, -(r["weighted"] or 0), -(r["held"] or 0)))
@@ -752,19 +1128,29 @@ def refresh_readings(collect=None, probe=None) -> str:
     (`recheck_signins`; `probe` stands in for the CLI there). Says what it did."""
     if not (quota_handoff_on() or rebalance_on() or keepalive_on()):
         return ""
+    custom_collect = collect is not None
     keys = list(dict.fromkeys(usage_key(p, a) for p in pool() for a in of(p)))
-    if not keys:
-        return ""
-    if collect is None:
-        import subscription_usage
-        collect = subscription_usage.collect
-    collect(keys)
-    said = f"usage readings due refreshed ({', '.join(keys)})"
+    parts = []
+    if keys:
+        if collect is None:
+            import subscription_usage
+            collect = subscription_usage.collect
+        collect(keys)
+        parts.append(f"usage readings due refreshed ({', '.join(keys)})")
+    if keepalive_on() and not custom_collect:
+        try:
+            kept = keepalive_pass()
+            if kept:
+                parts.append(f"keepalive: {'; '.join(kept)}")
+        except Exception as exc:  # noqa: BLE001 - a keepalive failure never stops the readings
+            parts.append(f"keepalive skipped ({exc.__class__.__name__})")
     try:
         again = recheck_signins(probe=probe)
     except Exception as exc:  # noqa: BLE001 - a sign-in check never stops the readings
         again = [f"skipped ({exc.__class__.__name__})"]
-    return said + (f"; sign-ins checked again: {'; '.join(again)}" if again else "")
+    if again:
+        parts.append(f"sign-ins checked again: {'; '.join(again)}")
+    return "; ".join(parts)
 
 
 USAGE_KEYS = {"opencode": "opencode-go"}  # a provider whose usage reading has another name
@@ -793,23 +1179,23 @@ def pool(providers: list[str] | None = None) -> list[str]:
     return [p for p in providers if p not in out]
 
 
-def choose(provider: str, now: float | None = None, snap: list | None = None) -> tuple[str, str]:
+def choose(provider: str, now: float | None = None, snap: list | None = None, *, model: str = "") -> tuple[str, str]:
     """(account, why) the selection policy picks for a new session on `provider`: `[accounts] select = "balance"` (the
     default) the best-scored eligible account (a score above 0 and not near a limit), `default` the provider's default.
     The default account whenever the provider has one account, is excluded from balancing, or no account has a fresh,
     eligible reading. Never an account known to be signed out while another is not (`signout_pick`)."""
-    acct, why = _choose(provider, now, snap)
-    return signout_pick(provider, acct, now, snap) or (acct, why)
+    acct, why = _choose(provider, now, snap, model=model)
+    return signout_pick(provider, acct, now, snap, model=model) or (acct, why)
 
 
-def _choose(provider: str, now: float | None = None, snap: list | None = None) -> tuple[str, str]:
+def _choose(provider: str, now: float | None = None, snap: list | None = None, *, model: str = "") -> tuple[str, str]:
     if provider in excluded():
         return "", "excluded from balancing ([accounts] exclude)"
     if not several(provider):
         return "", "one account"
     if setting("select", "balance") not in ("balance",):
         return "", "select = default"
-    rows = rank(provider, now, snap)
+    rows = rank(provider, now, snap, **({"model": model} if model else {}))
     top = next((r for r in rows if r["score"] and not r["near"] and not r["signout"]), None)
     if top is None:
         return "", "no account has a fresh reading with room left: the default"
@@ -819,7 +1205,7 @@ def _choose(provider: str, now: float | None = None, snap: list | None = None) -
 
 
 def signout_pick(provider: str, account: str, now: float | None = None,
-                 snap: list | None = None) -> tuple[str, str] | None:
+                 snap: list | None = None, *, model: str = "") -> tuple[str, str] | None:
     """(account, why) a new session for `account` starts on instead when that account is known to be signed out
     (`signed_out`): another account of the provider that is not, the best-scored with room first, then one with no
     fresh reading (it may start; a session on a signed-out account cannot), never one at its limit or within the
@@ -830,7 +1216,8 @@ def signout_pick(provider: str, account: str, now: float | None = None,
     gone = signed_out(provider, account)
     if not gone:
         return None
-    rows = [r for r in rank(provider, now, snap) if r["account"] != (account or "") and not r["signout"]]
+    rows = [r for r in rank(provider, now, snap, **({"model": model} if model else {}))
+            if r["account"] != (account or "") and not r["signout"]]
     to = next((r for r in rows if r["score"] and not r["near"]), None) or \
         next((r for r in rows if r["score"] is None), None)
     if to is None:
@@ -846,23 +1233,23 @@ RELAUNCH_FLOOR = 0.05
 
 
 def relaunch_pick(provider: str, account: str, now: float | None = None,
-                  snap: list | None = None) -> tuple[str, str] | None:
+                  snap: list | None = None, *, model: str = "") -> tuple[str, str] | None:
     """(account, why) a relaunch of a role with no session (unpark) should start on instead of its recorded `account`,
     or None to keep it: only when that account has a fresh reading under RELAUNCH_FLOOR (or near a limit) and the
     selection policy (`choose`) names another at or over it. A fresh session is not a move, so this holds whether or
     not `[accounts] rebalance` is on (measured 2026-11-27: four roles unparked onto an account at 98% of its week, not
     yet "near" under the 2% reserve, each needing a forced handoff within minutes of its boot). An account known to be
     signed out is left first, whatever its reading (`signout_pick`)."""
-    moved = signout_pick(provider, account, now, snap)
+    moved = signout_pick(provider, account, now, snap, model=model)
     if moved:
         return moved
     if provider in excluded() or not several(provider) or setting("select", "balance") != "balance":
         return None
-    rows = rank(provider, now, snap)
+    rows = rank(provider, now, snap, **({"model": model} if model else {}))
     here = next((r for r in rows if r["account"] == (account or "")), None)
     if here is None or here["score"] is None or (here["score"] >= RELAUNCH_FLOOR and not here["near"]):
         return None
-    pick, why = choose(provider, now, snap)
+    pick, why = choose(provider, now, snap, model=model)
     to = next((r for r in rows if r["account"] == pick), None)
     if pick == (account or "") or to is None or (to["score"] or 0) < RELAUNCH_FLOOR:
         return None
@@ -905,7 +1292,7 @@ def choose_any(providers: list[str] | None = None, now: float | None = None,
 #
 # An account with none is BASE_UNITS, so a host that declares nothing compares raw headroom as before.
 BASE_UNITS = 100
-PLAN_UNITS = {"claude": {"max": 100}, "codex": {"plus": 18, "pro": 125}}
+PLAN_UNITS = {"claude": {"max": 100}, "codex": {"plus": 18, "pro": 125}, "google": {"pro": 20, "ultra": 125}}
 
 
 def capacity(provider: str, account: str = "") -> tuple[int, str]:
@@ -937,23 +1324,24 @@ def near_threshold(window: str) -> float:
         return 100.0 - reserve_pct()
 
 
-def near_limit(usage_row: dict, now: float | None = None) -> str:
+def near_limit(usage_row: dict, now: float | None = None, *, bucket: str = "", model: str = "") -> str:
     """The window of a usage reading that is near its limit ("week 98.5% used"), a reached limit, or "" for none. A
     window that resets within the grace (`reset_grace_min`) is not near: its roles ride it out."""
     import time
     now = time.time() if now is None else now
-    for r in (usage_row or {}).get("rows") or []:
+    for r in _bucket_rows(usage_row, bucket=bucket, model=model):
         if r.get("blocked"):
             return f"{r.get('bucket') or '?'}: limit reached"
     grace = reset_grace_min() * 60
-    for wname, _minutes, used, _free, left in _windows(usage_row or {}, now):
+    for wname, _minutes, used, _free, left in _windows(usage_row or {}, now, bucket=bucket, model=model):
         if used >= near_threshold(wname) and not (left is not None and left <= grace):
             return f"{wname} {used:g}% used"
     return ""
 
 
 def shares(load: dict, providers: list[str] | None = None, now: float | None = None,
-           snap: list | None = None, counts: dict | None = None) -> dict[tuple[str, str], dict]:
+           snap: list | None = None, counts: dict | None = None, *,
+           models: dict[str, str] | None = None) -> dict[tuple[str, str], dict]:
     """{(provider, account): {load, roles, share, target, units, weighted, near, open, binding, signout}} over the pool:
     each account's share is its capacity-weighted held headroom (`weighted`: `headroom(held=True)`, over its windows of
     a day or more, so a 5 h window moves roles only at its reserve; at most a fresh window's, its units over BASE_UNITS,
@@ -968,7 +1356,8 @@ def shares(load: dict, providers: list[str] | None = None, now: float | None = N
     account's share swung between 3.8 and 7.3 of eleven roles within a day (2026-11-23)."""
     rows = []
     for p in pool(providers):
-        for r in rank(p, now, snap):
+        m = (models or {}).get(p, "")
+        for r in rank(p, now, snap, **({"model": m} if m else {})):
             w = 0.0 if r["held"] is None or r["near"] or r["signout"] else min(r["held"], r["units"] / BASE_UNITS)
             rows.append(((p, r["account"]), w, r))
     total_w = sum(w for _, w, _ in rows)
@@ -1106,7 +1495,7 @@ def over_accounts(load: dict, providers: list[str] | None = None, now: float | N
 def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, providers: list[str] | None = None,
                  now: float | None = None, snap: list | None = None, slug: str = "", *, weight: float = 1.0,
                  counts: dict | None = None, unit: str = "roles", left: tuple | None = None,
-                 over_for_min: float | None = None) -> tuple[str, str, str] | None:
+                 over_for_min: float | None = None, model: str = "") -> tuple[str, str, str] | None:
     """(provider, account, why) a role on `provider`/`account` should move to now, or None to stay. One rule for the
     quiet-boundary quota handoff and the account a context restart starts on, so neither undoes the other:
 
@@ -1125,7 +1514,7 @@ def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, 
 
     The shares are over the whole pool; `pinned`: only the role's own provider's accounts are destinations; `slug`: a
     provider with `[accounts.prefer]` takes only the roles it names. None when this account has no fresh reading."""
-    plan = shares(load, providers, now, snap, counts)
+    plan = shares(load, providers, now, snap, counts, models={provider: model} if model else None)
     key = (provider, account or "")
     here = plan.get(key)
     if here is None or (not here["near"] and not here["signout"] and here["weighted"] == 0
@@ -1203,21 +1592,23 @@ def cmd_accounts(a) -> int:
     import json
     import time
     rows = describe()
-    if not any(r["provider"] == "claude" for r in rows):  # the default Claude account has a sign-in to show and keep too
-        rows = [{"provider": "claude", "account": "", "name": "claude", "home": home("claude"),
-                 "exists": os.path.isdir(home("claude")), "badge": ""}] + rows
+    for p in KEEPALIVE_PROBES:  # each keepalive-capable provider's default account (claude always; others when present)
+        if not any(r["provider"] == p for r in rows) and (p == "claude" or os.path.isdir(home(p))):
+            rows.append({"provider": p, "account": "", "name": p, "home": home(p),
+                         "exists": os.path.isdir(home(p)), "badge": ""})
     try:
         balanced = pool()
     except Exception:  # noqa: BLE001 - no viewer settings: the pool rows are a convenience
         balanced = []
     for p in balanced:  # every pool provider's default account, which balancing chooses among too
         if not any(r["provider"] == p for r in rows):
-            rows.append({"provider": p, "account": "", "name": p, "home": home(p) if p in HOME_VARS else "",
-                         "exists": p in HOME_VARS and os.path.isdir(home(p)), "badge": ""})
+            h = home(p)
+            rows.append({"provider": p, "account": "", "name": p, "home": h,
+                         "exists": bool(h) and os.path.isdir(h), "badge": ""})
     if getattr(a, "keepalive", False):
         for r in rows:
-            if r["provider"] == "claude":
-                print(f"{r['name']}: {keepalive('claude', r['account'], float(getattr(a, 'min_hours', KEEPALIVE_MIN_H)))}")
+            if r["provider"] in KEEPALIVE_PROBES:
+                print(f"{r['name']}: {keepalive(r['provider'], r['account'], float(getattr(a, 'min_hours', KEEPALIVE_MIN_H)))}")
         return 0
     for r in rows:
         h = token_hours(r["provider"], r["account"])
@@ -1236,6 +1627,7 @@ def cmd_accounts(a) -> int:
         s = scores.get((r["provider"], r["account"])) or {}
         r["score"], r["binding"] = s.get("score"), s.get("binding", "")
         r["signed_out"] = signed_out(r["provider"], r["account"])
+        r["signed_in_at"] = signin_since(r["provider"], r["account"])
         if r["signed_out"]:
             r["remedy"] = signin_remedy(r["provider"], r["account"])
     if getattr(a, "json", False):
@@ -1254,6 +1646,10 @@ def cmd_accounts(a) -> int:
         lim = signin_limit(r["provider"], r["account"])
         if lim is not None:
             line += f"  {signin_limit_text(lim)}" + ("  SIGN IN AGAIN SOON" if 0 < lim - time.time() <= SIGNIN_WARN_DAYS[0] * 86400 else "")
+        else:
+            age = signin_age_text(r["provider"], r["account"])
+            if age:
+                line += f"  {age}"
         units, plan = capacity(r["provider"], r["account"])
         line += f"  {units} units" + (f" ({plan})" if plan else "")
         if r.get("binding"):

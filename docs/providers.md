@@ -78,9 +78,11 @@ How SHOAL starts a session, sends it a prompt and wakes it:
 
 | ecosystem | create | wake |
 | --- | --- | --- |
-| Claude Code | `claude --bg` with the brief | a wake file the role's own watcher delivers; a direct resume (`claude --bg --resume`) for dead watchers |
-| opencode (+ openchamber) | a server session, then the brief sent as its first prompt | a direct send to the session |
-| Codex | not yet implemented | not yet implemented |
+| Claude Code (`claude`) | `claude --bg` with the brief | a wake file the role's own watcher delivers; a direct resume (`claude --bg --resume`) for dead watchers |
+| opencode (+ openchamber) | a server session, then the brief sent as its first prompt | a direct send to the session (`--wake send:<id>`) |
+| Muse Code (`muse`, [`muse.md`](muse.md)) | first `muse exec --session-id <uuid>` turn with the brief | shoal-managed watcher (`--wake exec:<id>`) starting one `muse exec` turn per wake |
+| Codex (`codex`) | first `codex exec` turn with the brief (thread id from first event) | shoal-managed watcher (`--wake exec:<id>`) starting one `codex exec resume` turn per wake |
+| Google Antigravity (`google`, [`google.md`](google.md)) | first `agy --input-format stream-json` turn with the brief on stdin (conversation id from `init` event) | shoal-managed watcher (`--wake exec:<id>`) starting one `agy --input-format stream-json --conversation <id>` turn per wake |
 
 ## Semantic matcher model routes
 

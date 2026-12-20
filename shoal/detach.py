@@ -90,10 +90,11 @@ def _after(argv: list[str], flags: tuple[str, ...]) -> list[str]:
 def client_form(argv: list[str], ecosystem: str, ids: tuple[str, ...]) -> str:
     """`claude attach <job>` (and the like) when `argv` is the harness's own interactive client naming one of `ids`,
     else ''. The forms are the harness adapters' view commands (backends.*.view_argv): `claude attach <job>`,
-    `codex resume <thread>` (also `node .../codex resume <thread>`), `muse resume <session>` and `opencode --server URL
-    --session <id>` (or `opencode attach URL --session <id>`). Never shoal's own processes: a watcher, an observer
-    or a `shoal view`."""
-    if not argv or not ids or any(x in ("ledger-watch", "muse-tail", "codex-tail", "view") for x in argv[:4]):
+    `codex resume <thread>` (also `node .../codex resume <thread>`), `muse resume <session>`, `agy --conversation <id>`
+    and `opencode --server URL --session <id>` (or `opencode attach URL --session <id>`). Never shoal's own processes:
+    a watcher, an observer or a `shoal view`."""
+    import exec_harness
+    if not argv or not ids or any(x in ("ledger-watch", "view", *exec_harness.CARD_TAILS) for x in argv[:4]):
         return ""
     for i in range(min(3, len(argv) - 1)):
         b, verb, rest = os.path.basename(argv[i]), argv[i + 1], argv[i + 2:]
@@ -105,6 +106,20 @@ def client_form(argv: list[str], ecosystem: str, ids: tuple[str, ...]) -> str:
         if (ecosystem == "muse" and b.startswith("muse") and verb == "resume" and hit
                 and "--no-session-log" not in rest):
             return f"{b} resume {hit}"
+        if ecosystem == "google" and b == "agy":
+            import agy_harness
+            tail = argv[i + 1:]
+            if agy_harness.is_headless_argv(tail):
+                return ""
+            conv = next((x for x in _after(tail, ("--conversation", "-r", "--resume")) if x in ids), "")
+            if not conv:
+                for x in tail:
+                    for f in ("--conversation=", "-r=", "--resume="):
+                        if x.startswith(f) and x[len(f):] in ids:
+                            conv = x[len(f):]
+                            break
+            if conv:
+                return f"agy --conversation {conv}"
         if ecosystem == "opencode" and b == "opencode":
             tail = argv[i + 1:]
             sess = next((x for x in _after(tail, ("--session", "-s")) if x in ids), "")
@@ -138,7 +153,7 @@ def attached_clients(role, table: dict[int, list[str]] | None = None) -> list[tu
 
 
 CLIENT_VERBS = {"claude": ("claude", "attach"), "codex": ("codex", "resume"), "muse": ("muse", "resume"),
-                "opencode": ("opencode", "")}
+                "google": ("agy", ""), "opencode": ("opencode", "")}
 
 
 def _maybe_client(argv: list[str], eco: str) -> bool:

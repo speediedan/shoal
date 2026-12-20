@@ -83,6 +83,8 @@ import ledger_cli as _ledger_cli  # noqa: E402
 import ledger_watch as _ledger_watch  # noqa: E402
 import muse as _muse  # noqa: E402
 import codex_harness as _codex  # noqa: E402
+import agy_harness as _agy  # noqa: E402
+import exec_harness as _exec  # noqa: E402
 import digest as _digest  # noqa: E402
 import jobs as _jobs  # noqa: E402
 import maintenance as _maintenance  # noqa: E402
@@ -729,10 +731,11 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
                 print(f"lane {tag}: {role.session}")
                 be.send(role.session, spec.dir, brief_for(role, spec),
                         model=role.model, effort=role.effort)
-        elif role.ecosystem in ("muse", "codex"):
-            # one `<harness> exec` turn per wake; shoal starts the role's persistent watcher itself, so the
+        elif _exec.is_exec(role.ecosystem):
+            # one exec turn per wake; shoal starts the role's persistent watcher itself, so the
             # role never needs permission to run a detached process
-            hmod = _muse if role.ecosystem == "muse" else _codex
+            hmod = _exec.module_for(role.ecosystem)
+            hinfo = _exec.spec_for(role.ecosystem)
             text = brief_for(role, spec)
             print(f"{role.ecosystem} {tag}: brief -> {brief_path}")
             if role.slug in launched:
@@ -742,9 +745,8 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
                 print("  DEFERRED (--defer-consumers): launch by hand when ready.")
             elif dry_run:
                 print(f"  [dry-run] would start the first {role.ecosystem} exec turn (session id "
-                      f"{'minted here' if role.ecosystem == 'muse' else 'read from its first event'}) and arm "
-                      f"`ledger-watch --wake exec:<session>`")
-                role.session = f"{'mu' if role.ecosystem == 'muse' else 'cx'}_DRYRUN_{role.slug}"
+                      f"{hinfo['id_origin']}) and arm `ledger-watch --wake exec:<session>`")
+                role.session = f"{hinfo['dry_prefix']}_DRYRUN_{role.slug}"
             else:
                 try:
                     role.session = be.create(f"{role.title}-r{role.seq}", spec.dir, brief=text, name=role.tag,
@@ -1643,6 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
     _ledger_watch.add_parser(sub)
     _muse.add_parsers(sub)
     _codex.add_parsers(sub)
+    _agy.add_parsers(sub)
     _digest.add_parsers(sub)
     _jobs.add_parsers(sub)
     _maintenance.add_parser(sub)

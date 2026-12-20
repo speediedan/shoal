@@ -810,6 +810,9 @@ def escalate_operator_pages(spec: ShoalSpec, view, state: dict, live_keys: set, 
         if lad.startswith("restart|"):
             rec = restart_record(spec.sid, lad.split("|", 1)[1])
             open_ = rec.get("state") == "failed" and bool(rec.get("paged"))
+        elif lad.startswith("signin|"):
+            parts = lad.split("|", 2)
+            open_ = len(parts) == 3 and bool(accounts.signin_failure(parts[1], parts[2]))
         else:
             open_ = lad in live_keys
         if not open_ or answered & set(p.get("ids") or []):
@@ -819,7 +822,7 @@ def escalate_operator_pages(spec: ShoalSpec, view, state: dict, live_keys: set, 
             continue
         out.append(page_user(spec, f"{p['text'][:380]} (open {age_min(p['ts']):.0f} min after it was mailed to the operator "
                              f"seat {p['seats']}, unanswered)", state, dry_run, **(
-                                 {} if lad.startswith("restart|") else {"ladder": lad})))
+                                 {} if lad.startswith(("restart|", "signin|")) else {"ladder": lad})))
     if keep or state.get("operator_pages"):
         state["operator_pages"] = keep
     silent = state.setdefault("seat_silent", {})
@@ -1218,7 +1221,8 @@ def session_between_turns(role, cbusy: dict[str, str], repo_dir: str) -> bool | 
             return "status:idle" in s if s else None
         except Exception:
             return None
-    if role.ecosystem in ("muse", "codex"):
+    import exec_harness
+    if exec_harness.is_exec(role.ecosystem):
         try:
             from backends import get as get_backend
             s = get_backend(role.ecosystem).status(role.session, repo_dir)
@@ -1952,12 +1956,23 @@ def rearm_watcher(spec: ShoalSpec, role, state: dict, dry_run: bool = False) -> 
         return f"re-arm by the quorum ({wake.split(':')[0]}; no wake) (dry-run)"
     try:
         from backends import spawn_detached
+        import exec_harness
         os.makedirs(state_dir(spec.sid), exist_ok=True)
         log = open(os.path.join(state_dir(spec.sid), f"ledger-watch-{role.slug}.log"), "a")
+        if exec_harness.is_exec(role.ecosystem):
+            h = exec_harness.module_for(role.ecosystem)
+            wenv = h.turn_env(role.account or None, role.session) if role.ecosystem in ("google", "codex") else h.turn_env()
+            wenv = config.tool_env(wenv)
+        else:
+            wenv = accounts.cli_env(role.ecosystem, role.account or None, base=_ENV,
+                                    allow_update=False, allow_api=True, tool_env=False)
         # its own scope: the quorum is a oneshot unit, and KillMode=control-group ends every process left
         # in its cgroup when it exits (measured 2026-10-20: a re-armed watcher died before its first tick)
-        spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                       cwd=spec.dir or None, env=_ENV)
+        try:
+            spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                           cwd=spec.dir or None, env=wenv)
+        finally:
+            log.close()
     except OSError as exc:
         return f"FAILED re-arm ({exc})"
     rearmed[role.slug] = iso()
@@ -2117,24 +2132,39 @@ def balance_observe(state: dict) -> str:
     return (f"{', '.join(f'{k} since {v}' for k, v in sorted(over.items()))} over its share" if over else "")
 
 
-def fallback_outlook(provider: str, extra: float = 0.0) -> dict:
+def fallback_outlook(provider: str, extra: float = 0.0, *, model: str = "") -> dict:
     """quota_fallback.outlook for this run: measured since a role last moved onto or off the provider."""
     import quota_fallback as qf
-    return qf.outlook(provider, since=qf.changed_at(provider, _BALANCE.get("specs") or []), extra=extra)
+    kw = {"model": model} if model and accounts.quota_bucket(provider, model) else {}
+    return qf.outlook(provider, since=qf.changed_at(provider, _BALANCE.get("specs") or []), extra=extra, **kw)
 
 
 def fallback_observe(state: dict, specs: list) -> None:
-    """Once per run: since when each provider some role can fall back from has been short (state["fallback_short"]),
-    which a fallback needs for quota_fallback.HOLD_MIN."""
+    """Once per run: since when each provider (or provider/group when a provider has quota groups) some role can
+    fall back from has been short (state["fallback_short"]), which a fallback needs for quota_fallback.HOLD_MIN."""
     import quota_fallback as qf
     _BALANCE["specs"] = specs
     prev, now_short = state.get("fallback_short") or {}, {}
-    watch = {e["provider"] for es in qf.sets().values() for e in es[:-1]}
+    watch: dict[str, tuple[str, str]] = {}
+    mine = qf.sets()
+    for slug, es in mine.items():
+        for e in es[:-1]:
+            p, m = e["provider"], e.get("model") or ""
+            if p != "opencode":
+                watch.setdefault(qf.group_key(p, m), (p, m))
+        from_provs = {e["provider"] for e in es[:-1]}
+        for s in specs:
+            for r in s.roles:
+                if r.slug == slug and r.session and r.ecosystem in from_provs and r.ecosystem != "opencode":
+                    watch.setdefault(qf.group_key(r.ecosystem, r.model or ""), (r.ecosystem, r.model or ""))
     if qf.default_set():  # a role with no set may fall back too, offline under extreme pressure
-        watch |= {r.ecosystem for s in specs for r in s.roles if r.session}
-    for p in watch - {"opencode"}:
-        if fallback_outlook(p)["short"]:
-            now_short[p] = prev.get(p) or iso()
+        for s in specs:
+            for r in s.roles:
+                if r.session and r.ecosystem != "opencode":
+                    watch.setdefault(qf.group_key(r.ecosystem, r.model or ""), (r.ecosystem, r.model or ""))
+    for key, (p, m) in watch.items():
+        if fallback_outlook(p, model=m)["short"]:
+            now_short[key] = prev.get(key) or iso()
     state["fallback_short"] = now_short
 
 
@@ -2144,12 +2174,13 @@ def fallback_pick(role, offline: bool) -> dict | None:
     if "specs" not in _BALANCE or _BALANCE.get("off"):
         return None
     short, counts = _BALANCE["state"].get("fallback_short") or {}, _BALANCE["counts"]
-    home = (qf.sets().get(role.slug) or [{}])[0].get("provider")
+    home_entry = (qf.sets().get(role.slug) or [{}])[0]
+    home, home_model = home_entry.get("provider"), home_entry.get("model") or ""
     extra = 0.0
     if home and home not in (role.ecosystem, "opencode"):  # away: what it would add to its home's burn, as a role there now
         n = sum(v for (p, _a), v in counts.items() if p == home)
-        extra = fallback_outlook(home)["high"] / max(n, 1)
-    return qf.pick(role, offline, fallback_outlook, lambda p: (age_min(short[p]) or 0.0) if short.get(p) else -1.0,
+        extra = fallback_outlook(home, model=home_model)["high"] / max(n, 1)
+    return qf.pick(role, offline, fallback_outlook, lambda k: (age_min(short[k]) or 0.0) if short.get(k) else -1.0,
                    role_burn=extra)
 
 
@@ -2170,7 +2201,8 @@ def balance_pick(spec: ShoalSpec, role, pinned: bool) -> tuple[str, str, str, st
         over_for, left = None, None
     pick = accounts.balance_pick(role.ecosystem, role.account, load, pinned, slug=role.slug,
                                  weight=per.get((spec.sid, role.slug), 1.0 if unit == "roles" else 0.0),
-                                 counts=counts, unit=unit, left=left, over_for_min=over_for)
+                                 counts=counts, unit=unit, left=left, over_for_min=over_for,
+                                 model=getattr(role, "model", "") or "")
     if pick is None:
         return None
     return (*pick, "limit" if " is near its limit (" in pick[2] or " is signed out (" in pick[2] else "share")
@@ -2223,7 +2255,7 @@ def signin_retarget(spec: ShoalSpec, role, extra: tuple[str, ...]) -> tuple[tupl
     started it on an account whose login could not be renewed, which its usage reading did not show."""
     eco, acct = restart_account(role, extra)
     try:
-        pick = accounts.signout_pick(eco, acct)
+        pick = accounts.signout_pick(eco, acct, **({"model": role.model} if getattr(role, "model", "") else {}))
     except Exception:  # noqa: BLE001 - no readings or settings: the restart keeps its account
         return extra, ""
     if pick is None:
@@ -2308,7 +2340,7 @@ def _signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: 
     import time
     out = []
     try:
-        names = [("claude", a) for a in accounts.of("claude")]
+        names = accounts.watch_accounts(extra_providers=[r.ecosystem for r in spec.roles if is_local(r, spec)])
     except Exception:  # noqa: BLE001 - no account settings: nothing to watch
         return out
     path = os.path.join(os.path.dirname(accounts.signin_path()), "signin_limit_paged.json")
@@ -2358,6 +2390,86 @@ def _signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: 
             out.append(page_user(spec, f"{text}Sign in again before then, there: {fresh} (it mails you the link), or {by_hand}"
                                  + (f". {said}" if said else ""), state, dry_run))
         rec["sent"] = sorted(set(rec["sent"]) | set(due))
+        changed = True
+    if changed and not dry_run:
+        save()
+    return out
+
+
+def signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool = False, spec_path: str = "") -> list[str]:
+    """Provider-neutral sign-in watch: page the operator seat first (escalating to the maintainer if unanswered)
+    as soon as any watched account on this host is signed out or its refresh failed (`accounts.signin_failure`).
+    Includes the exact login command and when the sign-in was made so any fixed lifetime shows itself. Deduped
+    per host in `signin_paged.json` beside `signin.json`, clearing once the account signs in again."""
+    out = []
+    folder = os.path.dirname(accounts.signin_path())
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        lock = open(os.path.join(folder, "signin_paged.lock"), "w")
+    except OSError:
+        return out
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return out
+        return _signin_watch_pages(spec, state, dry_run, spec_path)
+
+
+def _signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: str) -> list[str]:
+    import account_login
+    out = []
+    try:
+        names = accounts.watch_accounts(extra_providers=[r.ecosystem for r in spec.roles if is_local(r, spec)])
+    except Exception:  # noqa: BLE001 - no account settings: nothing to watch
+        return out
+    path = os.path.join(os.path.dirname(accounts.signin_path()), "signin_paged.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+        doc = doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        doc = {}
+
+    def save() -> bool:
+        try:
+            with open(path + ".tmp", "w") as fh:
+                json.dump(doc, fh)
+            os.replace(path + ".tmp", path)
+            return True
+        except OSError:
+            return False
+
+    changed = False
+    for eco, acct in names:
+        k = f"{eco}/{acct}"
+        fail = accounts.signin_failure(eco, acct)
+        if not fail:
+            if k in doc:
+                del doc[k]
+                changed = True
+            continue
+        since = accounts.signin_since(eco, acct)
+        kind = str(fail.get("kind") or "signed_out")
+        base_ep = f"{since:.0f}" if since else f"fail:{int(float(fail.get('at') or 0))}"
+        episode = f"{base_ep}:refresh_failed" if kind == "refresh_failed" else base_ep
+        prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
+        if prev.get("episode") == episode:
+            continue
+        age = accounts.signin_age_text(eco, acct)
+        who = f"account {accounts.name(eco, acct)} on {config.server()}"
+        why = f"{fail.get('why') or 'sign-in failed'} ({fail.get('source') or '?'})"
+        remedy = f"`{accounts.signin_remedy(eco, acct)}`"
+        if eco in account_login.LOGIN_ARGV:
+            cmd = f"`{account_login.command(eco, acct)}` (or by hand: {remedy})"
+        else:
+            cmd = remedy
+        if kind == "refresh_failed":
+            text = f"{who}: refresh failed: {why}" + (f"; {age}" if age else "") + f". Re-authenticate if needed: {cmd}"
+        else:
+            text = f"{who}: signed out: {why}" + (f"; {age}" if age else "") + f". Sign in again: {cmd}"
+        out.append(page_operator(spec, text, state, dry_run, ladder=f"signin|{eco}|{acct}"))
+        doc[k] = {"episode": episode, "paged": iso()}
         changed = True
     if changed and not dry_run:
         save()
@@ -3558,6 +3670,11 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             acts.append(("user", "sign-in limit", ch))
     except Exception as exc:  # noqa: BLE001 - never breaks a health run
         acts.append(("health", "sign-in limit", f"skipped ({str(exc)[:80]})"))
+    try:
+        for ch in signin_watch_pages(spec, state, dry_run, spec_path):
+            acts.append(("operator", "sign-in watch", ch))
+    except Exception as exc:  # noqa: BLE001 - never breaks a health run
+        acts.append(("health", "sign-in watch", f"skipped ({str(exc)[:80]})"))
     try:
         for ch in escalate_operator_pages(spec, view, state, live_keys, dry_run):
             acts.append(("user", "operator pages", ch))

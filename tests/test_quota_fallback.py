@@ -169,9 +169,10 @@ qf.free_model = real
 
 # ---- config that cannot be used ------------------------------------------------------------------------------------
 configure('pin = ["both"]', '[accounts.models]\nboth = ["claude", "codex"]\nodd = ["nope"]\ntwice = ["claude", "claude:m"]\n'
-                            'bare = ["opencode"]\nfine = ["claude", "codex"]\n')
+                            'bare = ["opencode"]\nfine = ["claude", "codex", "google:gemini-helium-xhigh@xhigh"]\n')
 check(sorted(p.split(":")[0] for p in qf.problems()) == ["bare", "both", "odd", "twice"] and list(qf.sets()) == ["fine"],
       f"each is named and ignored: {qf.problems()}")
+check(qf.sets()["fine"][-1] == {"provider": "google", "model": "gemini-helium-xhigh", "effort": "xhigh"}, qf.sets()["fine"])
 check(any("IGNORED both" in x for x in qf.lines(NOW, bad[0], [])), "and `shoal accounts` says so")
 
 # ---- a move is seen by every host, and the meter keeps what the burn needs ------------------------------------------
@@ -214,4 +215,62 @@ startdoc.check = lambda d: {"ok": True}
 c = health.quota_condition(spec, role("data"), {"ts": "2027-01-15T08:00:00Z"}, True)
 check(c and c["kind"] == "fallback" and list(c["extra"])[:3] == ["--set-ecosystem=data:codex", "--set-model=data:m-codex",
                                                                  "--set-effort=data:high"], f"the handoff's arguments: {c}")
+
+# ---- quota groups in fallback (google gemini vs 3p; provider without groups stays unchanged) -------------------------
+check(qf.group_key("claude", "claude-opus-4-6") == "claude", "provider without groups keeps bare provider key")
+check(qf.group_key("google", "gemini-helium-xhigh") == "google/gemini", qf.group_key("google", "gemini-helium-xhigh"))
+check(qf.group_key("google", "claude-opus-5-5-high") == "google/3p", qf.group_key("google", "claude-opus-5-5-high"))
+
+configure(tail=(SETS + 'g3p = ["google:claude-opus-5-5-high", "codex:m-codex@high"]\n'
+                'ggem = ["google:gemini-helium-xhigh", "codex:m-codex@high"]\n'))
+
+
+def g_world(gem=(10, 160, 5), tp=(10, 160, 40), codex=(21, 110, 0)):
+    """Google snapshot + samples with independent gemini and 3p quota groups."""
+    grow = {"provider": "google", "stale": False, "error": "", "rows": [
+        {"bucket": "gemini", "windows": [
+            {"name": "5h", "used_percent": 0, "resets_at": NOW + 2 * H, "minutes": 300},
+            {"name": "week", "used_percent": gem[0], "resets_at": NOW + gem[1] * H, "minutes": 10080}]},
+        {"bucket": "3p", "windows": [
+            {"name": "5h", "used_percent": 0, "resets_at": NOW + 2 * H, "minutes": 300},
+            {"name": "week", "used_percent": tp[0], "resets_at": NOW + tp[1] * H, "minutes": 10080}]}]}
+    n = 36
+    gsmp = [{"t": NOW - (n - i) * 600, "w": {
+        "gemini/week": [float(int(gem[0] - gem[2] * (n - i) / 144 + 1e-9)), NOW + gem[1] * H],
+        "3p/week": [float(int(tp[0] - tp[2] * (n - i) / 144 + 1e-9)), NOW + tp[1] * H],
+    }} for i in range(n + 1)]
+    snap_g = [grow, row("codex", codex[0], codex[1])]
+    return snap_g, lambda key: gsmp if key == "google" else (ramp(key, *codex) if key == "codex" else [])
+
+
+gsnap, gsmp = g_world(gem=(10, 160, 5), tp=(10, 160, 40))
+qf.outlook = lambda p, now=None, snap_=None, since=0.0, samples=None, extra=0.0, *, model="": real_outlook(
+    p, NOW, gsnap, 0.0, gsmp, extra, model=model)
+accounts.rank = lambda p, now=None, snap_=None, *, model="": real_rank(p, NOW, gsnap, model=model)
+r_3p = role("g3p", "google", model="claude-opus-5-5-high")
+r_gem = role("ggem", "google", model="gemini-helium-xhigh")
+gspec = ShoalSpec(sid="t-g", roles=[r_3p, r_gem])
+accounts.live_specs = lambda: [gspec]
+accounts.balance_load = lambda specs=None, now=None: ({("google", ""): 2.0}, {("google", ""): 2}, {}, "roles")
+gst: dict = {}
+health.balance_observe(gst)
+check(list(gst.get("fallback_short") or {}) == ["google/3p"],
+      f"only spent 3p group must be marked short, not gemini or bare google: {gst}")
+check(health.fallback_pick(r_3p, False) is None, "3p short has just begun: no move yet")
+health._BALANCE["state"]["fallback_short"]["google/3p"] = "2020-01-01T00:00:00Z"
+got_3p = health.fallback_pick(r_3p, False)
+check(got_3p and got_3p["provider"] == "codex" and got_3p["kind"] == "fallback",
+      f"3p role must leave spent 3p group: {got_3p}")
+check(health.fallback_pick(r_gem, False) is None, "gemini role must stay on google when only 3p is short")
+
+# Away on codex: g3p must NOT return to google while 3p is still short (even though gemini has plenty of room)
+r_3p_away = role("g3p", "codex", model="m-codex",
+                 provider_moved={"from": "google", "to": "codex", "at": "2020-01-01T00:00:00Z"})
+check(health.fallback_pick(r_3p_away, False) is None,
+      "3p role must not return to google when 3p is still short and only gemini is fresh")
+# Once 3p itself is calm, g3p returns home to google:claude-opus-5-5-high
+gsnap, gsmp = g_world(gem=(10, 48, 2), tp=(10, 48, 2))
+got_ret = health.fallback_pick(r_3p_away, False)
+check(got_ret and (got_ret["provider"], got_ret["model"], got_ret["kind"]) == ("google", "claude-opus-5-5-high", "return"),
+      f"3p role must return once 3p lasts: {got_ret}")
 print("test_quota_fallback ok")

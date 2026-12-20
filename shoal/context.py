@@ -64,20 +64,27 @@ def limit_k(spec, slug: str) -> int:
 COMPACT_MARGIN_K = 33
 
 
-def compaction_k() -> int:
-    """The context size (thousands of tokens) near which Claude Code compacts a session shoal starts on this host; 0 when
-    the window is left to the client (`[handover] claude_compact_k = 0`), so not known."""
+def compaction_k(ecosystem: str = "claude") -> int:
+    """The context size (thousands of tokens) near which `ecosystem`'s CLI compacts a session shoal starts on
+    this host; 0 when left to the client or not applicable."""
     import config
-    w = config.claude_compact_k()
-    return w - COMPACT_MARGIN_K if w else 0
+    if ecosystem == "claude":
+        w = config.claude_compact_k()
+        return w - COMPACT_MARGIN_K if w else 0
+    if ecosystem == "google":
+        return config.google_compact_k()
+    return 0
 
 
 def above_compaction(spec) -> list[str]:
-    """`<slug> <limit>k` for each Claude role whose handover limit is at or above the compaction point: its handover never
-    fires, since every compaction takes the context back below the limit."""
-    at = compaction_k()
-    return [f"{r.slug} {limit_k(spec, r.slug)}k" for r in spec.roles
-            if at and r.ecosystem == "claude" and limit_k(spec, r.slug) >= at]
+    """`<slug> <limit>k` for each role whose handover limit is at or above its CLI's compaction point: its
+    handover never fires, since every compaction takes the context back below the limit."""
+    out = []
+    for r in spec.roles:
+        at = compaction_k(r.ecosystem)
+        if at and limit_k(spec, r.slug) >= at:
+            out.append(f"{r.slug} {limit_k(spec, r.slug)}k")
+    return out
 
 
 def mode(spec, slug: str = "") -> str:
@@ -258,6 +265,16 @@ def claude_tokens(session: str) -> int | None:
     return None
 
 
+def google_tokens(session: str) -> int | None:
+    """The input context of a Google Antigravity conversation's last model call (`input_tokens + cache_read_tokens`),
+    from the tail of its transcript (or run.jsonl step_update); None when unknown."""
+    import agy_harness
+    return agy_harness.context_tokens(session)
+
+
+TOKEN_READERS = {"claude": claude_tokens, "google": google_tokens}
+
+
 def tokens(role) -> int | None:
     """SHOAL_FAKE_CONTEXT (tests only): '{"<slug>": tokens}'."""
     import config
@@ -265,8 +282,9 @@ def tokens(role) -> int | None:
     if fake:
         v = json.loads(fake).get(role.slug)
         return None if v is None else int(v)
-    if role.ecosystem == "claude" and role.session:
-        return claude_tokens(role.session)
+    reader = TOKEN_READERS.get(role.ecosystem)
+    if reader is not None and role.session:
+        return reader(role.session)
     return None
 
 

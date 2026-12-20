@@ -57,7 +57,7 @@ if HERE not in sys.path:
 
 import config  # noqa: E402
 
-HARNESSES = ("claude", "codex", "opencode", "muse")
+HARNESSES = ("claude", "codex", "opencode", "muse", "google")
 LIVE_STATES = ("working", "blocked", "idle")
 NAME_RE = re.compile(r"^(?P<stem>.+)-r(?P<n>\d+)$")
 MATCHER_RE = re.compile(r"^shoal-matcher-\d+$")
@@ -562,11 +562,44 @@ def muse_candidates(w: World, min_age: float, sizes: bool = True) -> tuple[int, 
     return len(dirs), out
 
 
+def google_candidates(w: World, min_age: float, sizes: bool = True) -> tuple[int, list[Cand]]:
+    import agy_harness as agy
+    import exec_harness
+    rows = agy.list_conversations()
+    now = time.time()
+    out = []
+    for r in rows:
+        cid = r["id"]
+        kind, sid, slug, seq = w.origin("", (cid,))
+        if not kind:
+            continue
+        conv_paths = list(r.get("conv_paths") or ([p for p in (r.get("db_path"), r.get("pb_path")) if p]))
+        c = Cand("google", cid, name=f"{slug}-r{seq}" if seq else cid[:12], kind=kind, sid=sid, slug=slug, seq=seq,
+                 ids=(cid,), path=r.get("brain_dir") or (conv_paths[0] if conv_paths else ""))
+        if not w.wanted(c):
+            continue
+        c.age_s = now - r["mtime"] if r.get("mtime") else None
+        busy = exec_harness.lock_held(os.path.join(agy.sdir(cid), "lock")) or bool(agy.attached_client(cid))
+        c.reason = _generic_guard(w, c, busy, "", min_age)
+        c.verdict = "keep" if c.reason else "prune"
+        c.reason = c.reason or f"idle {_age(c.age_s)}"
+        if sizes:
+            total = du(r["brain_dir"]) if r.get("brain_dir") else 0
+            for cp in conv_paths:
+                try:
+                    total += os.path.getsize(cp)
+                except OSError:
+                    pass
+            c.nbytes = total
+        out.append(c)
+    return len(rows), out
+
+
 # ---- apply ----------------------------------------------------------------------------------------------------
 
 def mode_for(harness: str, delete: bool) -> str:
-    """The harness policy: Claude purges (it has no archive); the others archive unless --delete."""
-    return "purge" if harness == "claude" or delete else "archive"
+    """The harness policy: Claude and Google purge (neither has an archive API); the others archive unless --delete."""
+    return "purge" if harness in ("claude", "google") or delete else "archive"
 
 
 def emit(c: Cand, mode: str, trigger: str, outcome: str) -> None:
@@ -647,6 +680,8 @@ def run(*, specs: list[str] | None = None, all_specs: bool = False, harnesses: t
                 listed, cands = opencode_candidates(w, matcher, min_age)
             elif h == "muse":
                 listed, cands = muse_candidates(w, min_age, sizes=sizes)
+            elif h == "google":
+                listed, cands = google_candidates(w, min_age, sizes=sizes)
             else:
                 log(f"== {h}: unknown harness")
                 continue
@@ -789,7 +824,7 @@ def add_parser(sub) -> None:
                    help="also Claude predecessors of saved standalone seats (same name, an older job)")
     p.add_argument("--matcher", action="store_true", help="also leftover `shoal-matcher-*` opencode sessions")
     p.add_argument("--delete", action="store_true",
-                   help="codex, opencode, muse: delete instead of archive (Claude always purges)")
+                   help="codex, opencode, muse: delete instead of archive (Claude and Google always purge)")
     p.add_argument("--min-age", default="24h", help="keep anything changed more recently (default 24h)")
     p.add_argument("--batch", type=int, default=10, help="removals per batch (default 10)")
     p.add_argument("--no-sizes", action="store_true", help="skip the per-session byte count")

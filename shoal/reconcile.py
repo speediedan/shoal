@@ -22,7 +22,7 @@ sys.path.insert(0, HERE)
 
 TAIL_BYTES = 1048576
 TOOL_MARKS = {"codex": ('"type":"function_call"', '"type":"custom_tool_call"'), "claude": ('"type":"tool_use"',),
-              "muse": ('"tool_call"', '"tool_use"')}
+              "muse": ('"tool_call"', '"tool_use"'), "google": ('"tool_calls"',)}
 
 
 def transcript(ecosystem: str, session: str) -> str:
@@ -40,6 +40,9 @@ def transcript(ecosystem: str, session: str) -> str:
         import muse
         d = muse.native_session_dir(session)
         return os.path.join(d, "session.jsonl") if d and os.path.isfile(os.path.join(d, "session.jsonl")) else ""
+    if ecosystem == "google":
+        import agy_harness
+        return agy_harness.transcript_path(session)
     return ""
 
 
@@ -94,20 +97,19 @@ def _claude_stop(path: str) -> dict | None:
 def limit_stop(ecosystem: str, session: str) -> dict | None:
     """{at, why} when the session's last turn ended on its provider's usage limit, else None."""
     path = transcript(ecosystem, session)
-    if ecosystem == "codex":
-        hit = _codex_stop(path) if path else None
-        if hit is None:  # the harness's own record of the last headless turn
-            import codex_harness
-            hint = codex_harness.quota_hint(session)
-            last = codex_harness.last_run(session)
-            hit = {"at": str(last.get("ended") or ""), "why": f"usage limit (resets {hint})"} if hint else None
-        return hit
     if ecosystem == "claude":
         return _claude_stop(path) if path else None
-    if ecosystem == "muse":
-        import muse
-        hint = muse.quota_hint(session)
-        return {"at": "", "why": f"usage limit (resets {hint})"} if hint else None
+    if ecosystem == "codex":
+        hit = _codex_stop(path) if path else None
+        if hit is not None:
+            return hit
+    import exec_harness
+    mod = exec_harness.module_for(ecosystem)
+    if mod is not None:
+        hint = mod.quota_hint(session)
+        if hint:
+            last = mod.last_run(session)
+            return {"at": str(last.get("ended") or ""), "why": f"usage limit (resets {hint})"}
     return None
 
 
@@ -119,9 +121,13 @@ def tool_calls_since(ecosystem: str, path: str, since: datetime.datetime | None)
     floor = since.strftime("%Y-%m-%dT%H:%M:%S")
     n = 0
     for d in _tail(path):
-        if str(d.get("timestamp") or "")[:19] >= floor:
-            line = json.dumps(d, separators=(",", ":"))
-            n += sum(line.count(m) for m in marks)
+        ts = str(d.get("timestamp") or d.get("created_at") or "")[:19]
+        if ts >= floor:
+            if ecosystem == "google" and isinstance(d.get("tool_calls"), list):
+                n += len(d["tool_calls"])
+            else:
+                line = json.dumps(d, separators=(",", ":"))
+                n += sum(line.count(m) for m in marks)
     return n
 
 

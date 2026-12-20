@@ -17,6 +17,8 @@ exec 9>"/tmp/shoal-selftest-codex.lock"; flock -w 600 9 || { echo "SELFTEST FAIL
 rm -rf "$S"; mkdir -p "$S"
 trap 'shoal_scratch_exit $? "$S"' EXIT
 shoal_test_setup "$S"
+mkdir -p "$S/run"
+export XDG_RUNTIME_DIR="$S/run"
 export SHOAL_CODEX_STATE="$S/codex-state" FAKE_CODEX_LOG="$S/codex-calls.jsonl"
 H="python3 $SHOALD/cli.py"; export SHOALD PYTHONPATH="$SHOALD"
 fail() { echo "SELFTEST FAIL: $*" >&2; exit 1; }
@@ -37,6 +39,9 @@ if a[:1] == ["app-server"]:
             if m["method"] == "thread/name/set":
                 open(os.environ["FAKE_CODEX_LOG"], "a").write(json.dumps({"name_set": m["params"]}) + "\n")
             print(json.dumps({"id": m["id"], "result": {}}), flush=True)
+    sys.exit(0)
+if a[:2] == ["login", "status"]:
+    print("Logged in using ChatGPT", flush=True)
     sys.exit(0)
 if a[:1] != ["exec"]:
     sys.exit(2)
@@ -87,6 +92,36 @@ assert a[a.index("-C") + 1] == S + "/ws", a
 assert a[-1] == "-" and call["stdin"] == "the first brief", call
 assert call["openai"] is None and call["codex_key"] is None, "an API key leaked into the turn"
 assert call["claude"] == [], "Claude session identity leaked into the turn"
+# Inherited CLAUDE_CODE_* is stripped BEFORE the account overlay (so account-set CLAUDE_CODE_* survives),
+# and API keys are stripped AFTER the account overlay (unless SHOAL_CODEX_ALLOW_API_KEY=1).
+# Sign-in status and verify calls also respect SHOAL_CODEX_ALLOW_API_KEY=1.
+import accounts
+acct_cfg = os.path.join(S, "codex-acct.toml")
+open(acct_cfg, "w").write(f'[accounts.codex-2]\nprovider = "codex"\nenv = {{ CODEX_HOME = "{S}/c2", OPENAI_API_KEY = "FROM_ACCT", CODEX_API_KEY = "FROM_ACCT", CLAUDE_CODE_CUSTOM = "FROM_ACCT" }}\n')
+old_cfg = os.environ.get("SHOAL_CONFIG")
+os.environ["SHOAL_CONFIG"] = acct_cfg
+os.environ["CLAUDE_CODE_SESSION_ID"] = "INHERITED"
+os.environ["CLAUDECODE"] = "1"
+os.environ["OPENAI_API_KEY"] = "K1"
+os.environ["CODEX_API_KEY"] = "K2"
+try:
+    e2 = cx.turn_env(account="codex-2")
+    assert e2.get("CODEX_HOME") == f"{S}/c2" and "OPENAI_API_KEY" not in e2 and "CODEX_API_KEY" not in e2, e2
+    assert "CLAUDE_CODE_SESSION_ID" not in e2 and "CLAUDECODE" not in e2, e2
+    assert e2.get("CLAUDE_CODE_CUSTOM") == "FROM_ACCT", f"account-set CLAUDE_CODE_* was stripped: {e2}"
+    os.environ["SHOAL_CODEX_ALLOW_API_KEY"] = "1"
+    e2_allow = cx.turn_env(account="codex-2")
+    assert e2_allow.get("OPENAI_API_KEY") == "FROM_ACCT" and e2_allow.get("CODEX_API_KEY") == "FROM_ACCT", e2_allow
+    before_n = len(open(S + "/codex-calls.jsonl").readlines())
+    assert accounts.signin_path().startswith(S + "/run/"), accounts.signin_path()
+    assert "Logged in" in accounts.signin("codex")
+    assert accounts.verify_signin("codex") is True
+    sc = [json.loads(l) for l in open(S + "/codex-calls.jsonl").readlines()[before_n:]]
+    assert len(sc) == 2 and all(c["openai"] == "K1" and c["codex_key"] == "K2" for c in sc), sc
+finally:
+    for k in ("SHOAL_CODEX_ALLOW_API_KEY", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "OPENAI_API_KEY", "CODEX_API_KEY"):
+        os.environ.pop(k, None)
+    os.environ["SHOAL_CONFIG"] = old_cfg
 print("first turn ok")
 PY
 

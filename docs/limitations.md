@@ -203,8 +203,14 @@ These predate the SHOAL extraction. Each is tracked, and none blocks a single-ho
 - **Pruning old incarnations** (`shoal prune-incarnations`, `features.prune`; [`handover.md`](handover.md#pruning-old-incarnations)).
   Open edges: the opencode archive and delete routes were read from OpenChamber's source and opencode's own API
   document, and are exercised only against a fake in the selftests; Muse has no archive API, so a moved session may stay
-  in Muse's own index until Muse rebuilds it; a Claude job removed while a stopped copy shares its conversation relies on
+  in Muse's own index until Muse rebuilds it; Google Antigravity has no archive API either, so pruning always deletes
+  through `agy conversations clean --yes`; a Claude job removed while a stopped copy shares its conversation relies on
   the re-stop check, as a reset does. Automatic pruning is opt-in until it has run two clean weeks.
+- **Google Antigravity terms and account enforcement** ([`google.md`](google.md)). Antigravity's written terms permit
+  running the unmodified CLI in headless print mode (`agy --input-format stream-json` / `agy -p`) while prohibiting token extraction, raw model proxying,
+  and account sharing or pooling. Community discussions have also noted that automated abuse detection on consumer
+  plans may still restrict unattended background traffic; operators should confirm their plan's conditions and keep a
+  fallback provider configured if uninterrupted availability is required.
 - **Backlog sources beyond GitHub Projects.** The backlog is a GitHub Projects v2 board today. The
   intended design accepts any ordered set of tasks that meets a defined source protocol (stable item
   ids, an order, open or closed state, and text to match against); the protocol is not written yet.

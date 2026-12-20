@@ -85,7 +85,7 @@ def run(argv, timeout=30, env=None):
                           env=env or ENV)
 
 
-ECOSYSTEM_TOOLS = {"claude": "claude", "opencode": "openchamber", "muse": "muse", "codex": "codex"}
+ECOSYSTEM_TOOLS = {"claude": "claude", "opencode": "openchamber", "muse": "muse", "codex": "codex", "google": "agy"}
 
 
 def host_profile() -> dict:
@@ -145,7 +145,7 @@ def host_checks(d: Doc) -> None:
     d.info("host profile", f"server={config.server()}; local roles' harnesses: "
            f"{', '.join(sorted(prof['ecosystems'])) or '(none)'}; home of: {', '.join(prof['home_of']) or '(none)'}")
     harnesses = set(ECOSYSTEM_TOOLS.values())
-    for tool in ("openchamber", "claude", "muse", "codex", "gh", "az", "git", "systemctl"):
+    for tool in ("openchamber", "claude", "muse", "codex", "agy", "gh", "az", "git", "systemctl"):
         p = shutil.which(tool, path=ENV["PATH"])
         # a harness CLI is launched wherever `config.harness_which` finds it (its install locations too), afresh each time
         found = p or (config.harness_which(tool) if tool in harnesses else None)

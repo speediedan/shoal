@@ -498,7 +498,7 @@ def snapshot(host, lease_command, session_ready=(), now=None):
     except OSError:
         boot = "unknown"
     tool_path = config.tool_env().get("PATH") if config else None
-    harnesses = [name for name in ("claude", "opencode", "codex", "muse") if shutil.which(name, path=tool_path)]
+    harnesses = [name for name in ("claude", "opencode", "codex", "muse", "agy") if shutil.which(name, path=tool_path)]
     return {"v": 1, "type": "resource_sample", "ts": now, "ts_utc": utc(now), "host": host, "boot_id": boot,
             "gpus": gpus, "gpu_errors": errors, "memory": memory_observation(),
             "lease_provider": {**{k: v for k, v in provider.items() if k in ("ok", "error")},

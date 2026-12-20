@@ -42,7 +42,7 @@ WINDOW_S = 3600          # a wake's effect is read until the role's next wake or
 SLACK_S = 5              # a write this close before the wake's event is the woken turn's (the event follows delivery)
 LEGACY_COLLAPSE_S = 600  # pre-delivery events: the same role and note again within this is one wake
 SUBSTANTIVE_MSG = 60     # characters: a shorter msg is a note, not work
-HEALTH_DIRECT = ("resume", "stop+resume", "opencode-send", "codex-send")
+HEALTH_DIRECT = ("resume", "stop+resume", "opencode-send", "codex-send", "muse-send", "google-send")
 UNPROD_RE = re.compile(r"judged again|ended at once|false positive|declined again|again[:,]? declined|declined \(|"
                        r"declined:|was stale|nothing changed|no change", re.I)
 HEALTH_RE = re.compile(r"([\w+-]+) step\d+:wake -> (.*)")

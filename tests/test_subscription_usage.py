@@ -482,5 +482,74 @@ for line in sys.stdin:
             peers.assert_called_once_with("codex")
 
 
+    def test_google_usage_normalization_and_read(self):
+        payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {"name": "Claude and GPT models", "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.95},
+                        ]},
+                        {"name": "Gemini Models", "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9875,
+                             "reset_time": "2030-01-07T00:00:00Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.96,
+                             "reset_time": "2030-01-01T05:00:00Z"},
+                        ]},
+                    ]
+                },
+            },
+        }
+        rows = u.normalize("google", payload)
+        # Gemini group comes first regardless of input order; 5h window comes before week
+        self.assertEqual([r["bucket"] for r in rows], ["gemini", "3p"])
+        self.assertEqual([(w["name"], w["used_percent"]) for w in rows[0]["windows"]], [("5h", 4.0), ("week", 1.25)])
+        self.assertEqual([(w["name"], w["used_percent"], w["resets_at"]) for w in rows[1]["windows"]],
+                         [("5h", 5.0, None), ("week", 0.0, None)])
+        doc = {"accounts": [{"provider": "google", "stale": False, "age_s": 10, "rows": rows}]}
+        self.assertEqual(u.summary(doc), "google: 5%/1%/-")
+        self.assertEqual(u.summary(doc, compact=True), "gg 5/1/-")
+        self.assertIn("google/gemini", u.render_table(doc))
+        self.assertIn("google/3p", u.render_table(doc))
+        # google_read through a fake agy binary: drops SSH vars & GEMINI_API_KEY, leaves updates ON, writes signin in tmp
+        import accounts
+        self.assertTrue(str(accounts.signin_path()).startswith(self.tmp.name))
+        fake = Path(self.tmp.name) / "agy"
+        env_log = Path(self.tmp.name) / "agy-env.json"
+        fake.write_text(f"""#!{sys.executable}
+import json, os, sys
+open({str(env_log)!r}, "w").write(json.dumps({{
+    "ssh": [k for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY") if k in os.environ],
+    "gemini_key": os.environ.get("GEMINI_API_KEY"),
+    "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+}}))
+if os.environ.get("FAKE_AGY_OUT"):
+    print("Error: Please sign in to view account usage.", file=sys.stderr)
+    sys.exit(1)
+print(json.dumps({payload!r}))
+""")
+        fake.chmod(0o700)
+        with patch.dict(os.environ, {
+            "SHOAL_AGY_BIN": str(fake),
+            "SSH_CONNECTION": "1.2.3.4 1 5.6.7.8 22",
+            "SSH_CLIENT": "1.2.3.4 1 22",
+            "SSH_TTY": "/dev/pts/0",
+            "GEMINI_API_KEY": "secret",
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        }):
+            got = u.google_read()
+            self.assertEqual(got["status"], "SUCCESS")
+            seen = json.loads(env_log.read_text())
+            self.assertEqual(seen["ssh"], [])
+            self.assertIsNone(seen["gemini_key"])
+            self.assertIsNone(seen["no_update"])
+            with patch.dict(os.environ, {"FAKE_AGY_OUT": "1"}):
+                with self.assertRaisesRegex(u.UsageError, "not signed in on this host"):
+                    u.google_read()
+
+
 if __name__ == "__main__":
     unittest.main()
