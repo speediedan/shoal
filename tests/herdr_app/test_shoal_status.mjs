@@ -132,4 +132,18 @@ assert.equal(M.parseHidden({ code: 1, stdout: "" }), null, "a failed sync keeps 
 assert.equal(M.parseHidden({ code: 0, stdout: "" }), null, "an older CLI's empty answer too");
 assert.deepEqual(M.parseHidden({ code: 0, stdout: "{}" }), []);
 
+// Google Antigravity: two quota groups (Gemini first), and an unused window without resets_at shows as unused, not an error
+const ggDoc = {
+  accounts: [
+    { provider: "google", rows: [
+      { bucket: "gemini", plan: "Gemini Models", windows: [{ name: "5h", used_percent: 4, resets_at: 1000 + 3600 }, { name: "week", used_percent: 1, resets_at: 1000 + 86400 }] },
+      { bucket: "3p", plan: "Claude and GPT models", windows: [{ name: "5h", used_percent: 0, resets_at: null }, { name: "week", used_percent: 0, resets_at: null }] },
+    ] },
+  ],
+};
+const ggRows = M.usageRows(ggDoc);
+assert.deepEqual(ggRows.map((r) => r.name), ["google/gemini", "google/3p"]);
+assert.equal(ggRows[1].error, "");
+assert.equal(M.usageTip(ggRows[1], 1000), "google/3p: 5h unused, wk unused");
+
 console.log("shoal-status: ok");

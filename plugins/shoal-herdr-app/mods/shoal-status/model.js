@@ -75,7 +75,10 @@ export function untilText(s) {
 export function usageTip(u, now) {
   if (u?.error) return String(u.error);
   const parts = arr(u?.windows).map((w) => {
-    const t = w.resetsAt !== null && w.resetsAt !== undefined ? untilText(Math.max(0, w.resetsAt - now)) : "";
+    if (w.resetsAt === null || w.resetsAt === undefined) {
+      return w.pct === 0 ? `${w.name} unused` : `${w.name} resets in ?`;
+    }
+    const t = untilText(Math.max(0, w.resetsAt - now));
     return `${w.name} resets in ${t || "?"}`;
   });
   return `${u?.name ?? "?"}: ${parts.join(", ")}${u?.stale ? " (stale)" : ""}`;

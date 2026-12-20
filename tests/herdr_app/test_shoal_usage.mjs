@@ -115,3 +115,21 @@ test("a reading over an hour old shows as waiting, and the best machine's answer
   assert.equal(M.bestDoc([null, { accounts: [] }]), null);
   assert.equal(M.cards(DOC, NOW).some((c) => c.old), false, "fresh readings are drawn as before");
 });
+
+test("Google Antigravity: both quota groups (Gemini first) and unused window without resets_at", () => {
+  const doc = {
+    accounts: [{
+      provider: "google", source: "account API", age_s: 15, stale: false, error: "",
+      rows: [
+        { bucket: "gemini", plan: "Gemini Models", windows: [win("5h", 4, 3600, 300), win("week", 1, 86400, 10080)] },
+        { bucket: "3p", plan: "Claude and GPT models", windows: [{ name: "5h", used_percent: 0, resets_at: null, minutes: 300 }, { name: "week", used_percent: 0, resets_at: null, minutes: 10080 }] },
+      ],
+    }],
+  };
+  const cs = M.cards(doc, NOW);
+  assert.deepEqual(cs.map((c) => c.title), ["google · gemini", "google · 3p"]);
+  assert.equal(cs[1].error, "");
+  assert.equal(cs[1].windows[0].severity, "ok");
+  assert.equal(M.windowNote(cs[1].windows[0]), "unused");
+  assert.equal(M.windowNote(cs[1].windows[1]), "unused");
+});

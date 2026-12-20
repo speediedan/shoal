@@ -514,6 +514,26 @@ for line in sys.stdin:
         self.assertEqual(u.summary(doc, compact=True), "gg 5/1/-")
         self.assertIn("google/gemini", u.render_table(doc))
         self.assertIn("google/3p", u.render_table(doc))
+        # unused window without reset_time reads as "unused", not "reset ?"
+        tbl = u.render_table(doc)
+        lines = u.render_lines(doc)
+        self.assertIn("0% unused", tbl)
+        self.assertIn("week 0% (unused)", lines)
+        self.assertIn("5% reset ?", tbl)
+        # ui set ecosystems and usage_providers accept google, and ui_status.usage_providers keeps google
+        ui_dir = str(Path(u.__file__).resolve().parent / "ui")
+        if ui_dir not in sys.path:
+            sys.path.insert(0, ui_dir)
+        import types
+        import ui_herdr
+        import ui_status
+        xdg = Path(self.tmp.name) / "xdg"
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+            self.assertEqual(ui_herdr.cmd_set(types.SimpleNamespace(key="ecosystems", value="claude,google", from_utc="")), 0)
+            self.assertEqual(ui_herdr.cmd_set(types.SimpleNamespace(key="usage_providers", value="claude,google", from_utc="")), 0)
+            self.assertEqual(ui_status.active_ecosystems(), ["claude", "google"])
+            self.assertEqual(ui_status.usage_providers(), ["claude", "google"])
+            self.assertEqual(ui_status.usage_ecosystem("google"), "google")
         # google_read through a fake agy binary: drops SSH vars & GEMINI_API_KEY, leaves updates ON, writes signin in tmp
         import accounts
         self.assertTrue(str(accounts.signin_path()).startswith(self.tmp.name))

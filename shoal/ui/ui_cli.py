@@ -79,7 +79,7 @@ def add_parsers(sub) -> None:
 
     import subscription_usage
     q = u.add_parser("usage", help="cached subscription meters (no model turns); --refresh reads account APIs")
-    q.add_argument("--providers", default="", help="comma-separated codex,claude,muse,opencode-go; default UI setting")
+    q.add_argument("--providers", default="", help="comma-separated codex,claude,muse,opencode-go,google; default UI setting")
     q.add_argument("--refresh", action="store_true", help="read account APIs now, without inference")
     q.add_argument("--no-peers", action="store_true",
                    help="with --refresh: an account this host cannot read is not read from another host instead")

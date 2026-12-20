@@ -107,6 +107,7 @@ export function windowNote(v, clock = null, now = null) {
   const bits = [];
   const at = clock && v.resetsAt !== null && v.resetsAt !== undefined ? clockTime(v.resetsAt, now ?? v.resetsAt - (v.resetIn ?? 0), clock) : "";
   if (v.resetIn !== null) bits.push(`resets in ${duration(v.resetIn)}${at ? ` (${at})` : ""}`);
+  else if (v.pct === 0) bits.push("unused");
   if (v.pct >= 100) bits.push("used up");
   else if (v.runsOutIn !== null) bits.push(`runs out in ${duration(v.runsOutIn)} at this pace`);
   else if (v.projected !== null) bits.push(`on pace for ${Math.round(v.projected)}%`);

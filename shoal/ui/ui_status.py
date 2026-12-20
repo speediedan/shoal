@@ -97,7 +97,7 @@ def ui_config() -> dict:
 
 
 # a subscription provider's agent ecosystem (usage names opencode's account `opencode-go`)
-USAGE_ECOSYSTEM = {"codex": "codex", "claude": "claude", "muse": "muse", "opencode-go": "opencode"}
+USAGE_ECOSYSTEM = {"codex": "codex", "claude": "claude", "muse": "muse", "opencode-go": "opencode", "google": "google"}
 
 
 def active_ecosystems(now: float | None = None) -> list[str]:
@@ -144,10 +144,12 @@ def roles_on(ecosystems: set[str]) -> list[str]:
 def usage_providers() -> list[str]:
     """The subscription providers to read: the `usage_providers` setting, less those of an ecosystem set aside, unless a
     live role still runs on it: its subscription is still being spent, so its meter stays until the role is handed off."""
+    import subscription_usage
     on = set(active_ecosystems())
     want = ui_config().get("usage_providers", [])
     # each declared account of a provider read here has its own row, after the provider's (accounts.py)
-    want = list(dict.fromkeys(x for p in want for x in [p, *(accounts.of(p)[1:] if p in ("claude", "codex") else [])]))
+    want = list(dict.fromkeys(
+        x for p in want for x in [p, *(accounts.of(p)[1:] if p in subscription_usage.ACCOUNT_PROVIDERS else [])]))
     aside = {usage_ecosystem(p) for p in want} - on
     still = {e for e in aside if roles_on({e})} if aside else set()
     return [p for p in want if usage_ecosystem(p) in on | still]
