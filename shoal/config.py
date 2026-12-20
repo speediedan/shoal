@@ -191,6 +191,7 @@ HARNESS_HOMES = {
                "/opt/homebrew/bin/claude"),
     "codex": ("~/.local/bin/codex", "<nvm>/codex", "/usr/local/bin/codex", "/opt/homebrew/bin/codex"),
     "muse": ("~/.local/bin/muse",),
+    "agy": ("~/.local/bin/agy",),
     "opencode": ("~/.opencode/bin/opencode", "~/.local/bin/opencode", "<nvm>/opencode"),
     "openchamber": ("~/.local/bin/openchamber", "<nvm>/openchamber"),
 }

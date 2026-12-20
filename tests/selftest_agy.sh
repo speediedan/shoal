@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# Google Antigravity selftest (shoal/agy_harness.py): the exec-per-wake harness. Everything runs against a STUB
+# `agy` (a python script that records its argv, environment and cwd, writes a synthetic transcript, and prints
+# `stream-json` events matching the real CLI), so no network, no account and no install is needed.
+#
+# Covered: a conversation's first turn (conversation_id from the first event, flags, model/effort resolution,
+# environment cleanup: no GEMINI_API_KEY, no Claude session identity, auto-update off), lock hard-linking into
+# the conversation's own state directory, resume turns (--conversation, never -c), run lock (a second send
+# refused, free after), interrupted turns (no result event), SUCCESS with a denied action, SUCCESS with an
+# empty response, quota stop, signed-out stop, harmless keyring stderr filtering, context token reading from
+# transcript and run.jsonl, attached interactive client (distinct from headless -p), viewer argv and agy-tail,
+# and pruning via `agy conversations clean --yes`.
+set -uo pipefail
+TESTD="$(cd "$(dirname "$0")" && pwd)"
+SHOALD="$(cd "$TESTD/../shoal" && pwd)"
+. "$TESTD/selftest_lib.sh"
+S="${1:-${TMPDIR:-/tmp}/shoal-agy-selftest-$$}"
+exec 9>"/tmp/shoal-selftest-agy.lock"; flock -w 600 9 || { echo "SELFTEST FAIL: another agy selftest holds the lock" >&2; exit 1; }
+rm -rf "$S"; mkdir -p "$S"
+trap 'shoal_scratch_exit $? "$S"' EXIT
+shoal_test_setup "$S"
+export SHOAL_AGY_STATE="$S/agy-state" SHOAL_AGY_DATA="$S/agy-data" FAKE_AGY_LOG="$S/agy-calls.jsonl"
+H="python3 $SHOALD/cli.py"; export SHOALD PYTHONPATH="$SHOALD"
+fail() { echo "SELFTEST FAIL: $*" >&2; exit 1; }
+
+cat > "$S/agy" <<'PY'
+#!/usr/bin/env python3
+import json, os, shutil, sys, time, uuid
+a = sys.argv[1:]
+data_dir = os.environ["SHOAL_AGY_DATA"]
+open(os.environ["FAKE_AGY_LOG"], "a").write(json.dumps({
+    "argv": a,
+    "gemini_key": os.environ.get("GEMINI_API_KEY"),
+    "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+    "compact": os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"),
+    "claude": [k for k in os.environ if k.startswith("CLAUDE_CODE_") or k == "CLAUDECODE"],
+    "cwd": os.getcwd(),
+}) + "\n")
+
+if a[:2] == ["conversations", "clean"]:
+    cid = a[-1]
+    shutil.rmtree(os.path.join(data_dir, "brain", cid), ignore_errors=True)
+    pb = os.path.join(data_dir, "conversations", f"{cid}.pb")
+    if os.path.exists(pb):
+        os.unlink(pb)
+    print(f"cleaned {cid}")
+    sys.exit(0)
+
+prompt = ""
+cid = ""
+model = ""
+i = 0
+while i < len(a):
+    if a[i].startswith("-p="):
+        prompt = a[i][3:]
+    elif a[i] == "-p" and i + 1 < len(a):
+        prompt = a[i + 1]; i += 1
+    elif a[i] == "--conversation" and i + 1 < len(a):
+        cid = a[i + 1]; i += 1
+    elif a[i] == "--model" and i + 1 < len(a):
+        model = a[i + 1]; i += 1
+    i += 1
+
+mode = os.environ.get("FAKE_AGY_MODE", "ok")
+if mode == "keyring_warn":
+    sys.stderr.write("W1219 18:00:00.000000 1 composite_token_storage.go:905] Failed to load stored token from keyring, falling back to file: locked\n")
+if mode == "no_init":
+    sys.stderr.write("Error: not signed in; run 'agy login' to sign in\n")
+    sys.exit(1)
+
+if not cid:
+    cid = os.environ.get("FAKE_AGY_CID") or str(uuid.uuid4())
+
+def ev(o):
+    print(json.dumps(o), flush=True)
+
+ev({"event": "init", "conversation_id": cid, "init": {"model": model or "gemini-helium-low", "cwd": os.getcwd(), "permission_mode": "always-proceed"}})
+time.sleep(float(os.environ.get("FAKE_AGY_SLEEP", "0")))
+ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 0, "state": "DONE", "step_type": "user_input"}})
+
+if mode == "interrupted":
+    sys.exit(137)
+
+if mode == "denied_step":
+    ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "DENIED", "step_type": "tool", "tool_name": "run_command", "tool_info": {"name": "run_command", "error": "permission denied"}}})
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "Could not run command."}})
+    sys.exit(0)
+
+if mode == "denied_stderr":
+    sys.stderr.write("action denied due to lack of permission\n")
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "ok"}})
+    sys.exit(0)
+
+if mode == "empty":
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "   \n"}})
+    sys.exit(0)
+
+if mode == "quota":
+    msg = os.environ.get("FAKE_AGY_MSG", "You have reached your 5-hour limit. Try again in 2 hours 10 minutes.")
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "ERROR", "error": msg}})
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
+if mode == "signed_out":
+    msg = "Error: not signed in; run 'agy login' to sign in"
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "ERROR", "error": msg}})
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
+inp = int(os.environ.get("FAKE_AGY_IN", "2400"))
+cr = int(os.environ.get("FAKE_AGY_CR", "13600"))
+# Write synthetic transcript and conversation file
+logs_dir = os.path.join(data_dir, "brain", cid, ".system_generated", "logs")
+os.makedirs(logs_dir, exist_ok=True)
+os.makedirs(os.path.join(data_dir, "conversations"), exist_ok=True)
+open(os.path.join(data_dir, "conversations", f"{cid}.pb"), "ab").write(b"pb")
+with open(os.path.join(logs_dir, "transcript.jsonl"), "a") as tf:
+    tf.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                         "created_at": "2026-12-20T02:00:00Z", "content": prompt}) + "\n")
+    tf.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                         "created_at": "2026-12-20T02:00:01Z", "model": model or "gemini-helium-low",
+                         "input_tokens": inp, "cache_read_tokens": cr, "output_tokens": 20,
+                         "content": "stub: " + prompt[:40]}) + "\n")
+
+ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}})
+ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "stub: " + prompt[:40]}})
+ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "\n", "usage": {"input_tokens": inp, "cache_read_tokens": cr, "output_tokens": 20}}})
+ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "stub: " + prompt[:40] + "\n", "num_turns": 1, "usage": {"input_tokens": inp * 5, "cache_read_tokens": cr, "output_tokens": 20}}})
+PY
+chmod +x "$S/agy"
+export SHOAL_AGY_BIN="$S/agy"
+mkdir -p "$S/ws"
+
+echo "== 1 model/effort resolution (no --effort flag)"
+python3 - <<'PY' || fail "model resolution"
+import os, sys
+sys.path.insert(0, os.environ["SHOALD"])
+import agy_harness as agy
+assert agy.resolve_model("gemini-helium-xhigh", "xhigh") == "gemini-helium-xhigh"
+assert agy.resolve_model("gemini-helium", "xhigh") == "gemini-helium-xhigh"
+assert agy.resolve_model("gemini-helium-high", "xhigh") == "gemini-helium-xhigh"
+assert agy.resolve_model("gemini-helium-xhigh@xhigh", "") == "gemini-helium-xhigh"
+assert agy.resolve_model("gemini-4-neon@high", "") == "gemini-4-neon-high"
+assert agy.resolve_model("gemini-pro-orchestrator", "high") == "gemini-pro-orchestrator"
+assert agy.resolve_model("", "high") == ""
+assert agy.quota_group_for("gemini-helium-xhigh") == "gemini"
+assert agy.quota_group_for("claude-opus-5-5-high") == "3p"
+print("model resolution ok")
+PY
+
+echo "== 2 first turn: conversation id from init event, flags, env, lock, transcript context"
+GEMINI_API_KEY=SECRET CLAUDE_CODE_SESSION_ID=abc12345 CLAUDECODE=1 FAKE_AGY_SLEEP=1 FAKE_AGY_MODE=keyring_warn \
+python3 - "$S" <<'PY' || fail "first turn"
+import json, os, sys, time
+sys.path.insert(0, os.environ["SHOALD"])
+S = sys.argv[1]
+import agy_harness as agy
+cid = agy.create_session(S + "/ws", "the first brief", model="gemini-helium", effort="xhigh")
+assert agy.UUID_RE.match(cid), cid
+open(S + "/cid1", "w").write(cid)
+assert agy.busy(cid), "must read busy while first turn still runs"
+for _ in range(100):
+    if not agy.busy(cid):
+        break
+    time.sleep(0.1)
+assert not agy.busy(cid), "still busy"
+last = agy.last_run(cid)
+assert last.get("terminal") == "completed" and last.get("rc") == 0, last
+assert last.get("error") == "", f"keyring warning leaked into error: {last}"
+assert "stub: the first brief" in last["text"], last
+call = [json.loads(l) for l in open(S + "/agy-calls.jsonl")][0]
+a = call["argv"]
+assert "--output-format" in a and a[a.index("--output-format") + 1] == "stream-json", a
+assert "--dangerously-skip-permissions" in a, a
+assert "--effort" not in a, f"must never pass --effort: {a}"
+assert "-c" not in a and "--continue" not in a, a
+assert "--model" in a and a[a.index("--model") + 1] == "gemini-helium-xhigh", a
+assert any(x == "-p=the first brief" for x in a), a
+assert call["gemini_key"] is None, "GEMINI_API_KEY leaked into turn"
+assert call["no_update"] == "true", call
+assert call["claude"] == [], "Claude session identity leaked into turn"
+assert agy.context_tokens(cid) == 16000, f"expected 2400+13600=16000 (not cumulative result), got {agy.context_tokens(cid)}"
+print("first turn ok")
+PY
+
+echo "== 3 resume turn, run lock, second send refused, status line and messages"
+FAKE_AGY_SLEEP=1.5 python3 - "$S" "$(cat "$S/cid1")" <<'PY' || fail "resume and lock"
+import json, os, sys, time
+sys.path.insert(0, os.environ["SHOALD"])
+import agy_harness as agy
+S, cid = sys.argv[1], sys.argv[2]
+agy.start_run(cid, S + "/ws", "-leading-dash prompt", model="gemini-helium-low")
+assert agy.busy(cid), "busy from the instant start_run returns"
+try:
+    agy.start_run(cid, S + "/ws", "third")
+    raise SystemExit("second send must be refused while a turn runs")
+except agy.BusyError:
+    pass
+assert "status:busy" in agy.status_line(cid), agy.status_line(cid)
+for _ in range(100):
+    if not agy.busy(cid):
+        break
+    time.sleep(0.1)
+assert not agy.busy(cid)
+calls = [json.loads(l) for l in open(S + "/agy-calls.jsonl")]
+a = calls[-1]["argv"]
+assert "--conversation" in a and a[a.index("--conversation") + 1] == cid, a
+assert "-p=-leading-dash prompt" in a, a
+assert "status:idle" in agy.status_line(cid) and "last:completed" in agy.status_line(cid)
+assert "stub: -leading-dash prompt" in agy.messages(cid, 5), agy.messages(cid, 5)
+print("resume and lock ok")
+PY
+
+echo "== 4 error cases: interrupted, denied action (step and stderr), empty response, quota stop, signed-out stop"
+python3 - "$S" "$(cat "$S/cid1")" <<'PY' || fail "error cases"
+import os, sys, time
+sys.path.insert(0, os.environ["SHOALD"])
+import accounts, agy_harness as agy
+S, cid = sys.argv[1], sys.argv[2]
+def run(mode, msg=""):
+    os.environ["FAKE_AGY_MODE"] = mode
+    if msg:
+        os.environ["FAKE_AGY_MSG"] = msg
+    else:
+        os.environ.pop("FAKE_AGY_MSG", None)
+    agy.start_run(cid, S + "/ws", "x")
+    for _ in range(100):
+        if not agy.busy(cid):
+            break
+        time.sleep(0.1)
+    os.environ.pop("FAKE_AGY_MODE", None)
+    return agy.last_run(cid)
+
+# Interrupted (no result event)
+last = run("interrupted")
+assert last["terminal"] == "failed" and last["rc"] != 0, last
+assert "interrupted" in (last.get("reason") or "").lower(), last
+
+# SUCCESS with denied tool step -> failed
+last = run("denied_step")
+assert last["terminal"] == "failed" and last["rc"] != 0, last
+assert "denied" in (last.get("reason") or "").lower(), last
+
+# SUCCESS with permission denied on stderr -> failed
+last = run("denied_stderr")
+assert last["terminal"] == "failed" and last["rc"] != 0, last
+assert "denied" in (last.get("reason") or "").lower(), last
+
+# SUCCESS with empty response -> failed
+last = run("empty")
+assert last["terminal"] == "failed" and last["rc"] != 0, last
+assert "empty" in (last.get("reason") or "").lower(), last
+
+# Quota stop
+last = run("quota", "You have reached your 5-hour limit. Try again in 2 hours 10 minutes.")
+assert last["terminal"] == "failed", last
+assert "2 hours" in agy.quota_hint(cid), agy.quota_hint(cid)
+
+# Signed-out stop (also records signin failure in accounts)
+last = run("signed_out")
+assert last["terminal"] == "failed", last
+assert agy.quota_hint(cid) == "", agy.quota_hint(cid)
+assert "not signed in" in agy.signed_out_hint(cid).lower(), agy.signed_out_hint(cid)
+assert accounts.signed_out("google"), "signed-out turn must record sign-in failure"
+print("error cases ok")
+PY
+
+echo "== 5 attached interactive client holds conversation (headless -p does not), runner exits 75"
+cat > "$S/agy-client" <<'PY'
+#!/usr/bin/env python3
+import time
+time.sleep(60)
+PY
+mkdir -p "$S/bin"; cp "$S/agy-client" "$S/bin/agy"; chmod +x "$S/bin/agy"
+SIDA=01a00000-0000-4000-8000-00000000aaaa
+"$S/bin/agy" -p="headless" --conversation "$SIDA" & HEADLESS_PID=$!
+sleep 0.3
+python3 - "$SIDA" <<'PY' || { kill $HEADLESS_PID 2>/dev/null; fail "headless -p must not count as attached"; }
+import os, sys
+sys.path.insert(0, os.environ["SHOALD"])
+import agy_harness as agy
+assert not agy.attached_client(sys.argv[1]), "headless -p counted as attached client"
+PY
+kill $HEADLESS_PID 2>/dev/null; wait $HEADLESS_PID 2>/dev/null
+
+"$S/bin/agy" --conversation "$SIDA" & CLI_PID=$!
+sleep 0.4
+python3 - "$S" "$SIDA" <<'PY' || { kill $CLI_PID 2>/dev/null; fail "attached client"; }
+import os, sys
+sys.path.insert(0, os.environ["SHOALD"])
+import agy_harness as agy
+sid = sys.argv[2]
+assert agy.attached_client(sid), "interactive client not seen"
+assert agy.busy(sid) and "attached" in agy.status_line(sid), agy.status_line(sid)
+try:
+    agy.start_run(sid, sys.argv[1] + "/ws", "x")
+    raise SystemExit("turn started under attached client")
+except agy.BusyError:
+    pass
+assert not agy.attached_client("01a00000-0000-4000-8000-00000000bbbb")
+print("attached client ok")
+PY
+$H agy-run --key "$SIDA" --session "$SIDA" --dir "$S/ws" --prompt-file "$S/agy-calls.jsonl" >/dev/null 2>&1; [ $? = 75 ] || { kill $CLI_PID; fail "runner must exit 75 under an attached client"; }
+kill $CLI_PID 2>/dev/null; wait $CLI_PID 2>/dev/null
+
+echo "== 6 viewer argv, agy-tail, no-init failure, list and prune"
+OUT=$($H agy-tail --session "$(cat "$S/cid1")" --once 2>&1)
+grep -q "stub: the first brief" <<<"$OUT" || fail "agy-tail missing output :: $OUT"
+grep -q "\[tool:run_command\]" <<<"$OUT" || fail "agy-tail missing tool name :: $OUT"
+python3 - "$S" "$(cat "$S/cid1")" <<'PY' || fail "viewer, no-init and prune"
+import os, sys, time
+sys.path.insert(0, os.environ["SHOALD"])
+import agy_harness as agy
+S, cid = sys.argv[1], sys.argv[2]
+argv = agy.view_argv(cid, model="gemini-helium", effort="xhigh")
+assert "--conversation" in argv and cid in argv and "gemini-helium-xhigh" in argv and "--effort" not in argv, argv
+obs = agy.observer_argv(cid, model="gemini-helium", effort="xhigh")
+assert "agy-tail" in obs and "--allow-interactive" in obs, obs
+listed = agy.list_conversations()
+assert any(r["id"] == cid for r in listed), listed
+did = agy.prune_conversation(cid)
+assert "deleted" in did and not any(r["id"] == cid for r in agy.list_conversations()), (did, agy.list_conversations())
+os.environ["FAKE_AGY_MODE"] = "no_init"
+try:
+    agy.create_session(S + "/ws", "x")
+    raise SystemExit("expected failure when no init event")
+except RuntimeError as exc:
+    assert "not signed in" in str(exc).lower() or "conversation" in str(exc).lower(), exc
+print("viewer, no-init and prune ok")
+PY
+echo "SELFTEST AGY OK ($S)"
