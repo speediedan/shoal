@@ -329,8 +329,7 @@ class GoogleMcpCliTest(AgyMcpBase):
         self.assertIn("sheets", lines)
         self.assertIn("read table", lines)
         self.assertIn("mcp drop", lines)
-        self.assertIn("docs", lines)
-        self.assertIn("mcp add", lines)
+        self.assertNotIn("docs", lines)  # servers off are named in the brief only, not at every wake
 
         rc, jout = self.mcp("list", "--json")
         self.assertEqual(rc, 0)

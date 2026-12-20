@@ -481,6 +481,7 @@ shoal mcp list --shoal <id> --slug <role>        # a Claude or Google role's MCP
 shoal mcp add <name> --shoal <id> --slug <role> --by <your label> --why "<why>" [--for 6h | --keep]   # Claude restarts once; Google switches on from next turn
 shoal mcp drop <name> --shoal <id> --slug <role> --by <your label>   # Google switches off once no other role holds it
 # host.toml, for Google roles (empty or unset: off; only listed servers are touched):  [agy_mcp] managed = ["<server>"]
+# a managed server switched on by hand, with no hold, goes off at the next Google turn on that home
 shoal standby status                             # on the standby's host: watching or acting, last check, past stand-ins
 shoal standby on --dry-run                       # then without: [standby] seat and primary in this host's config first
 shoal standby tick --dry-run                     # what the next check would do: nobody woken, nothing recorded

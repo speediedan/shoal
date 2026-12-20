@@ -2109,7 +2109,9 @@ Google role because every turn is a new `agy` process. `shoal mcp add|drop` writ
 and, for a local role, calls `set_holds` and `sync` at once (for a remote role, the switch follows at its next launch);
 launching a Google role refreshes its entry from the ledger via `mcp_servers.at_launch` and syncs, and
 `agy_harness.start_run` calls `agy_mcp.sync()` (file only, no ledger read) before spawning every turn so lapsed holds go
-off before the next process starts.
+off before the next process starts. A managed server is shoal's to switch: one turned on by hand, with no hold, goes
+off at the next Google turn on that home (add a hold with `shoal mcp add ... --by <label>` instead). `next` names only the
+servers the role holds; the brief names the rest once.
 
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on

@@ -108,23 +108,17 @@ def brief_line(role, sid: str) -> str:
 
 
 def lines(view, role, sid: str) -> list[str]:
-    """For `next`: what waits for a restart (Claude), what is held, and for Google roles what can be added."""
+    """For `next`: what waits for a restart (Claude), and what the role holds beyond its host's list."""
     if role is not None and role.ecosystem == "google":
         managed = config.agy_mcp_managed()
         if not managed:
             return []
-        have = held(view, role.slug)
-        out = []
-        if have:
-            on = [f"{n} ({_until(d)}: {d.get('why', '')})" for n, d in sorted(have.items())]
-            out.append(f"MCP SERVERS you added (on from next turn): {'; '.join(on)}. Done with one: `{config.cli()} mcp "
-                       f"drop <name> --shoal {sid} --slug {role.slug}`")
-        off = [n for n in managed if n not in have]
-        if off:
-            out.append(f"MCP SERVERS off unless added: {', '.join(off)}. Add one: `{config.cli()} mcp add <name> "
-                       f"--shoal {sid} --slug {role.slug} --why \"<for what>\" --for <n>h` (counts from your next "
-                       f"turn; drop when done)")
-        return out
+        have = held(view, role.slug)  # the ones off are named once, in the brief: not at every wake
+        if not have:
+            return []
+        on = [f"{n} ({_until(d)}: {d.get('why', '')})" for n, d in sorted(have.items())]
+        return [f"MCP SERVERS you added (on for this host from the turn after the add): {'; '.join(on)}. Done with one: "
+                f"`{config.cli()} mcp drop <name> --shoal {sid} --slug {role.slug}`"]
     if role is None or role.ecosystem != "claude" or base(role.slug) is None:
         return []
     have, wait = held(view, role.slug), pending(view, role)
