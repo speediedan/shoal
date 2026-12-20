@@ -31,6 +31,7 @@ EXTREME_H = 6  # the provider runs dry within this many hours: extreme pressure
 MEANINGFUL_RESET = 0.5  # the reset that counts as relief gives back at least this share of its account
 SAME_RESET_S = 1800  # two readings of one window name its reset within this
 FALLBACK_MIN_WINDOW_MIN = 90  # a target's short window must last this long (or until reset) at present + added burn
+STRANDED_WINDOW_MIN = 30  # the same for a role whose own provider can take no session: a short spell beats none
 
 
 def _table() -> dict:
@@ -317,7 +318,7 @@ def role_short_rate(role, now: float, snap: list | None, samples=None, *,
 
 
 def _account(entry: dict, now: float, snap: list | None, *, role_short_rate: float = 0.0,
-             samples=None, reasons: list[str] | None = None) -> str | None:
+             samples=None, reasons: list[str] | None = None, min_min: float | None = None) -> str | None:
     """The entry's account a role may start on now ("" the provider's default), or None: an OpenCode model only while
     it is free, another provider's account that is open, off its limit, has `share_min_room_pct` left, and whose short
     window lasts at least `fallback_min_window_min` (or until it resets)."""
@@ -335,7 +336,8 @@ def _account(entry: dict, now: float, snap: list | None, *, role_short_rate: flo
         if r["score"] and not r["near"] and not r["signout"] and (r.get("room") or 0) >= least:
             key = keys.get(r["account"], entry["provider"])
             ok, why = short_window_ok(rows.get(key) or {}, key, r["name"], r["units"], now,
-                                      bucket=bucket, role_short_rate=role_short_rate, samples=samples)
+                                      bucket=bucket, role_short_rate=role_short_rate, samples=samples,
+                                      min_min=min_min)
             if ok:
                 return r["account"]
             if reasons is not None and why:
@@ -414,9 +416,13 @@ def pick(role, offline: bool, outlooks, short_min=None, now: float | None = None
         order = list(range(at))
     else:
         return None
-    for i in order:
+    needs: list[float | None] = [None]
+    if leave and role.ecosystem != "opencode" and not here.get("open"):
+        needs.append(min(fallback_min_window_min(), STRANDED_WINDOW_MIN))  # nothing to stay for
+    for need, i in [(n, i) for n in needs for i in order]:
         e = es[i]
-        acct = _account(e, now, snap, role_short_rate=role_short_rate, samples=samples, reasons=reasons)
+        acct = _account(e, now, snap, role_short_rate=role_short_rate, samples=samples,
+                        reasons=reasons if need is None else None, min_min=need)
         if acct is None:
             continue
         why = leave

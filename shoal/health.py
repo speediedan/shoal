@@ -1669,9 +1669,19 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                 qh = quota_condition(spec, role, q, auto, view.user_offline() is not None)
                 if qh is not None:
                     out.append(qh)
+        # a turn the provider cut off at its usage limit leaves the status `active`, so the boundary above never sees it:
+        # the fallback is asked here too, on every run until the role has moved or works again
+        cut_off = None
+        if role_status == "active" and between and limit_ended(role):
+            cut_off = quota_condition(spec, role, q, __import__("context").mode(spec, slug) == "auto",
+                                      view.user_offline() is not None)
+            if cut_off is not None:
+                out.append(cut_off)
         # continuation: a turn that ended while the status says active (architecture doc §3.2)
         cont = continuation_cfg(spec)
-        if cont is not None and role_status == "active" and between:
+        if cut_off is not None:
+            continue_done = True  # the move starts the new session on the item: no wake beside it
+        elif cont is not None and role_status == "active" and between:
             last = view.last_by.get(slug, "")
             act = q.get("active") or "(no active item)"
             out.append({"slug": slug, "condition": "turn-ended-active", "key": f"stop:{last}", "since": iso(),
@@ -2062,6 +2072,17 @@ def stale_worker_upkeep(spec: ShoalSpec, acts: list, dry_run: bool = False, stat
             continue
         acts.append((role.slug, "stale worker", f"runs Claude {have}, installed {want}: "
                                                 + be.respawn(job, dry_run) + " (no turn)"))
+
+
+def limit_ended(role) -> bool:
+    """Whether the role's last exec turn (Codex, Muse, Google) ended on its provider's usage limit."""
+    if role is None or not role.session or role.ecosystem not in ("codex", "muse", "google"):
+        return False
+    try:
+        from backends import get as get_backend
+        return bool(get_backend(role.ecosystem).quota_paused(role.session))
+    except Exception:  # noqa: BLE001 - no record of the turn: not known to have ended so
+        return False
 
 
 def quota_condition(spec: ShoalSpec, role, q: dict, auto: bool, offline: bool = False) -> dict | None:

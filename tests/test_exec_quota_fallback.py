@@ -221,5 +221,40 @@ class HealthCheckQuotaFallback(unittest.TestCase):
             self.assertEqual(saved["quota_left"]["coder"]["from"], "codex/")
 
 
+class CutOffRoleIsAskedAgain(unittest.TestCase):
+    """A turn cut off at the limit leaves its role `active`: every later health run asks the fallback again."""
+
+    def conds(self, status: str, hint: str, move: bool) -> tuple[dict, int]:
+        from ledger import Ledger, View
+        with tempfile.TemporaryDirectory() as d:
+            r = Role(slug="coder", ecosystem="codex", title="coder", doc="", fill="self", session="thr-1")
+            spec = ShoalSpec(sid="sfb", dir=d, incarnation=1, repos=[], ledger={"repo": "", "dir": d}, roles=[r],
+                             features={"continuation": True})
+            view = View(Ledger("sfb", root=d, sync=False), spec)
+            view.role_state = lambda _slug: {"state": status, "ts": "2027-01-15T07:00:00Z"}
+            cond = {"slug": "coder", "condition": "quota-handoff", "key": "k", "since": "", "detail": "codex -> claude"}
+            with patch.object(health, "session_between_turns", return_value=True), \
+                 patch.object(backends.CodexBackend, "quota_paused", return_value=hint), \
+                 patch.object(health, "continuation_cfg", return_value={}), \
+                 patch.object(health, "quota_condition", return_value=cond if move else None) as asked:
+                got = {c["condition"]: c for c in health.evaluate(spec, view, {})}
+            return got, asked.call_count
+
+    def test_cut_off_mid_work_moves_without_a_wake_beside_it(self):
+        got, _ = self.conds("active", "in 2h", True)
+        self.assertIn("quota-handoff", got)
+        self.assertNotIn("turn-ended-active", got)
+
+    def test_nothing_to_move_to_keeps_the_usual_wake(self):
+        got, asked = self.conds("active", "in 2h", False)
+        self.assertEqual(asked, 1)
+        self.assertIn("turn-ended-active", got)
+
+    def test_a_turn_that_ended_for_another_reason_is_not_asked(self):
+        got, asked = self.conds("active", "", True)
+        self.assertEqual(asked, 0)
+        self.assertNotIn("quota-handoff", got)
+
+
 if __name__ == "__main__":
     unittest.main()

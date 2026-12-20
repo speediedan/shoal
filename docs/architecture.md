@@ -2437,7 +2437,8 @@ account sets `HOME`).
     entry of its set that can take it (`share_min_room_pct` of room, and whose short window lasts at least
     `[accounts] fallback_min_window_min`, default 90 min, or until it resets, at its present burn plus the moved role's
     recent rate), with that entry's model and effort. When an entry is skipped for its short window, the next entry is
-    checked; with none left the role stays where it is and the reason is reported. A spent 5 h
+    checked; with none left the role stays where it is and the reason is reported, unless its own provider can
+    take no session now: then 30 min are enough. A spent 5 h
     window alone moves no role off its home; it does send a role away from the provider it fell back to. The role
     returns once its home, at the HIGH end of the burn and with the role's own added, would reach relief with a quarter
     to spare, and not within `quota_cooldown_min` of its last move.
@@ -2447,6 +2448,9 @@ account sets `HOME`).
     That runs the same `health.py` decision (`balance_observe`, `quota_condition`, `balance_hold`, `context_restart`,
     `balance_moved`) for that role only, under `health.lock`, with the same model-set, pin, offline and one-move rules.
     If nothing moves, `health.json` stays untouched.
+    A turn cut off this way leaves the role's status `active`, which the quiet boundary above does not cover, so
+    `evaluate` asks the same decision for such a role on every later run too (`limit_ended`): the first check can
+    still read a window just short of spent. Measured 2026-12-20: a role sat 21 min through ten health runs.
   - **One role at a time, on every host.** Each change of provider, by hand or automatic, is recorded on the role
     (`provider_moved` {from, to, at}), and the spec travels with the ledger. The burn is measured from the newest such
     move onto or off the provider, so a second role waits about 4 h for a rate that shows what the first move did.

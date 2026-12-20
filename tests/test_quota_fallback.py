@@ -343,6 +343,23 @@ r_rate = qf.role_short_rate(role("data", "claude"), NOW, src_snap,
                             counts={("claude", ""): 2}, per={("s1", "data"): 3.0}, load={("claude", ""): 6.0}, sid="s1")
 check(abs(r_rate - (60.0 / 180.0) * 0.5) < 1e-6, f"role_short_rate weighted by spend share: {r_rate}")
 
+# A role whose own provider can take no session now takes a shorter spell elsewhere, but not a very short one
+def stranded(claude_five: float, here_five: float):
+    spec_ = {"claude": (10, 160, 8), "claude-2": (97, 82, 0), "codex": (21, 110, 0)}
+    rows = [row("claude", 10, 160, claude_five), row("claude-2", 97, 82, 0), row5("codex", 21, 110, here_five, 2.0)]
+    smp = lambda key: ramp(key, *spec_[key]) if key in spec_ else []  # noqa: E731
+    why: list[str] = []
+    return qf.pick(role("data", "codex", provider_moved=iso_old), False,
+                   lambda p, extra=0.0: qf.outlook(p, NOW, rows, 0.0, smp, extra), lambda p: 0.0, NOW, rows,
+                   reasons=why), why
+
+
+got_str, why_str = stranded(75, 100)  # home: ~55 min left at its present burn, 2 h to the reset
+check(got_str and got_str["provider"] == "claude" and got_str["kind"] == "fallback" and why_str,
+      f"a spent provider is left for one that lasts 55 min: {got_str} {why_str}")
+check(stranded(75, 50)[0] is None, "with room where it is, the 90 minutes hold for a return too")
+check(stranded(90, 100)[0] is None, "a window gone in a quarter of an hour is no place to go")
+
 # Configuring fallback_min_window_min = 30 allows the 62-min case; = 0 disables the guard
 configure("fallback_online = true\nfallback_min_window_min = 30", SETS)
 check(qf.fallback_min_window_min() == 30.0, "fallback_min_window_min reads host config")
