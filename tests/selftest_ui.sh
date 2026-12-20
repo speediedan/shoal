@@ -2916,7 +2916,7 @@ assert su.projected({"rows": [{"bucket": "muse", "windows": [], "idle": True}]},
 line = su.render_lines({"accounts": [dict(su.projected(row, now), provider="muse")]})
 assert "unused since its last reset" in line and "week 0%" in line, line
 # ecosystems: the default is every one; one set aside drops its usage provider and is refused as a provider
-assert ui_status.active_ecosystems() == ["opencode", "claude", "codex", "muse"] or set(ui_status.active_ecosystems()) == {"opencode", "claude", "codex", "muse"}
+assert set(ui_status.active_ecosystems()) == {"opencode", "claude", "codex", "muse", "google"}
 ui_status.save_ui_config({"usage_providers": ["codex", "claude", "muse", "opencode-go"], "ecosystems": ["claude", "codex", "opencode"]})
 ui_status.roles_on = lambda ecos: []
 assert "muse" not in ui_status.active_ecosystems() and ui_status.usage_providers() == ["codex", "claude", "opencode-go"]
