@@ -57,9 +57,15 @@ CONVERSATION_WAIT_S = 120
 TAIL_BYTES = 1048576
 EFFORT_SUFFIXES = ("none", "low", "medium", "high", "xhigh", "max")
 KEYRING_WARN_RE = re.compile(r"composite_token_storage\.go:\d+\].*falling back to file", re.I)
-DENIED_RE = re.compile(
-    r"(permission denied|action (?:was )?denied|denied (?:for|due to) (?:lack of )?permission|"
-    r"user denied|requires? permission|not permitted|approval denied|tool (?:execution |call )?denied)",
+# Structured `error.type` values indicating a CLI permission refusal (never ordinary tool/command errors)
+DENIED_ERROR_TYPES = frozenset({"permission_denied", "action_denied", "approval_denied", "tool_denied"})
+# The CLI's own headless soft-denial and pre-tool-hook notice wording (from `agy` printmode):
+# never match ordinary command stderr/output such as "Permission denied" or "Operation not permitted"
+HEADLESS_DENIED_RE = re.compile(
+    r"(headless mode cannot prompt for,\s*so\s+.+?\s+auto-denied"
+    r"|Add an allow-rule under permissions\.allow in settings\.json"
+    r"|re-run with --dangerously-skip-permissions to auto-approve all tools"
+    r"|tool call denied by pre-tool hook:)",
     re.I,
 )
 PRINT_FLAGS = ("-p", "--print", "--prompt")
@@ -381,11 +387,20 @@ def _clean_stderr(text: str) -> str:
     return "\n".join(ln for ln in (text or "").splitlines() if not KEYRING_WARN_RE.search(ln)).strip()
 
 
+def _error_text(err) -> str:
+    """Format a structured `{"type": ..., "message": ...}` error object or plain error string."""
+    if isinstance(err, dict):
+        msg = str(err.get("message") or "").strip()
+        et = str(err.get("type") or "").strip()
+        return f"{et}: {msg}" if (et and msg) else (msg or et)
+    return str(err or "").strip()
+
+
 def _denied_in_step(su: dict) -> str:
-    """Return a short reason if a `step_update` reports a permission-denied tool action, else ''."""
+    """Return a short reason if a `step_update` reports a CLI permission refusal (structured fields or
+    headless auto-denial wording), else ''. Never matches ordinary failed tool commands or their output."""
     if not isinstance(su, dict):
         return ""
-    stype = str(su.get("step_type") or "").lower()
     state = str(su.get("state") or "").upper()
     tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
     tname = str(su.get("tool_name") or tinfo.get("name") or "tool")
@@ -394,12 +409,15 @@ def _denied_in_step(su: dict) -> str:
     if tinfo.get("denied") is True or su.get("denied") is True:
         return f"action denied ({tname})"
     for field in (su.get("error"), tinfo.get("error")):
-        if field and DENIED_RE.search(str(field)):
-            return f"action denied ({tname}): {str(field).strip()[:200]}"
-    if stype == "tool" and state in ("ERROR", "FAILED", "CANCELLED"):
-        out = str(tinfo.get("output") or "")
-        if DENIED_RE.search(out):
-            return f"action denied ({tname}): {out.strip()[:200]}"
+        if isinstance(field, dict):
+            et = str(field.get("type") or "").strip().lower()
+            msg = str(field.get("message") or "").strip()
+            if et in DENIED_ERROR_TYPES:
+                return f"action denied ({tname}: {et})" + (f": {msg[:180]}" if msg else "")
+            if msg and HEADLESS_DENIED_RE.search(msg):
+                return f"action denied ({tname}): {msg[:200]}"
+        elif isinstance(field, str) and HEADLESS_DENIED_RE.search(field):
+            return f"action denied ({tname}): {field.strip()[:200]}"
     return ""
 
 
@@ -409,7 +427,11 @@ def _denied_in_result(res: dict) -> str:
     for key in ("denied_actions", "permission_denials"):
         val = res.get(key)
         if isinstance(val, list) and val:
-            return f"action denied ({len(val)} denied action(s))"
+            names = [str(x.get("tool_name") or x.get("tool") or x.get("action") or "")
+                     for x in val if isinstance(x, dict)]
+            names = [n for n in names if n]
+            detail = ", ".join(names[:4]) if names else f"{len(val)} denied action(s)"
+            return f"action denied ({detail})"
     status = str(res.get("status") or "")
     if "DENIED" in status.upper():
         return f"action denied ({status})"
@@ -489,7 +511,7 @@ def cmd_agy_run(a) -> int:
                 if status == "SUCCESS":
                     terminal = {"terminal": "completed", "text": resp or "".join(streamed)}
                 else:
-                    msg = str(res.get("error") or res.get("message") or resp or status or "error")
+                    msg = _error_text(res.get("error")) or str(res.get("message") or resp or status or "error")
                     terminal = {"terminal": "failed", "reason": msg[:500], "text": resp or "".join(streamed)}
         rc = p.wait()
         err.close()
@@ -511,8 +533,11 @@ def cmd_agy_run(a) -> int:
     text = (terminal.get("text") or "".join(streamed) or "")
     term = terminal.get("terminal") or ""
     reason = terminal.get("reason") or ""
-    if not denied and err_tail and DENIED_RE.search(err_tail):
-        denied = f"action denied: {err_tail.splitlines()[-1][:200]}"
+    if not denied and err_tail:
+        for ln in err_tail.splitlines():
+            if HEADLESS_DENIED_RE.search(ln):
+                denied = f"action denied: {ln.strip()[:200]}"
+                break
     if not term:
         # Interrupted turn: process exited without emitting a `result` event
         term = "failed"
@@ -564,7 +589,7 @@ def messages(session: str, limit: int = 20) -> str:
                     res = ev.get("result") or {}
                     st = str(res.get("status") or "").upper()
                     tag = "completed" if st == "SUCCESS" else "failed"
-                    body = str(res.get("response") or res.get("error") or res.get("message") or "").strip()
+                    body = str(res.get("response") or _error_text(res.get("error")) or res.get("message") or "").strip()
                     out.append(f"[{tag}] {body}")
     except OSError:
         return ""
@@ -623,7 +648,7 @@ def _display_event(ev: dict, streaming: bool) -> bool:
         res = ev.get("result") or {}
         st = str(res.get("status") or "ended").lower()
         if not streaming:
-            body = str(res.get("response") or res.get("error") or res.get("message") or "")
+            body = str(res.get("response") or _error_text(res.get("error")) or res.get("message") or "")
             if body:
                 print(exec_harness.safe_text(body), flush=True)
         print(f"\n--- turn {exec_harness.safe_text(st)} ---", flush=True)

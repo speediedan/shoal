@@ -29,11 +29,16 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
    `agy_harness.resolve_model` accepts both `(model, effort)` and `model@effort` (including `[accounts.models]` entries
    such as `google:gemini-helium-xhigh@xhigh`), resolves to one `--model` id, and never passes `--effort`. Orchestrator
    ids without effort tiers are passed unchanged.
-4. **Failure detection:** `agy` can exit 0 when an action is denied for lack of permission. The runner records a turn
-   as failed (and returns non-zero) when:
+4. **Failure detection:** in headless mode, an action `agy` refuses for lack of permission is soft-denied, the run
+   continues and exits 0, and `agy` writes a notice on stderr naming the tool and how to allow it (and reports
+   `denied_actions` in JSON output). Terminal `result.status` values are `SUCCESS`, `ERROR`, `CANCELED`, `INTERRUPTED`,
+   `INVALID`, `WAITING`, and `RUNNING`. The runner records a turn as failed (and returns non-zero) when:
    - the process exits without emitting a `result` event (interrupted turn),
    - `result.status` is not `SUCCESS`,
-   - `result.status` is `SUCCESS` but a tool step, result payload, or stderr reports a denied action,
+   - `result.status` is `SUCCESS` but a structured denial field (`result.denied_actions`, a step with `state`
+     `DENIED`/`REJECTED` or `error.type` in `DENIED_ERROR_TYPES`) or the CLI's own headless auto-denial / pre-tool-hook
+     stderr notice appears (ordinary command failures whose output or stderr say "Permission denied" or "Operation not
+     permitted" do NOT fail a `SUCCESS` turn),
    - `result.status` is `SUCCESS` with an empty response,
    - the CLI exits non-zero.
    Harmless keyring-fallback warnings on stderr (`composite_token_storage.go ... falling back to file`) are stripped so

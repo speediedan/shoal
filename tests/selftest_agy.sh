@@ -115,13 +115,28 @@ if mode == "interrupted":
     sys.exit(137)
 
 if mode == "denied_step":
-    ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "DENIED", "step_type": "tool", "tool_name": "run_command", "tool_info": {"name": "run_command", "error": "permission denied"}}})
+    ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "error": {"type": "permission_denied", "message": "tool blocked"}}})
     ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "Could not run command."}})
     sys.exit(0)
 
+if mode == "denied_result":
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "Could not write.", "denied_actions": [{"tool_name": "write_file", "reason": "headless auto-denied"}]}})
+    sys.exit(0)
+
 if mode == "denied_stderr":
-    sys.stderr.write("action denied due to lack of permission\n")
+    sys.stderr.write("the run_command tool(s) required approval that headless mode cannot prompt for, so they were auto-denied. Settings allow-rules do not apply; re-run with --dangerously-skip-permissions to auto-approve all tools.\n")
     ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "ok"}})
+    sys.exit(0)
+
+if mode == "cmd_perm_denied":
+    # Ordinary failed shell command whose output, error message, and stderr say Permission denied / Operation not permitted
+    ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "error": {"type": "command_error", "message": "Operation not permitted"}, "tool_info": {"name": "run_command", "output": "cat: /root/secret: Permission denied\nssh: Permission denied (publickey)\n"}}})
+    sys.stderr.write("Permission denied\n")
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "Handled the failed command and finished."}})
+    sys.exit(0)
+
+if mode == "canceled":
+    ev({"event": "result", "result": {"conversation_id": cid, "status": "CANCELED", "error": {"type": "user_canceled", "message": "turn canceled"}}})
     sys.exit(0)
 
 if mode == "empty":
@@ -290,15 +305,28 @@ last = run("interrupted")
 assert last["terminal"] == "failed" and last["rc"] != 0, last
 assert "interrupted" in (last.get("reason") or "").lower(), last
 
-# SUCCESS with denied tool step -> failed
+# Ordinary failed tool command saying "Permission denied" / "Operation not permitted" in a SUCCESS turn -> completed
+last = run("cmd_perm_denied")
+assert last["terminal"] == "completed" and last["rc"] == 0, f"ordinary Permission denied must not fail turn: {last}"
+
+# SUCCESS with structured denied tool step -> failed
 last = run("denied_step")
 assert last["terminal"] == "failed" and last["rc"] != 0, last
 assert "denied" in (last.get("reason") or "").lower(), last
 
-# SUCCESS with permission denied on stderr -> failed
+# SUCCESS with result.denied_actions -> failed
+last = run("denied_result")
+assert last["terminal"] == "failed" and last["rc"] != 0, last
+assert "write_file" in (last.get("reason") or ""), last
+
+# SUCCESS with CLI's headless auto-denial notice on stderr -> failed
 last = run("denied_stderr")
 assert last["terminal"] == "failed" and last["rc"] != 0, last
 assert "denied" in (last.get("reason") or "").lower(), last
+
+# Non-SUCCESS terminal status (CANCELED) with structured error object -> failed with clean reason
+last = run("canceled")
+assert last["terminal"] == "failed" and "turn canceled" in (last.get("reason") or ""), last
 
 # SUCCESS with empty response -> failed
 last = run("empty")
