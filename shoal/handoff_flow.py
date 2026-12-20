@@ -26,6 +26,7 @@ sys.path.insert(0, HERE)
 WAIT_S = 3600
 POLL_S = 5
 LINEAGE_MAX = 10
+MAX_SESSION_FOLLOWS = 2
 # what a detached finisher needs from the caller's environment: a transient user unit starts from the manager's,
 # which lacks the caller's tool path (measured 2026-11-09: the first self-handover unit could not find its harness)
 FINISHER_ENV = ("PATH", "HOME", "USER", "LANG", "TMPDIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR",
@@ -38,6 +39,51 @@ class HandoffError(ValueError):
 
 class HandoffFailed(HandoffError):
     """The handoff ran and its restart failed (not a refusal before anything changed)."""
+
+
+class _SessionRestarted(Exception):
+    """The role moved to a fresh session through its own recorded restart while waiting."""
+
+    def __init__(self, spec, session: str):
+        super().__init__(session)
+        self.spec = spec
+        self.session = session
+
+
+def _same_role_restart(fresh, slug: str, old: str, eco: str, account: str, host: str) -> bool:
+    """True when `fresh` shows `slug` moved from `old` to a new session on the same provider, account and host
+    through a recorded generation restart (such as its own context handover), not a handoff or unrecorded swap."""
+    from roles import host_of, is_local
+    cur_role = fresh.role(slug)
+    if cur_role is None or not cur_role.session or cur_role.session == old:
+        return False
+    if (cur_role.ecosystem != eco
+            or (getattr(cur_role, "account", "") or "") != account
+            or host_of(cur_role, fresh) != host
+            or not is_local(cur_role, fresh)):
+        return False
+    gens = list(getattr(fresh, "generations", None) or ())
+    if len(gens) < 2:
+        return False
+    cur = gens[-1]
+    if (cur.get("sessions") or {}).get(slug) != cur_role.session:
+        return False
+    cur_seq = (cur.get("seqs") or {}).get(slug)
+    for prev in reversed(gens[:-1]):
+        prev_sess = (prev.get("sessions") or {}).get(slug)
+        if prev_sess == cur_role.session:
+            continue
+        if prev_sess != old or not prev.get("ended_utc"):
+            return False
+        prev_seq = (prev.get("seqs") or {}).get(slug)
+        if prev_seq is not None and cur_seq is not None:
+            try:
+                if int(cur_seq) < int(prev_seq):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+    return False
 
 
 def note(text: str) -> None:
@@ -313,40 +359,80 @@ def run(a) -> int:
         deadline = time.monotonic() + a.wait_seconds
         if session_key:
             return standalone_handoff(a, entry, doc, eco, deadline, prepare=prepare)
+        from roles import host_of
+        start_eco = role.ecosystem
+        start_account = getattr(role, "account", "") or ""
+        start_host = host_of(role, spec)
+        follows = 0
         previous_queue, requested_at = "", None
+        sent_to: str | None = None
+
         def ready():
             fresh = ShoalSpec.load(a.spec)
-            if fresh.role(label) is None or fresh.role(label).session != old:
+            cur = fresh.role(label)
+            if cur is None or cur.session != old:
+                if follows < MAX_SESSION_FOLLOWS and _same_role_restart(fresh, label, old, start_eco, start_account, start_host):
+                    raise _SessionRestarted(fresh, cur.session)
                 raise HandoffError("the role changed sessions while waiting; this handoff was stopped")
             return role_ready(fresh, label, previous_queue) and startdoc.check(doc, requested_at)["ok"]
+
+        def _follow(sr: _SessionRestarted) -> None:
+            nonlocal follows, old, role, spec, doc, previous_queue, requested_at, sent_to
+            follows += 1
+            note(f"1/3 {label} restarted from session {old[:8]} to {sr.session[:8]} "
+                 f"(same role, provider, account and host; following {follows}/{MAX_SESSION_FOLLOWS})")
+            old = sr.session
+            spec = sr.spec
+            role = spec.role(label)
+            doc = os.path.abspath(os.path.expanduser(role.doc)) if role.doc else doc
+            previous_queue, requested_at, sent_to = "", None, None
+
         import reconcile
-        if not ready() and reconcile.limit_stop(role.ecosystem, old) is not None:
-            # it would answer no request: the handoff gate sees the same stop and hands off with a reconciliation brief
-            note(f"1/3 {label}'s session stopped on its usage limit, so it cannot checkpoint: no request sent")
-        elif not ready():
-            import datetime
-            from ledger import Ledger, View
-            if question_open(role.ecosystem, old):
-                raise HandoffError(f"{label} is stopped at an open question, so its checkpoint request would wait to "
-                                   "the deadline: answer the question first")
-            view = View(Ledger(spec.sid, root=spec.ledger_dir or None, sync=False), spec)
-            previous_queue = (view.current_queue(label) or {}).get("id", "")
-            requested_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
-            note(f"1/3 Asking {label} to refresh its start doc and become restart-ready")
-            text = ("Operator-requested handoff: refresh your start doc and companion log so a fresh session can "
-                    "continue from them alone. Preserve your work, queue, blockers, grants-needed and monitors. "
-                    f"Set `Last updated: <UTC>` using seconds, at or after {requested_at.strftime('%Y-%m-%dT%H:%M:%SZ')}. "
-                    "Acknowledge this request with a linked `msg --kind ack --to user --re <request-id>`. "
-                    "Stop every in-session background task or monitor you hold (a CI watch, a shell): your waits stay "
-                    "recorded in the ledger and shoal watches them, but a task still running re-invokes this session "
-                    "after the handoff stops it. "
-                    "End at an idle or waiting boundary with `queue --restart-ready`, then stop this turn. "
-                    "The operator will perform the handoff after that checkpoint; do not restart yourself.")
-            rc = subprocess.call([sys.executable, os.path.join(HERE, "cli.py"), "msg", "--shoal", spec.sid, "--spec", a.spec,
-                                  "--to", label, "--by", "user", "--kind", "request", "--ack", "--wake", "--text", text])
-            if rc:
-                raise HandoffError("the checkpoint request could not be delivered; no handoff performed")
-            wait_for(ready, f"Waiting for {label}'s checkpoint and current turn to finish", deadline)
+        while True:
+            try:
+                is_ready = ready()
+            except _SessionRestarted as sr:
+                _follow(sr)
+                if time.monotonic() >= deadline:
+                    raise HandoffError("timed out waiting for the next handoff stage; read the progress log before retrying")
+                continue
+            if is_ready:
+                break
+            if reconcile.limit_stop(role.ecosystem, old) is not None:
+                # it would answer no request: the handoff gate sees the same stop and hands off with a reconciliation brief
+                note(f"1/3 {label}'s session stopped on its usage limit, so it cannot checkpoint: no request sent")
+                break
+            if sent_to != old:
+                import datetime
+                from ledger import Ledger, View
+                if question_open(role.ecosystem, old):
+                    raise HandoffError(f"{label} is stopped at an open question, so its checkpoint request would wait to "
+                                       "the deadline: answer the question first")
+                view = View(Ledger(spec.sid, root=spec.ledger_dir or None, sync=False), spec)
+                previous_queue = (view.current_queue(label) or {}).get("id", "")
+                requested_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+                note(f"1/3 Asking {label} to refresh its start doc and become restart-ready")
+                text = ("Operator-requested handoff: refresh your start doc and companion log so a fresh session can "
+                        "continue from them alone. Preserve your work, queue, blockers, grants-needed and monitors. "
+                        f"Set `Last updated: <UTC>` using seconds, at or after {requested_at.strftime('%Y-%m-%dT%H:%M:%SZ')}. "
+                        "Acknowledge this request with a linked `msg --kind ack --to user --re <request-id>`. "
+                        "Stop every in-session background task or monitor you hold (a CI watch, a shell): your waits stay "
+                        "recorded in the ledger and shoal watches them, but a task still running re-invokes this session "
+                        "after the handoff stops it. "
+                        "End at an idle or waiting boundary with `queue --restart-ready`, then stop this turn. "
+                        "The operator will perform the handoff after that checkpoint; do not restart yourself.")
+                rc = subprocess.call([sys.executable, os.path.join(HERE, "cli.py"), "msg", "--shoal", spec.sid, "--spec", a.spec,
+                                      "--to", label, "--by", "user", "--kind", "request", "--ack", "--wake", "--text", text])
+                if rc:
+                    raise HandoffError("the checkpoint request could not be delivered; no handoff performed")
+                sent_to = old
+            try:
+                wait_for(ready, f"Waiting for {label}'s checkpoint and current turn to finish", deadline)
+                break
+            except _SessionRestarted as sr:
+                _follow(sr)
+                if time.monotonic() >= deadline:
+                    raise HandoffError("timed out waiting for the next handoff stage; read the progress log before retrying")
         note(f"2/3 {label} is restart-ready; handing off through the existing lifecycle gates")
         # Re-read before using the ordinary, unforced handoff gate.
         from roles import state_dir

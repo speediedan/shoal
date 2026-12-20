@@ -72,6 +72,8 @@ POLL_S = 5.0          # a waiting request re-reads the helper's status this ofte
 CANCEL_WAIT_S = 30.0  # `pool release` of a waiting request waits this long for its `pool reserve` to exit
 BLOCKER_SWEEP_S = 30.0  # a waiting request sweeps the reservations that block it at most this often (_sweep_blockers)
 LOST_KEEP_MIN = 30  # a request whose process ended keeps its place in line this long for the same request filed again
+GPU_PROC_MIN_MIB = 1024.0  # compute processes using strictly more than 1 GiB hold a waiting grant
+GPU_PROC_HOLD_S = 600.0    # hold a waiting grant for at most 10 minutes per lingering process
 
 
 class Cancelled(ValueError):
@@ -498,7 +500,7 @@ def _commit(rec: dict, holds: list[dict], gpus: dict) -> tuple[bool, str]:
             if clash or (cpu and r.get("cpu")):
                 what = f"gpu@{sorted(clash)[0]}" if clash else "cpu-heavy"
                 return False, f"{what} is held by reservation {r.get('id')} ({r.get('for')})"
-        for k in ("pid", "pid_start", "waiting", "waiting_since", "queued_ts"):
+        for k in ("pid", "pid_start", "waiting", "waiting_since", "queued_ts", "gpu_proc_waits"):
             rec.pop(k, None)
         rec.update(state="held", holds=holds, devices=devices, cpu=cpu, granted_utc=pool_cli.utc(),
                    rc_marks=_rc_marks(rec))
@@ -714,6 +716,271 @@ def reserve(resources: str, owner: str, until: str, note: str = "", timeout_min:
     return out
 
 
+def _last_ended_path() -> str:
+    return os.path.join(_dir(), "last-ended.json")
+
+
+def _load_last_ended() -> dict:
+    try:
+        with open(_last_ended_path()) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _record_ended(rec: dict, now: float | None = None) -> None:
+    """Remember the reservation that just ended on each GPU uuid (caller holds `_locked` or is isolated)."""
+    import jobs
+    import pool_cli
+    now = time.time() if now is None else now
+    devices = [str(d.get("uuid")) for d in rec.get("devices") or [] if isinstance(d, dict) and d.get("uuid")]
+    if not devices:
+        return
+    sid, _, role = str(rec.get("for") or "/").partition("/")
+    units = list(rec.get("jobs") or [])
+    until = str(rec.get("until") or "")
+    if until.startswith("job:") and sid and role:
+        u = jobs.unit_name(sid, role, until[4:])
+        if u not in units:
+            units.append(u)
+    ended = _load_last_ended()
+    entry = {"id": rec.get("id"), "for": rec.get("for"), "ended_utc": pool_cli.utc(now),
+             "ended_ts": now, "units": list(dict.fromkeys(units)), "until": until}
+    for uid in devices:
+        ended[uid] = entry
+    os.makedirs(_dir(), exist_ok=True)
+    with contextlib.suppress(OSError):
+        tmp = f"{_last_ended_path()}.{os.getpid()}"
+        with open(tmp, "w") as fh:
+            json.dump(ended, fh, indent=1, sort_keys=True)
+        os.replace(tmp, _last_ended_path())
+
+
+def _notified_path() -> str:
+    return os.path.join(_dir(), "gpu-proc-notified.json")
+
+
+def _load_notified(now: float) -> dict[str, float]:
+    try:
+        with open(_notified_path()) as fh:
+            d = json.load(fh)
+        if not isinstance(d, dict):
+            return {}
+        return {str(k): float(v) for k, v in d.items() if now - float(v) < 86400}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_notified(d: dict[str, float]) -> None:
+    os.makedirs(_dir(), exist_ok=True)
+    with contextlib.suppress(OSError):
+        tmp = f"{_notified_path()}.{os.getpid()}"
+        with open(tmp, "w") as fh:
+            json.dump(d, fh, sort_keys=True)
+        os.replace(tmp, _notified_path())
+
+
+def _proc_start_at(pid: int, proc: str = "/proc") -> str:
+    try:
+        return _text(os.path.join(proc, str(int(pid)), "stat")).rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError):
+        return ""
+
+
+def _proc_units(pid: int, proc: str = "/proc") -> list[str]:
+    txt = _text(os.path.join(proc, str(pid), "cgroup"))
+    found = re.findall(r"/([^/\s]+)\.(?:service|scope)\b", txt)
+    return list(dict.fromkeys(found))
+
+
+def _proc_env(pid: int, proc: str = "/proc") -> dict[str, str]:
+    try:
+        with open(os.path.join(proc, str(pid), "environ"), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        k, sep, v = item.decode("utf-8", "replace").partition("=")
+        if sep and k in ("SHOAL_SLUG", "SHOAL_ID", "SHOAL_SPEC", "SHOAL_UNIT"):
+            out[k] = v
+    return out
+
+
+def _shoal_id_from_spec(spec_path: str) -> str:
+    if not spec_path:
+        return ""
+    try:
+        with open(spec_path) as fh:
+            d = json.load(fh)
+        if isinstance(d, dict) and d.get("shoal"):
+            return str(d["shoal"])
+    except (OSError, ValueError):
+        pass
+    return os.path.basename(os.path.dirname(spec_path.rstrip("/")))
+
+
+def _owner_from_unit(unit: str) -> str:
+    """Resolve `<shoal>/<role>` from a `shoal-...` job unit via recorded job metadata, else ''."""
+    import jobs
+    if not unit.startswith(jobs.UNIT_PREFIX + "-"):
+        return ""
+    root = config.data_root()
+    if not os.path.isdir(root):
+        return ""
+    for entry in sorted(os.listdir(root)):
+        if entry.startswith("_") or not unit.startswith(f"{jobs.UNIT_PREFIX}-{entry}-"):
+            continue
+        meta_path = os.path.join(root, entry, "jobs", f"{unit}.meta.json")
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path) as fh:
+                    m = json.load(fh)
+                slug = str(m.get("slug") or "")
+                if slug:
+                    return f"{entry}/{slug}"
+            except (OSError, ValueError):
+                continue
+    return ""
+
+
+def _proc_owner(pid: int, uuid: str, last_ended: dict, proc: str = "/proc") -> dict | None:
+    """Attribute `pid` on `uuid` to a `<shoal>/<role>` unit/session (or the reservation that just ended there).
+    Returns None when the process cannot be attributed (unattributed processes never hold a grant)."""
+    import jobs
+    comm = _text(os.path.join(proc, str(pid), "comm")).strip()
+    units = _proc_units(pid, proc)
+    ended = last_ended.get(uuid) or {}
+    if not ended:
+        for k, v in last_ended.items():
+            if k.lower() == uuid.lower():
+                ended = v or {}
+                break
+    ended_units = set(ended.get("units") or [])
+    for u in units:
+        if u in ended_units:
+            return {"owner": str(ended.get("for") or ""), "unit": u, "from_ended": True,
+                    "ended_id": str(ended.get("id") or ""), "comm": comm}
+    for u in units:
+        owner = _owner_from_unit(u)
+        if owner:
+            from_ended = bool(ended and owner == ended.get("for"))
+            return {"owner": owner, "unit": u, "from_ended": from_ended,
+                    "ended_id": str(ended.get("id") or "") if from_ended else "", "comm": comm}
+    if ended and ended.get("for"):
+        esid, _, erole = str(ended["for"]).partition("/")
+        if esid and erole:
+            prefix = f"{jobs.UNIT_PREFIX}-{esid}-{erole}-"
+            for u in units:
+                if u.startswith(prefix):
+                    return {"owner": str(ended["for"]), "unit": u, "from_ended": True,
+                            "ended_id": str(ended.get("id") or ""), "comm": comm}
+    env = _proc_env(pid, proc)
+    slug = env.get("SHOAL_SLUG", "").strip()
+    if slug:
+        sid = env.get("SHOAL_ID", "").strip() or _shoal_id_from_spec(env.get("SHOAL_SPEC", ""))
+        if sid:
+            owner = f"{sid}/{slug}"
+            from_ended = bool(ended and owner == ended.get("for"))
+            return {"owner": owner, "unit": env.get("SHOAL_UNIT") or (units[0] if units else "session"),
+                    "from_ended": from_ended, "ended_id": str(ended.get("id") or "") if from_ended else "",
+                    "comm": comm}
+    return None
+
+
+def _tell_proc_owner(rec: dict, uuid: str, attr: dict, pid: int, mib: float) -> None:
+    """Tell the owner of a lingering GPU process once (existing reservation ledger + telemetry path)."""
+    import pool_cli
+    owner = attr["owner"]
+    comm = attr.get("comm") or "process"
+    unit = attr.get("unit") or "?"
+    msg = (f"waiting request {rec.get('id')} for {rec.get('for')} on {rec.get('host')} is held for GPU {uuid}: "
+           f"your {comm} (pid {pid}, {unit}) still holds {mib / 1024:.1f} GiB VRAM"
+           + (f" after reservation {attr['ended_id']} ended" if attr.get("ended_id") else "")
+           + f". Stop it to free the card (grant proceeds after {int(GPU_PROC_HOLD_S // 60)} min).")
+    _emit({"id": rec.get("id"), "for": owner, "host": rec.get("host"), "devices": [{"uuid": uuid}]},
+          "gpu-process-holding-grant", msg)
+    sid, _, role = str(owner).partition("/")
+    if sid and role:
+        pool_cli._tell_role(sid, role, msg)
+
+
+def _gpu_proc_guard(rec: dict, picks: list[dict], gpu_procs: dict[str, list[dict]],
+                    now: float | None = None, proc: str = "/proc") -> tuple[str, list[str]]:
+    """Before granting `picks` to waiting `rec`, hold if any readable compute process using > 1 GiB belongs to
+    a role other than `rec['for']`, the one whose reservation just ended on that card included.
+    Returns `(hold_reason, expired_proc_notes)`. Never kills any process."""
+    now = time.time() if now is None else now
+    uuids = [str(p["uuid"]) for p in picks if p.get("kind") == "device" and p.get("uuid")]
+    if not uuids or not isinstance(gpu_procs, dict):
+        return "", []
+    last_ended = _load_last_ended()
+    notified = _load_notified(now)
+    notified_changed = False
+    prev_waits = dict(rec.get("gpu_proc_waits") or {})
+    new_waits: dict[str, dict] = {}
+    blocking: list[dict] = []
+    expired_notes: list[str] = []
+    for uid in uuids:
+        rows = gpu_procs.get(uid)
+        if rows is None:
+            for k, v in gpu_procs.items():
+                if k.lower() == uid.lower():
+                    rows = v
+                    break
+        if not rows:
+            continue
+        for p in rows:
+            try:
+                pid = int(p["pid"])
+                mib = float(p.get("vram_mib") or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if mib <= GPU_PROC_MIN_MIB:
+                continue
+            try:
+                attr = _proc_owner(pid, uid, last_ended, proc=proc)
+            except Exception:  # noqa: BLE001 - the process ended while it was read, or cannot be read
+                continue
+            if attr is None or attr["owner"] == rec.get("for"):
+                continue  # its own process: a role may carry work from one reservation into its next
+            pkey = f"{pid}:{_proc_start_at(pid, proc)}"
+            entry = dict(prev_waits.get(pkey) or {
+                "first_ts": now, "pid": pid, "uuid": uid, "owner": attr["owner"],
+                "unit": attr["unit"], "comm": attr.get("comm", ""),
+                "from_ended": attr["from_ended"], "ended_id": attr.get("ended_id", ""),
+            })
+            entry["vram_mib"] = round(mib, 1)
+            new_waits[pkey] = entry
+            age = now - float(entry["first_ts"])
+            if age >= GPU_PROC_HOLD_S:
+                expired_notes.append(
+                    f"pid {pid} ({entry.get('comm') or 'proc'}, {mib / 1024:.1f} GiB) of {entry['owner']} "
+                    f"({entry['unit']}) still on {uid} after {int(age // 60)}m"
+                )
+                continue
+            blocking.append(entry)
+            nkey = f"{uid}:{pkey}"
+            if nkey not in notified:
+                notified[nkey] = now
+                notified_changed = True
+                _tell_proc_owner(rec, uid, attr, pid, mib)
+    if notified_changed:
+        _save_notified(notified)
+    rec["gpu_proc_waits"] = new_waits
+    if rec.get("id"):
+        _update(rec["id"], gpu_proc_waits=new_waits or None)
+    if blocking:
+        parts = [
+            f"pid {b['pid']} ({b.get('comm') or 'proc'}, {b['vram_mib'] / 1024:.1f} GiB) of {b['owner']} "
+            f"({b['unit']}) on {b['uuid']}"
+            for b in blocking
+        ]
+        return f"waiting for lingering GPU process(es): {'; '.join(parts)}", expired_notes
+    return "", expired_notes
+
+
 def _sweep_blockers(items: list[dict], rid: str) -> list[dict]:
     """The narrow sweep a waiting request runs: expire only the held reservations that block it (`blocking`), so a
     reservation past its `--until` frees its device for this request even on a host whose `resources watch` is not
@@ -763,15 +1030,27 @@ def _acquire(rec: dict, items: list[dict], lease_cmd: str, gpus: dict, timeout_m
                     why = ahead_of(_refresh(rec, d), d)
                     if not why:
                         picks, why = pick(items, gpus, resource_usage.lease_observation(lease_cmd), d, rid)
+                    expired_notes: list[str] = []
+                    if picks is not None:
+                        try:
+                            hold_why, expired_notes = _gpu_proc_guard(rec, picks, resource_usage.gpu_processes())
+                        except Exception:  # noqa: BLE001 - a card that cannot be read never holds a grant
+                            hold_why = ""
+                        if hold_why:
+                            picks = None
+                            why = hold_why
                     if picks is not None:
                         try:
                             holds, why = _take(rid, picks, lease_cmd, rec["for"], gpus)
                         except HoldRefused as exc:
                             return {"error": f"{exc}; nothing is held"}
                         if holds is not None:
+                            if expired_notes:
+                                rec["granted_with_procs"] = expired_notes
                             ok, why = _commit(rec, holds, gpus)
                             if ok:
                                 return rec
+                            rec.pop("granted_with_procs", None)
                             for h in holds:
                                 _release_hold(lease_cmd, h)
                             if why == "cancelled":
@@ -811,6 +1090,8 @@ def release(rid: str, reason: str = "released") -> dict | None:
         rec = d.get(rid)
         if rec is not None and state_of(rec) == "held":
             d.pop(rid)
+            with contextlib.suppress(Exception):  # only names the last holder; a release goes on without it
+                _record_ended(rec)
             for h in rec.get("holds") or []:
                 _release_hold(lease_cmd, h)
             _save(d)
@@ -1256,7 +1537,7 @@ def report() -> list[dict]:
     """The reservations, and the requests still waiting for theirs, as `pool probe` reports them; a live waiting
     request carries its `position` in line."""
     keys = ("id", "for", "until", "note", "devices", "cpu", "created_utc", "state", "want", "waiting", "waiting_since",
-            "granted_utc", "jobs", "kept", "moved")
+            "granted_utc", "jobs", "kept", "moved", "granted_with_procs")
     d = load()
     line = {r["id"]: n + 1 for n, r in enumerate(queue(d))}  # a waiting request's place in line (1 is next)
     return [{k: r.get(k) for k in keys} | {"state": state_of(r), "alive": alive(r)}
@@ -1367,14 +1648,16 @@ def cmd_reserve(a) -> int:
         except ValueError as exc:
             print(json.dumps({"error": str(exc)}) if a.json else f"RESERVE-FAILED: {exc}")
             return 2
+    warn_procs = rec.get("granted_with_procs") or []
+    warn_tail = f" (note: lingering GPU process still present: {'; '.join(warn_procs)})" if warn_procs else ""
     if not a.no_event:  # one event, on the host that asked (a remote call leaves it to the caller)
-        _emit(rec, "reserved", f"{rec['id']} on {rec['host']} for {rec['for']} until {rec['until']}")
+        _emit(rec, "reserved", f"{rec['id']} on {rec['host']} for {rec['for']} until {rec['until']}{warn_tail}")
     if a.json:
         print(json.dumps(rec))
         return 0
     devs = ", ".join(d["uuid"] for d in rec.get("devices") or []) or "no GPU"
     print(f"RESERVED {rec['id']} on {rec['host']} for {rec['for']}: {devs}{' + cpu-heavy' if rec.get('cpu') else ''} "
-          f"until {rec['until']}\nrelease with: {config.cli()} pool release {rec['id']}"
+          f"until {rec['until']}{warn_tail}\nrelease with: {config.cli()} pool release {rec['id']}"
           + (f" --host {a.host}" if a.host and a.host != local else ""))
     if rec.get("rotation"):
         print(rec["rotation"])

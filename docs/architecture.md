@@ -67,7 +67,7 @@ to match against), so a group can work from other trackers or a plain file.
 | host config | `shoal/config.py`, `config/host.toml` | always | every host-specific value (section 8) |
 | spec | `shoals/<id>/shoal.json` in the ledger repository (`shoal/roles.py`, `shoal/layout.py`) | always | roles, sources, repos, `features`, generation history |
 | ledger | `shoals/<id>/ledger/<writer>.jsonl` (`shoal/ledger.py`, `shoal/ledger_cli.py`) | always | all traffic between roles; one writer per file |
-| capability record | `shoal/capability.py` (`capability record`, `capability show`, `capability value`) | always (`features.capabilities` names the assessor and kinds) | sampled checks of each model's work as `capability` ledger events (with optional session cost from `--since`/`--until`), the state each (model, effort, task kind) has reached, and task cost/value across every group in the ledger repository (section 5) |
+| capability record | `shoal/capability.py` (`capability record`, `capability show`, `capability value`, `capability cost`) | always (`features.capabilities` names the assessor and kinds) | sampled checks of each model's work as `capability` ledger events (with optional session cost from `--since`/`--until`, read locally or from the subject's host via `capability cost`), the state each (model, effort, task kind) has reached, and task cost/value across every group in the ledger repository (section 5) |
 | role start doc | each role's `plan_state.md` | always | mission, current state, next steps, `grants-needed`, a `Last updated` stamp, a short header (the contract: [`start-doc.md`](start-doc.md); `shoal doc-check`, `shoal doc-head`); contract v2's advisory warnings (incarnation tags older than the previous incarnation, a dead monitor pid or a finished `job:` monitor, the live-doc budget `[tiers] doc_max_bytes`) |
 | doc-trim | `shoal/doctrim.py` (`doc-trim`) | every relaunch of a role (`shoal/tidy.py`); on demand | deterministic, no model: moves a start doc's incarnation blocks older than the previous incarnation to its companion log between `doc-trim begin/end` markers, one pointer line per moved span; never the header, a fixed section or a section's own heading (opt-in `--bullets`: also a fixed section's old list items, never from mission or grants-needed, never a section's only item, in decisions only those marked superseded or retired; each kept one listed with its reason); the pointers and the log restore the original byte for byte ([`start-doc.md`](start-doc.md)) |
 | RUNNING block | `shoal/runblock.py` (`doc-check --refresh-running`) | on demand (the role's checkpoint) | rewrites only the lines between a start doc's `shoal:running` markers from the role's job records (unit state here, or the cached remote read with a 5 s timeout, in parallel), its ledger watcher sidecar and liveness, and its pool reservations (here and each pool host's probe, same timeout); `--create-running` adds the block under the doc's Running heading or as a new `## Running` section; doc-trim never moves it ([`start-doc.md`](start-doc.md)) |
@@ -618,10 +618,13 @@ with the model, where any later group that places it can read it. Design and alt
   with it. With `--since` (and optional `--until`, default now) and `--subject`, `shoal` reads that role's local
   sessions through the same spend readers (`spend_usage.role_usage`) across every provider (Claude, Codex, Muse,
   OpenCode, Google) and attaches `cost` (`new`, `cached`, `output`, `calls`, `minutes`, `since`, `until`, `account`,
-  plus optional `w1h` and `w5m` for Claude cache writes). When the window has no measured call or the role lives on
-  another host, the event is recorded without `cost` and the command says so. Without `--since`, the event is
-  unchanged; old ledger readers ignore the extra field. `--dry-run` prints the record, cost note and state it would
-  leave.
+  plus optional `w1h` and `w5m` for Claude cache writes). When `--subject` lives on another host, `record` runs
+  `shoal capability cost --shoal <id> --subject <role> --since <UTC> --until <UTC> --json` there through
+  `pool_reserve._remote` (same route config, quoting and `subscription_usage.PEER_TIMEOUT_S` timeout as other peer
+  reads), returning `role_usage` plus `account`. When the window has no measured call, the host has no route, times
+  out, or runs an older version without `cost`, the event is recorded without `cost` and the command says why. Without
+  `--since`, the event is unchanged; old ledger readers ignore the extra field. `--dry-run` prints the record, cost note
+  and state it would leave.
 - **Who writes.** Only `user` or the group's assessor (`features.capabilities.assessor`, a role slug, or a list
   of them so that a former assessor's records still count), and never on its own work (`--subject` equal to
   `--by`). Inside a role's session, only the assessor's session may record. The verb refuses the rest, and
@@ -644,7 +647,10 @@ with the model, where any later group that places it can read it. Design and alt
 - **Shared by reading.** `shoal capability show [--model <m>] [--task <kind>] [--json]` reads the `capability`
   events of every group under `shoals/` in the ledger clone, each group's lines checked against that group's
   own spec, and prints one row per model, effort and task kind: samples, clean, faults, the current clean
-  streak, the last fault (time and note) and the state. Without `--shoal` it applies the defaults; `--shoal
+  streak, the last fault (time and note) and the state. `capability.key_of` drops an `effort` that the model id
+  already ends in (for example, `gemini-helium-high` with `effort=high`), so records written with and without
+  `--effort` share one row in both `show` and `value`; models whose id does not end in the effort are unchanged.
+  Without `--shoal` it applies the defaults; `--shoal
   <id>` shows only that group's records under its K and M, and `--all-groups` with it applies that group's
   K and M to every group's records (the view the group would act on).
 - **Cost and value.** `shoal capability value [--task <kind>] [--model <m>] [--json]` groups the honoured events by
@@ -1197,6 +1203,14 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   **One device, one reservation.** The pick skips every device another live reservation lists, even when the helper
   reports it free, and the grant is committed under the reservations lock only when no other live record names one
   of its devices or `cpu-heavy`, so a second request for a held device waits (or times out), whichever role asks.
+  Before granting a waiting reservation on a host, `_gpu_proc_guard` reads compute processes on the picked cards
+  (`resource_usage.gpu_processes`: `nvidia-smi --query-compute-apps` for NVIDIA, KFD proc sysfs and DRM fdinfo for
+  AMD). If a process using more than 1 GiB belongs to another role than the one being granted (its unit, its
+  session, or the job of the reservation that just ended on that card, `_pool/last-ended.json`), the grant is held, `pool status`
+  names which process of whom it waits for, and that owner is told once through the reservation message path. The
+  hold lasts at most 10 minutes per process (`GPU_PROC_HOLD_S`); then the grant proceeds and says the process is
+  still there (`granted_with_procs`). Unattributed processes and unreadable cards never hold a grant, CI leases and
+  grants are untouched, and no process is ever killed.
   Each hold runs in its own `systemd-run --user --scope` where a user manager is reachable (`SHOAL_HOLD_SCOPE=0`
   turns it off): measured 2026-11-25, a hold taken from inside a launcher job unit died with that unit seconds
   later, the reservation was dropped as "holder gone" while its research job ran on, and the next reservation was
@@ -3841,7 +3855,11 @@ Read-only views (`next`, `status`, `conditions`, `asks`, `queue`, `upgrade`, `ro
 The Actions dialog's **Handoff** defaults to `handoff --prepare`. `handoff_flow.py` requests a role's own
 restart-ready queue checkpoint through a woken ledger message, waits for a new checkpoint and a quiet
 session, then calls the ordinary unforced handoff gate. It follows the restart log until a replacement
-session is recorded. Saved standalone seats use `handoff --session`: the current session refreshes its
+session is recorded. If a role's session changes while waiting and the spec's generation record shows a
+restart of that same role on the same provider, account and host (its own context handover or restart,
+not an unrecorded swap or a handoff elsewhere), `handoff_flow.py` says so, follows the new session, asks
+it for the checkpoint if it is not restart-ready, and continues within the same total time limit, at
+most twice (`MAX_SESSION_FOLLOWS`). Any other session change stops the handoff as before. Saved standalone seats use `handoff --session`: the current session refreshes its
 start doc and finishes its turn before retirement and creation of its replacement. The saved seat label,
 doc, viewer settings and space remain; provider-specific model defaults are not copied across providers.
 Preview binds the current session id, and a changed seat is refused. A missing checkpoint times out.

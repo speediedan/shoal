@@ -1101,5 +1101,172 @@ class MemoryPressure(unittest.TestCase):
         self.assertFalse(j.throttled(st["pressure"]["parent"]))
 
 
+class GpuProcessHoldTests(unittest.TestCase):
+    """Change 3: waiting reservations hold when a lingering >1 GiB compute process of the ended reservation
+    or another role is on the card; unattributed/unreadable never hold; max 10 min per process; no kill."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.data = self.root / "data"
+        self.pool_dir = self.data / "_pool"
+        self.pool_dir.mkdir(parents=True)
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        self.drm = self.root / "drm"
+        self.drm.mkdir()
+        self.kfd = self.root / "kfd"
+        self.kfd.mkdir()
+        self.env = patch.dict(os.environ, {"SHOAL_DATA_ROOT": str(self.data), "SHOAL_SERVER": "host-a"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def make_proc(self, pid, comm="python3", cgroup="", environ=None, stat_start="12345"):
+        d = self.proc / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "comm").write_text(comm + "\n")
+        (d / "cgroup").write_text(cgroup)
+        (d / "stat").write_text(f"{pid} ({comm}) S " + " ".join(["0"] * 18 + [stat_start]) + "\n")
+        env = "".join(f"{k}={v}\0" for k, v in (environ or {}).items())
+        (d / "environ").write_bytes(env.encode())
+
+    def test_gpu_processes_nvidia_and_amd_and_unreadable(self):
+        import resource_usage as ru
+        # NVIDIA: parses valid rows, skips [N/A]
+        nv_out = "GPU-nv1, 101, 20480\nGPU-nv1, 102, [N/A]\nGPU-nv2, 103, 512\n"
+        fake_run = subprocess.CompletedProcess([], 0, nv_out, "")
+        with patch.object(ru.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                patch.object(ru, "run", return_value=fake_run):
+            got = ru._nvidia_processes("/usr/bin")
+        self.assertEqual(got, {
+            "GPU-nv1": [{"pid": 101, "vram_mib": 20480.0, "vendor": "nvidia"}],
+            "GPU-nv2": [{"pid": 103, "vram_mib": 512.0, "vendor": "nvidia"}],
+        })
+        # NVIDIA error -> empty (unreadable card never holds)
+        with patch.object(ru.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                patch.object(ru, "run", return_value=subprocess.CompletedProcess([], 1, "", "err")):
+            self.assertEqual(ru._nvidia_processes("/usr/bin"), {})
+        # AMD: card0 with unique_id 0x1a, KFD proc + DRM fdinfo deduplicated by client-id
+        card = self.drm / "card0"
+        dev = self.root / "pci" / "0000:c1:00.0"
+        dev.mkdir(parents=True)
+        (dev / "vendor").write_text("0x1002\n")
+        (dev / "unique_id").write_text("0x1a\n")
+        card.mkdir()
+        (card / "device").symlink_to(dev)
+        # KFD node 1: gpu_id 9001, unique_id 26 (0x1a)
+        node = self.kfd / "topology" / "nodes" / "1"
+        node.mkdir(parents=True)
+        (node / "gpu_id").write_text("9001\n")
+        (node / "properties").write_text("unique_id 26\n")
+        kp = self.kfd / "proc" / "201"
+        kp.mkdir(parents=True)
+        (kp / "vram_9001").write_text(str(20 * 1024 * 1024 * 1024) + "\n")
+        # DRM fdinfo for pid 202: two fds sharing client-id 7 -> counted once (2 GiB, not 4 GiB)
+        fdinfo = self.proc / "202" / "fdinfo"
+        fdinfo.mkdir(parents=True)
+        for fd in ("5", "6"):
+            (fdinfo / fd).write_text("drm-driver:\tamdgpu\ndrm-pdev:\t0000:c1:00.0\n"
+                                     "drm-client-id:\t7\ndrm-memory-vram:\t2048 MiB\n")
+        amd = ru._amd_processes(drm=str(self.drm), proc=str(self.proc), kfd=str(self.kfd))
+        self.assertEqual(amd, {"GPU-000000000000001a": [
+            {"pid": 201, "vram_mib": 20480.0, "vendor": "amd"},
+            {"pid": 202, "vram_mib": 2048.0, "vendor": "amd"},
+        ]})
+
+    def test_gpu_proc_guard_attribution_notify_once_and_10min_expiry(self):
+        import pool_cli
+        import pool_reserve as pr
+        # Record r1 (for s/a, job unit shoal-s-a-train) as just ended on GPU-small
+        pr._record_ended({"id": "r1", "for": "s/a", "until": "job:train",
+                          "devices": [{"uuid": "GPU-small"}], "jobs": ["shoal-s-a-train"]}, now=1000.0)
+        self.make_proc(1001, "python3", "0::/user.slice/shoal-jobs.slice/shoal-s-a-train.service\n")
+        self.make_proc(1002, "python3", "0::/user.slice/other.scope\n",
+                       environ={"SHOAL_ID": "s", "SHOAL_SLUG": "b"})
+        self.make_proc(1003, "python3", "0::/user.slice/other.scope\n",
+                       environ={"SHOAL_ID": "s", "SHOAL_SLUG": "b"})
+        self.make_proc(1004, "external-bin", "0::/system.slice/unrelated.service\n")
+        self.make_proc(1005, "python3", "0::/user.slice/other.scope\n",
+                       environ={"SHOAL_ID": "s", "SHOAL_SLUG": "a"})
+
+        rec = {"id": "r2", "for": "s/a", "host": "host-a", "state": "waiting", "want": "gpu@GPU-small",
+               "gpu_proc_waits": {}}
+        pr._save({"r2": rec})
+        picks = [{"kind": "device", "uuid": "GPU-small"}]
+        told = []
+        emitted = []
+
+        def fake_tell(sid, slug, text, wake=False):
+            told.append((sid, slug, text))
+
+        def fake_emit(*a, **k):
+            emitted.append((a, k))
+
+        # Unattributed (1004, 20 GiB) and <= 1 GiB (1003, 512 MiB) never hold; unreadable card never holds
+        with patch.object(pool_cli, "_tell_role", side_effect=fake_tell), patch.object(pr, "_emit", side_effect=fake_emit):
+            why, exp = pr._gpu_proc_guard(rec, picks, {}, now=1010.0, proc=str(self.proc))
+            self.assertEqual((why, exp), ("", []))
+            why, exp = pr._gpu_proc_guard(rec, picks, {"GPU-small": [
+                {"pid": 1003, "vram_mib": 512.0, "vendor": "nvidia"},
+                {"pid": 1004, "vram_mib": 20480.0, "vendor": "nvidia"},
+            ]}, now=1010.0, proc=str(self.proc))
+            self.assertEqual((why, exp), ("", []))
+            self.assertEqual(told, [])
+
+            # A role's own processes never hold its own request, its just ended reservation's job included
+            own = [{"pid": 1001, "vram_mib": 20480.0, "vendor": "nvidia"},
+                   {"pid": 1005, "vram_mib": 4096.0, "vendor": "nvidia"}]
+            self.assertEqual(pr._gpu_proc_guard(rec, picks, {"GPU-small": own}, now=1010.0, proc=str(self.proc)),
+                             ("", []))
+            rec["for"] = "s/c"
+
+            # A process that ends while it is read holds nothing
+            self.assertEqual(pr._gpu_proc_guard(rec, picks, {"GPU-small": [
+                {"pid": 4242, "vram_mib": 20480.0, "vendor": "amd"}]}, now=1010.0, proc=str(self.proc)), ("", []))
+            self.assertEqual(told, [])
+
+            # The ended reservation's unit (1001, s/a) and another role's session (1002, s/b) both hold; told once each
+            gpu_procs = {"GPU-small": [
+                {"pid": 1001, "vram_mib": 20480.0, "vendor": "nvidia"},
+                {"pid": 1002, "vram_mib": 4096.0, "vendor": "nvidia"},
+            ]}
+            why1, exp1 = pr._gpu_proc_guard(rec, picks, gpu_procs, now=1010.0, proc=str(self.proc))
+            why2, exp2 = pr._gpu_proc_guard(rec, picks, gpu_procs, now=1040.0, proc=str(self.proc))
+            self.assertIn("pid 1001", why1)
+            self.assertIn("s/a", why1)
+            self.assertIn("shoal-s-a-train", why1)
+            self.assertIn("pid 1002", why1)
+            self.assertIn("s/b", why1)
+            self.assertEqual((exp1, exp2), ([], []))
+            self.assertEqual([(t[0], t[1]) for t in told], [("s", "a"), ("s", "b")], "each owner told exactly once")
+
+            # After 10 min (600 s), grant proceeds and reports the lingering processes
+            why3, exp3 = pr._gpu_proc_guard(rec, picks, gpu_procs, now=1010.0 + pr.GPU_PROC_HOLD_S, proc=str(self.proc))
+            self.assertEqual(why3, "")
+            self.assertEqual(len(exp3), 2)
+            self.assertIn("pid 1001", exp3[0])
+            self.assertIn("pid 1002", exp3[1])
+
+            # cmd_reserve prints and emits the lingering process note when granted after the 10 min hold
+            a = argparse.Namespace(host="", resources="gpu@GPU-small", owner="s/a", until="1h", note="",
+                                   timeout_min=1, json=False, no_event=False)
+            granted = {"id": "r2", "host": "host-a", "for": "s/a", "until": "1h", "cpu": False,
+                       "devices": [{"uuid": "GPU-small"}], "granted_with_procs": exp3}
+            out = io.StringIO()
+            with patch.object(pr, "reserve", return_value=granted), patch.object(pr, "_emit", side_effect=fake_emit), \
+                    contextlib.redirect_stdout(out):
+                rc = pr.cmd_reserve(a)
+            self.assertEqual(rc, 0)
+            self.assertIn("lingering GPU process still present", out.getvalue())
+            self.assertIn("pid 1001", out.getvalue())
+            self.assertIn("lingering GPU process still present", emitted[-1][0][2])
+
+            # report() includes granted_with_procs for pool status
+            pr._save({"r2": dict(granted, state="held")})
+            rows = pr.report()
+            self.assertEqual(rows[0]["granted_with_procs"], exp3)
+
+
 if __name__ == "__main__":
     unittest.main()

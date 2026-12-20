@@ -107,6 +107,163 @@ def gpu_observations(drm="/sys/class/drm"):
     return rows, errors
 
 
+def _parse_vram_mib(value: str) -> float | None:
+    parts = value.strip().split()
+    if not parts:
+        return None
+    try:
+        num = float(parts[0])
+    except ValueError:
+        return None
+    unit = parts[1].lower() if len(parts) > 1 else "b"
+    scale = {"b": 1 / (1024 * 1024), "kib": 1 / 1024, "kb": 1 / 1024, "mib": 1.0, "mb": 1.0,
+             "gib": 1024.0, "gb": 1024.0}.get(unit)
+    return num * scale if scale is not None else None
+
+
+def _nvidia_processes(tool_path: str | None) -> dict[str, list[dict]]:
+    if not shutil.which("nvidia-smi", path=tool_path):
+        return {}
+    try:
+        r = run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_gpu_memory",
+                 "--format=csv,noheader,nounits"])
+        if r.returncode:
+            return {}
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out: dict[str, list[dict]] = {}
+    for row in csv.reader(r.stdout.splitlines()):
+        if len(row) != 3:
+            continue
+        uid, pid_s, mem_s = [s.strip() for s in row]
+        try:
+            pid = int(pid_s)
+            mem = float(mem_s)
+        except ValueError:
+            continue  # [N/A] or malformed: cannot prove > 1 GiB
+        if uid and pid > 0 and mem >= 0:
+            out.setdefault(uid, []).append({"pid": pid, "vram_mib": mem, "vendor": "nvidia"})
+    return out
+
+
+def _amd_processes(drm: str = "/sys/class/drm", proc: str = "/proc",
+                   kfd: str = "/sys/class/kfd/kfd") -> dict[str, list[dict]]:
+    """Best-effort AMD per-card compute process VRAM from KFD proc sysfs and DRM fdinfo.
+    Cards or PIDs that cannot be read are omitted (never hold a grant)."""
+    pci_to_uuid: dict[str, str] = {}
+    for card in sorted(Path(drm).glob("card*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        device = card / "device"
+        try:
+            if (device / "vendor").read_text().strip().lower() != "0x1002":
+                continue
+            uid = (device / "unique_id").read_text().strip().lower().removeprefix("0x")
+            if not re.fullmatch(r"[0-9a-f]{1,16}", uid) or int(uid, 16) == 0:
+                continue
+            pci_to_uuid[device.resolve().name.lower()] = "GPU-" + uid.zfill(16)
+        except OSError:
+            continue
+    per_proc: dict[tuple[str, int], float] = {}
+    kfd_gpu_to_uuid: dict[str, str] = {}
+    topo_nodes = Path(kfd) / "topology" / "nodes"
+    if topo_nodes.is_dir():
+        for node in sorted(topo_nodes.iterdir()):
+            try:
+                gid = (node / "gpu_id").read_text().strip()
+                if not gid or gid == "0":
+                    continue
+                for line in (node / "properties").read_text().splitlines():
+                    k, _, v = line.partition(" ")
+                    if k == "unique_id":
+                        uid_dec = int(v.strip())
+                        if uid_dec > 0:
+                            kfd_gpu_to_uuid[gid] = f"GPU-{uid_dec:016x}"
+                        break
+            except (OSError, ValueError):
+                continue
+    kfd_proc = Path(kfd) / "proc"
+    if kfd_gpu_to_uuid and kfd_proc.is_dir():
+        for entry in kfd_proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            for vf in entry.glob("vram_*"):
+                uid = kfd_gpu_to_uuid.get(vf.name[5:])
+                if not uid:
+                    continue
+                try:
+                    mib = int(vf.read_text().strip()) / (1024 * 1024)
+                except (OSError, ValueError):
+                    continue
+                if mib > 0:
+                    key = (uid, pid)
+                    per_proc[key] = max(per_proc.get(key, 0.0), mib)
+    if pci_to_uuid and os.path.isdir(proc):
+        seen_clients: dict[tuple[str, int, str], float] = {}
+        for entry in os.scandir(proc):
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            fdinfo = os.path.join(entry.path, "fdinfo")
+            try:
+                fds = list(os.scandir(fdinfo))
+            except OSError:
+                continue
+            for fd in fds:
+                fd_link = os.path.join(entry.path, "fd", fd.name)
+                if os.path.lexists(fd_link):
+                    try:
+                        target = os.readlink(fd_link)
+                    except OSError:
+                        continue
+                    if "/dri/" not in target and "/kfd" not in target:
+                        continue
+                try:
+                    txt = Path(fd.path).read_text(errors="replace")
+                except OSError:
+                    continue
+                if "drm-driver:\tamdgpu" not in txt and "drm-driver: amdgpu" not in txt:
+                    continue
+                fields: dict[str, str] = {}
+                for line in txt.splitlines():
+                    if line.startswith("drm-"):
+                        k, _, v = line.partition(":")
+                        fields[k.strip()] = v.strip()
+                if fields.get("drm-driver") != "amdgpu":
+                    continue
+                uid = pci_to_uuid.get(fields.get("drm-pdev", "").lower())
+                vram_raw = fields.get("drm-memory-vram")
+                if not uid or not vram_raw:
+                    continue
+                mib = _parse_vram_mib(vram_raw)
+                if mib is None or mib <= 0:
+                    continue
+                cid = fields.get("drm-client-id") or fd.name
+                seen_clients[(uid, pid, cid)] = max(seen_clients.get((uid, pid, cid), 0.0), mib)
+        fd_totals: dict[tuple[str, int], float] = {}
+        for (uid, pid, _cid), mib in seen_clients.items():
+            fd_totals[(uid, pid)] = fd_totals.get((uid, pid), 0.0) + mib
+        for key, mib in fd_totals.items():
+            per_proc[key] = max(per_proc.get(key, 0.0), mib)
+    out: dict[str, list[dict]] = {}
+    for (uid, pid), mib in sorted(per_proc.items()):
+        out.setdefault(uid, []).append({"pid": pid, "vram_mib": mib, "vendor": "amd"})
+    return out
+
+
+def gpu_processes(drm: str = "/sys/class/drm", proc: str = "/proc",
+                  kfd: str = "/sys/class/kfd/kfd") -> dict[str, list[dict]]:
+    """{gpu_uuid: [{"pid": int, "vram_mib": float, "vendor": "nvidia"|"amd"}]} for readable compute processes on
+    this host. Unreadable cards or processes are omitted (never hold a grant)."""
+    tool_path = config.tool_env().get("PATH") if config else None
+    out: dict[str, list[dict]] = {}
+    for src in (_nvidia_processes(tool_path), _amd_processes(drm=drm, proc=proc, kfd=kfd)):
+        for uid, rows in src.items():
+            out.setdefault(uid, []).extend(rows)
+    return out
+
+
 def memory_observation(path="/proc/meminfo"):
     try:
         fields = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in Path(path).read_text().splitlines()}

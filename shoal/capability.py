@@ -7,6 +7,7 @@
                             [--dry-run]
     shoal capability show [--model M] [--task KIND] [--shoal H [--all-groups]] [--json]
     shoal capability value [--task KIND] [--model M] [--shoal H [--all-groups]] [--json]
+    shoal capability cost --shoal H --subject ROLE --since UTC [--until UTC] [--json]
 
 One sampled check is one `capability` event in the group's own ledger, written only by the group's assessor
 (`features.capabilities.assessor`, a role slug or a list of them) or by `user`. A role never records a check on its own
@@ -148,7 +149,14 @@ def state_of(records: list[dict], k: int = WIDEN_AFTER) -> dict:
 
 
 def key_of(e: dict) -> tuple[str, str, str]:
-    return (str(e.get("model") or "").strip(), str(e.get("effort") or "").strip(), str(e.get("task") or "").strip())
+    """(model, effort, task). When a model id already ends in `-<effort>` (as Google ids do), drop the redundant
+    effort so records written with and without `--effort` share one row."""
+    model = str(e.get("model") or "").strip()
+    effort = str(e.get("effort") or "").strip()
+    task = str(e.get("task") or "").strip()
+    if effort and len(model) > len(effort) + 1 and model.lower().endswith(f"-{effort.lower()}"):
+        effort = ""
+    return (model, effort, task)
 
 
 def table(records: list[dict], k: int = WIDEN_AFTER, m: int = SAMPLE_EVERY) -> list[dict]:
@@ -255,13 +263,61 @@ def cost_units(cost: dict) -> float:
                          output=int(cost.get("output") or 0), w1h=w1h, w5m=w5m)
 
 
+def _remote_cost(host: str, sid: str, slug: str, since: dt.datetime, until: dt.datetime,
+                 role) -> tuple[dict | None, str]:
+    """Ask `host` for `slug`'s spend in `[since, until)` via `shoal capability cost` over `pool_reserve._remote`.
+    Never raises; timeout, missing route, or an older peer without `cost` leaves the record uncosted with a reason."""
+    import accounts
+    import pool_reserve
+    import subscription_usage
+    timeout = subscription_usage.PEER_TIMEOUT_S
+    since_s, until_s = _fmt_utc(since), _fmt_utc(until)
+    args = ["capability", "cost", "--shoal", sid, "--subject", slug,
+            "--since", since_s, "--until", until_s, "--json"]
+    rc, data, err = pool_reserve._remote(host, args, timeout=timeout)
+    if rc != 0 or not isinstance(data, dict):
+        low = (err or "").lower()
+        if "no [hosts." in low:
+            return None, f"cost not recorded: {slug} lives on {host}, no route configured (no [hosts.{host}] route)"
+        if "invalid choice" in low and "cost" in low:
+            return None, f"cost not recorded: {host} runs an older shoal without `capability cost`"
+        if "timed out" in low or "timeoutexpired" in low:
+            return None, f"cost not recorded: {host} did not answer within {timeout}s"
+        if isinstance(data, dict) and data.get("error"):
+            return None, f"cost not recorded: {host}: {data['error']}"
+        return None, f"cost not recorded: {host} failed ({err or f'exit {rc}'})"
+    if data.get("error"):
+        return None, f"cost not recorded: {host}: {data['error']}"
+    if not data.get("calls"):
+        return None, (f"cost not recorded: no measured calls for {slug} on {host} in "
+                      f"{since_s} to {until_s}")
+    cost: dict = {k: data.get(k) for k in ("new", "cached", "output", "calls", "minutes")}
+    for opt in ("w1h", "w5m"):
+        v = data.get(opt)
+        if type(v) is int and v > 0:
+            cost[opt] = v
+    if not _valid_cost(cost):
+        return None, f"cost not recorded: {host} returned invalid cost data"
+    cost["since"] = since_s
+    cost["until"] = until_s
+    acct = str(data.get("account") or "").strip()
+    if acct:
+        cost["account"] = acct
+    elif role.ecosystem:
+        cost["account"] = accounts.name(role.ecosystem, role.account)
+    note = (f"cost: {cost['new']} new, {cost['cached']} cached, {cost['output']} out, "
+            f"{cost['calls']} call(s), {cost['minutes']:g} min on {host} ({since_s} to {until_s})")
+    return cost, note
+
+
 def _measure_cost(spec, role, since: dt.datetime, until: dt.datetime) -> tuple[dict | None, str]:
-    """(cost dict or None, human note). Never raises on missing local transcripts."""
+    """(cost dict or None, human note). Measures locally, or asks the role's host through `capability cost`.
+    Never raises on missing transcripts, unreachable peers, or older peer versions."""
     import accounts
     from roles import host_of, is_local
     import spend_usage
     if not is_local(role, spec):
-        return None, f"cost not recorded: {role.slug} lives on {host_of(role, spec)}, not this host"
+        return _remote_cost(host_of(role, spec), spec.sid, role.slug, since, until, role)
     usage = spend_usage.role_usage(spec, role.slug, since, until)
     if not usage or not usage.get("calls"):
         return None, (f"cost not recorded: no measured calls for {role.slug} in "
@@ -448,7 +504,8 @@ def cmd_record(a) -> int:
     fields = dict(model=model, effort=effort or None, task=a.task, result=a.result, deciding=True if a.deciding else None,
                   subject=subject or None, evidence=a.evidence or None, note=a.note.strip(), cost=cost)
     k, m = widen_after(spec), sample_every(spec)
-    have = [e for e in View(led, spec).capability_events if key_of(e) == (model, effort, a.task)]
+    have = [e for e in View(led, spec).capability_events
+            if key_of(e) == key_of({"model": model, "effort": effort, "task": a.task})]
     label = f"{model}{'/' + effort if effort else ''} {a.task}"
     if a.dry_run:
         probe = dict({x: v for x, v in fields.items() if v is not None}, ts="9999-12-31T23:59:59Z", by=by)
@@ -549,9 +606,51 @@ def cmd_value(a) -> int:
     return 0
 
 
+def cmd_cost(a) -> int:
+    """Read-only: return `spend_usage.role_usage` for a local role plus its account name."""
+    import accounts
+    from roles import ShoalSpec, find_spec, host_of
+    import spend_usage
+
+    def _fail(msg: str) -> int:
+        print(json.dumps({"error": msg}) if a.json else f"ERROR: {msg}")
+        return 1
+
+    try:
+        spec = ShoalSpec.load(find_spec(a.sid, a.spec))
+    except OSError as exc:
+        return _fail(f"no spec for {a.sid}: {exc}")
+    subject = a.subject.strip()
+    role = spec.role(subject)
+    if role is None:
+        return _fail(f"{subject} is not a role in {spec.sid}")
+    since = _parse_utc(a.since)
+    if since is None:
+        return _fail(f"invalid UTC time for --since: {a.since!r} (use ISO 8601 with Z or offset)")
+    until = _parse_utc(a.until) if a.until else dt.datetime.now(dt.timezone.utc)
+    if until is None:
+        return _fail(f"invalid UTC time for --until: {a.until!r} (use ISO 8601 with Z or offset)")
+    if until <= since:
+        return _fail("--until must be after --since")
+    usage = spend_usage.role_usage(spec, role.slug, since, until)
+    if usage is None:
+        return _fail(f"{role.slug} lives on {host_of(role, spec)}, not {config.server()}")
+    payload = dict(usage)
+    if role.ecosystem:
+        payload["account"] = accounts.name(role.ecosystem, role.account)
+    if a.json:
+        print(json.dumps(payload))
+    elif not payload.get("calls"):
+        print(f"no measured calls for {role.slug} in {_fmt_utc(since)} to {_fmt_utc(until)}")
+    else:
+        print(f"{role.slug}: {payload['new']} new, {payload['cached']} cached, {payload['output']} out, "
+              f"{payload['calls']} call(s), {payload['minutes']:g} min ({_fmt_utc(since)} to {_fmt_utc(until)})")
+    return 0
+
+
 def add_parsers(sub) -> None:
     p = sub.add_parser("capability", help="the per-model capability record: sampled checks and the task kinds each "
-                                          "model has proven (record: the assessor; show, value: read-only)")
+                                          "model has proven (record: the assessor; show, value, cost: read-only)")
     csub = p.add_subparsers(dest="capability_cmd", required=True)
 
     q = csub.add_parser("record", help="record one sampled check of a model's work (the group's assessor, or user)")
@@ -595,3 +694,12 @@ def add_parsers(sub) -> None:
     q.add_argument("--json", action="store_true")
     q.add_argument("--no-sync", action="store_true")
     q.set_defaults(func=cmd_value)
+
+    q = csub.add_parser("cost", help="read-only: measure one local role's session spend in a UTC window")
+    config.add_id_arg(q, required=True)
+    q.add_argument("--spec", default="")
+    q.add_argument("--subject", required=True, help="the local role whose spend to measure")
+    q.add_argument("--since", required=True, help="UTC start time (ISO 8601)")
+    q.add_argument("--until", default="", help="UTC end time (ISO 8601, default now)")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_cost)

@@ -232,8 +232,10 @@ export S=<id> SPEC=<path to the group's spec>
   `--deciding` marks a result that decided something, and a fault on one narrows the kind. `show` reads every group:
 
     ```bash
-    shoal capability record --shoal $S --by <assessor|user> --subject <role> --task <kind> --result clean|fault [--deciding] --evidence <ref> --note "<what was checked>" --dry-run
+    shoal capability record --shoal $S --by <assessor|user> --subject <role> --task <kind> --result clean|fault [--deciding] [--since <UTC> [--until <UTC>]] --evidence <ref> --note "<what was checked>" --dry-run
     shoal capability show [--model <m>] [--task <kind>] [--shoal $S [--all-groups]] [--json]
+    shoal capability value [--task <kind>] [--model <m>] [--shoal $S [--all-groups]] [--json]
+    shoal capability cost --shoal $S --subject <role> --since <UTC> [--until <UTC>] [--json]
     ```
 
 ## Group lifecycle

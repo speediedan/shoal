@@ -262,7 +262,7 @@ class HandoffTests(unittest.TestCase):
             events.append("handoff")
             role.session = "new-session"
             return 0
-        self.args.session, self.args.spec, self.args.only = "", "/example/spec.json", "core"
+        self.args.session, self.args.spec, self.args.only, self.args.expected_session = "", "/example/spec.json", "core", "old-session"
         with patch("roles.ShoalSpec.load", return_value=spec), patch("roles.is_local", return_value=True), \
              patch("roles.state_dir", return_value=str(self.root)), patch.object(flow, "preflight"), \
              patch.object(flow, "role_ready", side_effect=lambda *a: ready[0]), patch("ledger.Ledger"), \
@@ -279,7 +279,7 @@ class HandoffTests(unittest.TestCase):
         def handoff(*args, **kwargs):
             log.write_text("consumer core: brief -> x\n  FAIL: auto-launch failed: claude --bg failed for 'core'\n")
             return 0
-        self.args.session, self.args.spec, self.args.only = "", "/example/spec.json", "core"
+        self.args.session, self.args.spec, self.args.only, self.args.expected_session = "", "/example/spec.json", "core", "old-session"
         import health
         with patch("roles.ShoalSpec.load", return_value=spec), patch("roles.is_local", return_value=True), \
              patch("roles.state_dir", return_value=str(self.root)), patch.object(flow, "preflight"), \
@@ -561,6 +561,155 @@ class HandoffTests(unittest.TestCase):
             with env, busy, patch.dict(os.environ, CLAUDE_JOB_DIR="/jobs/dddd0002"):
                 self.assertFalse(flow.between(entry))
                 self.assertTrue(flow.wake_seat("example-seat", "mail", dry_run=True).startswith("not woken"))
+
+    def _role_spec(self, session, generations, eco="muse", account="", server="", seq=1):
+        role = types.SimpleNamespace(slug="core", session=session, ecosystem=eco, doc=str(self.doc),
+                                     account=account, server=server, seq=seq)
+        return types.SimpleNamespace(sid="example", ledger_dir="", dir=str(self.root), home="",
+                                     generations=generations, role=lambda slug: role if slug == "core" else None)
+
+    def _gen(self, inc, session, ended="", seq=1):
+        return {"gen": f"g{inc}", "incarnation": inc, "started_utc": f"2026-12-01T00:0{inc}:00Z",
+                "ended_utc": ended, "sessions": {"core": session}, "seqs": {"core": seq}, "run": {}}
+
+    def test_role_handoff_follows_same_role_context_restart_and_asks_if_not_ready(self):
+        s1 = self._role_spec("sess-1", [self._gen(1, "sess-1", seq=1)], seq=1)
+        s2 = self._role_spec("sess-2", [self._gen(1, "sess-1", ended="2026-12-01T00:02:00Z", seq=1),
+                                        self._gen(2, "sess-2", seq=2)], seq=2)
+        s3 = self._role_spec("sess-3", [self._gen(1, "sess-1", ended="2026-12-01T00:02:00Z", seq=1),
+                                        self._gen(2, "sess-2", ended="2026-12-01T00:03:00Z", seq=2),
+                                        self._gen(3, "sess-3", seq=3)], seq=3)
+        seq_specs = [s1, s1, s2, s2, s2, s3]
+        state = {"i": 0, "requests": 0, "ready": False, "handed": False}
+        self.doc.write_text(self.doc.read_text().replace("Last updated: 20", "Last updated: 19", 1))  # older than any request
+
+        def load(_path):
+            idx = min(state["i"], len(seq_specs) - 1)
+            return seq_specs[idx]
+
+        def role_ready(spec, slug, prev_q=""):
+            if spec.role(slug).session == "sess-1" and state["requests"] == 1:
+                state["i"] = 2  # context handover happens right after first request
+                return False
+            return state["ready"]
+
+        def request(argv):
+            state["requests"] += 1
+            if state["requests"] == 2:
+                state["i"] = 4  # sess-2 answers the second request, with its start doc refreshed
+                self.write_doc("sess-2")
+                state["ready"] = True
+            return 0
+
+        def handoff(*args, **kwargs):
+            state["handed"] = True
+            state["i"] = 5
+            return 0
+
+        view = types.SimpleNamespace(current_queue=lambda _: {"id": "q0"})
+        self.args.session, self.args.spec, self.args.only, self.args.expected_session = "", "/example/spec.json", "core", "sess-1"
+        with patch("roles.ShoalSpec.load", side_effect=load), patch("roles.is_local", return_value=True), \
+             patch("roles.state_dir", return_value=str(self.root)), patch.object(flow, "preflight"), \
+             patch.object(flow, "POLL_S", 0.001), patch.object(flow, "role_ready", side_effect=role_ready), \
+             patch("ledger.Ledger"), patch("ledger.View", return_value=view), \
+             patch.object(subprocess, "call", side_effect=request), patch.object(park, "handoff", side_effect=handoff), \
+             patch("reconcile.limit_stop", return_value=None):
+            self.assertEqual(flow.run(self.args), 0)
+        self.assertEqual(state["requests"], 2, "must ask the restarted session when it is not restart-ready")
+        self.assertTrue(state["handed"])
+
+    def test_role_handoff_follows_same_role_restart_already_ready_without_second_request(self):
+        s1 = self._role_spec("sess-1", [self._gen(1, "sess-1", seq=1)], seq=1)
+        s2 = self._role_spec("sess-2", [self._gen(1, "sess-1", ended="2026-12-01T00:02:00Z", seq=1),
+                                        self._gen(2, "sess-2", seq=2)], seq=2)
+        s3 = self._role_spec("sess-3", [self._gen(1, "sess-1", ended="2026-12-01T00:02:00Z", seq=1),
+                                        self._gen(2, "sess-2", ended="2026-12-01T00:03:00Z", seq=2),
+                                        self._gen(3, "sess-3", seq=3)], seq=3)
+        state = {"spec": s1, "requests": 0}
+
+        def role_ready(spec, slug, prev_q=""):
+            if spec.role(slug).session == "sess-1" and state["requests"] == 1:
+                state["spec"] = s2
+                return False
+            return spec.role(slug).session == "sess-2"
+
+        def request(argv):
+            state["requests"] += 1
+            return 0
+
+        def handoff(*args, **kwargs):
+            state["spec"] = s3
+            return 0
+
+        view = types.SimpleNamespace(current_queue=lambda _: {"id": "q0"})
+        self.args.session, self.args.spec, self.args.only, self.args.expected_session = "", "/example/spec.json", "core", "sess-1"
+        with patch("roles.ShoalSpec.load", side_effect=lambda _: state["spec"]), \
+             patch("roles.is_local", return_value=True), patch("roles.state_dir", return_value=str(self.root)), \
+             patch.object(flow, "preflight"), patch.object(flow, "POLL_S", 0.001), \
+             patch.object(flow, "role_ready", side_effect=role_ready), patch("ledger.Ledger"), \
+             patch("ledger.View", return_value=view), patch.object(subprocess, "call", side_effect=request), \
+             patch.object(park, "handoff", side_effect=handoff), patch("reconcile.limit_stop", return_value=None):
+            self.assertEqual(flow.run(self.args), 0)
+        self.assertEqual(state["requests"], 1, "already-ready replacement must not be asked again")
+
+    def test_role_handoff_follows_at_most_twice(self):
+        gens = [self._gen(1, "sess-1", seq=1)]
+        specs = [self._role_spec("sess-1", list(gens), seq=1)]
+        for i in (2, 3, 4):
+            gens[-1] = dict(gens[-1], ended_utc=f"2026-12-01T00:0{i}:00Z")
+            gens.append(self._gen(i, f"sess-{i}", seq=i))
+            specs.append(self._role_spec(f"sess-{i}", list(gens), seq=i))
+        state = {"i": 0, "requests": 0}
+
+        def load(_path):
+            return specs[state["i"]]
+
+        def role_ready(spec, slug, prev_q=""):
+            if state["requests"] > state["i"] and state["i"] < 3:
+                state["i"] += 1
+            return False
+
+        def request(argv):
+            state["requests"] += 1
+            return 0
+
+        view = types.SimpleNamespace(current_queue=lambda _: {"id": "q0"})
+        self.args.session, self.args.spec, self.args.only, self.args.expected_session = "", "/example/spec.json", "core", "sess-1"
+        with patch("roles.ShoalSpec.load", side_effect=load), patch("roles.is_local", return_value=True), \
+             patch("roles.state_dir", return_value=str(self.root)), patch.object(flow, "preflight"), \
+             patch.object(flow, "POLL_S", 0.001), patch.object(flow, "role_ready", side_effect=role_ready), \
+             patch("ledger.Ledger"), patch("ledger.View", return_value=view), \
+             patch.object(subprocess, "call", side_effect=request), patch("reconcile.limit_stop", return_value=None):
+            with self.assertRaisesRegex(flow.HandoffError, "changed sessions while waiting"):
+                flow.run(self.args)
+        self.assertEqual(state["requests"], 3, "follows twice (sess-1 -> sess-2 -> sess-3), refuses on sess-4")
+
+    def test_role_handoff_refuses_other_provider_account_host_or_unrecorded_change(self):
+        base = self._role_spec("sess-1", [self._gen(1, "sess-1", seq=1)], seq=1)
+        g2 = [self._gen(1, "sess-1", ended="2026-12-01T00:02:00Z", seq=1), self._gen(2, "sess-2", seq=2)]
+        cases = {
+            "provider": self._role_spec("sess-2", g2, eco="codex", seq=2),
+            "account": self._role_spec("sess-2", g2, account="alt", seq=2),
+            "host": self._role_spec("sess-2", g2, server="other-host", seq=2),
+            "unrecorded": self._role_spec("sess-2", [self._gen(1, "sess-1", seq=1)], seq=1),
+        }
+        view = types.SimpleNamespace(current_queue=lambda _: {"id": "q0"})
+        self.args.session, self.args.spec, self.args.only, self.args.expected_session = "", "/example/spec.json", "core", "sess-1"
+        for name, changed in cases.items():
+            with self.subTest(case=name):
+                state = {"spec": base}
+                def request(argv):
+                    state["spec"] = changed
+                    return 0
+                with patch("roles.ShoalSpec.load", side_effect=lambda _: state["spec"]), \
+                     patch("roles.is_local", side_effect=lambda r, s: not getattr(r, "server", "")), \
+                     patch("roles.state_dir", return_value=str(self.root)), patch.object(flow, "preflight"), \
+                     patch.object(flow, "POLL_S", 0.001), patch.object(flow, "role_ready", return_value=False), \
+                     patch("ledger.Ledger"), patch("ledger.View", return_value=view), \
+                     patch.object(subprocess, "call", side_effect=request), \
+                     patch("reconcile.limit_stop", return_value=None):
+                    with self.assertRaisesRegex(flow.HandoffError, "changed sessions while waiting"):
+                        flow.run(self.args)
 
 if __name__ == "__main__":
     unittest.main()

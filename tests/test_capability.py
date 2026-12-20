@@ -387,6 +387,153 @@ class Groups(unittest.TestCase):
             self.assertIsNone(row["week_share"])
             self.assertIsNone(row["usd"])
 
+    def test_key_of_collapses_effort_already_in_model_id_only(self):
+        evs = [
+            {"ts": "2026-12-01T00:00:00Z", "by": "lead", "type": "capability",
+             "model": "gemini-helium-high", "effort": "high", "task": "review", "result": "clean"},
+            {"ts": "2026-12-01T00:01:00Z", "by": "lead", "type": "capability",
+             "model": "gemini-helium-high", "task": "review", "result": "clean"},
+            {"ts": "2026-12-01T00:02:00Z", "by": "lead", "type": "capability",
+             "model": "gemini-helium-high", "effort": "low", "task": "review", "result": "clean"},
+            {"ts": "2026-12-01T00:03:00Z", "by": "lead", "type": "capability",
+             "model": "claude-opus-4-6", "effort": "high", "task": "review", "result": "clean"},
+            {"ts": "2026-12-01T00:04:00Z", "by": "lead", "type": "capability",
+             "model": "claude-opus-4-6", "task": "review", "result": "clean"},
+        ]
+        self.assertEqual(cap.key_of(evs[0]), ("gemini-helium-high", "", "review"))
+        self.assertEqual(cap.key_of(evs[1]), ("gemini-helium-high", "", "review"))
+        self.assertEqual(cap.key_of(evs[2]), ("gemini-helium-high", "low", "review"))
+        self.assertEqual(cap.key_of(evs[3]), ("claude-opus-4-6", "high", "review"))
+        self.assertEqual(cap.key_of(evs[4]), ("claude-opus-4-6", "", "review"))
+        rows = {(r["model"], r["effort"], r["task"]): r["samples"] for r in cap.table(evs)}
+        self.assertEqual(rows, {
+            ("gemini-helium-high", "", "review"): 2,
+            ("gemini-helium-high", "low", "review"): 1,
+            ("claude-opus-4-6", "high", "review"): 1,
+            ("claude-opus-4-6", "", "review"): 1,
+        })
+        vrows = {(r["task"], r["model_effort"]): r["results"] for r in cap.value_table(evs)}
+        self.assertEqual(vrows, {
+            ("review", "gemini-helium-high"): 2,
+            ("review", "gemini-helium-high@low"): 1,
+            ("review", "claude-opus-4-6@high"): 1,
+            ("review", "claude-opus-4-6"): 1,
+        })
+
+    def test_cost_subcommand_and_remote_record_cost(self):
+        import datetime as dt
+        import pool_reserve
+        t0 = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+        t1 = t0 + dt.timedelta(minutes=4)
+        agy_dir = os.path.join(self.root, "agy-remote")
+        sess = "d0000000-0000-4000-8000-000000000002"
+        tr = Path(agy_dir) / "brain" / sess / ".system_generated" / "logs" / "transcript.jsonl"
+        tr.parent.mkdir(parents=True, exist_ok=True)
+        tr.write_text("".join(json.dumps(x) + "\n" for x in [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": t0.isoformat(),
+             "input_tokens": 2000, "cache_read_tokens": 4000, "output_tokens": 250},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": t1.isoformat(),
+             "input_tokens": 1000, "cache_read_tokens": 5000, "output_tokens": 150},
+        ]))
+        roles = [
+            Role(slug="lead", ecosystem="claude", title="lead", doc="/x/lead.md", fill="assigned", model="model-a"),
+            Role(slug="worker", ecosystem="google", title="worker", doc="/x/worker.md", fill="assigned",
+                 model="gemini-helium-high", effort="high", session=sess, server="host-a"),
+            Role(slug="remote", ecosystem="google", title="remote", doc="/x/remote.md", fill="assigned",
+                 model="gemini-helium-high", effort="high", session=sess, server="host-b"),
+        ]
+        spec = ShoalSpec(sid="four", dir=self.root, roles=roles,
+                         ledger={"repo": "example.invalid/l.git", "dir": self.root},
+                         features={"capabilities": {"assessor": "lead"}})
+        sp = spec_path(self.root, "four")
+        spec.save(sp)
+        os.makedirs(os.path.join(os.path.dirname(sp), "ledger"), exist_ok=True)
+        self.specs["four"] = sp
+
+        # Local `capability cost` returns role_usage plus account
+        with patch.dict(os.environ, {"SHOAL_AGY_DATA": agy_dir, "SHOAL_AGY_STATE": os.path.join(self.root, "agy-st")}):
+            rc, out = self.run_cli("capability", "cost", "--shoal", "four", "--spec", sp, "--subject", "worker",
+                                   "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z", "--json")
+            self.assertEqual(rc, 0, out)
+            got = json.loads(out)
+            self.assertEqual((got["new"], got["cached"], got["output"], got["calls"], got["minutes"], got["account"]),
+                             (3000, 9000, 400, 2, 4.0, "google"))
+            # Empty window returns calls=0
+            rc, out = self.run_cli("capability", "cost", "--shoal", "four", "--spec", sp, "--subject", "worker",
+                                   "--since", "2026-12-01T11:00:00Z", "--until", "2026-12-01T12:00:00Z", "--json")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(out)["calls"], 0)
+            # Asking about a non-local role fails cleanly
+            rc, out = self.run_cli("capability", "cost", "--shoal", "four", "--spec", sp, "--subject", "remote",
+                                   "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z", "--json")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("lives on host-b", out)
+
+        # Remote role queries peer through pool_reserve._remote and records cost
+        seen_calls = []
+
+        def fake_remote_ok(host, args, timeout, stream_err=False):
+            seen_calls.append((host, args, timeout))
+            return 0, {"new": 3000, "cached": 9000, "output": 400, "calls": 2, "minutes": 4.0, "account": "google-b"}, ""
+
+        with patch.object(pool_reserve, "_remote", side_effect=fake_remote_ok):
+            rc, out = self.record("four", "lead", "--subject", "remote", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z",
+                                  "--note", "remote ok")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("on host-b", out)
+        self.assertEqual(seen_calls[0][0], "host-b")
+        self.assertEqual(seen_calls[0][1], [
+            "capability", "cost", "--shoal", "four", "--subject", "remote",
+            "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z", "--json",
+        ])
+
+        # Timeout leaves record without cost and explains why
+        with patch.object(pool_reserve, "_remote", return_value=(2, None, "Command timed out after 20 seconds")):
+            rc, out = self.record("four", "lead", "--subject", "remote", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z",
+                                  "--note", "timeout")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("did not answer", out)
+
+        # Older peer without `cost` subcommand leaves record without cost and explains why
+        with patch.object(pool_reserve, "_remote",
+                          return_value=(2, None, "error: argument capability_cmd: invalid choice: 'cost'")):
+            rc, out = self.record("four", "lead", "--subject", "remote", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z",
+                                  "--note", "old peer")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("older shoal", out)
+
+        # Peer reports no calls
+        with patch.object(pool_reserve, "_remote", return_value=(0, {"calls": 0, "account": "google-b"}, "")):
+            rc, out = self.record("four", "lead", "--subject", "remote", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z",
+                                  "--note", "empty peer")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("no measured calls", out)
+
+        # Also test real route quoting/command construction via SHOAL_SSH stub (no real ssh)
+        cfg_file = Path(self.root) / "routes.toml"
+        cfg_file.write_text('[hosts.host-b]\nssh = "u@host-b"\nresolve = "dns"\n')
+        stub = Path(self.root) / "ssh-stub"
+        stub.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"new":100,"cached":200,"output":30,"calls":1,"minutes":1.0,"account":"google-stub"}\'\n')
+        stub.chmod(0o755)
+        with patch.dict(os.environ, {"SHOAL_CONFIG": str(cfg_file), "SHOAL_SSH": str(stub)}):
+            rc, out = self.record("four", "lead", "--subject", "remote", "--task", "review", "--result", "clean",
+                                  "--since", "2026-12-01T09:59:00Z", "--until", "2026-12-01T10:10:00Z",
+                                  "--note", "via stub")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("100 new, 200 cached, 30 out", out)
+
+        evs = self.events("four")
+        self.assertEqual(len(evs), 5)
+        self.assertEqual(evs[0]["cost"]["account"], "google-b")
+        self.assertNotIn("cost", evs[1])
+        self.assertNotIn("cost", evs[2])
+        self.assertNotIn("cost", evs[3])
+        self.assertEqual(evs[4]["cost"]["account"], "google-stub")
+
 
 if __name__ == "__main__":
     unittest.main()
