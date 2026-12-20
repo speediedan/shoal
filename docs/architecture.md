@@ -2235,7 +2235,9 @@ account sets `HOME`).
   transcript, so they are invisible to a search for sessions.
 - **Usage.** Each declared Claude, Codex or Google account is a usage provider of its own, by name (`claude-2`), read
   with its own sign-in; `usage_providers` lists each declared account after its provider. Google Antigravity reads its
-  two quota groups (`Gemini Models`, `Claude and GPT models`) via `agy usage --json`. The credential override
+  two quota groups (`Gemini Models`, `Claude and GPT models`) via `agy usage --json`; balancing selects only the group
+  the role's or default model draws from through `accounts.QUOTA_BUCKET_HOOKS` (defaulting to `gemini` when no model is
+  known), leaving single-pool providers unchanged. The credential override
   (`SHOAL_USAGE_CLAUDE_OAUTH_TOKEN`) is the default account's only.
 - **Keeping a sign-in fresh and watching for sign-outs.** Keepalive is provider-neutral (`accounts.KEEPALIVE_PROBES`):
   Claude's probe runs a minimal `claude -p` call when its ~8 h access token is within minutes of expiry; Google

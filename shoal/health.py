@@ -2172,7 +2172,8 @@ def balance_pick(spec: ShoalSpec, role, pinned: bool) -> tuple[str, str, str, st
         over_for, left = None, None
     pick = accounts.balance_pick(role.ecosystem, role.account, load, pinned, slug=role.slug,
                                  weight=per.get((spec.sid, role.slug), 1.0 if unit == "roles" else 0.0),
-                                 counts=counts, unit=unit, left=left, over_for_min=over_for)
+                                 counts=counts, unit=unit, left=left, over_for_min=over_for,
+                                 model=getattr(role, "model", "") or "")
     if pick is None:
         return None
     return (*pick, "limit" if " is near its limit (" in pick[2] or " is signed out (" in pick[2] else "share")
@@ -2225,7 +2226,7 @@ def signin_retarget(spec: ShoalSpec, role, extra: tuple[str, ...]) -> tuple[tupl
     started it on an account whose login could not be renewed, which its usage reading did not show."""
     eco, acct = restart_account(role, extra)
     try:
-        pick = accounts.signout_pick(eco, acct)
+        pick = accounts.signout_pick(eco, acct, **({"model": role.model} if getattr(role, "model", "") else {}))
     except Exception:  # noqa: BLE001 - no readings or settings: the restart keeps its account
         return extra, ""
     if pick is None:

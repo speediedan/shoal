@@ -296,7 +296,8 @@ def relaunch_accounts(spec, slugs: list[str], say=print) -> list[str]:
         if r is None or not is_local(r, spec):
             continue
         try:
-            pick = accounts.relaunch_pick(r.ecosystem, r.account)
+            pick = accounts.relaunch_pick(r.ecosystem, r.account,
+                                          **({"model": r.model} if getattr(r, "model", "") else {}))
         except Exception as exc:  # noqa: BLE001 - a reading problem never blocks a relaunch; it keeps its account
             say(f"unpark: {s}: account check skipped ({exc})")
             continue

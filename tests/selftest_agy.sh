@@ -626,6 +626,82 @@ finally:
         os.environ.pop("SHOAL_CONFIG", None)
 print("accounts and signin watch ok")
 PY
+echo "== 8b two quota groups: balancing reads only the group the model draws from (gemini vs 3p)"
+python3 - "$S" <<'PY' || fail "two quota groups"
+import os, sys, time
+sys.path.insert(0, os.environ["SHOALD"])
+S = sys.argv[1]
+import accounts
+
+now = 1_800_000_000.0
+def g_row(provider, gem_used, tp_used, tp_blocked=False):
+    return {
+        "provider": provider,
+        "stale": False,
+        "error": "",
+        "rows": [
+            {"bucket": "gemini", "plan": "Gemini Models", "windows": [
+                {"name": "5h", "used_percent": gem_used, "resets_at": now + 3 * 3600, "minutes": 300},
+                {"name": "week", "used_percent": gem_used, "resets_at": now + 5 * 86400, "minutes": 10080},
+            ]},
+            {"bucket": "3p", "plan": "Claude and GPT models", "blocked": tp_blocked, "windows": [
+                {"name": "5h", "used_percent": tp_used, "resets_at": now + 3 * 3600, "minutes": 300},
+                {"name": "week", "used_percent": tp_used, "resets_at": now + 5 * 86400, "minutes": 10080},
+            ]},
+        ],
+    }
+
+# Spent 3p group (100% / blocked) must NOT make a Gemini session (or default when no model is known) look out of quota
+row = g_row("google", gem_used=10.0, tp_used=100.0, tp_blocked=True)
+h_def, why_def = accounts.headroom(row, now)
+assert h_def is not None and h_def > 0.5, (h_def, why_def)
+assert accounts.near_limit(row, now) == "", accounts.near_limit(row, now)
+assert accounts.room(row, now) > 0.8, accounts.room(row, now)
+
+# Explicit Claude/GPT model on Google reads the 3p group instead
+h_3p, why_3p = accounts.headroom(row, now, model="claude-opus-5-5-high")
+assert h_3p == 0.0 and "3p" in why_3p, (h_3p, why_3p)
+assert accounts.near_limit(row, now, model="claude-opus-5-5-high") != ""
+assert accounts.room(row, now, model="gpt-6-luna") == 0.0
+
+# Balancing across two Google accounts: default/Gemini role stays on google (3p spent, gemini fresh);
+# 3p role leaves google for google-2 (where 3p is fresh)
+cfg = os.path.join(S, "quota-groups.toml")
+open(cfg, "w").write(f'[accounts.google-2]\nprovider = "google"\nenv = {{ HOME = "{S}/g2-q" }}\n')
+old_cfg = os.environ.get("SHOAL_CONFIG")
+os.environ["SHOAL_CONFIG"] = cfg
+try:
+    snap = [
+        g_row("google", gem_used=10.0, tp_used=99.5),
+        g_row("google-2", gem_used=10.0, tp_used=5.0),
+    ]
+    load = {("google", ""): 1, ("google", "google-2"): 1}
+    assert accounts.balance_pick("google", "", load, True, ["google"], now, snap, model="gemini-helium-xhigh") is None
+    pick_3p = accounts.balance_pick("google", "", load, True, ["google"], now, snap, model="claude-opus-5-5-high")
+    assert pick_3p is not None and pick_3p[:2] == ("google", "google-2"), pick_3p
+
+    # [provider_defaults.google] model = "claude-..." shifts the default group to 3p when role model is empty
+    open(cfg, "a").write('\n[provider_defaults.google]\nmodel = "claude-opus-5-5-high"\n')
+    assert accounts.quota_bucket("google") == "3p"
+    assert accounts.near_limit(row, now) != ""
+finally:
+    os.environ["SHOAL_CONFIG"] = old_cfg
+
+# Other providers (claude) remain unchanged: every bucket still binds
+claude_row = {
+    "provider": "claude",
+    "stale": False,
+    "error": "",
+    "rows": [
+        {"bucket": "claude", "windows": [{"name": "week", "used_percent": 10.0, "resets_at": now + 5 * 86400, "minutes": 10080}]},
+        {"bucket": "opus", "windows": [{"name": "week", "used_percent": 99.0, "resets_at": now + 5 * 86400, "minutes": 10080}]},
+    ],
+}
+assert accounts.quota_bucket("claude", "claude-opus-5-5") == ""
+assert accounts.near_limit(claude_row, now) == "week 99% used"
+assert accounts.headroom(claude_row, now)[0] == 0.0
+print("two quota groups ok")
+PY
 echo "== 9 health, context/handover, park, detach, reconcile, role_time, prune, doctor, host_memory"
 python3 - "$S" <<'PY' || fail "step 4 integrations"
 import datetime, json, os, sys, time

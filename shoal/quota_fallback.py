@@ -88,7 +88,7 @@ def default_set() -> list[dict]:
 
 # ---- will a provider last? ------------------------------------------------------------------------------------------
 
-def burn(samples: list, now: float, since: float = 0.0) -> tuple[float, float, float]:
+def burn(samples: list, now: float, since: float = 0.0, *, bucket: str = "") -> tuple[float, float, float]:
     """(low, high, hours) of one account's use, in percent per day, over its samples after `since`. Per window, use is
     the sum of the rises between readings of one period, plus what a new period shows; the busiest window counts. The
     readings are whole percents, so the true rate lies within one percent either side over the span."""
@@ -97,8 +97,11 @@ def burn(samples: list, now: float, since: float = 0.0) -> tuple[float, float, f
         return 0.0, 0.0, 0.0
     span = now - got[0]["t"]
     rise: dict[str, float] = {}
+    prefix = f"{bucket}/" if bucket else ""
     for a, b in zip(got, got[1:]):
         for key, (used, reset) in (b.get("w") or {}).items():
+            if prefix and not str(key).startswith(prefix):
+                continue
             was = (a.get("w") or {}).get(key)
             if was is None:
                 continue
@@ -111,7 +114,7 @@ def burn(samples: list, now: float, since: float = 0.0) -> tuple[float, float, f
 
 
 def outlook(provider: str, now: float | None = None, snap: list | None = None, since: float = 0.0,
-            samples=None, extra: float = 0.0) -> dict:
+            samples=None, extra: float = 0.0, *, model: str = "") -> dict:
     """Whether `provider` lasts until relief: {open, left, low, high, hours, relief_h, runway_h, short, extreme, dry,
     why}. `left`: what its signed-in accounts have above the reserve; `relief_h`: the first reset that gives back at
     least MEANINGFUL_RESET of an account (smaller ones on the way are added to what is left); `short`: at the LOW end
@@ -122,12 +125,13 @@ def outlook(provider: str, now: float | None = None, snap: list | None = None, s
     import subscription_usage
     now = time.time() if now is None else now
     samples = samples or subscription_usage.samples
+    bucket = accounts.quota_bucket(provider, model)
     keys = {a: accounts.usage_key(provider, a) for a in accounts.of(provider)}
     rows = {r.get("provider"): r for r in (subscription_usage.snapshot(list(keys.values()), now=now)["accounts"]
                                            if snap is None else snap)}
     left = low = high = 0.0
     hours, resets, unread, is_open, read = None, [], [], False, False
-    for r in accounts.rank(provider, now, snap):
+    for r in accounts.rank(provider, now, snap, **({"model": model} if model and bucket else {})):
         a, units = r["account"], r["units"] / accounts.BASE_UNITS
         if r["signout"]:
             continue
@@ -137,10 +141,10 @@ def outlook(provider: str, now: float | None = None, snap: list | None = None, s
         read = True
         is_open = is_open or (bool(r["score"]) and not r["near"])
         left += r["room"] * 100 * units
-        lo, hi, h = burn(samples(keys[a]), now, since)
+        lo, hi, h = burn(samples(keys[a]), now, since, bucket=bucket)
         low, high = low + lo * units, high + hi * units
         hours = h if hours is None else min(hours, h)
-        ws = [w for w in accounts._windows(rows.get(keys[a]) or {}, now)
+        ws = [w for w in accounts._windows(rows.get(keys[a]) or {}, now, bucket=bucket)
               if w[1] >= accounts.LONG_WINDOW_MIN and w[4] is not None]
         if ws:
             _n, _m, used, _free, s = max(ws, key=lambda w: w[2])
@@ -209,7 +213,9 @@ def _account(entry: dict, now: float, snap: list | None) -> str | None:
     if entry["provider"] == "opencode":
         return "" if free_model(entry["model"]) else None
     least = accounts.share_min_room_pct() / 100
-    for r in accounts.rank(entry["provider"], now, snap):
+    m = entry.get("model") or ""
+    kw = {"model": m} if m and accounts.quota_bucket(entry["provider"], m) else {}
+    for r in accounts.rank(entry["provider"], now, snap, **kw):
         if r["score"] and not r["near"] and not r["signout"] and (r.get("room") or 0) >= least:
             return r["account"]
     return None

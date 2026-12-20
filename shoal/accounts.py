@@ -986,9 +986,40 @@ def reset_grace_min() -> float:
     return _num_setting("reset_grace_min", RESET_GRACE_MIN, 0.0, 300.0)
 
 
-def _windows(usage_row: dict, now: float):
+def _google_quota_bucket(model: str = "") -> str:
+    import agy_harness
+    return agy_harness.quota_group_for(model)
+
+
+# Neutral per-provider hook: provider -> callable(model: str) -> usage bucket name (or "" for all buckets).
+# Providers with separate per-model quota groups register here; other providers read every bucket unchanged.
+QUOTA_BUCKET_HOOKS: dict[str, object] = {
+    "google": _google_quota_bucket,
+}
+
+
+def quota_bucket(provider: str, model: str = "") -> str:
+    """The usage bucket a `provider` session running `model` (else `[provider_defaults.<provider>]`) draws from,
+    or '' when every bucket in the reading applies."""
+    prov = provider_of(provider) or provider
+    fn = QUOTA_BUCKET_HOOKS.get(prov)
+    if fn is None:
+        return ""
+    m = (model or "").strip() or config.provider_default(prov)[0]
+    return str(fn(m) or "")
+
+
+def _bucket_rows(usage_row: dict, bucket: str = "", model: str = "") -> list[dict]:
+    rows = [r for r in (usage_row or {}).get("rows") or [] if isinstance(r, dict)]
+    want = bucket or quota_bucket(str((usage_row or {}).get("provider") or ""), model)
+    if not want:
+        return rows
+    return [r for r in rows if r.get("bucket") == want]
+
+
+def _windows(usage_row: dict, now: float, *, bucket: str = "", model: str = ""):
     """Each window of a usage reading: (name, minutes, percent used, free share, seconds to its reset or None)."""
-    for r in usage_row.get("rows") or []:
+    for r in _bucket_rows(usage_row, bucket=bucket, model=model):
         for w in r.get("windows") or []:
             try:
                 used, minutes = float(w["used_percent"]), float(w.get("minutes") or 0)
@@ -998,18 +1029,19 @@ def _windows(usage_row: dict, now: float):
             yield str(w.get("name") or "?"), minutes, used, max(0.0, 1 - used / 100), left
 
 
-def headroom(usage_row: dict, now: float, held: bool = False) -> tuple[float | None, str]:
+def headroom(usage_row: dict, now: float, held: bool = False, *,
+             bucket: str = "", model: str = "") -> tuple[float | None, str]:
     """(score, its binding window) of one usage reading (subscription_usage.snapshot's row): None when it has no fresh
     reading. `held`: the score that shares out roles already running (`shares`): over the windows of a day or more
     (every window when it reports none), and a window inside its reset grace counts fresh even within the reserve, since
     its roles ride it out. Without it, the score a new session is placed by: every window binds."""
     if not usage_row or usage_row.get("stale") or usage_row.get("error"):
         return None, "no fresh reading"
-    for r in usage_row.get("rows") or []:
+    for r in _bucket_rows(usage_row, bucket=bucket, model=model):
         if r.get("blocked"):
             return 0.0, f"{r.get('bucket') or '?'}: limit reached"
     res, grace = reserve_pct() / 100, reset_grace_min() * 60
-    ws = [w for w in _windows(usage_row, now) if w[1] > 0]
+    ws = [w for w in _windows(usage_row, now, bucket=bucket, model=model) if w[1] > 0]
     if held and any(w[1] >= LONG_WINDOW_MIN for w in ws):
         ws = [w for w in ws if w[1] >= LONG_WINDOW_MIN]
     best: tuple[float, str] | None = None
@@ -1031,18 +1063,18 @@ def headroom(usage_row: dict, now: float, held: bool = False) -> tuple[float | N
     return best if best is not None else (None, "no window reported")
 
 
-def room(usage_row: dict, now: float) -> float | None:
+def room(usage_row: dict, now: float, *, bucket: str = "", model: str = "") -> float | None:
     """The share of its longest windows an account has left to spend above the reserve (0 to 1), the least over its
     windows of a day or more (every window when it reports none); a window inside its reset grace counts fresh. None
     when it has no fresh reading. `headroom` is a rate (what is left over the time left), so an account a few hours
     before its reset with 1% left scores like a fresh one; this is the amount, which a share move also needs."""
     if not usage_row or usage_row.get("stale") or usage_row.get("error"):
         return None
-    for r in usage_row.get("rows") or []:
+    for r in _bucket_rows(usage_row, bucket=bucket, model=model):
         if r.get("blocked"):
             return 0.0
     res, grace = reserve_pct() / 100, reset_grace_min() * 60
-    ws = [w for w in _windows(usage_row, now) if w[1] > 0]
+    ws = [w for w in _windows(usage_row, now, bucket=bucket, model=model) if w[1] > 0]
     if any(w[1] >= LONG_WINDOW_MIN for w in ws):
         ws = [w for w in ws if w[1] >= LONG_WINDOW_MIN]
     vals = [1 - res if left is None or left <= grace else max(free - res, 0.0) for _, _, _, free, left in ws]
@@ -1053,7 +1085,7 @@ def _dur(s: float) -> str:
     return f"{s / 86400:.1f} d" if s >= 86400 else f"{s / 3600:.1f} h" if s >= 3600 else f"{int(s / 60)} min"
 
 
-def rank(provider: str, now: float | None = None, snap: list | None = None) -> list[dict]:
+def rank(provider: str, now: float | None = None, snap: list | None = None, *, model: str = "") -> list[dict]:
     """The provider's accounts on this host, best first: [{account, name, score, binding, units, plan, weighted, held,
     near, signout}] from the cached usage readings (no read here: `shoal ui usage --refresh` refreshes them); an account
     with no fresh reading last. `weighted` is the score times units over BASE_UNITS, `held` that of
@@ -1062,18 +1094,19 @@ def rank(provider: str, now: float | None = None, snap: list | None = None) -> l
     import time
     import subscription_usage
     now = time.time() if now is None else now
+    b = quota_bucket(provider, model)
     keys = [usage_key(provider, a) for a in of(provider)]
     rows = {r.get("provider"): r for r in (subscription_usage.snapshot(keys, now=now)["accounts"] if snap is None else snap)}
     out = []
     for a in of(provider):
         row = rows.get(usage_key(provider, a)) or {}
-        score, why = headroom(row, now)
-        held = headroom(row, now, held=True)[0]
+        score, why = headroom(row, now, bucket=b)
+        held = headroom(row, now, held=True, bucket=b)[0]
         units, plan = capacity(provider, a)
         out.append({"account": a, "name": name(provider, a), "score": score, "binding": why, "units": units,
                     "plan": plan, "weighted": None if score is None else score * units / BASE_UNITS,
-                    "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now),
-                    "room": room(row, now),
+                    "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now, bucket=b),
+                    "room": room(row, now, bucket=b),
                     "signout": signed_out(provider, a)})
     # ties (two fresh 5 h windows bind alike) go to the account whose longer windows lose the most quota unused
     return sorted(out, key=lambda r: (r["weighted"] is None, -(r["weighted"] or 0), -(r["held"] or 0)))
@@ -1142,23 +1175,23 @@ def pool(providers: list[str] | None = None) -> list[str]:
     return [p for p in providers if p not in out]
 
 
-def choose(provider: str, now: float | None = None, snap: list | None = None) -> tuple[str, str]:
+def choose(provider: str, now: float | None = None, snap: list | None = None, *, model: str = "") -> tuple[str, str]:
     """(account, why) the selection policy picks for a new session on `provider`: `[accounts] select = "balance"` (the
     default) the best-scored eligible account (a score above 0 and not near a limit), `default` the provider's default.
     The default account whenever the provider has one account, is excluded from balancing, or no account has a fresh,
     eligible reading. Never an account known to be signed out while another is not (`signout_pick`)."""
-    acct, why = _choose(provider, now, snap)
-    return signout_pick(provider, acct, now, snap) or (acct, why)
+    acct, why = _choose(provider, now, snap, model=model)
+    return signout_pick(provider, acct, now, snap, model=model) or (acct, why)
 
 
-def _choose(provider: str, now: float | None = None, snap: list | None = None) -> tuple[str, str]:
+def _choose(provider: str, now: float | None = None, snap: list | None = None, *, model: str = "") -> tuple[str, str]:
     if provider in excluded():
         return "", "excluded from balancing ([accounts] exclude)"
     if not several(provider):
         return "", "one account"
     if setting("select", "balance") not in ("balance",):
         return "", "select = default"
-    rows = rank(provider, now, snap)
+    rows = rank(provider, now, snap, **({"model": model} if model else {}))
     top = next((r for r in rows if r["score"] and not r["near"] and not r["signout"]), None)
     if top is None:
         return "", "no account has a fresh reading with room left: the default"
@@ -1168,7 +1201,7 @@ def _choose(provider: str, now: float | None = None, snap: list | None = None) -
 
 
 def signout_pick(provider: str, account: str, now: float | None = None,
-                 snap: list | None = None) -> tuple[str, str] | None:
+                 snap: list | None = None, *, model: str = "") -> tuple[str, str] | None:
     """(account, why) a new session for `account` starts on instead when that account is known to be signed out
     (`signed_out`): another account of the provider that is not, the best-scored with room first, then one with no
     fresh reading (it may start; a session on a signed-out account cannot), never one at its limit or within the
@@ -1179,7 +1212,8 @@ def signout_pick(provider: str, account: str, now: float | None = None,
     gone = signed_out(provider, account)
     if not gone:
         return None
-    rows = [r for r in rank(provider, now, snap) if r["account"] != (account or "") and not r["signout"]]
+    rows = [r for r in rank(provider, now, snap, **({"model": model} if model else {}))
+            if r["account"] != (account or "") and not r["signout"]]
     to = next((r for r in rows if r["score"] and not r["near"]), None) or \
         next((r for r in rows if r["score"] is None), None)
     if to is None:
@@ -1195,23 +1229,23 @@ RELAUNCH_FLOOR = 0.05
 
 
 def relaunch_pick(provider: str, account: str, now: float | None = None,
-                  snap: list | None = None) -> tuple[str, str] | None:
+                  snap: list | None = None, *, model: str = "") -> tuple[str, str] | None:
     """(account, why) a relaunch of a role with no session (unpark) should start on instead of its recorded `account`,
     or None to keep it: only when that account has a fresh reading under RELAUNCH_FLOOR (or near a limit) and the
     selection policy (`choose`) names another at or over it. A fresh session is not a move, so this holds whether or
     not `[accounts] rebalance` is on (measured 2026-11-27: four roles unparked onto an account at 98% of its week, not
     yet "near" under the 2% reserve, each needing a forced handoff within minutes of its boot). An account known to be
     signed out is left first, whatever its reading (`signout_pick`)."""
-    moved = signout_pick(provider, account, now, snap)
+    moved = signout_pick(provider, account, now, snap, model=model)
     if moved:
         return moved
     if provider in excluded() or not several(provider) or setting("select", "balance") != "balance":
         return None
-    rows = rank(provider, now, snap)
+    rows = rank(provider, now, snap, **({"model": model} if model else {}))
     here = next((r for r in rows if r["account"] == (account or "")), None)
     if here is None or here["score"] is None or (here["score"] >= RELAUNCH_FLOOR and not here["near"]):
         return None
-    pick, why = choose(provider, now, snap)
+    pick, why = choose(provider, now, snap, model=model)
     to = next((r for r in rows if r["account"] == pick), None)
     if pick == (account or "") or to is None or (to["score"] or 0) < RELAUNCH_FLOOR:
         return None
@@ -1286,23 +1320,24 @@ def near_threshold(window: str) -> float:
         return 100.0 - reserve_pct()
 
 
-def near_limit(usage_row: dict, now: float | None = None) -> str:
+def near_limit(usage_row: dict, now: float | None = None, *, bucket: str = "", model: str = "") -> str:
     """The window of a usage reading that is near its limit ("week 98.5% used"), a reached limit, or "" for none. A
     window that resets within the grace (`reset_grace_min`) is not near: its roles ride it out."""
     import time
     now = time.time() if now is None else now
-    for r in (usage_row or {}).get("rows") or []:
+    for r in _bucket_rows(usage_row, bucket=bucket, model=model):
         if r.get("blocked"):
             return f"{r.get('bucket') or '?'}: limit reached"
     grace = reset_grace_min() * 60
-    for wname, _minutes, used, _free, left in _windows(usage_row or {}, now):
+    for wname, _minutes, used, _free, left in _windows(usage_row or {}, now, bucket=bucket, model=model):
         if used >= near_threshold(wname) and not (left is not None and left <= grace):
             return f"{wname} {used:g}% used"
     return ""
 
 
 def shares(load: dict, providers: list[str] | None = None, now: float | None = None,
-           snap: list | None = None, counts: dict | None = None) -> dict[tuple[str, str], dict]:
+           snap: list | None = None, counts: dict | None = None, *,
+           models: dict[str, str] | None = None) -> dict[tuple[str, str], dict]:
     """{(provider, account): {load, roles, share, target, units, weighted, near, open, binding, signout}} over the pool:
     each account's share is its capacity-weighted held headroom (`weighted`: `headroom(held=True)`, over its windows of
     a day or more, so a 5 h window moves roles only at its reserve; at most a fresh window's, its units over BASE_UNITS,
@@ -1317,7 +1352,8 @@ def shares(load: dict, providers: list[str] | None = None, now: float | None = N
     account's share swung between 3.8 and 7.3 of eleven roles within a day (2026-11-23)."""
     rows = []
     for p in pool(providers):
-        for r in rank(p, now, snap):
+        m = (models or {}).get(p, "")
+        for r in rank(p, now, snap, **({"model": m} if m else {})):
             w = 0.0 if r["held"] is None or r["near"] or r["signout"] else min(r["held"], r["units"] / BASE_UNITS)
             rows.append(((p, r["account"]), w, r))
     total_w = sum(w for _, w, _ in rows)
@@ -1455,7 +1491,7 @@ def over_accounts(load: dict, providers: list[str] | None = None, now: float | N
 def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, providers: list[str] | None = None,
                  now: float | None = None, snap: list | None = None, slug: str = "", *, weight: float = 1.0,
                  counts: dict | None = None, unit: str = "roles", left: tuple | None = None,
-                 over_for_min: float | None = None) -> tuple[str, str, str] | None:
+                 over_for_min: float | None = None, model: str = "") -> tuple[str, str, str] | None:
     """(provider, account, why) a role on `provider`/`account` should move to now, or None to stay. One rule for the
     quiet-boundary quota handoff and the account a context restart starts on, so neither undoes the other:
 
@@ -1474,7 +1510,7 @@ def balance_pick(provider: str, account: str, load: dict, pinned: bool = False, 
 
     The shares are over the whole pool; `pinned`: only the role's own provider's accounts are destinations; `slug`: a
     provider with `[accounts.prefer]` takes only the roles it names. None when this account has no fresh reading."""
-    plan = shares(load, providers, now, snap, counts)
+    plan = shares(load, providers, now, snap, counts, models={provider: model} if model else None)
     key = (provider, account or "")
     here = plan.get(key)
     if here is None or (not here["near"] and not here["signout"] and here["weighted"] == 0
