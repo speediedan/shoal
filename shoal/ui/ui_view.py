@@ -450,15 +450,15 @@ def registry_entry(harness: str, session: str, label: str = "") -> tuple[dict | 
 def viewer(harness: str, session: str, label: str = "", model: str = "", effort: str = "",
            observe: bool = False) -> tuple[list[str], dict[str, str]]:
     from backends import get as get_backend
+    import exec_harness
     if label and not (model and effort):
         saved_model, saved_effort = registry_view_args(harness, session, label)
         model, effort = model or saved_model, effort or saved_effort
-    if harness == "muse" and observe:
-        import muse
-        return muse.observer_argv(session, model, effort), clean_env(base=muse.turn_env())
-    if harness == "codex" and observe:
-        import codex_harness
-        return codex_harness.observer_argv(session, model, effort), clean_env(base=codex_harness.turn_env(session=session))
+    if observe and exec_harness.is_exec(harness):
+        mod = exec_harness.module_for(harness)
+        spec = exec_harness.spec_for(harness) or {}
+        base = mod.turn_env(session=session) if spec.get("supports_accounts") else mod.turn_env()
+        return mod.observer_argv(session, model, effort), clean_env(base=base)
     argv, extra = get_backend(harness).view_argv(session, model, effort)
     if harness == "muse":
         import muse
@@ -467,7 +467,7 @@ def viewer(harness: str, session: str, label: str = "", model: str = "", effort:
 
 
 def run_viewer(harness: str, session: str, label: str, job: str = "", model: str = "", effort: str = "",
-               observe: bool = False) -> int:
+               observe: bool = False, cwd: str = "") -> int:
     why = verify_listed(harness, session, job)
     if why:
         print(f"shoal view: {label}: {why}")
@@ -480,8 +480,9 @@ def run_viewer(harness: str, session: str, label: str, job: str = "", model: str
         import accounts
         import claude_daemon
         claude_daemon.ensure(accounts.env_account("claude", env))
+    run_kw = {"cwd": cwd} if cwd and os.path.isdir(cwd) else {}
     started = time.time()
-    r = subprocess.run(argv, env=env)
+    r = subprocess.run(argv, env=env, **run_kw)
     for _ in range(REATTACH_MAX):
         if ended_by_term(r.returncode):
             break  # ended on purpose (`kill`, or the quorum while the maintainer is offline): never reattached
@@ -1260,11 +1261,13 @@ def _standalone_loop(harness: str, session: str, label: str, host: str = "", job
                 remote_attach(host, "", "", standalone=(harness, session, label.rsplit("@", 1)[0], job))
                 time.sleep(2)
             continue
-        hint = (DETACH_HINT if harness not in ("muse", "codex") else
+        import backends as _be
+        import exec_harness as _eh
+        hint = (DETACH_HINT if not _eh.is_exec(harness) else
                 f"this card hosts the {harness.capitalize()} client itself: quit {harness} to come back here; the "
                 "session is saved on disk and [enter] resumes it (a name that does not exist yet starts a new session)")
         osc = ""
-        if seat is not None and harness in ("claude", "muse", "codex", "opencode"):
+        if seat is not None and harness in _be.ecosystems():
             try:
                 osc = seat.text(session, job, listed[1] if listed else None, harness=harness)
             except Exception:  # noqa: BLE001 - a report never breaks the card
@@ -1276,7 +1279,7 @@ def _standalone_loop(harness: str, session: str, label: str, host: str = "", job
         sys.stdout.flush()
         # a card that reports refreshes far more often: its 5 minutes was too slow for a live state
         k = _getkey(SEAT_REFRESH_S if seat is not None and harness == "claude" else
-                    NATIVE_SEAT_REFRESH_S if seat is not None and harness in ("muse", "codex", "opencode") else 300)
+                    NATIVE_SEAT_REFRESH_S if seat is not None and (harness == "opencode" or _eh.is_exec(harness)) else 300)
         if k in ("q", "Q"):
             return 0
         if k in ("\r", "\n"):
@@ -1297,10 +1300,12 @@ def _standalone_loop(harness: str, session: str, label: str, host: str = "", job
 
 
 def cmd_view(a) -> int:
+    import backends as _be
+    import exec_harness as _eh
     try:
         if a.session:
-            if a.harness not in ("claude", "opencode", "muse", "codex"):
-                print("shoal view: --session needs --harness claude|opencode|muse|codex")
+            if a.harness not in _be.ecosystems():
+                print("shoal view: --session needs --harness " + "|".join(_be.ecosystems()))
                 return 2
             label = a.label or f"{a.harness}:{a.session[:12]}"
             if a.dry_run:
@@ -1316,7 +1321,9 @@ def cmd_view(a) -> int:
                 return standalone_stub(a.harness, a.session, label, job=job)
             # a routed card on another host was opened with this seat's ids then: attach to the session it holds now
             harness, session, job = registry_follow(a.harness, a.session, label, job) if a.label else (a.harness, a.session, job)
-            return run_viewer(harness, session, label, job)
+            entry, _ = registry_entry(harness, session, label)
+            seat_cwd = str((entry or {}).get("cwd") or "")
+            return run_viewer(harness, session, label, job, cwd=seat_cwd)
         if not (a.target_shoal and a.role):
             print("usage: shoal view <shoal> <role> | shoal view --harness H --session ID")
             return 2
@@ -1332,22 +1339,23 @@ def cmd_view(a) -> int:
             return remote_attach(host_of(role, spec), spec.sid, role.slug)
         if a.dry_run:
             argv, env = viewer(role.ecosystem, role.session, model=role.model, effort=role.effort,
-                               observe=role.ecosystem in ("muse", "codex"))
+                               observe=_eh.is_exec(role.ecosystem))
             print(json.dumps({"argv": argv, "env_extra": sorted(k for k in env if k not in os.environ)}))
             return 0
         return run_viewer(role.ecosystem, role.session, f"{spec.sid}/{role.slug}",
-                          model=role.model, effort=role.effort, observe=role.ecosystem in ("muse", "codex"))
+                          model=role.model, effort=role.effort, observe=_eh.is_exec(role.ecosystem), cwd=spec.dir)
     except Exception as exc:  # noqa: BLE001
         print(f"shoal view: {exc}")
         return 1
 
 
 def add_parser(sub) -> None:
+    import backends as _be
     p = sub.add_parser("view", help="open the harness client on an existing session (never a wake, never a resume)")
     p.add_argument("target_shoal", nargs="?", default="", metavar="SHOAL")
     p.add_argument("role", nargs="?", default="", metavar="ROLE")
     p.add_argument("--spec", default="")
-    p.add_argument("--harness", default="", choices=("", "claude", "opencode", "muse", "codex"))
+    p.add_argument("--harness", default="", choices=("", *_be.ecosystems()))
     p.add_argument("--session", default="", help="a standalone session id (not a shoal role); for muse and codex also a session name")
     p.add_argument("--label", default="")
     p.add_argument("--stub", action="store_true", help="role card that attaches on Enter (UI layouts)")

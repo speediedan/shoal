@@ -228,6 +228,7 @@ def host_checks(d: Doc) -> None:
                 if len(parts) > 1 and parts[1].startswith("/") and not os.path.exists(parts[1]):
                     stale.append(os.path.basename(svc))
     claude_daemons(d)
+    google_daemons(d)
     (d.warn if stale else d.ok)("systemd units", f"{len(stale)} unit(s) point at missing scripts: {stale}" if stale else "no stale ExecStart paths")
 
 
@@ -245,6 +246,25 @@ def claude_daemons(d: Doc) -> None:
     level, line = claude_daemon.slice_report()
     if level:
         getattr(d, level)("claude session memory", line)
+
+
+def google_daemons(d: Doc) -> None:
+    """Google Antigravity remote-control daemon status: running and signed in -> ok, running but not signed in -> warn,
+    stopped -> info (note only; headless turns still work)."""
+    import accounts
+    import agy_harness
+    from backends import fake_sessions
+    if fake_sessions() is not None or not config.harness_which("agy"):
+        return
+    for a in accounts.of("google"):
+        st = agy_harness.daemon_status(a)
+        label = f"google daemon {accounts.name('google', a)}"
+        if st["running"] and st["signed_in"] is False:
+            d.warn(label, st["summary"])
+        elif st["running"]:
+            d.ok(label, st["summary"])
+        else:
+            d.info(label, f"{st['summary']} (note: headless turns still work)")
 
 
 def provider_failures(session_ids: list[str], hours: float = 24) -> dict:

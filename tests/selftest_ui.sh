@@ -1290,7 +1290,7 @@ claude = {'sessionId':'cl-seat', 'pid':123, 'id':'job-123', 'name':'claude-seat'
 with patch.object(backends.ClaudeBackend, '_agents', return_value=[claude]), \
      patch.object(ui_herdr, 'role_slugs', return_value={'worker'}), \
      patch.object(ui_herdr.subprocess, 'run', return_value=types.SimpleNamespace(stdout='{}', returncode=0)), \
-     patch.object(ui_sessions, 'stored_sessions', side_effect=lambda h: codex if h == 'codex' else muse):
+     patch.object(ui_sessions, 'stored_sessions', side_effect=lambda h: {'codex': codex, 'muse': muse}.get(h, [])):
     cands = ui_herdr.candidates_standalone({'role-id'})
 assert [(e['harness'], e['session']) for e in cands] == [('claude', 'cl-seat'), ('codex', 'cd-seat'), ('codex', 'named-exec'),
                                                      ('muse', 'mu-seat')], cands
@@ -1310,7 +1310,7 @@ assert backends.Backend().sessions() == [], 'unsupported discovery does not brea
 with patch.object(backends.ClaudeBackend, '_agents', return_value=[]), \
      patch.object(ui_herdr, 'role_slugs', return_value=set()), \
      patch.object(ui_herdr.subprocess, 'run', return_value=types.SimpleNamespace(stdout='{}', returncode=0)), \
-     patch.object(ui_sessions, 'stored_sessions', side_effect=[codex, RuntimeError('listing failed')]):
+     patch.object(ui_sessions, 'stored_sessions', side_effect=[codex, RuntimeError('listing failed'), []]):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf): available = ui_herdr.candidates_standalone({'role-id'})
     assert available[0]['harness'] == 'codex' and 'muse sessions unavailable' in buf.getvalue()
@@ -2683,7 +2683,8 @@ finally:
     else:
         _os.environ["SHOAL_FAKE_SESSIONS"] = _fs
 _loop = _inspect.getsource(_uv._standalone_loop)
-assert 'harness in ("claude", "muse", "codex", "opencode")' in _loop, "an OpenCode seat's card reports its session"
+import backends as _be_check
+assert 'harness in _be.ecosystems()' in _loop and {"claude", "muse", "codex", "opencode", "google"} <= set(_be_check.ecosystems()), "every ecosystem's seat card reports its session"
 # 2026-12-11: the seat watchdog, the safety net behind a seat's own wake path. Mail to ext:<label> that came after the
 # seat's last activity and waited past the grace wakes it once; a turn with no activity past the hang limit and a harness
 # that does not answer raise an alert, which puts the seat's row in needs you until it clears
@@ -4673,6 +4674,13 @@ assert d["programs"]["core"] == {"name": "my own core"} and d["programs"]["lazyg
 assert ui_app.install_programs({"up": "codex"}) == [], "unchanged: nothing written"
 assert ui_app.install_programs({"up": "claude"}) == ["card icon up: claude"], "a handoff to another provider follows"
 assert json.load(open(os.path.join(home, "programs.json")))["programs"]["up"]["icon"] == "icons/claude.svg"
+assert ui_app.install_programs({"gcard": "google", "gcard2": "google#2"}) == [
+    "card icon gcard: google", "card icon gcard2: google (account badge 2)"]
+dg = json.load(open(os.path.join(home, "programs.json")))
+assert dg["programs"]["gcard"]["icon"] == "shoal-icons/google.svg", dg
+assert dg["programs"]["gcard2"]["icon"] == "shoal-icons/google-2.svg", dg
+assert os.path.isfile(os.path.join(home, "shoal-icons/google.svg"))
+assert "scale(0.74)" in open(os.path.join(home, "shoal-icons/google-2.svg")).read()
 open(os.path.join(home, "programs.json"), "w").write("{not json")
 assert ui_app.install_programs({"up": "codex"}) == ["programs.json does not read as JSON: card icons left as they are"]
 PY_PROGRAMS

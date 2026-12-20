@@ -659,6 +659,8 @@ test("a card lists what runs on its host: its roles (any shoal), its seats, its 
   assert.equal(M.roleWord(lines[2]), "working");
   assert.equal(M.providerMark("claude", "claude-2"), "cl2");
   assert.equal(M.providerMark("codex", ""), "cx");
+  assert.equal(M.providerMark("google", ""), "gg");
+  assert.equal(M.providerMark("google", "google-2"), "gg2");
   assert.match(lines[4].text, /ledger copy here is 11 h old/);
   assert.equal(M.hostNeedsYou(h), 1);
   const empty = M.parseList({ hosts: [{ name: "lap", reachable: true, summary: { shoals: [], here: { roles: [], seats: [], ledger_age_s: 60 } } }] }).hosts[0];

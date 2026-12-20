@@ -110,7 +110,7 @@ function normHere(h) {
   return { roles, seats, needsYou: num(o.needs_you, roles.filter((r) => r.needsYou).length), ledgerAgeS: age };
 }
 
-const PROVIDER_MARK = { claude: "cl", codex: "cx", opencode: "oc", muse: "mu" };
+const PROVIDER_MARK = { claude: "cl", codex: "cx", opencode: "oc", muse: "mu", google: "gg" };
 
 /** A session's provider in two letters, with its account's digits when it is not the default (`cl2`). */
 export function providerMark(ecosystem, account = "") {

@@ -205,6 +205,9 @@ LADDERS = {
     # a Claude daemon or session that carries a Herdr terminal's HC_SCOPE: closing that terminal ends it, and for the
     # daemon every session on the account (2026-11-25, twice). Nothing is wrong yet, so a page only after 10 min
     "claude-daemon": [(10, "page")],
+    # the Google Antigravity remote-control daemon is stopped on a host running Google roles: note only, never a page
+    # (headless turns run in their own process and keep working without the daemon)
+    "google-daemon": [(0, "page")],
     # this host's memory as a whole (host_memory.py, written by `resources watch`): it stalled, ran out with no shoal job to
     # stop, or the sampler that watches it stopped. One page each
     "host-memory": [(0, "page")],
@@ -224,7 +227,8 @@ RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
 HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "wakes-deferred", "watcher-dead", "host-silent",
                "host-name-clash", "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon",
-               "handover-deferred", "parked-live", "host-memory", "session-memory", "standby-late", "wait-chain")
+               "google-daemon", "handover-deferred", "parked-live", "host-memory", "session-memory", "standby-late",
+               "wait-chain")
 
 
 def claude_clients(role) -> tuple[list[int], tuple[str, ...]]:
@@ -2826,6 +2830,29 @@ def claude_daemon_checks(spec: ShoalSpec) -> list[dict]:
              "first_seen": True, "detail": c["detail"]} for c in claude_daemon.conditions(used)]
 
 
+def google_daemon_checks(spec: ShoalSpec) -> list[dict]:
+    """`google-daemon`: note (never a page) when a shoal runs local Google roles on this host and the Antigravity
+    remote-control daemon is stopped (headless turns still work without it)."""
+    from backends import fake_sessions
+    if fake_sessions() is not None or not config.google_remote_control():
+        return []
+    used = sorted({r.account or "" for r in spec.roles if r.ecosystem == "google" and r.session and is_local(r, spec)})
+    if not used:
+        return []
+    import accounts
+    import agy_harness
+    out = []
+    for a in used:
+        st = agy_harness.daemon_status(a)
+        if not st["running"]:
+            name = accounts.name("google", a)
+            out.append({"slug": f"host:{config.server()}", "condition": "google-daemon", "key": f"google-daemon:{name}",
+                        "since": iso(), "first_seen": True,
+                        "detail": f"Google Antigravity remote-control daemon ({name}) is {st['summary']}; "
+                                  "headless turns still work"})
+    return out
+
+
 def multi_host(spec: ShoalSpec) -> bool:
     """True when the shoal's roles span more than one host. A shoal that names its home but runs every
     role there (the usual case) is single-host: it neither beats nor judges, so it writes no ledger noise."""
@@ -3222,6 +3249,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     conds += restart_retries(spec, spec_path, conds, cbusy, state, acts, dry_run)
     conds += harness_checks(spec)
     conds += claude_daemon_checks(spec)
+    conds += google_daemon_checks(spec)
     conds += host_beats(spec, led, state, dry_run)
     conds += watched_checkouts(spec, dry_run)
     conds += orphaned_leases(spec)
@@ -3571,6 +3599,8 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 if c.get("owner") and spec.role(c["owner"]) is not None and not dry_run:
                     led.append(SYSTEM_WRITER, "msg", to=c["owner"], kind="health", text=c["detail"][:500])
                     ch += f"; told {c['owner']}"
+            elif c["condition"] == "google-daemon":
+                ch = page_operator(spec, f"{c['slug']}: {c['detail']}", state, dry_run, note=True)
             elif c["condition"] in ("host-silent", "standby-late", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
                                     "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
                                     "parked-live", "host-memory", "wait-chain"):

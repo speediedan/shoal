@@ -727,7 +727,8 @@ def render_lines(doc, *, color=False):
             for w in r["windows"]:
                 due = w.get("resets_at") is not None and w["resets_at"] <= time.time()
                 mark = "~" if a.get("stale") or due else ""
-                cells.append(f"{w['name']} {mark}{w['used_percent']:g}% ({reset_text(w.get('resets_at'))}"
+                rt = "unused" if w.get("resets_at") is None and not w["used_percent"] else reset_text(w.get("resets_at"))
+                cells.append(f"{w['name']} {mark}{w['used_percent']:g}% ({rt}"
                              + (", refresh due)" if due else ")"))
             label = a["provider"] + ("/" + r["bucket"] if r["bucket"] != a["provider"] else "")
             state = severity(a, r)
@@ -793,8 +794,9 @@ def _cell(w, stale, cells, glyphs):
     pct = w["used_percent"]
     filled, empty = bar(pct, cells, glyphs)
     code = SEVERITY_CODES["warning"] if (stale or due) and pct < 70 else _window_code(pct)
+    rt = "unused" if w.get("resets_at") is None and not pct else reset_text(w.get("resets_at"))
     return [(filled, code), (empty, DIM), (" ", ""), (f"{mark}{pct:g}%".rjust(5), code),
-            (" " + reset_text(w.get("resets_at")), "")]
+            (" " + rt, "")]
 
 
 def _age_text(age_s):

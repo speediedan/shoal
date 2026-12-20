@@ -201,6 +201,7 @@ with open(os.path.join(logs_dir, "transcript.jsonl"), "a") as tf:
     tf.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
                          "created_at": "2026-12-20T02:00:01Z", "model": model or "gemini-helium-low",
                          "input_tokens": inp, "cache_read_tokens": cr, "output_tokens": 20,
+                         "tool_calls": [{"name": "run_command"}],
                          "content": "stub: " + prompt[:40]}) + "\n")
 
 ev({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}})
@@ -482,8 +483,29 @@ import agy_harness as agy
 S, cid = sys.argv[1], sys.argv[2]
 argv = agy.view_argv(cid, model="gemini-helium", effort="xhigh")
 assert "--conversation" in argv and cid in argv and "gemini-helium-xhigh" in argv and "--effort" not in argv, argv
+assert "--remote-control" in argv, argv
+assert "--remote-control" not in agy.run_argv(cid, S + "/ws", model="gemini-helium", effort="xhigh")
+os.environ["SHOAL_AGY_REMOTE_CONTROL"] = "0"
+try:
+    assert "--remote-control" not in agy.view_argv(cid, model="gemini-helium", effort="xhigh")
+finally:
+    os.environ.pop("SHOAL_AGY_REMOTE_CONTROL", None)
 obs = agy.observer_argv(cid, model="gemini-helium", effort="xhigh")
 assert "agy-tail" in obs and "--allow-interactive" in obs, obs
+# presence/<cid>.lock held by another process (e.g. remote-control daemon) reads busy and holds wakes
+import fcntl
+pdir = os.path.join(S, "agy-data", "presence")
+os.makedirs(pdir, exist_ok=True)
+plock = os.path.join(pdir, f"{cid}.lock")
+with open(plock, "a+") as pfh:
+    fcntl.flock(pfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert agy.presence_held(cid) and agy.busy(cid)
+    try:
+        agy.start_run(cid, S + "/ws", "blocked")
+        raise AssertionError("start_run must refuse when presence lock is held")
+    except agy.BusyError:
+        pass
+assert not agy.presence_held(cid) and not agy.busy(cid)
 listed = agy.list_conversations()
 assert any(r["id"] == cid for r in listed), listed
 did = agy.prune_conversation(cid)
@@ -929,6 +951,117 @@ assert listed >= 2 and cid in by_id and cid_db in by_id, (listed, by_id)
 assert by_id[cid].verdict == "prune" and by_id[cid_db].verdict == "prune"
 assert by_id[cid_db].nbytes == 4096, f"expected .db size 4096, got {by_id[cid_db].nbytes}"
 assert by_id[cid].nbytes >= len(b"pbdata") + os.path.getsize(tr), by_id[cid].nbytes
+# daemon_status, doctor.google_daemons, health.google_daemon_checks, and ui_view observer/attach SSH stripping
+sys.path.insert(0, os.path.join(os.environ["SHOALD"], "ui"))
+import io
+from contextlib import redirect_stdout
+import ui_view
+daemon_stub = os.path.join(S, "agy-daemon-stub")
+open(daemon_stub, "w").write(f"""#!{sys.executable}
+import os, sys
+if sys.argv[1:3] == ["server", "status"]:
+    mode = os.environ.get("FAKE_DAEMON", "ok")
+    if mode == "stopped":
+        print("Status: stopped")
+        sys.exit(1)
+    auth = "ok" if mode == "ok" else "not signed in"
+    print("Status: running")
+    print("Mode: remote-control")
+    print("Auth: " + auth)
+    print("Active turns: 0")
+    sys.exit(0)
+""")
+os.chmod(daemon_stub, 0o700)
+old_bin = os.environ.get("SHOAL_AGY_BIN")
+old_fake = os.environ.pop("SHOAL_FAKE_SESSIONS", None)
+os.environ["SHOAL_AGY_BIN"] = daemon_stub
+os.environ["SSH_CONNECTION"] = "1.2.3.4 1 5.6.7.8 22"
+try:
+    os.environ["FAKE_DAEMON"] = "ok"
+    assert agy.daemon_status()["running"] and agy.daemon_status()["signed_in"] is True
+    os.environ["FAKE_DAEMON"] = "stopped"
+    assert not agy.daemon_status()["running"]
+    d = doctor.Doc()
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        doctor.google_daemons(d)
+    assert d.warns == 0 and d.fails == 0 and "INFO google daemon" in buf.getvalue(), buf.getvalue()
+    sp_g = roles.ShoalSpec(sid="sd", dir=S + "/ws", roles=[roles.Role(slug="g1", ecosystem="google", session=cid)])
+    gconds = health.google_daemon_checks(sp_g)
+    assert len(gconds) == 1 and gconds[0]["condition"] == "google-daemon", gconds
+    argv_obs, env_obs = ui_view.viewer("google", cid, observe=True)
+    assert "agy-tail" in argv_obs and "SSH_CONNECTION" not in env_obs, (argv_obs, env_obs)
+    argv_att, env_att = ui_view.viewer("google", cid, observe=False)
+    assert "--remote-control" in argv_att and "SSH_CONNECTION" not in env_att, (argv_att, env_att)
+finally:
+    os.environ.pop("FAKE_DAEMON", None)
+    os.environ.pop("SSH_CONNECTION", None)
+    if old_fake is not None:
+        os.environ["SHOAL_FAKE_SESSIONS"] = old_fake
+    if old_bin is None:
+        os.environ.pop("SHOAL_AGY_BIN", None)
+    else:
+        os.environ["SHOAL_AGY_BIN"] = old_bin
+
+# Standalone seats: discovery (skipping subagents), states (idle/question/your-turn/dismissed/working),
+# context gauge, watchdog activity, and app restart plan
+import backends, sqlite3, ui_app, ui_herdr, handover, seat_watchdog
+seat_xdg = os.path.join(S, "seat-xdg")
+seat_herdr = os.path.join(S, "seat-herdr")
+seat_led = os.path.join(S, "seat-ledgers")
+os.makedirs(seat_led, exist_ok=True)
+sub_cid = "44444444-4444-4444-8444-444444444444"
+os.makedirs(os.path.join(S, "agy-data", "brain", sub_cid, ".system_generated", "logs"), exist_ok=True)
+open(os.path.join(S, "agy-data", "conversations", f"{sub_cid}.db"), "wb").write(b"sub")
+sdb = os.path.join(S, "agy-data", "conversation_summaries.db")
+with sqlite3.connect(sdb) as scon:
+    scon.execute("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text, title text, workspace_uris text, parent_conversation_id text, nesting_depth integer)")
+    scon.execute("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                 (cid, "Seat Title", json.dumps([f"file://{S}/ws"]), "", 0))
+    scon.execute("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                 (sub_cid, "Subagent", json.dumps([f"file://{S}/ws"]), cid, 1))
+old_xdg = os.environ.get("XDG_CONFIG_HOME")
+old_herdr = os.environ.get("HERDR_APP_HOME")
+os.environ["XDG_CONFIG_HOME"] = seat_xdg
+os.environ["HERDR_APP_HOME"] = seat_herdr
+try:
+    s_listed = backends.get("google").sessions()
+    s_by_id = {x["session"]: x for x in s_listed}
+    assert cid in s_by_id and sub_cid not in s_by_id, s_by_id
+    assert s_by_id[cid]["label"] == "Seat Title" and s_by_id[cid]["cwd"] == f"{S}/ws", s_by_id[cid]
+    ui_herdr.save_standalone([{"harness": "google", "session": cid, "label": "gseat", "cwd": f"{S}/ws", "model": "gemini-helium-low"}])
+    pl = ui_app.plan([], seat_led, True)
+    assert pl["programs"].get("gseat") == "google", pl["programs"]
+    assert any(sp["kind"] == "standalone" and sp["name"] == "gseat" for sp in pl["spaces"]), pl["spaces"]
+    se = ui_herdr.load_standalone(raw=True)[0]
+    with open(tr, "a") as fh:
+        fh.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-20T03:00:05Z",
+                             "input_tokens": 12000, "cache_read_tokens": 38000, "tool_calls": [{"name": "ask_question"}]}) + "\n")
+    srep = ui_app.native_report("google", cid, "gseat", f"{S}/ws")
+    assert ui_app.standalone_agent(srep, entry=se)[:2] == ("needs-you", "question"), srep
+    assert ui_herdr.standalone_state(se, []) == ("QUESTION", "blocked")
+    assert handover.context_k(se) == 50, handover.context_k(se)
+    assert seat_watchdog.last_activity(se) is not None
+    with open(tr, "a") as fh:
+        fh.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-20T03:01:00Z",
+                             "input_tokens": 15000, "cache_read_tokens": 45000, "content": "Done."}) + "\n")
+    srep = ui_app.native_report("google", cid, "gseat", f"{S}/ws")
+    assert ui_app.standalone_agent(srep, entry=se)[:2] == ("needs-you", "your-turn"), srep
+    assert ui_app.cmd_seat_dismiss("gseat") == 0
+    se = ui_herdr.load_standalone(raw=True)[0]
+    assert ui_app.standalone_agent(srep, entry=se)[:2] == ("dismissed", "your-turn")
+    with agy.exec_harness.acquire_lock(agy.sdir(cid, create=True), "test"):
+        srep = ui_app.native_report("google", cid, "gseat", f"{S}/ws")
+        assert ui_app.standalone_agent(srep, entry=se)[:2] == ("working", "working"), srep
+finally:
+    if old_xdg is None:
+        os.environ.pop("XDG_CONFIG_HOME", None)
+    else:
+        os.environ["XDG_CONFIG_HOME"] = old_xdg
+    if old_herdr is None:
+        os.environ.pop("HERDR_APP_HOME", None)
+    else:
+        os.environ["HERDR_APP_HOME"] = old_herdr
 print("step 4 integrations ok")
 PY
 echo "SELFTEST AGY OK ($S)"

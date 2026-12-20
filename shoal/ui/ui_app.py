@@ -261,10 +261,14 @@ def cmd_seat_dismiss(key: str, undo: bool = False, dry_run: bool = False) -> int
             ui_herdr.save_standalone(entries)
         print(f"{'[dry-run] ' if dry_run else ''}{label}: shows as needing you again if it still does")
         return 0
-    if (e.get("harness") or "claude") != "claude":
-        print(f"{label}: a {e.get('harness')} seat reports no finished reply, so there is nothing to dismiss")
+    harness = e.get("harness") or "claude"
+    if harness == "claude":
+        rep = standalone_report(ui_status.claude_rows(), e["session"], e.get("job", ""), label)
+    elif harness == "google":
+        rep = native_report("google", e["session"], label, e.get("cwd", ""))
+    else:
+        print(f"{label}: a {harness} seat reports no finished reply, so there is nothing to dismiss")
         return 1
-    rep = standalone_report(ui_status.claude_rows(), e["session"], e.get("job", ""), label)
     if rep is None or rep.get("turn") != "blocked" or not rep.get("ended"):
         print(f"{label}: does not need you now (no finished reply waiting), so there is nothing to dismiss")
         return 1
@@ -278,18 +282,22 @@ def cmd_seat_dismiss(key: str, undo: bool = False, dry_run: bool = False) -> int
 
 
 def native_report(harness: str, session: str, label: str, cwd: str = "") -> dict | None:
-    """{state, kind, title, msg, turn} for a Muse, Codex or OpenCode standalone seat, from its harness's status line:
-    working while a turn runs (an attached Muse or Codex client counts only while its journal moves), else idle. None
-    reports a turn's end. OpenCode's line comes from its server (`openchamber session status`), which runs whether or
-    not a client is attached: without this, a seat whose client was detached (Ctrl+C) had no report and left the
-    agents list (2026-12-10)."""
+    """{state, kind, title, msg, turn} for a Muse, Codex, Google Antigravity or OpenCode standalone seat, from its
+    harness's status line: working while a turn runs (an attached exec client counts only while its journal/transcript
+    moves), else idle (or needs-you when the harness's transcript reports an open question or a finished reply waiting
+    for the user). OpenCode's line comes from its server (`openchamber session status`), which runs whether or not a
+    client is attached: without this, a seat whose client was detached (Ctrl+C) had no report and left the agents list
+    (2026-12-10)."""
+    mod = None
     try:
         if harness == "opencode":
             from backends import get as get_backend
             line = get_backend("opencode").status(session, cwd or os.path.expanduser("~"))
         else:
-            import importlib
-            mod = importlib.import_module({"muse": "muse", "codex": "codex_harness"}[harness])
+            import exec_harness
+            mod = exec_harness.module_for(harness)
+            if mod is None:
+                return None
             line = mod.status_line(session)
     except Exception:  # noqa: BLE001 - no report rather than a wrong one
         return None
@@ -297,8 +305,19 @@ def native_report(harness: str, session: str, label: str, cwd: str = "") -> dict
         return None  # an unreadable server or an unknown session: no report rather than a wrong idle
     busy = (("status:busy" in line and ("attached" not in line or " active" in line))
             or "status:running" in line or "status:working" in line)
-    return {"state": "working" if busy else "idle", "kind": "", "need": "", "title": f"standalone/{label}",
-            "msg": "running a turn" if busy else "between turns", "turn": "working" if busy else "idle", "bg": 0, "ended": ""}
+    if busy:
+        return {"state": "working", "kind": "", "need": "", "title": f"standalone/{label}",
+                "msg": "running a turn", "turn": "working", "bg": 0, "ended": ""}
+    if mod is not None and hasattr(mod, "transcript_state"):
+        ts = mod.transcript_state(session)
+        if ts.get("question"):
+            return {"state": "blocked", "kind": "question", "need": "", "title": f"standalone/{label}",
+                    "msg": "waits at a question", "turn": "blocked", "bg": 0, "ended": ts.get("ended") or ""}
+        if ts.get("has_reply") and ts.get("ended"):
+            return {"state": "idle", "kind": "", "need": "", "title": f"standalone/{label}",
+                    "msg": "your turn: waiting for a reply", "turn": "blocked", "bg": 0, "ended": ts["ended"]}
+    return {"state": "idle", "kind": "", "need": "", "title": f"standalone/{label}",
+            "msg": "between turns", "turn": "idle", "bg": 0, "ended": ""}
 
 
 def starved(r: dict) -> bool:
@@ -611,9 +630,12 @@ def boot_ms(stat: str = "/proc/stat") -> int | None:
 # gives each card an entry of its own (headed by its name, with its provider's icon) in the app's `programs.json`.
 # Entries someone else wrote are never changed; the ones shoal wrote are listed in a hidden file beside it.
 PROGRAM_ICONS = {"claude": ("icons/claude.svg", False), "codex": ("icons/codex.svg", False),
-                 "opencode": ("icons/opencode.svg", True), "muse": ("icons/muse.svg", True)}
+                 "opencode": ("icons/opencode.svg", True), "muse": ("icons/muse.svg", True),
+                 "google": ("shoal-icons/google.svg", False)}
 PROGRAMS_OWNED = ".shoal-programs.json"
 BADGED_ICONS = "shoal-icons"  # the app's own icons/ is Herdr's to write; badged copies go beside it
+# Providers whose icon shoal ships itself (not bundled in Herdr's icons/), copied into BADGED_ICONS on first use.
+SHIPPED_ICONS = {"google": os.path.join(PKG, "ui", "assets", "google.svg")}
 
 
 def program_key(ecosystem: str, account: str = "") -> str:
@@ -661,16 +683,48 @@ def badged_svg(svg: str, badge: str) -> str:
     return svg[:start] + f'<g transform="scale({GLYPH_SCALE})">' + svg[start:end] + "</g>" + mark + svg[end:]
 
 
+def _ensure_shipped_icon(ecosystem: str, dry_run: bool = False) -> None:
+    """Copy a shoal-shipped provider icon into the app's home on first use (or when updated)."""
+    src = SHIPPED_ICONS.get(ecosystem)
+    if not src or dry_run:
+        return
+    dst = os.path.join(app_home(), PROGRAM_ICONS[ecosystem][0])
+    try:
+        with open(src) as fh:
+            want = fh.read()
+    except OSError:
+        return
+    try:
+        with open(dst) as fh:
+            if fh.read() == want:
+                return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst + ".tmp", "w") as fh:
+        fh.write(want)
+    os.replace(dst + ".tmp", dst)
+
+
 def badged_icon(ecosystem: str, badge: str, dry_run: bool = False) -> str:
     """The app-relative path of the provider's icon with a badge, written into the app's home on first use; the plain
     icon when the shipped one cannot be read."""
+    _ensure_shipped_icon(ecosystem, dry_run)
     icon = PROGRAM_ICONS[ecosystem][0]
     rel = f"{BADGED_ICONS}/{ecosystem}-{re.sub(r'[^A-Za-z0-9]', '', badge) or 'x'}.svg"
-    try:
-        with open(os.path.join(app_home(), icon)) as fh:
-            want = badged_svg(fh.read(), badge)
-    except OSError:
+    raw = ""
+    for src in (os.path.join(app_home(), icon), SHIPPED_ICONS.get(ecosystem) or ""):
+        if not src:
+            continue
+        try:
+            with open(src) as fh:
+                raw = fh.read()
+            break
+        except OSError:
+            continue
+    if not raw:
         return icon
+    want = badged_svg(raw, badge)
     dst = os.path.join(app_home(), rel)
     try:
         with open(dst) as fh:
@@ -708,6 +762,7 @@ def install_programs(programs: dict, dry_run: bool = False) -> list[str]:
         if eco not in PROGRAM_ICONS or app in PROGRAM_ICONS or (app in table and app not in owned):
             continue
         icon, tint = PROGRAM_ICONS[eco]
+        _ensure_shipped_icon(eco, dry_run)
         if badge:  # a second account's card: its provider's icon with the account's badge
             icon = badged_icon(eco, badge, dry_run)
         want = {"name": app, "icon": icon, "tint": tint, "tile": "#1c1d21", "color": "#ffffff"}

@@ -105,10 +105,51 @@ the CLI.
   `conversations/<uuid>.db` (plus legacy `.pb`), refuses while the turn lock or an interactive client (`agy --conversation <id>`, `-r`,
   `--resume`) holds the conversation, and deletes through `agy conversations clean --yes <id>` (Antigravity has no
   archive API, so `prune` always purges, as for Claude).
-- **Interactive observation and detach:** `shoal agy-tail --session <id>` follows `run.jsonl` read-only without taking
-  the turn lock; interactive `agy --conversation <id>` is detected separately from headless turns (`-p` / `--print` /
-  `--prompt` / `--input-format stream-json` / `--output-format stream-json|json`) by `agy_harness.attached_client` and
-  `shoal detach`.
+- **Interactive observation, attach and detach:** `shoal agy-tail --session <id>` follows
+  `transcript.jsonl` read-only without taking the turn lock (falling back to `run.jsonl` before `transcript.jsonl`
+  exists). Pressing `i` while idle (or attaching an idle conversation via `shoal view`) opens
+  `agy --conversation <id> --remote-control` in the role's or seat's working directory, holds automatic wakes while the
+  client is open, and releases them on exit. Interactive `agy --conversation <id>` is detected separately from headless
+  turns (`-p` / `--print` / `--prompt` / `--input-format stream-json` / `--output-format stream-json|json`) by
+  `agy_harness.attached_client` and `shoal detach`.
+
+## UI, usage bars, icon, remote control and standalone seats
+
+- **Usage bars and settings:** `shoal ui set ecosystems` and `shoal ui set usage_providers` accept `google` (and
+  `ui_status.usage_providers` expands declared Google accounts alongside `claude` and `codex`). Both quota groups render
+  in the CLI table, the Herdr status bar (`google/gemini`, `google/3p`) and the Usage dashboard (`google · gemini`,
+  `google · 3p`), with Gemini first and `5h` before `week`. An unused window with `used_percent = 0` and no `reset_time`
+  is shown as `unused` rather than `?` or an error.
+- **Icon and labels:** shoal ships an original 24x24 SVG (`shoal/ui/assets/google.svg`, installed into
+  `<app_home>/shoal-icons/google.svg` with account-badged copies `shoal-icons/google-<n>.svg` by
+  `ui_app.install_programs`), provider mark `gg` in `shoal-home`, and `google` in the `shoal-actions` provider pickers.
+- **Remote control:**
+  - Interactive clients opened by attach pass `--remote-control` by default; set `[google] remote_control = false` in
+    `config/host.toml` (or `SHOAL_AGY_REMOTE_CONTROL=0`) to omit it. Headless turns (`run_argv`) never pass
+    `--remote-control`.
+  - `agy_harness.daemon_status` probes `agy server status` (dropping `SSH_*` variables) for running state, sign-in
+    (`Auth: ok`), mode and active turns. `shoal doctor` and `shoal accounts --check` report it; `health.google_daemon_checks`
+    emits a `google-daemon` condition handled as a note (`page_operator(..., note=True)`), never a page, because
+    headless turns run in their own process and keep working when the daemon is stopped.
+  - **Holding wakes during remote-control turns:** `agy` holds an OS `flock` on
+    `<data_dir>/presence/<conversation_id>.lock` while an active process holds a conversation. `agy_harness.presence_held`
+    checks that lock read-only via `/proc/locks` (`exec_harness.lock_held`, never calling `flock`), so `busy(session)`,
+    `status_line(session)` and `start_run` treat a conversation with a held presence lock as busy and hold wakes until
+    the lock releases. A browser or phone tab merely viewing an idle conversation with no active turn holds no presence
+    lock and is not distinguishable read-only from an idle conversation.
+- **Standalone seats:**
+  - `shoal agy-new <name> --prompt ... [--cwd DIR] [--model M] [--effort E] [--account A] [--pick]` runs a first turn
+    and optionally saves the conversation as a standalone seat (`ui pick --harness google --save`).
+  - `ui_sessions.stored_sessions("google")` (and `GoogleBackend.sessions()`) discovers saved conversations read-only
+    from disk (`agy_harness.list_conversations()`) enriched from `conversation_summaries.db` (titles and `file://`
+    workspace paths, skipping subagent conversations).
+  - Seat state (`ui_app.native_report`, `ui_herdr.standalone_state`) reads `status_line` for busy/idle and
+    `agy_harness.transcript_state` from `transcript.jsonl` for needs-you states: an open `ask_question` tool call reads
+    as `needs-you` (`question`), and a finished `PLANNER_RESPONSE` with text reads as `needs-you` (`your-turn`),
+    dismissible via `shoal dismiss --session <seat>` until the next reply.
+  - Context gauge (`handover.context_k`) reads `context.TOKEN_READERS["google"]` (`agy_harness.context_tokens`);
+    `seat_watchdog.last_activity` reads `transcript.jsonl` mtime; Herdr app restarts restore the seat card from
+    `ui-standalone.json` via `ui_app.plan`.
 
 ## State and environment
 
@@ -117,6 +158,7 @@ the CLI.
 - `SHOAL_AGY_BIN` (default lookup: PATH, tool path, `~/.local/bin/agy`, looked up afresh on every turn),
   `SHOAL_AGY_DATA` (override `~/.gemini/antigravity-cli`), `SHOAL_AGY_ARGS` (extra flags on turns),
   `SHOAL_AGY_VIEW_ARGS` (override interactive flags), `SHOAL_AGY_MODEL` (default interactive model),
+  `SHOAL_AGY_REMOTE_CONTROL` (override `[google] remote_control`, default `true`),
   `SHOAL_AGY_ALLOW_API_KEY=1` (otherwise `GEMINI_API_KEY` is stripped after applying the account overlay).
 - **Shared CLI environment (`accounts.cli_env`, `accounts.CLI_ENV["google"]`):** every `agy` call (turns, watcher,
   quota read, keepalive, sign-in check, verify, login, prune, interactive client, and `view_argv` overlay) strips
@@ -155,9 +197,25 @@ each cleaned afterward with `agy conversations clean --yes`):
    in and exited 1 (`Error: Please sign in to view account usage.`) under an empty `HOME`; `agy login --status` exited
    0 when signed in (with a harmless keyring warning on stderr) and exited 1 (`Error: not signed in`) under an empty
    `HOME`; `agy login --no-browser` printed an `https://accounts.google.com/o/oauth2/auth?...` link followed by
-   `Paste the authorization code (or full callback URL) and press Enter:`.
+   `Paste the authorization code (or full callback URL) and press Enter:`; `agy server status` printed `Status: running`,
+   `Mode: remote-control`, `Auth: ok` and `Active turns: 0` with the daemon running.
+7. **Headless / interactive client handover (PTY test on `agy` 1.6.1, cleaned afterward):**
+   - Headless turn 1 (`agy_harness.create_session` with `--model gemini-helium-low`) completed (`rc=0`), wrote
+     `transcript.jsonl`, reported `context_tokens = 15902`, `transcript_state = {question: False, has_reply: True, ...}`,
+     and `shoal agy-tail --session <id> --once` rendered the reply from `transcript.jsonl`.
+   - Launching the interactive client (`agy --conversation <id> --remote-control --model gemini-helium-low`) in a
+     pseudo-terminal in the temp workspace was detected by `attached_client` (exact PID match), marked `busy` and
+     `status:busy attached active`, refused `start_run` with `BusyError`, and caused `ledger_watch.hold_reason` to hold
+     wakes (`attached:<pid>`). After the client exited, `attached_client` returned 0, `busy` returned False,
+     `hold_reason` cleared, and a subsequent headless turn resumed the conversation and recalled turn 1's token.
+   - **First-run onboarding note:** on an account where the interactive TUI has not been opened before, `agy` 1.6.1
+     opens a two-screen interactive onboarding wizard (theme selection `[Next]`, then Terms of Service / privacy
+     opt-out `[Previous] [Done]`) before accepting typed prompts. The automated PTY test did not accept the Terms
+     wizard on the user's behalf, so the typed interactive turn itself remains to be exercised after completing that
+     one-time interactive onboarding.
 
 ## Tests
 
 `tests/selftest_agy.sh` (stub `agy`, never calls the real CLI), plus Google coverage in
-`tests/test_subscription_usage.py`, `tests/test_account_login.py`, and `tests/test_quota_fallback.py`.
+`tests/test_subscription_usage.py`, `tests/test_account_login.py`, `tests/test_quota_fallback.py`,
+`tests/selftest_ui.sh`, and the Herdr app mod tests (`tests/herdr_app/test_shoal_*.mjs`).

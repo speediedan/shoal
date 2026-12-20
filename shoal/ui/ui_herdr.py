@@ -357,7 +357,7 @@ def release_hidden(h: Herdr, dry_run: bool = False, keep: list[str] | None = Non
 
 UI_SETTINGS = {"roles_per_tab": "cards per roles tab (default 4: a 2x2 grid)",
                "usage_providers": "comma-separated subscription providers; empty disables account polling",
-               "ecosystems": "comma-separated agent ecosystems in use here (default all: claude,codex,opencode,muse); one set aside "
+               "ecosystems": "comma-separated agent ecosystems in use here (default all: claude,codex,opencode,muse,google); one set aside "
                              "drops out of usage, standalone discovery and the actions dialog's providers, and handoff and "
                              "add-role refuse it; --from <UTC> schedules the change (it takes over at that time)",
                "usage_bridge": "JSON object: providers and command argv for an operator-owned quota reader",
@@ -945,17 +945,29 @@ def standalone_state(e: dict, rows: list[dict]) -> tuple[str, str]:
         if row and st != "dead" and ui_status.pending_question(row, e["session"]):
             return "QUESTION", "blocked"
         return st, {"working": "working", "blocked": "blocked"}.get(st, "idle")
-    if harness in ("muse", "codex", "opencode"):
+    import exec_harness as _eh
+    if harness == "opencode" or _eh.is_exec(harness):
         try:
             from backends import get as get_backend
             s = get_backend(harness).status(e["session"], e.get("cwd") or os.path.expanduser("~"))
         except Exception:  # noqa: BLE001 - a failed probe reports idle, never stops the tick
             return "unknown", "idle"
         if "status:busy" in s and "attached quiet" in s:
-            return "attached", "idle"
-        if "status:busy" in s or "status:running" in s or "status:working" in s:
+            busy_word = "attached"
+        elif "status:busy" in s or "status:running" in s or "status:working" in s:
             return "working", "working"
-        return ("idle", "idle") if "status:idle" in s else ("unknown", "idle")
+        else:
+            busy_word = "idle" if "status:idle" in s else "unknown"
+        mod = _eh.module_for(harness) if _eh.is_exec(harness) else None
+        if mod is not None and hasattr(mod, "transcript_state"):
+            ts = mod.transcript_state(e["session"])
+            if ts.get("question"):
+                return "QUESTION", "blocked"
+            if ts.get("has_reply") and ts.get("ended"):
+                ack = e.get("needs_dismissed") if isinstance(e.get("needs_dismissed"), dict) else {}
+                if ack.get("ended") != ts["ended"]:
+                    return "your-turn", "blocked"
+        return busy_word, "idle"
     return "unknown", "idle"
 
 
@@ -1220,6 +1232,9 @@ def session_account(harness: str, session: str, job: str = "", named: str | None
     if harness == "codex":
         import codex_harness
         return codex_harness.thread_account(session) or ""
+    if harness == "google":
+        import agy_harness
+        return agy_harness.conversation_account(session) or ""
     return ""
 
 
@@ -1243,7 +1258,7 @@ def _pick(a) -> int:
     else:
         cands = candidates_standalone(role_sessions())
         if not cands:
-            print("no standalone sessions found (Claude, opencode, Codex, Muse). "
+            print("no standalone sessions found (Claude, opencode, Codex, Muse, Google). "
                   "For a known session, use `shoal ui pick --harness HARNESS --id ID --save`.")
             return 1
         print("Standalone sessions (not shoal roles):")

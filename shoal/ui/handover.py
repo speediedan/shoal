@@ -107,18 +107,21 @@ def find(entries: list[dict], key: str) -> dict | None:
 
 
 def context_k(e: dict) -> int | None:
-    """The entry's current context in thousands of tokens (Claude only today), None when unknown."""
+    """The entry's current context in thousands of tokens (Claude and Google Antigravity), None when unknown."""
     import config
     fake = config.env("FAKE_CONTEXT")  # tests: '{"<label>": tokens}'
     if fake:
         import json as _json
         v = _json.loads(fake).get(e.get("label") or "")
         return None if v is None else int(v) // 1000
-    if e.get("harness") != "claude":
-        return None
+    harness = e.get("harness") or ""
     import context as _ctx
-    from backends import claude_current
-    t = _ctx.claude_tokens(claude_current(e["session"], e.get("job", "")))
+    if harness == "claude":
+        from backends import claude_current
+        t = _ctx.claude_tokens(claude_current(e["session"], e.get("job", "")))
+    else:
+        reader = _ctx.TOKEN_READERS.get(harness)
+        t = reader(e.get("session") or "") if reader is not None and e.get("session") else None
     return None if t is None else t // 1000
 
 

@@ -368,6 +368,18 @@ def google_compact_k() -> int:
     return _compact_k("google_compact_k", GOOGLE_COMPACT_K)
 
 
+def google_remote_control() -> bool:
+    """`[google] remote_control` in the host config (default True; env `SHOAL_AGY_REMOTE_CONTROL`): whether an
+    attached interactive `agy` client gets `--remote-control`. Headless turns never do."""
+    raw = env("AGY_REMOTE_CONTROL")
+    if raw:
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    v = file_values().get("google")
+    if isinstance(v, dict) and "remote_control" in v:
+        return bool(v["remote_control"])
+    return True
+
+
 def claude_mcp_servers() -> dict[str, list[str]]:
     """`[claude_mcp.servers] <short name> = "<server name or URL pattern>"` (or a list of them): names for servers that the
     client knows by URL only, such as a claude.ai connector, for the lists and for `shoal mcp add`."""

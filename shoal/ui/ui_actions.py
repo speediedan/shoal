@@ -56,7 +56,8 @@ QUESTION_OPEN_NOTE = ("a question is open in its session: answer it in its chat 
                       "client is attached")
 VIEW_VERBS = ("roles", "next", "status", "conditions", "asks", "upgrade", "sessions", "queue")
 # providers whose turns are headless exec processes (briefs.watch_clause): no question tool, so the Asks view answers them
-HEADLESS = ("codex", "muse")
+import exec_harness as _exec_harness
+HEADLESS = tuple(_exec_harness.SPECS)
 SESSION_KEYS = ("harness", "session", "label", "state", "cwd", "job", "model", "effort", "account")
 QUEUE_SET = "queue-set"  # the Queue dialog's batch (ui_queue.batch): several verbs under one token
 
