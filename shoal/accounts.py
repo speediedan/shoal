@@ -30,7 +30,16 @@ import config  # noqa: E402
 
 # provider -> (the variable holding an account's state directory, its default when unset)
 HOME_VARS = {"claude": ("CLAUDE_CONFIG_DIR", "~/.claude"), "codex": ("CODEX_HOME", "~/.codex")}
+# providers whose CLI takes no config-dir variable (a second account sets HOME; state lives under HOME/<subdir>)
+STATE_SUBDIRS = {"google": os.path.join(".gemini", "antigravity-cli")}
+# provider -> CLI executable name
+CLI_BINS = {"claude": "claude", "codex": "codex", "google": "agy"}
 ROW_KEY = "_account"  # the account a listed Claude row came from (absent for the default account)
+
+
+def cli_bin(provider: str) -> str:
+    """The CLI executable name for `provider`."""
+    return CLI_BINS.get(provider, provider)
 
 
 def declared() -> dict[str, dict]:
@@ -131,20 +140,32 @@ def apply(provider: str, account: str, e: dict) -> dict:
     if account:
         e.update((decl.get(account) or {}).get("env") or {})
         return e
+    import pwd
+    real_home = pwd.getpwuid(os.getuid()).pw_dir
     for a in of(provider)[1:]:
         for k, v in (decl[a].get("env") or {}).items():
             if e.get(k) and _same_path(e[k], v):
-                e.pop(k)
+                if k == "HOME":
+                    e[k] = real_home
+                else:
+                    e.pop(k)
     return e
 
 
 def home(provider: str, account: str = "", e: dict | None = None) -> str:
-    """The account's state directory for a provider SHOAL reads state from (HOME_VARS), "" for other providers."""
-    if provider not in HOME_VARS:
-        return ""
-    var, dflt = HOME_VARS[provider]
-    e = env(provider, account) if e is None else e
-    return e.get(var) or os.path.expanduser(dflt)
+    """The account's state directory for a provider SHOAL reads state from (HOME_VARS or STATE_SUBDIRS), '' otherwise."""
+    if provider in HOME_VARS:
+        var, dflt = HOME_VARS[provider]
+        e = env(provider, account) if e is None else e
+        return e.get(var) or os.path.expanduser(dflt)
+    if provider in STATE_SUBDIRS:
+        if not account and provider == "google":
+            over = config.env("AGY_DATA")
+            if over:
+                return os.path.expanduser(over)
+        e = env(provider, account) if e is None else e
+        return os.path.join(e.get("HOME") or os.path.expanduser("~"), STATE_SUBDIRS[provider])
+    return ""
 
 
 def homes(provider: str) -> list[tuple[str, str]]:
@@ -207,7 +228,7 @@ def job_callers(proc: str = "/proc") -> dict[tuple[str, str], dict[str, int]]:
             with open(os.path.join(proc, pid, "cmdline"), "rb") as fh:
                 argv = fh.read().decode(errors="replace").split("\0")
             base = [os.path.basename(x) for x in argv[:2]]  # argv[1] too: a CLI started as `node <path>/codex`
-            prov = next((p for p in HOME_VARS if p in base or p + ".exe" in base), "")
+            prov = next((p for p, b in CLI_BINS.items() if b in base or b + ".exe" in base), "")
             if not prov:
                 continue
             with open(os.path.join(proc, pid, "cgroup")) as fh:
@@ -219,7 +240,10 @@ def job_callers(proc: str = "/proc") -> dict[tuple[str, str], dict[str, int]]:
                 e = dict(kv.split("=", 1) for kv in fh.read().decode(errors="replace").split("\0") if "=" in kv)
         except OSError:
             continue  # ended meanwhile, or another user's
-        h = e.get(HOME_VARS[prov][0]) or os.path.expanduser(HOME_VARS[prov][1])
+        if prov in HOME_VARS:
+            h = e.get(HOME_VARS[prov][0]) or os.path.expanduser(HOME_VARS[prov][1])
+        else:
+            h = os.path.join(e.get("HOME") or os.path.expanduser("~"), STATE_SUBDIRS.get(prov, ""))
         acct = next((a for a, d in homes(prov) if _same_path(d, h)), h)  # no declared account: its directory, never the default
         units = out.setdefault((prov, acct), {})
         units[unit.group(1)] = units.get(unit.group(1), 0) + 1
@@ -268,7 +292,16 @@ def describe() -> list[dict]:
 
 
 # the provider's own sign-in report, where the harness has one (relayed, never enforced)
-SIGNIN = {"claude": ["claude", "auth", "status"], "codex": ["codex", "login", "status"]}
+SIGNIN = {
+    "claude": ["claude", "auth", "status"],
+    "codex": ["codex", "login", "status"],
+    "google": ["agy", "login", "--status"],
+}
+KEYRING_WARN_RE = re.compile(r"composite_token_storage\.go:\d+\].*falling back to file", re.I)
+
+
+def _strip_keyring_warn(text: str) -> str:
+    return "\n".join(ln for ln in (text or "").splitlines() if not KEYRING_WARN_RE.search(ln)).strip()
 
 
 def signin(provider: str, account: str = "") -> str:
@@ -280,14 +313,18 @@ def signin(provider: str, account: str = "") -> str:
     if not argv:
         return ""
     e = env(provider, account)
-    exe = shutil.which(argv[0], path=e.get("PATH", ""))
+    if provider == "google":
+        e["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        e.pop("GEMINI_API_KEY", None)
+    exe = config.harness_which(argv[0]) or shutil.which(argv[0], path=e.get("PATH", ""))
     if not exe:
         return f"{argv[0]} is not on this host's tool path"
     try:
-        r = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=30, env=e)
+        r = subprocess.run([exe, *argv[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=e)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"no answer ({exc.__class__.__name__})"
-    out = (r.stdout + r.stderr).strip()
+    stdout = _strip_keyring_warn(r.stdout)
+    out = _strip_keyring_warn((r.stdout or "") + "\n" + (r.stderr or ""))
     try:
         d = json.loads(r.stdout)
         if isinstance(d, dict) and "loggedIn" in d:
@@ -299,36 +336,97 @@ def signin(provider: str, account: str = "") -> str:
     bad = signed_out_line(out)
     if bad or r.returncode == 0:  # an answer either way; a report that is neither is no reading
         note_signin(provider, account, not bad, bad, "auth status")
-    return (out.splitlines() or [f"rc={r.returncode}"])[-1][:160]
+    lines = (stdout or out).splitlines()
+    return (lines or [f"rc={r.returncode}"])[-1][:160]
+
+
+def verify_signin(provider: str, account: str = "") -> bool:
+    """True when the provider's sign-in probe confirms the account is signed in now."""
+    import shutil
+    import subprocess
+    argv = SIGNIN.get(provider)
+    if not argv:
+        return False
+    e = env(provider, account)
+    if provider == "google":
+        e["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        e.pop("GEMINI_API_KEY", None)
+    exe = config.harness_which(argv[0]) or shutil.which(argv[0], path=e.get("PATH", ""))
+    if not exe:
+        return False
+    try:
+        r = subprocess.run([exe, *argv[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=e)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    out = _strip_keyring_warn((r.stdout or "") + "\n" + (r.stderr or ""))
+    return r.returncode == 0 and not signed_out_line(out)
 
 
 # ---- keeping a sign-in fresh ---------------------------------------------------------------------------------------
-# Claude's sign-in is a short access token (about 8 h) and a long refresh token. Only the CLI refreshes the access token,
-# and only when it runs; the usage meter reads the stored token as it is. An account no session runs on (every role moved
-# to another account, or a laptop that only views) then reads "HTTP 401: login rejected" within hours although its sign-in
-# is fine (2026-11-17: the default account after the claude-2 reseat, and both of a laptop's; a one-line headless call
-# brought each back with no login). The keepalive is that call, made by the CLI itself, so the refresh follows the CLI's
-# own handling of a token several processes share; refreshing from here would race it and could sign the account out.
+# Claude's sign-in is a short access token (about 8 h) and a long refresh token; Google Antigravity's access token lasts
+# 1 h and is refreshed by any CLI call (`agy usage --json` costs zero tokens). Only the CLI refreshes an access token,
+# and only when it runs. Each provider in KEEPALIVE_PROBES supplies its own lightweight probe so the keepalive pass and
+# sign-in watch stay provider-neutral.
 KEEPALIVE_ARGV = ["-p", "Reply with exactly: OK", "--model", "claude-haiku-5-5", "--no-session-persistence",
                   "--output-format", "text"]
 # the CLI refreshes only a token about to expire (measured 2026-11-17: with 2.5 h left a call used it as it was; expired
 # two days, a call refreshed it), so the keepalive acts then: expired, or within minutes. The meter polls every 5 min.
 KEEPALIVE_MIN_H = 0.1
+# Periodic zero-token keepalive interval (hours) for providers like Google whose token may live in an OS keyring or
+# last 1 h: runs `agy usage --json` at least every few hours on every host.
+KEEPALIVE_INTERVAL_H = 2.0
+
+
+def _parse_iso_epoch(val) -> float | None:
+    """Parse an ISO-8601 / RFC3339Nano timestamp (or numeric epoch seconds) into epoch seconds (Python 3.10 safe)."""
+    import datetime as _dt
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val) / 1000.0 if float(val) > 1e12 else float(val)
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    # Python 3.10 fromisoformat accepts at most 6 fractional digits
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    try:
+        d = _dt.datetime.fromisoformat(s)
+        return d.timestamp() if d.tzinfo else d.replace(tzinfo=_dt.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _claude_token_hours(account: str) -> float | None:
+    import json
+    import time
+    try:
+        with open(os.path.join(home("claude", account), ".credentials.json")) as fh:
+            exp = ((json.load(fh) or {}).get("claudeAiOauth") or {}).get("expiresAt")
+        return (float(exp) / 1000 - time.time()) / 3600 if exp else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _google_token_hours(account: str) -> float | None:
+    import json
+    import time
+    try:
+        with open(os.path.join(home("google", account), "antigravity-oauth-token-unified")) as fh:
+            exp = ((json.load(fh) or {}).get("token") or {}).get("expiry")
+        ts = _parse_iso_epoch(exp)
+        return (ts - time.time()) / 3600 if ts is not None else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+TOKEN_EXPIRY_READERS = {"claude": _claude_token_hours, "google": _google_token_hours}
 
 
 def token_hours(provider: str, account: str = "") -> float | None:
     """Hours until an account's stored access token expires (negative: expired); None where it keeps none in its state
     directory (another provider, a keychain, never signed in)."""
-    import json
-    import time
-    if provider != "claude":
-        return None
-    try:
-        with open(os.path.join(home(provider, account), ".credentials.json")) as fh:
-            exp = ((json.load(fh) or {}).get("claudeAiOauth") or {}).get("expiresAt")
-        return (float(exp) / 1000 - time.time()) / 3600 if exp else None
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
+    fn = TOKEN_EXPIRY_READERS.get(provider)
+    return fn(account) if fn is not None else None
 
 
 # A Claude sign-in also has a hard limit: its refresh token's `refreshTokenExpiresAt` (about 28 days after the login).
@@ -426,21 +524,22 @@ def quota_cooldown_min() -> float:
         return float(QUOTA_COOLDOWN_MIN)
 
 
-def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN_H) -> str:
-    """Refresh an account's sign-in through its CLI when its token has under `min_hours` left: one headless call on the
-    smallest model, saving no session. Says what it found and did."""
+def keepalive_interval_h() -> float:
+    """`[accounts] keepalive_interval_h`: periodic keepalive interval in hours for zero-token probes (default 2.0)."""
+    return _num_setting("keepalive_interval_h", KEEPALIVE_INTERVAL_H, 0.25, 24.0)
+
+
+def _keepalive_claude(account: str, min_hours: float) -> str:
     import shutil
     import subprocess
     import tempfile
-    if provider != "claude":
-        return "no keepalive for this provider"
-    before = token_hours(provider, account)
+    before = token_hours("claude", account)
     if before is None:
         return "no stored sign-in to keep"
     if before >= min_hours:
         return f"fresh ({before:.1f} h left)"
-    e = env(provider, account)
-    exe = shutil.which("claude", path=e.get("PATH", ""))
+    e = env("claude", account)
+    exe = config.harness_which("claude") or shutil.which("claude", path=e.get("PATH", ""))
     if not exe:
         return "claude is not on this host's tool path"
     try:
@@ -449,19 +548,121 @@ def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN
                                stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"keepalive failed ({exc.__class__.__name__})"
-    after = token_hours(provider, account)
+    after = token_hours("claude", account)
     if after is not None and after > max(before, 0) + 0.01:
-        note_signin(provider, account, True, "", "keepalive")
+        note_signin("claude", account, True, "", "keepalive")
         return f"refreshed: {before:.1f} -> {after:.1f} h"
     said = (r.stdout + r.stderr).strip().splitlines()
     if r.returncode == 0 and after is not None and after > 0:
-        note_signin(provider, account, True, "", "keepalive")
+        note_signin("claude", account, True, "", "keepalive")
         return f"still valid ({after:.1f} h left): the CLI refreshes only a token about to expire"
     bad = signed_out_line(r.stdout + r.stderr)
     if bad:  # the CLI's own call says the sign-in is gone: balancing keeps new sessions off it (signed_out)
-        note_signin(provider, account, False, bad, "keepalive")
+        note_signin("claude", account, False, bad, "keepalive")
     return f"not refreshed ({bad or (said[-1][:160] if said else f'rc={r.returncode}')}): sign in again " \
-           f"(`{signin_remedy(provider, account)}`)"
+           f"(`{signin_remedy('claude', account)}`)"
+
+
+def _keepalive_google(account: str, min_hours: float) -> str:
+    """Refresh Google Antigravity's sign-in through `agy usage --json` (costs zero tokens, validates sign-in,
+    and refreshes the 1 h access token whether stored in the OS keyring or in the token file)."""
+    import json
+    import shutil
+    import subprocess
+    import time
+    before = token_hours("google", account)
+    rec = _signin_doc().get(f"google/{account or ''}")
+    last_ka = float(rec.get("keepalive_at") or 0) if isinstance(rec, dict) and rec.get("ok") else 0.0
+    interval_s = keepalive_interval_h() * 3600
+    due_by_interval = (time.time() - last_ka) >= interval_s
+    if min_hours != float("inf") and not due_by_interval and before is not None and before >= min_hours:
+        return f"fresh ({before:.1f} h left)"
+    if min_hours != float("inf") and not due_by_interval and before is None and last_ka > 0:
+        return f"fresh (checked {(time.time() - last_ka) / 3600:.1f} h ago)"
+    e = env("google", account)
+    e["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    e.pop("GEMINI_API_KEY", None)
+    exe = config.harness_which("agy") or shutil.which("agy", path=e.get("PATH", ""))
+    if not exe:
+        return "agy is not on this host's tool path"
+    try:
+        r = subprocess.run([exe, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=30, env=e)
+    except (OSError, subprocess.SubprocessError) as exc:
+        note_signin("google", account, False, f"keepalive failed ({exc.__class__.__name__})", "keepalive")
+        return f"keepalive failed ({exc.__class__.__name__})"
+    out = _strip_keyring_warn((r.stdout or "") + "\n" + (r.stderr or ""))
+    ok = False
+    if r.returncode == 0:
+        try:
+            data = json.loads(r.stdout)
+            ok = isinstance(data, dict) and str(data.get("status") or "").upper() == "SUCCESS"
+        except ValueError:
+            ok = False
+    if ok:
+        note_signin("google", account, True, "", "keepalive")
+        after = token_hours("google", account)
+        if before is not None and after is not None:
+            return f"refreshed: {before:.1f} -> {after:.1f} h"
+        return "ok (via agy usage)"
+    said = out.splitlines()
+    why = signed_out_line(out) or (said[-1][:160] if said else f"rc={r.returncode}")
+    note_signin("google", account, False, why, "keepalive")
+    return f"not refreshed ({why}): sign in again (`{signin_remedy('google', account)}`)"
+
+
+KEEPALIVE_PROBES = {"claude": _keepalive_claude, "google": _keepalive_google}
+
+
+def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN_H) -> str:
+    """Refresh an account's sign-in through its provider's probe in KEEPALIVE_PROBES. Says what it found and did."""
+    fn = KEEPALIVE_PROBES.get(provider)
+    if fn is None:
+        return "no keepalive for this provider"
+    return fn(account, min_hours)
+
+
+def watch_accounts(providers: list[str] | None = None, extra_providers=()) -> list[tuple[str, str]]:
+    """Every (provider, account) on this host whose sign-in should be watched or kept alive: declared accounts
+    of every provider in SIGNIN, plus default accounts for providers in `providers` (else `pool()` + configured
+    `[accounts] watch_signins` + providers in KEEPALIVE_PROBES whose state directory exists on disk)."""
+    seen: list[tuple[str, str]] = []
+    provs: list[str] = []
+    if providers is not None:
+        provs.extend(providers)
+    else:
+        try:
+            provs.extend(pool())
+        except Exception:  # noqa: BLE001
+            pass
+        t = config.file_values().get("accounts")
+        ws = t.get("watch_signins") if isinstance(t, dict) else None
+        if isinstance(ws, list):
+            provs.extend(str(x) for x in ws)
+        for p in KEEPALIVE_PROBES:
+            h = home(p)
+            if h and os.path.isdir(h):
+                provs.append(p)
+    provs.extend(extra_providers)
+    for v in declared().values():
+        provs.append(v["provider"])
+    for p in dict.fromkeys(p for p in provs if p in SIGNIN):
+        for a in of(p):
+            if (p, a) not in seen:
+                seen.append((p, a))
+    return seen
+
+
+def keepalive_pass(providers: list[str] | None = None, extra_providers=()) -> list[str]:
+    """Run each due provider keepalive probe on this host (`KEEPALIVE_PROBES`) and return non-empty summaries."""
+    out = []
+    for p, a in watch_accounts(providers, extra_providers):
+        if p not in KEEPALIVE_PROBES:
+            continue
+        said = keepalive(p, a)
+        if not said.startswith(("fresh ", "no stored")):
+            out.append(f"{name(p, a)}: {said}")
+    return out
 
 
 # ---- a sign-in that failed ------------------------------------------------------------------------------------------
@@ -481,13 +682,14 @@ def keepalive(provider: str, account: str = "", min_hours: float = KEEPALIVE_MIN
 SIGNIN_TTL_S = 3600
 SIGNIN_RECHECK_S = 1200
 # what the CLIs say when a sign-in is gone (never what they say about a usage limit)
-SIGNED_OUT = re.compile(r"not (?:signed|logged) in|(?:signed|logged) out|cannot be renewed|reached its time limit|"
-                        r"failed to authenticate|please run /login|invalid (?:api key|bearer token|credentials)|"
+SIGNED_OUT = re.compile(r"not (?:signed|logged) in|(?:signed|logged) out|please sign in|cannot be renewed|"
+                        r"reached its time limit|failed to authenticate|please run /login|unauthenticated|"
+                        r"invalid (?:api key|bearer token|credentials)|"
                         r"(?:oauth )?token (?:has )?(?:expired|been revoked)|login (?:has )?expired|"
                         r"(?:http|status|error)[ :]*401\b|\b401 unauthorized", re.I)  # never a bare 401 (#401 is an issue)
-STRONG_SOURCES = ("keepalive", "restart", "login")  # a real call, launch or login; the sign-in report reads the stored one only
-CRED_FILES = {"claude": ".credentials.json", "codex": "auth.json"}
-LOGIN_CMD = {"claude": "claude auth login", "codex": "codex login"}
+STRONG_SOURCES = ("keepalive", "restart", "login", "usage", "turn")  # a real server call, launch or login; auth status reads local state only
+CRED_FILES = {"claude": ".credentials.json", "codex": "auth.json", "google": "antigravity-oauth-token-unified"}
+LOGIN_CMD = {"claude": "claude auth login", "codex": "codex login", "google": "agy login --no-browser"}
 
 
 def signed_out_line(text: str) -> str:
@@ -506,15 +708,17 @@ def signin_path() -> str:
 def _signin_doc() -> dict:
     import json
     try:
-        d = json.load(open(signin_path()))
+        with open(signin_path()) as fh:
+            d = json.load(fh)
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def note_signin(provider: str, account: str, ok: bool, why: str, source: str, now: float | None = None) -> None:
-    """Keep what a CLI just said about an account's sign-in. An answer from the sign-in report, which reads only the
-    stored sign-in, does not clear a failure a real call or launch found (STRONG_SOURCES) within the TTL."""
+    """Keep what a CLI just said about an account's sign-in, plus when the sign-in was made (`signed_in_at`, so a
+    fixed lifetime shows itself on failure) and when the last keepalive succeeded (`keepalive_at`). An answer from
+    the sign-in report, which reads only local state, does not clear a failure a real call found within the TTL."""
     import json
     import time
     now = time.time() if now is None else now
@@ -524,7 +728,22 @@ def note_signin(provider: str, account: str, ok: bool, why: str, source: str, no
     if ok and prev and not prev.get("ok") and prev.get("source") in STRONG_SOURCES and source not in STRONG_SOURCES \
             and now - float(prev.get("at") or 0) < SIGNIN_TTL_S:
         return
-    doc[k] = {"ok": bool(ok), "why": "" if ok else (why or "sign-in failed")[:200], "source": source, "at": now}
+    prev_since = prev.get("signed_in_at")
+    if ok:
+        if source == "login" or (prev and not prev.get("ok")) or not prev_since:
+            signed_in_at = now
+        else:
+            signed_in_at = prev_since
+    else:
+        signed_in_at = prev_since
+    entry = {"ok": bool(ok), "why": "" if ok else (why or "sign-in failed")[:200], "source": source, "at": now}
+    if signed_in_at:
+        entry["signed_in_at"] = signed_in_at
+    if ok and source in ("keepalive", "usage", "login"):
+        entry["keepalive_at"] = now
+    elif prev.get("keepalive_at"):
+        entry["keepalive_at"] = prev["keepalive_at"]
+    doc[k] = entry
     try:
         os.makedirs(os.path.dirname(signin_path()), mode=0o700, exist_ok=True)
         tmp = signin_path() + f".{os.getpid()}.tmp"
@@ -533,6 +752,29 @@ def note_signin(provider: str, account: str, ok: bool, why: str, source: str, no
         os.replace(tmp, signin_path())
     except OSError:
         pass
+
+
+def signin_since(provider: str, account: str = "") -> float | None:
+    """Epoch seconds when this account's current (or just-failed) sign-in was recorded, or None."""
+    rec = _signin_doc().get(f"{provider}/{account or ''}")
+    if not isinstance(rec, dict) or not rec.get("signed_in_at"):
+        return None
+    try:
+        return float(rec["signed_in_at"])
+    except (TypeError, ValueError):
+        return None
+
+
+def signin_age_text(provider: str, account: str = "", now: float | None = None) -> str:
+    """`signed in 2026-12-20T01:50Z (3.2 d ago)` when recorded, else ''."""
+    import time
+    since = signin_since(provider, account)
+    if not since:
+        return ""
+    now = time.time() if now is None else now
+    at = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(since))
+    age = max(0.0, now - since)
+    return f"signed in {at} ({_dur(age)} ago)"
 
 
 def _cred_mtime(provider: str, account: str) -> float:
@@ -574,35 +816,39 @@ def signin_remedy(provider: str, account: str = "") -> str:
     cmd = LOGIN_CMD.get(provider)
     if not cmd:
         return f"sign {name(provider, account)} in again"
-    var = HOME_VARS[provider][0]
+    if provider in HOME_VARS:
+        var = HOME_VARS[provider][0]
+        if account:
+            return f"{var}={home(provider, account)} {cmd}"
+        return f"env -u {var} {cmd}" if several(provider) else cmd
     if account:
-        return f"{var}={home(provider, account)} {cmd}"
-    return f"env -u {var} {cmd}" if several(provider) else cmd
+        ov = (declared().get(account) or {}).get("env") or {}
+        if ov.get("HOME"):
+            return f"HOME={ov['HOME']} {cmd}"
+    return cmd
 
 
 def recheck_signins(providers: list[str] | None = None, probe=None, now: float | None = None) -> list[str]:
     """Ask the CLI again about each account whose kept sign-in failure was read SIGNIN_RECHECK_S ago or more (an account
-    with none is not asked): Claude by the keepalive's call (made whatever the token's hours), another provider by its
-    sign-in report; each answer is kept as it is read. `probe(provider, account)` stands in for the CLI. Says what each
-    said."""
+    with none is not asked): providers in KEEPALIVE_PROBES via their keepalive probe, others via their sign-in report;
+    each answer is kept as it is read. `probe(provider, account)` stands in for the CLI. Says what each said."""
     import time
     now = time.time() if now is None else now
     doc = _signin_doc()
     out = []
-    for p in (pool() if providers is None else providers):
-        for a in of(p):
-            rec = doc.get(f"{p}/{a}")
-            if not isinstance(rec, dict) or rec.get("ok") or now - float(rec.get("at") or 0) < SIGNIN_RECHECK_S:
-                continue
-            if _cred_mtime(p, a) > float(rec.get("at") or 0):
-                continue  # signed in again since: nothing to ask
-            if probe is not None:
-                said = probe(p, a)
-            elif p == "claude":
-                said = keepalive(p, a, float("inf"))
-            else:
-                said = signin(p, a)
-            out.append(f"{name(p, a)}: {said}")
+    for p, a in watch_accounts(providers):
+        rec = doc.get(f"{p}/{a}")
+        if not isinstance(rec, dict) or rec.get("ok") or now - float(rec.get("at") or 0) < SIGNIN_RECHECK_S:
+            continue
+        if _cred_mtime(p, a) > float(rec.get("at") or 0):
+            continue  # signed in again since: nothing to ask
+        if probe is not None:
+            said = probe(p, a)
+        elif p in KEEPALIVE_PROBES:
+            said = keepalive(p, a, float("inf"))
+        else:
+            said = signin(p, a)
+        out.append(f"{name(p, a)}: {said}")
     return out
 
 
@@ -752,19 +998,29 @@ def refresh_readings(collect=None, probe=None) -> str:
     (`recheck_signins`; `probe` stands in for the CLI there). Says what it did."""
     if not (quota_handoff_on() or rebalance_on() or keepalive_on()):
         return ""
+    custom_collect = collect is not None
     keys = list(dict.fromkeys(usage_key(p, a) for p in pool() for a in of(p)))
-    if not keys:
-        return ""
-    if collect is None:
-        import subscription_usage
-        collect = subscription_usage.collect
-    collect(keys)
-    said = f"usage readings due refreshed ({', '.join(keys)})"
+    parts = []
+    if keys:
+        if collect is None:
+            import subscription_usage
+            collect = subscription_usage.collect
+        collect(keys)
+        parts.append(f"usage readings due refreshed ({', '.join(keys)})")
+    if keepalive_on() and not custom_collect:
+        try:
+            kept = keepalive_pass()
+            if kept:
+                parts.append(f"keepalive: {'; '.join(kept)}")
+        except Exception as exc:  # noqa: BLE001 - a keepalive failure never stops the readings
+            parts.append(f"keepalive skipped ({exc.__class__.__name__})")
     try:
         again = recheck_signins(probe=probe)
     except Exception as exc:  # noqa: BLE001 - a sign-in check never stops the readings
         again = [f"skipped ({exc.__class__.__name__})"]
-    return said + (f"; sign-ins checked again: {'; '.join(again)}" if again else "")
+    if again:
+        parts.append(f"sign-ins checked again: {'; '.join(again)}")
+    return "; ".join(parts)
 
 
 USAGE_KEYS = {"opencode": "opencode-go"}  # a provider whose usage reading has another name
@@ -905,7 +1161,7 @@ def choose_any(providers: list[str] | None = None, now: float | None = None,
 #
 # An account with none is BASE_UNITS, so a host that declares nothing compares raw headroom as before.
 BASE_UNITS = 100
-PLAN_UNITS = {"claude": {"max": 100}, "codex": {"plus": 18, "pro": 125}}
+PLAN_UNITS = {"claude": {"max": 100}, "codex": {"plus": 18, "pro": 125}, "google": {"pro": 20, "ultra": 125}}
 
 
 def capacity(provider: str, account: str = "") -> tuple[int, str]:
@@ -1203,21 +1459,23 @@ def cmd_accounts(a) -> int:
     import json
     import time
     rows = describe()
-    if not any(r["provider"] == "claude" for r in rows):  # the default Claude account has a sign-in to show and keep too
-        rows = [{"provider": "claude", "account": "", "name": "claude", "home": home("claude"),
-                 "exists": os.path.isdir(home("claude")), "badge": ""}] + rows
+    for p in KEEPALIVE_PROBES:  # each keepalive-capable provider's default account (claude always; others when present)
+        if not any(r["provider"] == p for r in rows) and (p == "claude" or os.path.isdir(home(p))):
+            rows.append({"provider": p, "account": "", "name": p, "home": home(p),
+                         "exists": os.path.isdir(home(p)), "badge": ""})
     try:
         balanced = pool()
     except Exception:  # noqa: BLE001 - no viewer settings: the pool rows are a convenience
         balanced = []
     for p in balanced:  # every pool provider's default account, which balancing chooses among too
         if not any(r["provider"] == p for r in rows):
-            rows.append({"provider": p, "account": "", "name": p, "home": home(p) if p in HOME_VARS else "",
-                         "exists": p in HOME_VARS and os.path.isdir(home(p)), "badge": ""})
+            h = home(p)
+            rows.append({"provider": p, "account": "", "name": p, "home": h,
+                         "exists": bool(h) and os.path.isdir(h), "badge": ""})
     if getattr(a, "keepalive", False):
         for r in rows:
-            if r["provider"] == "claude":
-                print(f"{r['name']}: {keepalive('claude', r['account'], float(getattr(a, 'min_hours', KEEPALIVE_MIN_H)))}")
+            if r["provider"] in KEEPALIVE_PROBES:
+                print(f"{r['name']}: {keepalive(r['provider'], r['account'], float(getattr(a, 'min_hours', KEEPALIVE_MIN_H)))}")
         return 0
     for r in rows:
         h = token_hours(r["provider"], r["account"])
@@ -1236,6 +1494,7 @@ def cmd_accounts(a) -> int:
         s = scores.get((r["provider"], r["account"])) or {}
         r["score"], r["binding"] = s.get("score"), s.get("binding", "")
         r["signed_out"] = signed_out(r["provider"], r["account"])
+        r["signed_in_at"] = signin_since(r["provider"], r["account"])
         if r["signed_out"]:
             r["remedy"] = signin_remedy(r["provider"], r["account"])
     if getattr(a, "json", False):
@@ -1254,6 +1513,10 @@ def cmd_accounts(a) -> int:
         lim = signin_limit(r["provider"], r["account"])
         if lim is not None:
             line += f"  {signin_limit_text(lim)}" + ("  SIGN IN AGAIN SOON" if 0 < lim - time.time() <= SIGNIN_WARN_DAYS[0] * 86400 else "")
+        else:
+            age = signin_age_text(r["provider"], r["account"])
+            if age:
+                line += f"  {age}"
         units, plan = capacity(r["provider"], r["account"])
         line += f"  {units} units" + (f" ({plan})" if plan else "")
         if r.get("binding"):

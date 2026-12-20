@@ -810,6 +810,9 @@ def escalate_operator_pages(spec: ShoalSpec, view, state: dict, live_keys: set, 
         if lad.startswith("restart|"):
             rec = restart_record(spec.sid, lad.split("|", 1)[1])
             open_ = rec.get("state") == "failed" and bool(rec.get("paged"))
+        elif lad.startswith("signin|"):
+            parts = lad.split("|", 2)
+            open_ = len(parts) == 3 and bool(accounts.signin_failure(parts[1], parts[2]))
         else:
             open_ = lad in live_keys
         if not open_ or answered & set(p.get("ids") or []):
@@ -819,7 +822,7 @@ def escalate_operator_pages(spec: ShoalSpec, view, state: dict, live_keys: set, 
             continue
         out.append(page_user(spec, f"{p['text'][:380]} (open {age_min(p['ts']):.0f} min after it was mailed to the operator "
                              f"seat {p['seats']}, unanswered)", state, dry_run, **(
-                                 {} if lad.startswith("restart|") else {"ladder": lad})))
+                                 {} if lad.startswith(("restart|", "signin|")) else {"ladder": lad})))
     if keep or state.get("operator_pages"):
         state["operator_pages"] = keep
     silent = state.setdefault("seat_silent", {})
@@ -2306,7 +2309,7 @@ def _signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: 
     import time
     out = []
     try:
-        names = [("claude", a) for a in accounts.of("claude")]
+        names = accounts.watch_accounts(extra_providers=[r.ecosystem for r in spec.roles if is_local(r, spec)])
     except Exception:  # noqa: BLE001 - no account settings: nothing to watch
         return out
     path = os.path.join(os.path.dirname(accounts.signin_path()), "signin_limit_paged.json")
@@ -2356,6 +2359,81 @@ def _signin_limit_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: 
             out.append(page_user(spec, f"{text}Sign in again before then, there: {fresh} (it mails you the link), or {by_hand}"
                                  + (f". {said}" if said else ""), state, dry_run))
         rec["sent"] = sorted(set(rec["sent"]) | set(due))
+        changed = True
+    if changed and not dry_run:
+        save()
+    return out
+
+
+def signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool = False, spec_path: str = "") -> list[str]:
+    """Provider-neutral sign-in watch: page the operator seat first (escalating to the maintainer if unanswered)
+    as soon as any watched account on this host is signed out or its refresh failed (`accounts.signin_failure`).
+    Includes the exact login command and when the sign-in was made so any fixed lifetime shows itself. Deduped
+    per host in `signin_paged.json` beside `signin.json`, clearing once the account signs in again."""
+    out = []
+    folder = os.path.dirname(accounts.signin_path())
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        lock = open(os.path.join(folder, "signin_paged.lock"), "w")
+    except OSError:
+        return out
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return out
+        return _signin_watch_pages(spec, state, dry_run, spec_path)
+
+
+def _signin_watch_pages(spec: ShoalSpec, state: dict, dry_run: bool, spec_path: str) -> list[str]:
+    import account_login
+    out = []
+    try:
+        names = accounts.watch_accounts(extra_providers=[r.ecosystem for r in spec.roles if is_local(r, spec)])
+    except Exception:  # noqa: BLE001 - no account settings: nothing to watch
+        return out
+    path = os.path.join(os.path.dirname(accounts.signin_path()), "signin_paged.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+        doc = doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        doc = {}
+
+    def save() -> bool:
+        try:
+            with open(path + ".tmp", "w") as fh:
+                json.dump(doc, fh)
+            os.replace(path + ".tmp", path)
+            return True
+        except OSError:
+            return False
+
+    changed = False
+    for eco, acct in names:
+        k = f"{eco}/{acct}"
+        fail = accounts.signin_failure(eco, acct)
+        if not fail:
+            if k in doc:
+                del doc[k]
+                changed = True
+            continue
+        since = accounts.signin_since(eco, acct)
+        episode = f"{since:.0f}" if since else f"fail:{int(float(fail.get('at') or 0))}"
+        prev = doc.get(k) if isinstance(doc.get(k), dict) else {}
+        if prev.get("episode") == episode:
+            continue
+        age = accounts.signin_age_text(eco, acct)
+        who = f"account {accounts.name(eco, acct)} on {config.server()}"
+        why = f"{fail.get('why') or 'sign-in failed'} ({fail.get('source') or '?'})"
+        remedy = f"`{accounts.signin_remedy(eco, acct)}`"
+        if eco in account_login.LOGIN_ARGV:
+            cmd = f"`{account_login.command(eco, acct)}` (or by hand: {remedy})"
+        else:
+            cmd = remedy
+        text = f"{who}: signed out or refresh failed: {why}" + (f"; {age}" if age else "") + f". Sign in again: {cmd}"
+        out.append(page_operator(spec, text, state, dry_run, ladder=f"signin|{eco}|{acct}"))
+        doc[k] = {"episode": episode, "paged": iso()}
         changed = True
     if changed and not dry_run:
         save()
@@ -3491,6 +3569,11 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
             acts.append(("user", "sign-in limit", ch))
     except Exception as exc:  # noqa: BLE001 - never breaks a health run
         acts.append(("health", "sign-in limit", f"skipped ({str(exc)[:80]})"))
+    try:
+        for ch in signin_watch_pages(spec, state, dry_run, spec_path):
+            acts.append(("operator", "sign-in watch", ch))
+    except Exception as exc:  # noqa: BLE001 - never breaks a health run
+        acts.append(("health", "sign-in watch", f"skipped ({str(exc)[:80]})"))
     try:
         for ch in escalate_operator_pages(spec, view, state, live_keys, dry_run):
             acts.append(("user", "operator pages", ch))

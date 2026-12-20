@@ -37,6 +37,37 @@ open(os.environ["FAKE_AGY_LOG"], "a").write(json.dumps({
     "cwd": os.getcwd(),
 }) + "\n")
 
+if a[:2] == ["login", "--status"]:
+    if os.environ.get("FAKE_AGY_SIGNED_OUT"):
+        sys.stderr.write("W1219 18:00:00.000000 1 composite_token_storage.go:905] Failed to load stored token from keyring, falling back to file: locked\n")
+        print("Error: not signed in; run 'agy login' to sign in")
+        sys.exit(1)
+    sys.stderr.write("W1219 18:00:00.000000 1 composite_token_storage.go:905] Failed to load stored token from keyring, falling back to file: locked\n")
+    print("Signed in as test@example.com (Google OAuth).")
+    sys.exit(0)
+
+if a[:2] == ["usage", "--json"]:
+    if os.environ.get("FAKE_AGY_SIGNED_OUT"):
+        sys.stderr.write("Error: Please sign in to view account usage.\n")
+        sys.exit(1)
+    tok = os.path.join(data_dir, "antigravity-oauth-token-unified")
+    os.makedirs(data_dir, exist_ok=True)
+    open(tok, "w").write(json.dumps({"token": {"expiry": "2099-01-01T00:00:00.123456789Z"}}))
+    print(json.dumps({
+        "status": "SUCCESS",
+        "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.95, "reset_time": "2099-01-07T00:00:00Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.90, "reset_time": "2099-01-01T05:00:00Z"},
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0},
+            ]},
+        ]}},
+    }))
+    sys.exit(0)
+
 if a[:2] == ["conversations", "clean"]:
     cid = a[-1]
     shutil.rmtree(os.path.join(data_dir, "brain", cid), ignore_errors=True)
@@ -392,5 +423,88 @@ finally:
         os.environ["SHOAL_SKILL_HOMES"] = old_sh
 be.prune(cid)
 print("backends/briefs/watch ok")
+PY
+echo "== 8 accounts, usage keepalive, sign-in watch (operator seat then maintainer) and plan units"
+python3 - "$S" <<'PY' || fail "accounts and signin watch"
+import json, os, sys, time
+sys.path.insert(0, os.environ["SHOALD"])
+S = sys.argv[1]
+import accounts, health, ledger, roles, subscription_usage as su
+
+assert accounts.PLAN_UNITS["google"]["ultra"] == 125 and accounts.PLAN_UNITS["google"]["pro"] == 20
+# Clean prior signin state from section 4
+sp = accounts.signin_path()
+if os.path.exists(sp):
+    os.unlink(sp)
+
+# Sign-in check (strips keyring warning) and keepalive via `agy usage --json`
+os.environ.pop("FAKE_AGY_SIGNED_OUT", None)
+said = accounts.signin("google")
+assert "Signed in as test@example.com" in said and "composite_token_storage" not in said, said
+assert not accounts.signed_out("google")
+ka = accounts.keepalive("google")
+assert "ok" in ka or "refreshed" in ka, ka
+assert accounts.token_hours("google") > 1000, accounts.token_hours("google")
+since = accounts.signin_since("google")
+assert since is not None and "signed in" in accounts.signin_age_text("google"), (since, accounts.signin_age_text("google"))
+# Second immediate keepalive skips cleanly (fresh within interval)
+assert accounts.keepalive("google").startswith("fresh "), accounts.keepalive("google")
+
+# Failure during keepalive records signed-out while keeping signed_in_at so lifetime shows
+os.environ["FAKE_AGY_SIGNED_OUT"] = "1"
+ka_fail = accounts.keepalive("google", min_hours=float("inf"))
+assert "not refreshed" in ka_fail and "agy login --no-browser" in ka_fail, ka_fail
+assert accounts.signed_out("google")
+assert accounts.signin_since("google") == since, "signed_in_at must persist across failure"
+
+# Provider-neutral sign-in watch: mails operator seat first, then escalates to maintainer
+import subprocess
+lroot = os.path.join(S, "watch-ledger")
+os.makedirs(os.path.join(lroot, "shoals", "sw1", "ledger"), exist_ok=True)
+subprocess.run(["git", "init", "-q"], cwd=lroot, check=True)
+subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=lroot, check=True)
+subprocess.run(["git", "config", "user.name", "Test"], cwd=lroot, check=True)
+spec = roles.ShoalSpec(sid="sw1", dir=S + "/ws", ledger={"dir": lroot},
+                       features={"health": {"operator_page_min": 5}},
+                       roles=[roles.Role(slug="r1", ecosystem="google", title="R1", session="11111111-1111-4111-8111-111111111111")])
+spec_path = os.path.join(lroot, "shoals", "sw1", "shoal.json")
+spec.save(spec_path)
+cfg_path = os.path.join(S, "watch-host.toml")
+open(cfg_path, "w").write('server = "testhost"\n[offline]\noperator_seats = ["op-seat"]\n')
+old_cfg = os.environ.get("SHOAL_CONFIG")
+os.environ["SHOAL_CONFIG"] = cfg_path
+state = {}
+user_pages = []
+orig_deliver = health.deliver_page
+health.deliver_page = lambda sp_, txt: user_pages.append(txt) or "test-channel"
+try:
+    ch = health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path)
+    assert len(ch) == 1 and "page seat op-seat" in ch[0], ch
+    # Deduped on repeat
+    assert health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path) == []
+    # Check operator seat mail carries exact login command and sign-in age
+    led = ledger.Ledger("sw1", root=lroot, sync=False)
+    view = ledger.View(led, spec)
+    op_msgs = [m for m in view.msgs if m.get("to") == "ext:op-seat"]
+    assert len(op_msgs) == 1, op_msgs
+    msg = op_msgs[0]["text"]
+    assert "shoal accounts login --account google" in msg and "agy login --no-browser" in msg, msg
+    assert "signed in " in msg, msg
+    # Age the operator page past operator_page_min -> escalates to maintainer
+    state["operator_pages"][0]["ts"] = "2020-01-01T00:00:00Z"
+    esc = health.escalate_operator_pages(spec, view, state, set(), dry_run=False)
+    assert len(esc) == 1 and len(user_pages) == 1, (esc, user_pages)
+    assert "account google on testhost" in user_pages[0], user_pages[0]
+    # Signing in again clears the paged episode
+    os.environ.pop("FAKE_AGY_SIGNED_OUT", None)
+    assert "ok" in accounts.keepalive("google", min_hours=float("inf")) or "refreshed" in accounts.keepalive("google", min_hours=float("inf"))
+    assert health.signin_watch_pages(spec, state, dry_run=False, spec_path=spec_path) == []
+finally:
+    health.deliver_page = orig_deliver
+    if old_cfg is not None:
+        os.environ["SHOAL_CONFIG"] = old_cfg
+    else:
+        os.environ.pop("SHOAL_CONFIG", None)
+print("accounts and signin watch ok")
 PY
 echo "SELFTEST AGY OK ($S)"

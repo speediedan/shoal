@@ -169,9 +169,10 @@ qf.free_model = real
 
 # ---- config that cannot be used ------------------------------------------------------------------------------------
 configure('pin = ["both"]', '[accounts.models]\nboth = ["claude", "codex"]\nodd = ["nope"]\ntwice = ["claude", "claude:m"]\n'
-                            'bare = ["opencode"]\nfine = ["claude", "codex"]\n')
+                            'bare = ["opencode"]\nfine = ["claude", "codex", "google:gemini-helium-xhigh@xhigh"]\n')
 check(sorted(p.split(":")[0] for p in qf.problems()) == ["bare", "both", "odd", "twice"] and list(qf.sets()) == ["fine"],
       f"each is named and ignored: {qf.problems()}")
+check(qf.sets()["fine"][-1] == {"provider": "google", "model": "gemini-helium-xhigh", "effort": "xhigh"}, qf.sets()["fine"])
 check(any("IGNORED both" in x for x in qf.lines(NOW, bad[0], [])), "and `shoal accounts` says so")
 
 # ---- a move is seen by every host, and the meter keeps what the burn needs ------------------------------------------

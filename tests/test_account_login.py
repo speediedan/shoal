@@ -321,8 +321,8 @@ class Login(Base):
 
     def test_refusals(self):
         for argv, want in ((["--account", "codex-b"], f"`CODEX_HOME={HOME}/.codex-2 codex login`"),
-                           (["--account", "codex"], "shoal runs no login for codex (only claude)"),
-                           (["--account", "nope"], "no account 'nope' on this host (claude, claude-2, codex, codex-b)"),
+                           (["--account", "codex"], "shoal runs no login for codex (only claude, google)"),
+                           (["--account", "nope"], "no account 'nope' on this host (claude, claude-2, codex, codex-b, google)"),
                            (["--account", "claude", "--timeout-min", "0"], "1 to 120"),
                            (["--account", "claude", "--code", "-"], "no login is running for claude on testhost")):
             rc, out = run(*argv, stdin=GOOD)
@@ -355,6 +355,48 @@ class Login(Base):
         self.assertEqual(al.find_link(al.plain(f"\x1b]8;;{PASTE}\x07here\x1b]8;;\x07\r\n")), PASTE)
         self.assertEqual((al.callback_port(PASTE), al.callback_port(LOCAL)), (0, 45454))
         self.assertEqual(al.complaint(f"Paste code here if prompted > failed {GOOD}", (GOOD,)), "", "never the echoed prompt")
+
+    def test_google_login_paste_and_signin_recorded(self):
+        glink = f"https://accounts.google.com/o/oauth2/auth?client_id=synthetic&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state={STATE}"
+        gcode = "4/0ASynthGoogleAuthCode1234"
+        gdir = HOME / ".gemini" / "antigravity-cli"
+        gdir.mkdir(parents=True, exist_ok=True)
+        (BIN / "agy").write_text(f"""#!{sys.executable}
+import json, os, sys
+if sys.argv[1:3] == ["login", "--status"]:
+    if os.path.exists({str(gdir / 'antigravity-oauth-token-unified')!r}):
+        print("Signed in as synthetic@example.com (Google OAuth).", flush=True)
+        sys.exit(0)
+    print("Error: not signed in; run 'agy login' to sign in", flush=True)
+    sys.exit(1)
+assert sys.argv[1:3] == ["login", "--no-browser"], sys.argv
+print("Open this URL in a browser to sign in with Google:\\n\\n  {glink}\\n", flush=True)
+print("Paste the authorization code (or full callback URL) and press Enter:", flush=True)
+line = sys.stdin.readline().strip()
+if line == {gcode!r}:
+    with open({str(gdir / 'antigravity-oauth-token-unified')!r}, "w") as fh:
+        json.dump({{"token": {{"expiry": "2099-01-01T00:00:00Z"}}}}, fh)
+    print("Signed in.", flush=True)
+    sys.exit(0)
+print("Error: invalid authorization code", flush=True)
+sys.exit(1)
+""")
+        (BIN / "agy").chmod(0o755)
+        try:
+            rc, out = run("--account", "google", "--dry-run")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("`agy login --no-browser`", out)
+            rc, out = run("--account", "google")
+            self.assertEqual(rc, 0, out)
+            self.assertIn(glink, out)
+            self.assertIn("`shoal accounts login --account google --code -`", out)
+            rc, out = run("--account", "google", "--code", "-", stdin=gcode)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("account google on testhost: signed in again", out)
+            self.assertIsNotNone(accounts.signin_since("google"))
+            self.assertFalse(accounts.signed_out("google"))
+        finally:
+            (BIN / "agy").unlink(missing_ok=True)
 
 
 class Page(Base):

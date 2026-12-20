@@ -43,8 +43,11 @@ sys.path.insert(0, HERE)
 import accounts  # noqa: E402
 import config  # noqa: E402
 
-LOGIN_ARGV = {"claude": ["auth", "login"]}  # the providers whose login this can run; another is refused, with its command
-LINK_HOSTS = ("claude.ai", "claude.com", "anthropic.com")
+LOGIN_ARGV = {
+    "claude": ["auth", "login"],
+    "google": ["login", "--no-browser"],
+}  # the providers whose login this can run; another is refused, with its command
+LINK_HOSTS = ("claude.ai", "claude.com", "anthropic.com", "accounts.google.com")
 TIMEOUT_MIN = 30.0  # how long a started login is watched
 LINK_WAIT_S = 60.0  # ... and how long it has to print its link
 CODE_WAIT_S = 60.0  # how long `--code -` waits for the CLI's answer; a timeout waits this long for a code just handed in
@@ -54,7 +57,7 @@ EXIT_GRACE_S = 10.0  # for the CLI to end by itself once signed in, and for the 
 LIMIT_MARGIN_S = 60.0
 # what the CLI must not inherit: a session's own variables, another sign-in (a token or key in the environment is not
 # the account's login), and a display (an unattended login opens no browser window here: the link is the way in)
-DROP_ENV = re.compile(r"^(CLAUDECODE$|CLAUDE_CODE_|ANTHROPIC_|DISPLAY$|WAYLAND_DISPLAY$|BROWSER$)")
+DROP_ENV = re.compile(r"^(CLAUDECODE$|CLAUDE_CODE_|ANTHROPIC_|GEMINI_API_KEY$|DISPLAY$|WAYLAND_DISPLAY$|BROWSER$)")
 
 
 class LoginError(Exception):
@@ -217,6 +220,7 @@ class Watch:
     def __init__(self, provider: str, account: str, run: str, timeout_s: float):
         self.provider, self.account, self.run = provider, account, run
         self.before = accounts.signin_limit(provider, account)
+        self.before_mtime = accounts._cred_mtime(provider, account)
         self.deadline = time.time() + timeout_s
         self.raw, self.link, self.mode, self.port = b"", "", "", 0
         self.codes: tuple[str, ...] = ()
@@ -230,9 +234,12 @@ class Watch:
         base = {k: v for k, v in os.environ.items() if not DROP_ENV.match(k)}
         env = accounts.env(self.provider, self.account, base)
         env.update(TERM="xterm", NO_COLOR="1")
-        exe = shutil.which(self.provider, path=env.get("PATH", ""))
+        if self.provider == "google":
+            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        bin_name = accounts.cli_bin(self.provider)
+        exe = config.harness_which(bin_name) or shutil.which(bin_name, path=env.get("PATH", ""))
         if not exe:
-            raise LoginError(f"{self.provider} is not on this host's tool path")
+            raise LoginError(f"{bin_name} is not on this host's tool path")
         self.fd, child = pty.openpty()
         fcntl.ioctl(child, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))  # wide: a link is never wrapped
         self.proc = subprocess.Popen([exe, *LOGIN_ARGV[self.provider]], stdin=child, stdout=child, stderr=child, env=env,
@@ -254,7 +261,7 @@ class Watch:
         return bool(got)
 
     def prompted(self) -> bool:
-        return bool(re.search(r"paste (?:the |your )?code", self.text(), re.I))
+        return bool(re.search(r"paste (?:the |your )?(?:authorization )?code", self.text(), re.I))
 
     def look(self) -> None:
         """Find the link, and how the login is finished: the prompt for a code comes after the link, so it is given a
@@ -335,12 +342,18 @@ class Watch:
         self.waiting = left
 
     # -- the result
-    def signed_in(self) -> float | None:
-        lim = accounts.signin_limit(self.provider, self.account)
-        return lim if lim is not None and lim > (self.before or 0) + LIMIT_MARGIN_S else None
+    def signed_in(self) -> float | bool | None:
+        if self.provider == "claude":
+            lim = accounts.signin_limit(self.provider, self.account)
+            return lim if lim is not None and lim > (self.before or 0) + LIMIT_MARGIN_S else None
+        if self.proc.poll() != 0:
+            return None
+        if accounts._cred_mtime(self.provider, self.account) > self.before_mtime:
+            return True
+        return True if accounts.verify_signin(self.provider, self.account) else None
 
     def watch(self, srv: socket.socket) -> tuple[bool, str]:
-        """(signed in, what happened). Ends on a new limit, the CLI's end, the time limit, or a stop."""
+        """(signed in, what happened). Ends on a new limit/sign-in, the CLI's end, the time limit, or a stop."""
         live = True
         while True:
             for fd in select.select([srv] + ([self.fd] if live else []), [], [], 0.5)[0]:
@@ -368,10 +381,11 @@ class Watch:
     def result(self, why: str) -> tuple[bool, str]:
         self.stop()
         who = f"account {accounts.name(self.provider, self.account)} on {config.server()}"
-        lim = self.signed_in()
-        if lim:
+        got = self.signed_in()
+        if got:
             accounts.note_signin(self.provider, self.account, True, "", "login")
-            return True, f"{who}: signed in again; {accounts.signin_limit_text(lim)}"
+            detail = f"; {accounts.signin_limit_text(got)}" if isinstance(got, float) else ""
+            return True, f"{who}: signed in again{detail}"
         now = accounts.signin_limit(self.provider, self.account)
         kept = ("its stored sign-in is as it was" + (f" ({accounts.signin_limit_text(now)})" if now else "")
                 if now is not None or self.before is None else "its stored sign-in can no longer be read")
@@ -526,8 +540,9 @@ def start(provider: str, account: str, sid: str = "", spec_path: str = "", timeo
     if running(provider, account):
         raise LoginRunning(f"a login for {accounts.name(provider, account)} is already running on {config.server()}")
     env = accounts.env(provider, account)
-    if not shutil.which(provider, path=env.get("PATH", "")):
-        raise LoginError(f"{provider} is not on this host's tool path")
+    bin_name = accounts.cli_bin(provider)
+    if not (config.harness_which(bin_name) or shutil.which(bin_name, path=env.get("PATH", ""))):
+        raise LoginError(f"{bin_name} is not on this host's tool path")
     run, log = secrets.token_hex(4), _path(provider, account, "log")
     os.close(open_log(log))  # before systemd opens it, so that it is never readable by others
     launch(provider, account, unit_argv(provider, account, run, timeout_min, sid, spec_path), timeout_min, log)
@@ -586,11 +601,11 @@ def cmd_login(a) -> int:
             return 0 if got.get("ok") else 1
         if a.dry_run:
             busy = running(provider, account)
-            print(f"[dry-run] {'REFUSED now (one is already running); else ' if busy else ''}would run `{provider} "
+            print(f"[dry-run] {'REFUSED now (one is already running); else ' if busy else ''}would run `{accounts.cli_bin(provider)} "
                   f"{' '.join(LOGIN_ARGV[provider])}` for {name} ({accounts.home(provider, account)}) on {host} in "
                   f"{unit_name(provider, account)}, print and mail its link to you, and watch {a.timeout_min:g} min for a new "
-                  f"sign-in limit" + (f" (now: {accounts.signin_limit_text(accounts.signin_limit(provider, account))})"
-                                      if accounts.signin_limit(provider, account) else ""))
+                  f"sign-in" + (f" (now: {accounts.signin_limit_text(accounts.signin_limit(provider, account))})"
+                                if accounts.signin_limit(provider, account) else ""))
             return 0
         try:
             got = start(provider, account, a.sid, a.spec, a.timeout_min)

@@ -23,7 +23,7 @@ import urllib.request
 
 import config
 
-PROVIDERS = ("codex", "claude", "muse", "opencode-go")
+PROVIDERS = ("codex", "claude", "muse", "opencode-go", "google")
 POLL_S = 300
 STALE_S = 900
 TIMEOUT_S = 15
@@ -41,12 +41,12 @@ class UsageError(Exception):
     """A safe diagnostic: never wrap a credential, server body or argv."""
 
 
-ACCOUNT_PROVIDERS = ("claude", "codex")  # providers whose declared accounts get a usage row of their own (accounts.py)
+ACCOUNT_PROVIDERS = ("claude", "codex", "google")  # providers whose declared accounts get a usage row of their own (accounts.py)
 
 
 def account_key(key):
     """(provider, account) a usage key names: a provider (its default account), or a declared account's name (an
-    account of claude or codex, read with that account's own credentials). None for anything else."""
+    account of claude, codex or google, read with that account's own credentials). None for anything else."""
     if key in PROVIDERS:
         return key, ""
     import accounts
@@ -168,6 +168,42 @@ def normalize(provider, data):
                 reset = time.time() + w["resetInSec"]
             windows.append(window(name, used, reset, minutes))
         rows.append({"bucket": "opencode-go", "plan": "Go", "windows": windows})
+    elif provider == "google":
+        st = data.get("status")
+        if st is not None and str(st).upper() != "SUCCESS":
+            raise UsageError("Google Antigravity quota read returned non-success status")
+        cmd_data = (data.get("command") or {}).get("data") if isinstance(data.get("command"), dict) else data
+        groups = (cmd_data or {}).get("groups") if isinstance(cmd_data, dict) else None
+        if not isinstance(groups, list):
+            raise UsageError("no quota groups reported")
+
+        def _g_rank(g):
+            gname = str((g or {}).get("name") or "").lower()
+            if "gemini" in gname:
+                return (0, "gemini")
+            if "claude" in gname or "gpt" in gname or "3p" in gname:
+                return (1, "3p")
+            return (2, text(gname, 24) or "other")
+
+        w_map = {"5h": ("5h", 300, 0), "five_hour": ("5h", 300, 0),
+                 "weekly": ("week", 10080, 1), "week": ("week", 10080, 1),
+                 "monthly": ("month", 43200, 2), "month": ("month", 43200, 2)}
+        for _ord, bname, _idx, g in sorted((*_g_rank(g), idx, g) for idx, g in enumerate(groups) if isinstance(g, dict)):
+            parsed = []
+            for b in g.get("buckets") or []:
+                if not isinstance(b, dict):
+                    continue
+                rem = number(b.get("remaining_fraction"))
+                if rem is None or rem > 1.0:
+                    raise UsageError("invalid quota percentage")
+                wk = str(b.get("window") or "").lower()
+                wname, mins, worder = w_map.get(wk, (text(wk or b.get("id") or "window", 20), None, 9))
+                used = round(max(0.0, min(1.0, 1.0 - rem)) * 100.0, 2)
+                parsed.append((worder, window(wname, used, b.get("reset_time"), mins)))
+            parsed.sort(key=lambda x: x[0])
+            if parsed:
+                rows.append({"bucket": bname, "plan": text(g.get("name"), 40) or "subscription",
+                             "windows": [w for _, w in parsed]})
     if not rows or not any(r["windows"] or r.get("blocked") for r in rows):
         raise UsageError("no quota windows reported")
     return rows
@@ -274,6 +310,42 @@ def codex_read(account=""):
         t.join(timeout=1)
 
 
+def google_read(account=""):
+    """Read Google Antigravity quota through `agy usage --json` (costs zero tokens, requires a valid sign-in,
+    and refreshes the 1 h access token)."""
+    import accounts
+    env = accounts.env("google", account)
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    env.pop("GEMINI_API_KEY", None)
+    exe = config.harness_which("agy") or "agy"
+    try:
+        r = subprocess.run([exe, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=TIMEOUT_S, env=env)
+    except subprocess.TimeoutExpired:
+        raise UsageError("Google Antigravity quota read timed out") from None
+    except OSError:
+        raise UsageError("agy is not on this host's tool path") from None
+    out = (r.stdout or "") + "\n" + (r.stderr or "")
+    if r.returncode != 0:
+        bad = accounts.signed_out_line(out)
+        if bad:
+            accounts.note_signin("google", account, False, bad, "usage")
+            raise UsageError(f"Google Antigravity is not signed in on this host (`{accounts.signin_remedy('google', account)}`)")
+        raise UsageError("Google Antigravity quota read failed")
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        raise UsageError("invalid Google Antigravity quota response") from None
+    if not isinstance(data, dict) or str(data.get("status") or "").upper() != "SUCCESS":
+        bad = accounts.signed_out_line(out)
+        if bad:
+            accounts.note_signin("google", account, False, bad, "usage")
+            raise UsageError(f"Google Antigravity is not signed in on this host (`{accounts.signin_remedy('google', account)}`)")
+        raise UsageError("Google Antigravity quota read failed")
+    accounts.note_signin("google", account, True, "", "usage")
+    return data
+
+
 def go_key():
     root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "opencode"
     db = root / "opencode.db"
@@ -327,6 +399,8 @@ def fetch(key):
     provider, acct = account_key(key) or (key, "")
     if provider == "codex":
         return codex_read(acct)
+    if provider == "google":
+        return google_read(acct)
     if provider == "claude":
         import accounts
         if not credential(provider) or acct:  # an override token is the operator's to keep
@@ -803,7 +877,7 @@ def render(doc, *, color=False, width=0):
 
 
 SHORT_NAMES = {"opencode-go": "opencode"}
-COMPACT_NAMES = {"codex": "cx", "claude": "cl", "muse": "mu", "opencode-go": "oc"}
+COMPACT_NAMES = {"codex": "cx", "claude": "cl", "muse": "mu", "opencode-go": "oc", "google": "gg"}
 
 
 def compact_account(key, compact):
@@ -846,7 +920,7 @@ def cmd_usage(a):
     import ui_status
     providers = a.providers.split(",") if a.providers else ui_status.usage_providers()
     if any(not known(p) for p in providers):
-        print("Supported subscription providers: " + ",".join(PROVIDERS) + " (and each declared claude or codex "
+        print("Supported subscription providers: " + ",".join(PROVIDERS) + " (and each declared claude, codex or google "
               "account, by name: `shoal accounts`)")
         return 1
     if a.refresh:
