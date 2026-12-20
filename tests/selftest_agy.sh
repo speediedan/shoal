@@ -856,6 +856,28 @@ assert park._session_active_min(role) is not None and park._session_active_min(r
 native, _ms, errs = rta.probe_native(spec, [role])
 assert not errs and native["g1"]["state"] in ("absent", "between"), (native, errs)
 
+# Quorum re-arm of a Google watcher uses the provider environment (strips SSH_*, GEMINI_API_KEY, CLAUDE_CODE_*)
+import backends as _be
+captured_rearm = []
+orig_spawn = _be.spawn_detached
+_be.spawn_detached = lambda argv, **kw: captured_rearm.append((argv, kw.get("env") or {}))
+for k, v in (("SSH_CONNECTION", "1 2 3 4"), ("SSH_CLIENT", "1 2 3"), ("SSH_TTY", "/dev/pts/0"),
+             ("GEMINI_API_KEY", "SECRET"), ("CLAUDE_CODE_SESSION_ID", "leak")):
+    os.environ[k] = v
+    health._ENV[k] = v
+try:
+    rearm_msg = health.rearm_watcher(spec, role, {})
+    assert "re-armed" in rearm_msg and len(captured_rearm) == 1, (rearm_msg, captured_rearm)
+    renv = captured_rearm[0][1]
+    for bad in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "GEMINI_API_KEY", "CLAUDE_CODE_SESSION_ID"):
+        assert bad not in renv, f"{bad} leaked into re-armed Google watcher"
+    assert renv.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true", renv.get("AGY_CLI_DISABLE_AUTO_UPDATE")
+finally:
+    _be.spawn_detached = orig_spawn
+    for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "GEMINI_API_KEY", "CLAUDE_CODE_SESSION_ID"):
+        os.environ.pop(k, None)
+        health._ENV.pop(k, None)
+
 # Detach matching (interactive vs headless -p / stream-json vs agy-tail)
 assert detach.client_form(["agy", "--conversation", cid], "google", (cid,)) == f"agy --conversation {cid}"
 assert detach.client_form(["/usr/bin/agy", "-r", cid], "google", (cid,)) == f"agy --conversation {cid}"

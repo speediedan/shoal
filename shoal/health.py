@@ -1954,12 +1954,23 @@ def rearm_watcher(spec: ShoalSpec, role, state: dict, dry_run: bool = False) -> 
         return f"re-arm by the quorum ({wake.split(':')[0]}; no wake) (dry-run)"
     try:
         from backends import spawn_detached
+        import exec_harness
         os.makedirs(state_dir(spec.sid), exist_ok=True)
         log = open(os.path.join(state_dir(spec.sid), f"ledger-watch-{role.slug}.log"), "a")
+        if exec_harness.is_exec(role.ecosystem):
+            h = exec_harness.module_for(role.ecosystem)
+            wenv = h.turn_env(role.account or None, role.session) if role.ecosystem in ("google", "codex") else h.turn_env()
+            wenv = config.tool_env(wenv)
+        else:
+            wenv = accounts.cli_env(role.ecosystem, role.account or None, base=_ENV,
+                                    allow_update=False, allow_api=True, tool_env=False)
         # its own scope: the quorum is a oneshot unit, and KillMode=control-group ends every process left
         # in its cgroup when it exits (measured 2026-10-20: a re-armed watcher died before its first tick)
-        spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                       cwd=spec.dir or None, env=_ENV)
+        try:
+            spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                           cwd=spec.dir or None, env=wenv)
+        finally:
+            log.close()
     except OSError as exc:
         return f"FAILED re-arm ({exc})"
     rearmed[role.slug] = iso()
