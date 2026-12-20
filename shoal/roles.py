@@ -38,7 +38,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config  # noqa: E402
 
-ECOSYSTEMS = ("opencode", "claude", "muse", "codex")
+ECOSYSTEMS = ("opencode", "claude", "muse", "codex", "google")
 FILL_MODES = ("self", "assigned", "none")
 
 # Retired 2026-11 (docs/decisions.md): the Claude wake relay role. A spec written before then may still
@@ -105,7 +105,7 @@ def mail_read_since(sid: str, slug: str) -> str:
 @dataclasses.dataclass
 class Role:
     slug: str                # stable identity (ledger file, sidecars, heartbeats, telemetry)
-    ecosystem: str = "opencode"  # opencode | claude | codex
+    ecosystem: str = "opencode"  # opencode | claude | muse | codex | google
     title: str = ""              # session title stem (sequence suffix appended)
     seq: int = 1                 # per-role session sequence; session tag is {slug}-r{seq}.
         # Bump ONLY this role's seq on a single-ecosystem restart; other roles keep

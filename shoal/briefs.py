@@ -100,12 +100,21 @@ def grants_block(role: Role, spec=None, view=None) -> str:
         "a grant / defer / deny option on each. Ask only for what no standing grant above covers:\n" + items)
 
 
+HEADLESS_INFO = {
+    "muse": ("Muse", "muse exec"),
+    "codex": ("Codex", "codex exec"),
+    "google": ("Google Antigravity", "agy -p"),
+}
+HEADLESS = tuple(HEADLESS_INFO)  # turns are headless exec processes: no terminal, no question tool (watch_clause)
+
+
 def watch_clause(role: Role, spec: ShoalSpec, arm: str, how_arm: str) -> str:
-    """The WATCH instruction of the work-loop brief. A Muse role is different in three ways: shoal runs
-    its watcher, its turns are headless `muse exec` processes (nobody answers a prompted question), and the
-    session continues across turns as a durable file (design: muse-code-support plan)."""
-    if role.ecosystem in ("muse", "codex"):
-        hname, hcmd = ("Muse", "muse exec") if role.ecosystem == "muse" else ("Codex", "codex exec")
+    """The WATCH instruction of the work-loop brief. Exec-per-wake roles (Muse, Codex, Google Antigravity)
+    differ in three ways: shoal runs their watcher, their turns are headless processes (nobody answers a
+    prompted question), and their session continues across turns as a durable file."""
+    info = HEADLESS_INFO.get(role.ecosystem)
+    if info is not None:
+        hname, hcmd = info
         return (
             f"HEADLESS TURNS ({hname}): each of your turns is a `{hcmd}` process that shoal starts, one per wake, "
             "and your session continues across them. There is no terminal and nobody to answer a prompted "
@@ -120,9 +129,6 @@ def watch_clause(role: Role, spec: ShoalSpec, arm: str, how_arm: str) -> str:
             f"{pid_proof(watch_sidecar(spec.sid, role.slug), sidecar=True)}. "
             + ("You have NO background commands: a `job wait` or any long poll in a turn keeps it open, and every wake queues "
                "behind it. " if role.ecosystem == "opencode" else ""))
-
-
-HEADLESS = ("muse", "codex")  # turns are headless exec processes: no terminal, no question tool (watch_clause)
 
 
 def ask_clause(role: Role) -> str:
@@ -148,9 +154,10 @@ def arming(role: Role, spec: ShoalSpec) -> tuple[str, str]:
     detached = ("setsid-detached (`setsid nohup <cmd> >>/tmp/" + sid + "/ledger-watch-" + role.slug
                 + ".log 2>&1 < /dev/null &`, run once with the Bash tool, NOT as a background command and never "
                 "the Monitor tool)")
-    if role.ecosystem in ("muse", "codex"):
-        return "exec:<your-session-id>", ("run by shoal itself (not by you): a detached watcher that starts a `"
-                                          + ("muse exec" if role.ecosystem == "muse" else "codex exec") + "` turn per wake")
+    info = HEADLESS_INFO.get(role.ecosystem)
+    if info is not None:
+        return "exec:<your-session-id>", (f"run by shoal itself (not by you): a detached watcher that starts a "
+                                          f"`{info[1]}` turn per wake")
     if role.ecosystem == "opencode":
         return "send:<your-session-id>", (detached + "; it sends each wake to your session id between your turns "
                                           "and keeps running, so it needs no re-arm after a wake (re-arming while it "

@@ -166,7 +166,7 @@ def turn_env(account: str | None = None, session: str = "") -> dict:
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     compact_k = getattr(config, "google_compact_k", lambda: 0)()
     if compact_k:
-        env.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", f"{compact_k}K")
+        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = f"{compact_k}K"
     acct = account if account is not None else conversation_account(session)
     if acct is not None:
         accounts.apply("google", acct, env)

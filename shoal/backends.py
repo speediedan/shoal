@@ -15,6 +15,8 @@
   no daemon (shoal/muse.py has the design). Shoal itself runs the role's persistent watcher.
 - CodexBackend (Codex CLI threads): the same shape as Muse, one `codex exec` (resume) process per wake
   (shoal/codex_harness.py has the design; the thread id is minted by Codex on the first turn).
+- GoogleBackend (Google Antigravity conversations): the same exec-per-wake shape, one `agy -p` process
+  per wake (shoal/agy_harness.py has the design; the conversation id is minted by `agy` on the first turn).
 """
 from __future__ import annotations
 
@@ -1164,7 +1166,13 @@ def view_env(provider: str, account: str) -> dict:
         return {}
     if account:
         return dict((accounts.declared().get(account) or {}).get("env") or {})
-    return {k: None for a in accounts.of(provider)[1:] for k in (accounts.declared()[a].get("env") or {})}
+    import pwd
+    default_home = pwd.getpwuid(os.getuid()).pw_dir
+    out = {}
+    for a in accounts.of(provider)[1:]:
+        for k in (accounts.declared()[a].get("env") or {}):
+            out[k] = default_home if k == "HOME" else None
+    return out
 
 
 def id_account(key: str) -> str:
@@ -1360,6 +1368,7 @@ class ClaudeBackend(Backend):
     reached whichever account the caller was made for.
     """
     ecosystem = "claude"
+    supports_accounts = True
     mcp_extra: tuple[str, ...] = ()  # servers the role added to its host's list (mcp_servers.py); the launcher sets it
 
     def __init__(self, account: str = ""):
@@ -1785,19 +1794,64 @@ class ClaudeBackend(Backend):
         return (r.stdout + r.stderr).strip()[-200:]
 
 
-class CodexBackend(Backend):
-    """Codex CLI: a session is a thread id and each turn is one `codex exec resume <id>` process
-    (shoal/codex_harness.py). Like Muse there is no harness-wide listing, no attach and no respawn: a turn
-    that died is simply followed by the next wake, so revive is the ordinary wake path. Bound to an account for a new
-    thread; a turn on an existing thread runs in the account that holds it (`codex_harness.turn_env`)."""
-    ecosystem = "codex"
+class _ExecBackend(Backend):
+    """Shared base for exec-per-wake harnesses (Muse, Codex, Google Antigravity): one CLI process per turn
+    against a durable session id, with shoal running the persistent `ledger-watch --wake exec:<id>` watcher."""
+    supports_accounts = False
 
     def __init__(self, account: str = ""):
         self.account = account
 
+    def _harness(self):
+        import exec_harness
+        return exec_harness.module_for(self.ecosystem)
+
     def sessions(self) -> list[dict]:
         import ui_sessions
         return ui_sessions.stored_sessions(self.ecosystem)
+
+    def send(self, session_id: str, repo_dir: str, prompt: str,
+             dry_run: bool = False, model: str = "", effort: str = "") -> None:
+        self._harness().start_run(session_id, repo_dir, prompt, model=model, effort=effort, dry_run=dry_run)
+
+    def messages(self, session_id: str, repo_dir: str, limit: int = 20, role: str = "") -> str:
+        return self._harness().messages(session_id, limit)
+
+    def status(self, session_id: str, repo_dir: str) -> str:
+        return self._harness().status_line(session_id)
+
+    def wake(self, spec, role, text: str, condition: str = "", dry_run: bool = False) -> str:
+        """A wake goes to the role's own watcher (a wake-request file it delivers at its next idle tick)
+        while that watcher runs; a dead watcher is started again and the wake is sent directly."""
+        import json as _json
+        h = self._harness()
+        from health import iso, state_dir, wake_path, watcher_alive
+        alive, _ = watcher_alive(spec.sid, role.slug)
+        if alive:
+            if not dry_run:
+                os.makedirs(state_dir(spec.sid), exist_ok=True)
+                with open(wake_path(spec.sid, role.slug), "a") as fh:
+                    fh.write(_json.dumps({"ts": iso(), "condition": condition, "text": text}) + "\n")
+            return "wake-file" + (" (dry-run)" if dry_run else "")
+        rearmed = h.arm_watcher(spec, role, dry_run) if role.session else "no session"
+        try:
+            self.send(role.session, spec.dir, text, dry_run=dry_run, model=role.model, effort=role.effort)
+        except h.BusyError:
+            return f"{self.ecosystem}-busy (the running turn reads the queue at its end; watcher {rearmed})"
+        except Exception as exc:  # noqa: BLE001
+            return f"{self.ecosystem}-send FAILED ({str(exc)[:80]}); watcher {rearmed}"
+        return f"{self.ecosystem}-send; watcher {rearmed}" + (" (dry-run)" if dry_run else "")
+
+    def quota_paused(self, session_id: str, repo_dir: str = "") -> str:
+        return self._harness().quota_hint(session_id)
+
+
+class CodexBackend(_ExecBackend):
+    """Codex CLI: a session is a thread id and each turn is one `codex exec resume <id>` process
+    (shoal/codex_harness.py). Bound to an account for a new thread; a turn on an existing thread runs in the
+    account that holds it (`codex_harness.turn_env`)."""
+    ecosystem = "codex"
+    supports_accounts = True
 
     def create(self, title: str, repo_dir: str, dry_run: bool = False,
                brief: str = "", name: str = "", model: str = "",
@@ -1808,41 +1862,6 @@ class CodexBackend(Backend):
         if not brief:
             raise UnsupportedError("codex create needs the role brief text")
         return codex.create_session(repo_dir, brief, model=model, effort=effort, account=self.account or None)
-
-    def send(self, session_id: str, repo_dir: str, prompt: str,
-             dry_run: bool = False, model: str = "", effort: str = "") -> None:
-        import codex_harness as codex
-        codex.start_run(session_id, repo_dir, prompt, model=model, effort=effort, dry_run=dry_run)
-
-    def messages(self, session_id: str, repo_dir: str, limit: int = 20, role: str = "") -> str:
-        import codex_harness as codex
-        return codex.messages(session_id, limit)
-
-    def status(self, session_id: str, repo_dir: str) -> str:
-        import codex_harness as codex
-        return codex.status_line(session_id)
-
-    def wake(self, spec, role, text: str, condition: str = "", dry_run: bool = False) -> str:
-        """As for Muse: a wake goes to the role's own watcher while it runs; a dead watcher is started again
-        and the wake is sent directly."""
-        import json as _json
-        import codex_harness as codex
-        from health import iso, state_dir, wake_path, watcher_alive
-        alive, _ = watcher_alive(spec.sid, role.slug)
-        if alive:
-            if not dry_run:
-                os.makedirs(state_dir(spec.sid), exist_ok=True)
-                with open(wake_path(spec.sid, role.slug), "a") as fh:
-                    fh.write(_json.dumps({"ts": iso(), "condition": condition, "text": text}) + "\n")
-            return "wake-file" + (" (dry-run)" if dry_run else "")
-        rearmed = codex.arm_watcher(spec, role, dry_run) if role.session else "no session"
-        try:
-            self.send(role.session, spec.dir, text, dry_run=dry_run, model=role.model, effort=role.effort)
-        except codex.BusyError:
-            return f"codex-busy (the running turn reads the queue at its end; watcher {rearmed})"
-        except Exception as exc:  # noqa: BLE001
-            return f"codex-send FAILED ({str(exc)[:80]}); watcher {rearmed}"
-        return f"codex-send; watcher {rearmed}" + (" (dry-run)" if dry_run else "")
 
     def view_argv(self, session_id: str, model: str = "", effort: str = "") -> tuple[list[str], dict[str, str]]:
         import codex_harness as codex
@@ -1859,20 +1878,11 @@ class CodexBackend(Backend):
             raise codex.BusyError(f"codex thread {session} is busy")
         return codex.prune_thread(session, delete=mode == "purge")
 
-    def quota_paused(self, session_id: str, repo_dir: str = "") -> str:
-        import codex_harness as codex
-        return codex.quota_hint(session_id)
 
-
-class MuseBackend(Backend):
+class MuseBackend(_ExecBackend):
     """Muse Code: a session is a durable id and each turn is one `muse exec --session-id <id>` process
-    (shoal/muse.py). There is no harness-wide listing, no attach and no respawn: a turn that died is
-    simply followed by the next wake, so revive is the ordinary wake path."""
+    (shoal/muse.py)."""
     ecosystem = "muse"
-
-    def sessions(self) -> list[dict]:
-        import ui_sessions
-        return ui_sessions.stored_sessions(self.ecosystem)
 
     def create(self, title: str, repo_dir: str, dry_run: bool = False,
                brief: str = "", name: str = "", model: str = "",
@@ -1885,41 +1895,6 @@ class MuseBackend(Backend):
         session = muse.uuid7()
         muse.start_run(session, repo_dir, brief, model=model, effort=effort)
         return session
-
-    def send(self, session_id: str, repo_dir: str, prompt: str,
-             dry_run: bool = False, model: str = "", effort: str = "") -> None:
-        import muse
-        muse.start_run(session_id, repo_dir, prompt, model=model, effort=effort, dry_run=dry_run)
-
-    def messages(self, session_id: str, repo_dir: str, limit: int = 20, role: str = "") -> str:
-        import muse
-        return muse.messages(session_id, limit)
-
-    def status(self, session_id: str, repo_dir: str) -> str:
-        import muse
-        return muse.status_line(session_id)
-
-    def wake(self, spec, role, text: str, condition: str = "", dry_run: bool = False) -> str:
-        """A wake goes to the role's own watcher (a wake-request file it delivers at its next idle tick)
-        while that watcher runs; a dead watcher is started again and the wake is sent directly."""
-        import json as _json
-        import muse
-        from health import iso, state_dir, wake_path, watcher_alive
-        alive, _ = watcher_alive(spec.sid, role.slug)
-        if alive:
-            if not dry_run:
-                os.makedirs(state_dir(spec.sid), exist_ok=True)
-                with open(wake_path(spec.sid, role.slug), "a") as fh:
-                    fh.write(_json.dumps({"ts": iso(), "condition": condition, "text": text}) + "\n")
-            return "wake-file" + (" (dry-run)" if dry_run else "")
-        rearmed = muse.arm_watcher(spec, role, dry_run) if role.session else "no session"
-        try:
-            self.send(role.session, spec.dir, text, dry_run=dry_run, model=role.model, effort=role.effort)
-        except muse.BusyError:
-            return f"muse-busy (the running turn reads the queue at its end; watcher {rearmed})"
-        except Exception as exc:  # noqa: BLE001
-            return f"muse-send FAILED ({str(exc)[:80]}); watcher {rearmed}"
-        return f"muse-send; watcher {rearmed}" + (" (dry-run)" if dry_run else "")
 
     def view_argv(self, session_id: str, model: str = "", effort: str = "") -> tuple[list[str], dict[str, str]]:
         import muse
@@ -1934,12 +1909,49 @@ class MuseBackend(Backend):
             return f"would {'delete' if mode == 'purge' else 'move to archived-sessions'} muse session {session}"
         return muse.prune_session(session, delete=mode == "purge")
 
-    def quota_paused(self, session_id: str, repo_dir: str = "") -> str:
-        import muse
-        return muse.quota_hint(session_id)
+
+class GoogleBackend(_ExecBackend):
+    """Google Antigravity (`agy`): a session is a conversation id minted on its first turn, and each turn is
+    one `agy -p` process (shoal/agy_harness.py)."""
+    ecosystem = "google"
+    supports_accounts = True
+
+    def create(self, title: str, repo_dir: str, dry_run: bool = False,
+               brief: str = "", name: str = "", model: str = "",
+               effort: str = "") -> str:
+        import agy_harness as agy
+        if dry_run:
+            return "gg_DRYRUN_" + re.sub(r"\W+", "_", title)
+        if not brief:
+            raise UnsupportedError("google create needs the role brief text")
+        return agy.create_session(repo_dir, brief, model=model, effort=effort, account=self.account or None)
+
+    def view_argv(self, session_id: str, model: str = "", effort: str = "") -> tuple[list[str], dict[str, str]]:
+        import agy_harness as agy
+        acct = agy.conversation_account(session_id)
+        env = {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+        if acct is not None:
+            env.update(view_env("google", acct))
+        return agy.view_argv(session_id, model, effort), env
+
+    def prune(self, session: str, job: str = "", mode: str = "archive", dry_run: bool = False) -> str:
+        """Antigravity has no archive API: `agy conversations clean --yes <id>` deletes the conversation and its
+        brain directory cleanly, then shoal's per-conversation state is removed. Refused while busy."""
+        import agy_harness as agy
+        if dry_run:
+            return f"would delete google conversation {session}"
+        if agy.busy(session):
+            raise agy.BusyError(f"agy conversation {session} is busy")
+        return agy.prune_conversation(session, delete=True)
 
 
-BACKENDS = {"claude": ClaudeBackend, "opencode": OpenChamberBackend, "codex": CodexBackend, "muse": MuseBackend}
+BACKENDS = {
+    "claude": ClaudeBackend,
+    "opencode": OpenChamberBackend,
+    "codex": CodexBackend,
+    "muse": MuseBackend,
+    "google": GoogleBackend,
+}
 
 
 def ecosystems() -> tuple[str, ...]:
@@ -1949,6 +1961,6 @@ def ecosystems() -> tuple[str, ...]:
 def get(ecosystem: str, account: str = "") -> Backend:
     """The backend of an ecosystem, bound to one of its accounts ("" the default) for what it creates."""
     cls = BACKENDS[ecosystem]
-    if account and cls in (ClaudeBackend, CodexBackend):
+    if account and getattr(cls, "supports_accounts", False):
         return cls(account)
     return cls()

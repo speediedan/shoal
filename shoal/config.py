@@ -340,6 +340,17 @@ def self_notify() -> list[str]:
 
 
 CLAUDE_COMPACT_K = 600
+GOOGLE_COMPACT_K = 480
+
+
+def _compact_k(key: str, default: int) -> int:
+    v = file_values().get("handover")
+    v = v.get(key) if isinstance(v, dict) else None
+    try:
+        k = default if v is None or v == "" or isinstance(v, bool) else int(v)
+    except (TypeError, ValueError):
+        k = default
+    return max(k, 100) if k > 0 else 0
 
 
 def claude_compact_k() -> int:
@@ -347,13 +358,14 @@ def claude_compact_k() -> int:
     session shoal starts gets (`claude --autocompact`). 0 leaves Claude Code's own default. That default went from 1M to
     400k on 2026-12-14 with a client update, so sessions compacted near 367k and a 400k handover limit never fired: the
     window is a safety net for one very long turn and belongs well above the limit. Claude Code takes 100k or more."""
-    v = file_values().get("handover")
-    v = v.get("claude_compact_k") if isinstance(v, dict) else None
-    try:
-        k = CLAUDE_COMPACT_K if v is None or v == "" or isinstance(v, bool) else int(v)
-    except (TypeError, ValueError):
-        k = CLAUDE_COMPACT_K
-    return max(k, 100) if k > 0 else 0
+    return _compact_k("claude_compact_k", CLAUDE_COMPACT_K)
+
+
+def google_compact_k() -> int:
+    """`[handover] google_compact_k` in the host config: the auto-compact threshold, in thousands of tokens, set via
+    `AGY_CLI_AUTO_COMPACT_OVERRIDE` on every Google Antigravity turn shoal starts (512K context window; default 480K,
+    well above shoal's handover limit; 0 leaves the CLI's own default)."""
+    return _compact_k("google_compact_k", GOOGLE_COMPACT_K)
 
 
 def claude_mcp_servers() -> dict[str, list[str]]:
@@ -471,7 +483,7 @@ def skill_homes() -> list[str]:
     if v:
         homes = v if isinstance(v, list) else str(v).split(os.pathsep)
         return [os.path.expanduser(h) for h in homes]
-    std = ["~/.claude/skills", "~/.agents/skills", "~/.config/opencode/skills"]
+    std = ["~/.claude/skills", "~/.agents/skills", "~/.config/opencode/skills", "~/.gemini/config/skills"]
     return [p for p in (os.path.expanduser(h) for h in std) if os.path.isdir(p)]
 
 

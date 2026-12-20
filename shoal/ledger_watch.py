@@ -471,13 +471,11 @@ def _wake_requests(sid: str, slug: str) -> list[tuple[str, str]]:
 
 
 def attached_pid(session: str, ecosystem: str = "muse") -> int:
-    """Pid of an interactive client (`codex resume`, `muse resume`) that holds an exec session, else 0."""
+    """Pid of an interactive client (`codex resume`, `muse resume`, `agy --conversation`) holding an exec session, else 0."""
     try:
-        if ecosystem == "codex":
-            import codex_harness
-            return int(codex_harness.attached_client(session) or 0)
-        import muse
-        return int(muse.attached_client(session) or 0)
+        import exec_harness
+        mod = exec_harness.module_for(ecosystem) or exec_harness.module_for("muse")
+        return int(mod.attached_client(session) or 0)
     except Exception:  # noqa: BLE001 - an unreadable process table never holds a wake back
         return 0
 
@@ -500,7 +498,8 @@ def proc_ppid(pid: int) -> int:
         return 0
 
 
-CARD_TAILS = ("codex-tail", "muse-tail")
+import exec_harness as _exec_h  # noqa: E402
+CARD_TAILS = _exec_h.CARD_TAILS
 CARD_DEPTH = 8
 
 
@@ -543,20 +542,24 @@ def card_client(pid: int, sid: str = "", slug: str = "", sessions: tuple[str, ..
 
 
 def client_cmd(argv: list[str]) -> str:
-    """`codex resume <thread>`, `claude attach <job>`: a client's command, by its binary's name only."""
+    """`codex resume <thread>`, `claude attach <job>`, `agy --conversation <id>`: a client's command by binary name."""
     for i, x in enumerate(argv):
         if x in ("resume", "attach") and i >= 1:
             return " ".join([os.path.basename(argv[i - 1]), x] + argv[i + 1:i + 2])
+        if x in ("--conversation", "-r", "--resume") and i >= 1:
+            return " ".join([os.path.basename(argv[0]), x] + argv[i + 1:i + 2])
     return os.path.basename(argv[0]) if argv else ""
 
 
 def client_desc(pid: int, session: str) -> str:
     """`pid 123, `codex resume <thread>`, opened from its card`: what a person must exit, as far as /proc says.
-    A client opened from the role's card runs under its observer (`codex-tail`, `muse-tail`: card_client)."""
+    A client opened from the role's card runs under its observer (`codex-tail`, `muse-tail`, `agy-tail`: card_client)."""
     out = f"pid {pid}"
     argv = proc_argv(pid)
     if "resume" in argv[1:]:
         out += f", `{os.path.basename(argv[argv.index('resume') - 1])} resume {session}`"
+    elif any(f in argv[1:] for f in ("--conversation", "-r", "--resume")):
+        out += f", `{os.path.basename(argv[0])} --conversation {session}`"
     if card_client(pid)[0]:
         return out + ", opened from its card"
     return out
@@ -742,13 +745,10 @@ def hold_note(sid: str, slug: str) -> str:
 
 
 def muse_session_busy(session: str, ecosystem: str = "muse") -> bool:
-    """True while an exec turn (or, for Muse and Codex, an attached interactive client) holds the session."""
+    """True while an exec turn or an attached interactive client holds the session."""
     try:
-        if ecosystem == "codex":
-            import codex_harness
-            return codex_harness.busy(session)
-        import muse
-        return muse.busy(session)
+        mod = _exec_h.module_for(ecosystem) or _exec_h.module_for("muse")
+        return mod.busy(session)
     except Exception:  # noqa: BLE001 - an unreadable lock never holds a wake back
         return False
 
@@ -911,11 +911,12 @@ def fire(wake: str, text: str, repo_dir: str, ecosystem: str = "muse", model: st
         sid = wake[len("exec:"):]
         try:
             from backends import get as get_backend
-            # a Codex turn without a model keeps the thread's last one, so a spec change never reached it (2026-11-18:
-            # a thread put on an unavailable model by its native view went on failing after the spec was reverted)
-            kw = {"model": model, "effort": effort} if ecosystem == "codex" else {}
-            get_backend(ecosystem if ecosystem in ("muse", "codex") else "muse").send(sid, repo_dir, text, **kw)
-        except Exception as exc:  # noqa: BLE001 - a busy session or an unrunnable muse: retried next tick
+            eco = ecosystem if _exec_h.is_exec(ecosystem) else "muse"
+            # harnesses whose turn keeps the session's last model (Codex, Google) receive spec model/effort on each wake
+            spec_info = _exec_h.spec_for(eco) or {}
+            kw = {"model": model, "effort": effort} if spec_info.get("pass_model_wake") else {}
+            get_backend(eco).send(sid, repo_dir, text, **kw)
+        except Exception as exc:  # noqa: BLE001 - a busy session or unrunnable CLI: retried next tick
             print(f"ERROR: wake turn on {sid} not started: {str(exc)[-200:]}")
             return False
         print(f"started a turn on {sid}")

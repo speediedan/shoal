@@ -328,4 +328,69 @@ except RuntimeError as exc:
     assert "not signed in" in str(exc).lower() or "conversation" in str(exc).lower(), exc
 print("viewer, no-init and prune ok")
 PY
+echo "== 7 backends, roles, briefs, wakes, watch, compaction and skill homes"
+python3 - "$S" <<'PY' || fail "backends/briefs/watch"
+import json, os, sys, time
+sys.path.insert(0, os.environ["SHOALD"])
+S = sys.argv[1]
+import agy_harness as agy, backends, briefs, config, ledger_watch, roles
+
+assert "google" in roles.ECOSYSTEMS and "google" in backends.ecosystems()
+be = backends.get("google")
+assert be.create("demo", S + "/ws", dry_run=True).startswith("gg_DRYRUN_")
+cid = be.create("demo", S + "/ws", brief="backend brief", model="gemini-helium", effort="high")
+assert agy.UUID_RE.match(cid), cid
+for _ in range(100):
+    if not agy.busy(cid):
+        break
+    time.sleep(0.1)
+assert "status:idle" in be.status(cid, S + "/ws")
+assert "stub: backend brief" in be.messages(cid, S + "/ws", 5)
+argv, env = be.view_argv(cid, model="gemini-helium", effort="xhigh")
+assert "--conversation" in argv and "gemini-helium-xhigh" in argv and env.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true", (argv, env)
+assert "would delete google conversation" in be.prune(cid, dry_run=True)
+
+# Briefs: headless, no question tool, exec watcher, no background job wait
+spec = roles.ShoalSpec(sid="t", dir=S + "/ws", features={"jobs": True},
+                       roles=[roles.Role(slug="r1", ecosystem="google", title="R1", doc=S + "/ws/doc.md",
+                                         model="gemini-helium-xhigh", effort="xhigh")])
+b = briefs.brief_for(spec.roles[0], spec)
+assert "HEADLESS TURNS (Google Antigravity)" in b and "`agy -p`" in b, b
+assert "--wake exec:<your-session-id>" in b, b
+assert "Never run `job wait`" in b, b
+assert "you never prompt" in b, b
+
+# ledger_watch fire passes model/effort on google wakes
+ok = ledger_watch.fire(f"exec:{cid}", "wake prompt", S + "/ws", ecosystem="google",
+                       model="gemini-helium", effort="medium")
+assert ok
+for _ in range(100):
+    if not agy.busy(cid):
+        break
+    time.sleep(0.1)
+calls = [json.loads(l) for l in open(S + "/agy-calls.jsonl")]
+last_call = calls[-1]
+assert "--model" in last_call["argv"] and "gemini-helium-medium" in last_call["argv"], last_call["argv"]
+assert last_call["compact"] == "480K", last_call
+assert ledger_watch.hold_reason(f"exec:{cid}", cid, "google", S + "/ws") == ""
+assert ledger_watch.card_wrapper(["python3", "cli.py", "agy-tail", "--session", cid, "--allow-interactive"],
+                                 sessions=(cid,)) == "agy-tail --allow-interactive"
+assert ledger_watch.client_cmd(["/usr/local/bin/agy", "--conversation", cid]) == f"agy --conversation {cid}"
+
+# skill_homes includes ~/.gemini/config/skills when present
+ghome = os.path.join(S, "fake-home")
+os.makedirs(os.path.join(ghome, ".gemini", "config", "skills"), exist_ok=True)
+old_home, old_sh = os.environ.get("HOME"), os.environ.pop("SHOAL_SKILL_HOMES", None)
+os.environ["HOME"] = ghome
+try:
+    homes = config.skill_homes()
+    assert any(h.endswith("/.gemini/config/skills") for h in homes), homes
+finally:
+    if old_home is not None:
+        os.environ["HOME"] = old_home
+    if old_sh is not None:
+        os.environ["SHOAL_SKILL_HOMES"] = old_sh
+be.prune(cid)
+print("backends/briefs/watch ok")
+PY
 echo "SELFTEST AGY OK ($S)"
