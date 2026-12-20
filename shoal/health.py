@@ -2927,6 +2927,65 @@ def beat_spend(spec: ShoalSpec) -> dict:
     return {"spend": got} if got else {}
 
 
+def spend_check(spec, led, view, day: datetime.date) -> str:
+    """One host/day note to an operator seat, after a completed daily snapshot. Notes do not wake the seat."""
+    import context_cost
+    import spend_trend
+    import worker
+    from ledger import Ledger
+
+    if not health_cfg(spec).get("spend_check", True):
+        return ""
+    snapshot = context_cost.snapshot_path(day)
+    checked = snapshot + ".checked"
+    if not os.path.isfile(snapshot) or os.path.exists(checked):
+        return ""
+    seats = page_seat_list(view)
+    if not seats:
+        return ""
+    host = config.server() or os.uname().nodename
+    day_text = day.isoformat()
+    with open(checked + ".lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ""
+        if os.path.exists(checked):
+            return ""
+        trend = spend_trend.trend(last=day, host=host)
+        groups = {**context_cost.specs(), spec.sid: spec}
+        alerts = []
+        for role in trend["roles"]:
+            group = groups.get(role["shoal"])
+            if (role["day"] != day_text or group is None or group.retired_utc
+                    or not health_cfg(group).get("spend_check", True)):
+                continue
+            pct = health_cfg(group).get("spend_creep_pct", spend_trend.CREEP_PCT)
+            try:
+                pct = max(0.0, float(pct))
+            except (ValueError, TypeError):
+                pct = spend_trend.CREEP_PCT
+            detail = spend_trend.alert(role, pct)
+            if detail:
+                alerts.append(detail)
+        result = ""
+        if alerts:
+            seat = seats[0]
+            # A different shoal may take the host lock after the first writer appended but before it marked the day.
+            journals = (led if s.sid == spec.sid else Ledger(s.sid, root=s.ledger_dir, sync=False)
+                        for s in groups.values())
+            sent = any(e.get("spend_day") == day_text and e.get("spend_host") == host
+                       and e.get("by") == SYSTEM_WRITER for journal in journals for e in journal.events(reload=True))
+            if not sent:
+                led.append(SYSTEM_WRITER, "msg", to=f"ext:{seat['label']}", kind="note",
+                           text=f"Spend check for {host}, {day_text} UTC (latest vs earlier daily median)\n"
+                                + "\n".join(alerts), spend_day=day_text, spend_host=host)
+            result = f"note to seat {worker.seat_name(seat, config.server())}"
+        with open(checked, "a"):
+            pass
+        return result
+
+
 def maintenance_window(led, server: str) -> dict | None:
     """The active maintenance window for `server` (maintenance.py): a planned reboot or test there is not a silence."""
     try:
@@ -3065,15 +3124,21 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
         conds += grant_idle(spec, view, state)
     except Exception as exc:  # noqa: BLE001 - a pool read never breaks a health run
         acts.append(("health", "grant-idle", f"skipped ({str(exc)[:80]})"))
-    if not dry_run and is_local_any(spec) and health_cfg(spec).get("context_snapshot", True):
+    if not dry_run and is_local_any(spec):
+        day = (utcnow() - datetime.timedelta(days=1)).date()
         try:
             # one context-cost snapshot per host per UTC day (context_cost.py): the first run after midnight writes it
             import context_cost
-            p_ = context_cost.write_snapshot()
+            p_ = context_cost.write_snapshot(day, spec=spec) if health_cfg(spec).get("context_snapshot", True) else ""
             if p_:
                 acts.append(("health", "context snapshot", p_))
         except Exception as exc:  # noqa: BLE001 - a snapshot never breaks a health run
             acts.append(("health", "context snapshot", f"skipped ({str(exc)[:80]})"))
+        try:
+            if note := spend_check(spec, led, view, day):
+                acts.append(("health", "spend-check", note))
+        except Exception as exc:  # noqa: BLE001 - spend analysis never breaks a health run
+            acts.append(("health", "spend-check", f"skipped ({str(exc)[:80]})"))
     try:
         stale_worker_upkeep(spec, acts, dry_run, state)
     except Exception as exc:  # noqa: BLE001 - upkeep never breaks a health run

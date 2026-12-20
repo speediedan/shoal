@@ -3,6 +3,7 @@
 
     shoal context-report [--days N] [--json] [--all]      # this host's Claude sessions over the last N days (default 1)
     shoal context-report --snapshot                       # write today's snapshot for yesterday, if not written yet
+    shoal context-report --trend [--days N] [--json]       # saved host days and role baselines (default 8 days)
     shoal context-report --handovers [--days N] [--json]  # handovers that happened, from `handover` telemetry: cost each
 
 Every Claude call records its usage: cache reads, cache writes (split by TTL; Claude Code uses the 1 h cache), uncached
@@ -687,8 +688,18 @@ def render_handovers(doc: dict) -> str:
 
 
 def cmd_context_report(a) -> int:
+    days = a.days if a.days is not None else 1.0
+    if getattr(a, "trend", False):
+        import spend_trend
+        days = a.days if a.days is not None else spend_trend.DAYS
+        if not (1 <= days <= dt.date.today().toordinal() - 1 and days == int(days)):
+            print("context-report: --trend needs a positive whole number of days")
+            return 2
+        doc = spend_trend.trend(int(days))
+        print(json.dumps(doc) if a.json else spend_trend.render(doc))
+        return 0
     if getattr(a, "handovers", False):
-        doc = handovers(a.days)
+        doc = handovers(days)
         print(json.dumps(doc) if a.json else render_handovers(doc))
         return 0
     if a.snapshot:
@@ -700,19 +711,21 @@ def cmd_context_report(a) -> int:
     except ValueError:
         print(f"context-report: --limits takes thousands of tokens, comma separated (got {a.limits!r})")
         return 2
-    doc = report(a.days, everything=a.all, limits=limits)
+    doc = report(days, everything=a.all, limits=limits)
     print(json.dumps(doc) if a.json else render(doc))
     return 0
 
 
 def add_parser(sub) -> None:
     p = sub.add_parser("context-report", help="Claude context cost per session from transcripts: warm vs cold, payback (read-only)")
-    p.add_argument("--days", type=float, default=1.0)
+    p.add_argument("--days", type=float, help="days to report (default 1, or 8 for --trend)")
     p.add_argument("--json", action="store_true")
     p.add_argument("--all", action="store_true", help="include sessions with fewer than 3 calls in the window")
-    p.add_argument("--snapshot", action="store_true", help="write yesterday's per-host snapshot (if not written yet)")
-    p.add_argument("--handovers", action="store_true",
-                   help="handovers that happened (handover telemetry, every shoal): phases, latencies, measured cost")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--snapshot", action="store_true", help="write yesterday's per-host snapshot (if not written yet)")
+    mode.add_argument("--handovers", action="store_true",
+                      help="handovers that happened (handover telemetry, every shoal): phases, latencies, measured cost")
+    mode.add_argument("--trend", action="store_true", help="daily spend and role baselines from the saved snapshots")
     p.add_argument("--limits", default=",".join(f"{k:g}" for k in LIMITS_K),
                    help="candidate handover limits to replay, in thousands of tokens (default 300,400,500)")
     p.set_defaults(func=cmd_context_report)

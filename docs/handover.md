@@ -256,6 +256,21 @@ local chat store. Where there is no
 usable per-call record in the window, the session is listed as **not measured**. Native counts are labeled as raw
 tokens. Claude's rates use its cost weights.
 
+`shoal context-report --trend [--days 8] [--json]` reads completed snapshots from the local data root and shows each
+host and day's M per hour, calls per hour, k per call, median first context and tool shares by harness. An active
+session-hour is a UTC hour with a measured call in that session. The report sums these hours across sessions.
+It shows each role on the latest snapshot day for its host beside its earlier daily median. V2 contributes call rates
+and costs. Fresh context and tool shares are available from v3 when measured.
+
+After yesterday's snapshot, `features.health.spend_check` (default on) checks each role against the median of the
+previous seven calendar days. Each metric needs three measured baseline days. A note is due if k per call, first
+context, or a SHOAL coordination share increases by more than `features.health.spend_creep_pct` (default 25%), or
+M per hour rises by more than 50%. The coordination shares cover `next`, `queue`, `msg`, `show`, `claim`, `release`
+and `job`/`pool`. A positive share after a measured zero median counts as an increase. The note says **more work**
+if calls per active hour rose and cost per call stayed within the configured percentage of its median. Otherwise it
+says **dearer work**. All crossings fit in one host-day note to the first operator seat, read when the seat next checks
+its mail.
+
 Two regimes were measured (2026-10-22):
 - **A busy interactive session** pays 70 to 80% of its cost in warm reads, a tenth of its context on every call. A handover
   at 850k repays after about 8 calls.
