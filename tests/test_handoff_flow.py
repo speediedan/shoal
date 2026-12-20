@@ -581,6 +581,7 @@ class HandoffTests(unittest.TestCase):
                                         self._gen(3, "sess-3", seq=3)], seq=3)
         seq_specs = [s1, s1, s2, s2, s2, s3]
         state = {"i": 0, "requests": 0, "ready": False, "handed": False}
+        self.doc.write_text(self.doc.read_text().replace("Last updated: 20", "Last updated: 19", 1))  # older than any request
 
         def load(_path):
             idx = min(state["i"], len(seq_specs) - 1)
@@ -595,7 +596,8 @@ class HandoffTests(unittest.TestCase):
         def request(argv):
             state["requests"] += 1
             if state["requests"] == 2:
-                state["i"] = 4  # sess-2 answers the second request
+                state["i"] = 4  # sess-2 answers the second request, with its start doc refreshed
+                self.write_doc("sess-2")
                 state["ready"] = True
             return 0
 
