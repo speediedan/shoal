@@ -1064,4 +1064,5 @@ finally:
         os.environ["HERDR_APP_HOME"] = old_herdr
 print("step 4 integrations ok")
 PY
+python3 "$TESTD/test_agy_mcp_switch.py" || fail "on-demand MCP server switching for Google roles (tests/test_agy_mcp_switch.py)"
 echo "SELFTEST AGY OK ($S)"

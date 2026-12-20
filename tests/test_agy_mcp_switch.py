@@ -406,5 +406,51 @@ class GoogleMcpCliTest(AgyMcpBase):
         self.assertFalse(_read_on(self.cfg)["sheets"])
 
 
+class StartRunSyncTest(AgyMcpBase):
+    def setUp(self):
+        super().setUp()
+        import agy_harness
+        import agy_mcp
+        self.agy_harness = agy_harness
+        self.agy_mcp = agy_mcp
+        self.ws = os.path.join(self.tmp, "ws")
+        os.makedirs(self.ws)
+
+    def test_start_run_syncs_before_spawn_and_still_starts_on_failure(self):
+        # Start with sheets ON in config and an expired hold
+        _write_cfg(self.home, {
+            "sheets": {"url": "https://sheets.example/mcp", "disabled": False},
+            "personal": {"url": "https://personal.example/mcp", "disabled": False},
+        })
+        spawned = []
+
+        def fake_spawn(argv, **kw):
+            # By the time spawn_detached is called, expired hold must already be switched off
+            spawned.append(_read_on(self.cfg)["sheets"])
+            for fd in kw.get("pass_fds") or ():
+                pass
+
+        with patch.object(config, "file_values", lambda: {"agy_mcp": {"managed": ["sheets"]}}), \
+                patch("backends.spawn_detached", side_effect=fake_spawn):
+            self.agy_mcp.set_holds("s1", "r1", {"sheets": "2020-01-01T00:00:00Z"}, "")
+            key = self.agy_harness.start_run("11111111-1111-4111-8111-111111111111", self.ws, "hello")
+            self.assertEqual(key, "11111111-1111-4111-8111-111111111111")
+        self.assertEqual(spawned, [False], "expired hold must be disabled before spawn")
+        self.assertFalse(_read_on(self.cfg)["sheets"])
+        self.assertTrue(_read_on(self.cfg)["personal"])
+
+        # Failing fake agy still warns and lets the turn start
+        spawned.clear()
+        with patch.object(config, "file_values", lambda: {"agy_mcp": {"managed": ["sheets"]}}), \
+                patch.dict(os.environ, {"FAKE_AGY_FAIL": "1"}), \
+                patch("backends.spawn_detached", side_effect=fake_spawn):
+            self.agy_mcp.set_holds("s1", "r1", {"sheets": "2999-01-01T00:00:00Z"}, "")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.agy_harness.start_run("11111111-1111-4111-8111-111111111111", self.ws, "hello")
+        self.assertEqual(len(spawned), 1, "turn must still start when sync fails")
+        self.assertIn("fake agy failed", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

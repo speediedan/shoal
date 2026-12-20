@@ -2107,7 +2107,9 @@ calls `agy mcp enable` or `agy mcp disable` (with that account's `turn_env`) onl
 JSON file differs. It never raises: any failure prints a one-line warning to stderr. No restart is ever requested for a
 Google role because every turn is a new `agy` process. `shoal mcp add|drop` writes the same `mcp-servers` ledger event
 and, for a local role, calls `set_holds` and `sync` at once (for a remote role, the switch follows at its next launch);
-launching a Google role refreshes its entry from the ledger via `mcp_servers.at_launch` and syncs.
+launching a Google role refreshes its entry from the ledger via `mcp_servers.at_launch` and syncs, and
+`agy_harness.start_run` calls `agy_mcp.sync()` (file only, no ledger read) before spawning every turn so lapsed holds go
+off before the next process starts.
 
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on
