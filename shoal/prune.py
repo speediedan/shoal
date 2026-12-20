@@ -573,8 +573,9 @@ def google_candidates(w: World, min_age: float, sizes: bool = True) -> tuple[int
         kind, sid, slug, seq = w.origin("", (cid,))
         if not kind:
             continue
+        conv_paths = list(r.get("conv_paths") or ([p for p in (r.get("db_path"), r.get("pb_path")) if p]))
         c = Cand("google", cid, name=f"{slug}-r{seq}" if seq else cid[:12], kind=kind, sid=sid, slug=slug, seq=seq,
-                 ids=(cid,), path=r.get("brain_dir") or r.get("pb_path") or "")
+                 ids=(cid,), path=r.get("brain_dir") or (conv_paths[0] if conv_paths else ""))
         if not w.wanted(c):
             continue
         c.age_s = now - r["mtime"] if r.get("mtime") else None
@@ -584,11 +585,11 @@ def google_candidates(w: World, min_age: float, sizes: bool = True) -> tuple[int
         c.reason = c.reason or f"idle {_age(c.age_s)}"
         if sizes:
             total = du(r["brain_dir"]) if r.get("brain_dir") else 0
-            try:
-                if r.get("pb_path"):
-                    total += os.path.getsize(r["pb_path"])
-            except OSError:
-                pass
+            for cp in conv_paths:
+                try:
+                    total += os.path.getsize(cp)
+                except OSError:
+                    pass
             c.nbytes = total
         out.append(c)
     return len(rows), out

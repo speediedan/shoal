@@ -70,6 +70,7 @@ HEADLESS_DENIED_RE = re.compile(
 )
 PRINT_FLAGS = ("-p", "--print", "--prompt")
 CONV_FLAGS = ("--conversation", "-r", "--resume")
+CONV_EXTS = (".db", ".pb")
 
 
 def state_root() -> str:
@@ -132,7 +133,7 @@ def conversation_account(session: str) -> str | None:
         return None
     for acct, root in agy_homes():
         if (os.path.isdir(os.path.join(root, "brain", session))
-                or os.path.isfile(os.path.join(root, "conversations", f"{session}.pb"))):
+                or any(os.path.isfile(os.path.join(root, "conversations", f"{session}{ext}")) for ext in CONV_EXTS)):
             return acct
     return None
 
@@ -711,7 +712,8 @@ def cmd_agy_tail(a) -> int:
 
 def list_conversations() -> list[dict]:
     """Saved conversations discovered on disk across every Google account's data dir (no CLI invocation):
-    [{id, account, brain_dir, pb_path, transcript, mtime}]."""
+    [{id, account, brain_dir, conv_paths, db_path, pb_path, transcript, mtime}]. Accepts both `.db` (current
+    CLI) and legacy `.pb` files under `conversations/`."""
     out: list[dict] = []
     seen: set[str] = set()
     for acct, root in agy_homes():
@@ -728,8 +730,10 @@ def list_conversations() -> list[dict]:
         if os.path.isdir(croot):
             try:
                 for name in os.listdir(croot):
-                    if name.endswith(".pb") and UUID_RE.fullmatch(name[:-3]):
-                        ids.add(name[:-3])
+                    for ext in CONV_EXTS:
+                        if name.endswith(ext) and UUID_RE.fullmatch(name[:-len(ext)]):
+                            ids.add(name[:-len(ext)])
+                            break
             except OSError:
                 pass
         for cid in sorted(ids):
@@ -737,10 +741,12 @@ def list_conversations() -> list[dict]:
                 continue
             seen.add(cid)
             bdir = os.path.join(broot, cid)
+            db = os.path.join(croot, f"{cid}.db")
             pb = os.path.join(croot, f"{cid}.pb")
+            conv_paths = [p for p in (db, pb) if os.path.isfile(p)]
             tr = os.path.join(bdir, ".system_generated", "logs", "transcript.jsonl")
             mtimes = []
-            for p in (tr, bdir, pb):
+            for p in (tr, bdir, *conv_paths):
                 try:
                     mtimes.append(os.path.getmtime(p))
                 except OSError:
@@ -749,6 +755,8 @@ def list_conversations() -> list[dict]:
                 "id": cid,
                 "account": acct,
                 "brain_dir": bdir if os.path.isdir(bdir) else "",
+                "conv_paths": conv_paths,
+                "db_path": db if os.path.isfile(db) else "",
                 "pb_path": pb if os.path.isfile(pb) else "",
                 "transcript": tr if os.path.isfile(tr) else "",
                 "mtime": max(mtimes) if mtimes else 0.0,

@@ -76,9 +76,10 @@ if a[:2] == ["usage", "--json"]:
 if a[:2] == ["conversations", "clean"]:
     cid = a[-1]
     shutil.rmtree(os.path.join(data_dir, "brain", cid), ignore_errors=True)
-    pb = os.path.join(data_dir, "conversations", f"{cid}.pb")
-    if os.path.exists(pb):
-        os.unlink(pb)
+    for ext in (".db", ".pb"):
+        cp = os.path.join(data_dir, "conversations", f"{cid}{ext}")
+        if os.path.exists(cp):
+            os.unlink(cp)
     print(f"cleaned {cid}")
     sys.exit(0)
 
@@ -164,7 +165,7 @@ cr = int(os.environ.get("FAKE_AGY_CR", "13600"))
 logs_dir = os.path.join(data_dir, "brain", cid, ".system_generated", "logs")
 os.makedirs(logs_dir, exist_ok=True)
 os.makedirs(os.path.join(data_dir, "conversations"), exist_ok=True)
-open(os.path.join(data_dir, "conversations", f"{cid}.pb"), "ab").write(b"pb")
+open(os.path.join(data_dir, "conversations", f"{cid}.db"), "ab").write(b"db")
 with open(os.path.join(logs_dir, "transcript.jsonl"), "a") as tf:
     tf.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
                          "created_at": "2026-12-20T02:00:00Z", "content": prompt}) + "\n")
@@ -681,18 +682,43 @@ assert reconcile.transcript("google", cid) == tr
 since = datetime.datetime(2026, 12, 20, 2, 1, 0, tzinfo=datetime.timezone.utc)
 assert reconcile.tool_calls_since("google", tr, since) == 2
 
-# Prune candidate discovery
+# Prune candidate discovery: both legacy .pb and current .db conversation files (including .db without brain/ dir)
+cid_db = "33333333-3333-4333-8333-333333333333"
+db_file = os.path.join(S, "agy-data", "conversations", f"{cid_db}.db")
+open(db_file, "wb").write(b"d" * 4096)
 old = time.time() - 200000
 os.utime(tr, (old, old))
 os.utime(os.path.join(S, "agy-data", "brain", cid), (old, old))
 os.utime(os.path.join(S, "agy-data", "conversations", f"{cid}.pb"), (old, old))
+os.utime(db_file, (old, old))
+# Also check conversation_account finds a .db-only conversation in a declared second Google account
+cid_acct_db = "44444444-4444-4444-8444-444444444444"
+g2_conv = os.path.join(S, "g2-db-home", ".gemini", "antigravity-cli", "conversations")
+os.makedirs(g2_conv, exist_ok=True)
+open(os.path.join(g2_conv, f"{cid_acct_db}.db"), "wb").write(b"x" * 1024)
+db_cfg = os.path.join(S, "db-acct.toml")
+open(db_cfg, "w").write(f'[accounts.google-2]\nprovider = "google"\nenv = {{ HOME = "{S}/g2-db-home" }}\n')
+old_cfg = os.environ.get("SHOAL_CONFIG")
+os.environ["SHOAL_CONFIG"] = db_cfg
+try:
+    assert agy.conversation_account(cid_acct_db) == "google-2", agy.conversation_account(cid_acct_db)
+    assert agy.conversation_account(cid) == "", agy.conversation_account(cid)
+    listed_ids = {r["id"]: r for r in agy.list_conversations()}
+    assert cid in listed_ids and cid_db in listed_ids and cid_acct_db in listed_ids, listed_ids.keys()
+    assert listed_ids[cid_db]["db_path"] == db_file and listed_ids[cid]["pb_path"].endswith(".pb")
+finally:
+    os.environ["SHOAL_CONFIG"] = old_cfg
 w = prune.World.__new__(prune.World)
-w.origin = lambda name, ids: ("role", "s4", "g1", 1) if cid in ids else ("", "", "", 0)
+w.origin = lambda name, ids: ("role", "s4", "g1", 1) if any(x in (cid, cid_db) for x in ids) else ("", "", "", 0)
 w.wanted = lambda c: True
 w.protected = lambda ids, name: ""
 w.bound_to = lambda ids: 0
 listed, cands = prune.google_candidates(w, min_age=3600)
-assert listed >= 1 and any(c.session == cid and c.verdict == "prune" for c in cands), (listed, cands)
+by_id = {c.session: c for c in cands}
+assert listed >= 2 and cid in by_id and cid_db in by_id, (listed, by_id)
+assert by_id[cid].verdict == "prune" and by_id[cid_db].verdict == "prune"
+assert by_id[cid_db].nbytes == 4096, f"expected .db size 4096, got {by_id[cid_db].nbytes}"
+assert by_id[cid].nbytes >= len(b"pbdata") + os.path.getsize(tr), by_id[cid].nbytes
 print("step 4 integrations ok")
 PY
 echo "SELFTEST AGY OK ($S)"

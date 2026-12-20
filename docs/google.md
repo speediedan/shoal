@@ -92,7 +92,7 @@ no tokens, and shoal runs the role's persistent watcher (`ledger-watch --wake ex
   to `~/.gemini/config/skills` when that directory exists.
 - **Global rules:** `~/.gemini/AGENTS.md` (files over 24,000 bytes are truncated by the CLI with a marker).
 - **Pruning (`shoal prune-incarnations --harness google`):** discovers saved conversations from `brain/<uuid>` and
-  `conversations/<uuid>.pb`, refuses while the turn lock or an interactive client (`agy --conversation <id>`, `-r`,
+  `conversations/<uuid>.db` (plus legacy `.pb`), refuses while the turn lock or an interactive client (`agy --conversation <id>`, `-r`,
   `--resume`) holds the conversation, and deletes through `agy conversations clean --yes <id>` (Antigravity has no
   archive API, so `prune` always purges, as for Claude).
 - **Interactive observation and detach:** `shoal agy-tail --session <id>` follows `run.jsonl` read-only without taking
