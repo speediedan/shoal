@@ -67,7 +67,7 @@ to match against), so a group can work from other trackers or a plain file.
 | host config | `shoal/config.py`, `config/host.toml` | always | every host-specific value (section 8) |
 | spec | `shoals/<id>/shoal.json` in the ledger repository (`shoal/roles.py`, `shoal/layout.py`) | always | roles, sources, repos, `features`, generation history |
 | ledger | `shoals/<id>/ledger/<writer>.jsonl` (`shoal/ledger.py`, `shoal/ledger_cli.py`) | always | all traffic between roles; one writer per file |
-| capability record | `shoal/capability.py` (`capability record`, `capability show`, `capability value`) | always (`features.capabilities` names the assessor and kinds) | sampled checks of each model's work as `capability` ledger events (with optional session cost from `--since`/`--until`), the state each (model, effort, task kind) has reached, and task cost/value across every group in the ledger repository (section 5) |
+| capability record | `shoal/capability.py` (`capability record`, `capability show`, `capability value`, `capability cost`) | always (`features.capabilities` names the assessor and kinds) | sampled checks of each model's work as `capability` ledger events (with optional session cost from `--since`/`--until`, read locally or from the subject's host via `capability cost`), the state each (model, effort, task kind) has reached, and task cost/value across every group in the ledger repository (section 5) |
 | role start doc | each role's `plan_state.md` | always | mission, current state, next steps, `grants-needed`, a `Last updated` stamp, a short header (the contract: [`start-doc.md`](start-doc.md); `shoal doc-check`, `shoal doc-head`); contract v2's advisory warnings (incarnation tags older than the previous incarnation, a dead monitor pid or a finished `job:` monitor, the live-doc budget `[tiers] doc_max_bytes`) |
 | doc-trim | `shoal/doctrim.py` (`doc-trim`) | every relaunch of a role (`shoal/tidy.py`); on demand | deterministic, no model: moves a start doc's incarnation blocks older than the previous incarnation to its companion log between `doc-trim begin/end` markers, one pointer line per moved span; never the header, a fixed section or a section's own heading (opt-in `--bullets`: also a fixed section's old list items, never from mission or grants-needed, never a section's only item, in decisions only those marked superseded or retired; each kept one listed with its reason); the pointers and the log restore the original byte for byte ([`start-doc.md`](start-doc.md)) |
 | RUNNING block | `shoal/runblock.py` (`doc-check --refresh-running`) | on demand (the role's checkpoint) | rewrites only the lines between a start doc's `shoal:running` markers from the role's job records (unit state here, or the cached remote read with a 5 s timeout, in parallel), its ledger watcher sidecar and liveness, and its pool reservations (here and each pool host's probe, same timeout); `--create-running` adds the block under the doc's Running heading or as a new `## Running` section; doc-trim never moves it ([`start-doc.md`](start-doc.md)) |
@@ -618,10 +618,13 @@ with the model, where any later group that places it can read it. Design and alt
   with it. With `--since` (and optional `--until`, default now) and `--subject`, `shoal` reads that role's local
   sessions through the same spend readers (`spend_usage.role_usage`) across every provider (Claude, Codex, Muse,
   OpenCode, Google) and attaches `cost` (`new`, `cached`, `output`, `calls`, `minutes`, `since`, `until`, `account`,
-  plus optional `w1h` and `w5m` for Claude cache writes). When the window has no measured call or the role lives on
-  another host, the event is recorded without `cost` and the command says so. Without `--since`, the event is
-  unchanged; old ledger readers ignore the extra field. `--dry-run` prints the record, cost note and state it would
-  leave.
+  plus optional `w1h` and `w5m` for Claude cache writes). When `--subject` lives on another host, `record` runs
+  `shoal capability cost --shoal <id> --subject <role> --since <UTC> --until <UTC> --json` there through
+  `pool_reserve._remote` (same route config, quoting and `subscription_usage.PEER_TIMEOUT_S` timeout as other peer
+  reads), returning `role_usage` plus `account`. When the window has no measured call, the host has no route, times
+  out, or runs an older version without `cost`, the event is recorded without `cost` and the command says why. Without
+  `--since`, the event is unchanged; old ledger readers ignore the extra field. `--dry-run` prints the record, cost note
+  and state it would leave.
 - **Who writes.** Only `user` or the group's assessor (`features.capabilities.assessor`, a role slug, or a list
   of them so that a former assessor's records still count), and never on its own work (`--subject` equal to
   `--by`). Inside a role's session, only the assessor's session may record. The verb refuses the rest, and
@@ -644,7 +647,10 @@ with the model, where any later group that places it can read it. Design and alt
 - **Shared by reading.** `shoal capability show [--model <m>] [--task <kind>] [--json]` reads the `capability`
   events of every group under `shoals/` in the ledger clone, each group's lines checked against that group's
   own spec, and prints one row per model, effort and task kind: samples, clean, faults, the current clean
-  streak, the last fault (time and note) and the state. Without `--shoal` it applies the defaults; `--shoal
+  streak, the last fault (time and note) and the state. `capability.key_of` drops an `effort` that the model id
+  already ends in (for example, `gemini-helium-high` with `effort=high`), so records written with and without
+  `--effort` share one row in both `show` and `value`; models whose id does not end in the effort are unchanged.
+  Without `--shoal` it applies the defaults; `--shoal
   <id>` shows only that group's records under its K and M, and `--all-groups` with it applies that group's
   K and M to every group's records (the view the group would act on).
 - **Cost and value.** `shoal capability value [--task <kind>] [--model <m>] [--json]` groups the honoured events by
