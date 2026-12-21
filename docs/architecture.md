@@ -698,6 +698,10 @@ settings and counts.
   2. `shoal capability note --area <word> --result good|fault --note "<short>" [--by <who>] [--shoal <id>]`, for a
      rater role, `user`, or an operator seat (`ext:<label>`), recording free observations about shoal itself (keeps
      the last 50).
+- **Visibility.** When enabled, the brief of a role whose current `(model, effort)` is a rater gets one short line
+  naming `shoal capability rate` and `shoal capability note` (`capability_board.brief_line`); other roles get
+  nothing. The daily spend check note mailed to the operator seat (`health.spend_check`) appends the board (if
+  enabled) and a three-line messaging summary, and saves the messaging summary to `capability/shoal.json`.
 
 ## 6. Watchers and where work runs
 

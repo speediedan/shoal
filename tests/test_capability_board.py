@@ -421,5 +421,82 @@ class MessagingReportAndNotesTest(unittest.TestCase):
         self.assertEqual(len(cb.read_shoal(self.root)["messaging"]), 14)
 
 
+class BriefAndSpendNoteTest(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp(dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.remote, self.root = make_repo_with_remote(self.base)
+        self.rater = Role(slug="rater", ecosystem="claude", title="rater", doc="/x/r.md", fill="assigned",
+                          model="model-a", effort="high", session="sess-rater")
+        self.worker = Role(slug="worker", ecosystem="codex", title="worker", doc="/x/w.md", fill="assigned",
+                           model="model-b", effort="medium", session="sess-worker")
+        self.spec, self.sp = make_spec(self.root, "g1", [self.rater, self.worker])
+
+    def test_brief_line_only_for_rater_role_when_enabled(self):
+        import briefs
+        # Disabled: neither role gets the line
+        self.assertNotIn("capability rate", briefs.brief_for(self.rater, self.spec))
+        self.assertNotIn("capability rate", briefs.brief_for(self.worker, self.spec))
+
+        # Enabled: only rater role gets the single short line
+        rc, out = run_cli("capability", "enable", "--ledger-dir", self.root, "--raters", "model-a@high", "--no-sync")
+        self.assertEqual(rc, 0, out)
+        rb = briefs.brief_for(self.rater, self.spec)
+        wb = briefs.brief_for(self.worker, self.spec)
+        self.assertIn("capability rate", rb)
+        self.assertIn("capability note", rb)
+        self.assertNotIn("capability rate", wb)
+        self.assertNotIn("capability note", wb)
+        # Verify it is a single line
+        cap_lines = [ln for ln in rb.splitlines() if ln.startswith("CAPABILITY:")]
+        self.assertEqual(len(cap_lines), 1)
+
+    def test_spend_check_appends_board_and_messaging_summary_and_saves(self):
+        import config
+        import context_cost
+        import health
+        from ledger import Ledger, View
+
+        day = dt.date(2026, 12, 19)
+        led = Ledger("g1", root=self.root, sync=False)
+        led.init()
+        # Enable board and record one rating
+        rc, out = run_cli("capability", "enable", "--ledger-dir", self.root, "--raters", "model-a@high", "--no-sync")
+        self.assertEqual(rc, 0, out)
+        rc, out = run_cli("capability", "rate", "--shoal", "g1", "--spec", self.sp, "--ledger-dir", self.root,
+                          "--subject", "worker", "--task", "build", "--result", "clean", "--by", "rater", "--no-sync")
+        self.assertEqual(rc, 0, out)
+
+        # Create a synthetic spend snapshot triggering an alert
+        data_root = os.path.join(self.base, "dr")
+        with (patch.object(config, "data_root", return_value=data_root),
+              patch.object(context_cost, "specs", return_value={"g1": self.spec}),
+              patch.object(config, "server", return_value="host-a"),
+              patch.object(config, "operator_seats", return_value=["ops"])):
+            for offset, spend in ((3, 100_000), (2, 100_000), (1, 100_000), (0, 250_000)):
+                d = day - dt.timedelta(days=offset)
+                by_tool = dict.fromkeys((label for label, *_ in context_cost.TOOL_CLASSES), 0)
+                by_tool.update({"other": 0.9, "shoal next": 0.1})
+                row = {"id": self.worker.session, "name": "worker@g1", "kind": "role", "calls": 10,
+                       "active_hours": 2, "cost_eq_m": 0.1, "shoal": "g1", "slug": "worker",
+                       "spend_tokens": spend, "by_tool": by_tool, "first_ctx_k": 20, "one_tool_share": 0.5}
+                p = Path(context_cost.snapshot_path(d))
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps({"v": 3, "host": "host-a", "sessions": [row]}))
+            res = health.spend_check(self.spec, led, View(led, self.spec), day)
+        self.assertIn("ops", res)
+        notes = [e for e in led.events(reload=True) if e.get("spend_day") == day.isoformat()]
+        self.assertEqual(len(notes), 1)
+        text = notes[0]["text"]
+        self.assertIn("Spend check for host-a", text)
+        self.assertIn("capability board", text)
+        self.assertIn("model-b@medium", text)
+        self.assertIn("Messaging (last 72h", text)
+        self.assertIn("Latency p50/p90:", text)
+        self.assertIn("Peer waits:", text)
+        sdoc = cb.read_shoal(self.root)
+        self.assertEqual(len(sdoc["messaging"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

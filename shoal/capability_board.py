@@ -373,6 +373,27 @@ def board_rows(doc: dict, now: dt.datetime | None = None) -> dict:
     return {"enabled": True, "settings": st, "providers": providers}
 
 
+def brief_line(role, spec) -> str:
+    """One short brief line for a rater role when the user-level capability board is enabled; '' otherwise."""
+    if role is None or spec is None:
+        return ""
+    root = getattr(spec, "ledger_dir", "") or config.ledger_dir()
+    if not root:
+        return ""
+    doc = read_models(root)
+    if not is_enabled(doc):
+        return ""
+    key = role_model_key(role)
+    if not key or key not in settings_of(doc)["raters"]:
+        return ""
+    cli = config.cli()
+    return (f"\n\nCAPABILITY: your model ({key}) is a rater: rate others' results you read with "
+            f"`{cli} capability rate --shoal {spec.sid} --by {role.slug} --subject <role> "
+            f"--task <kind> --result clean|fault --note \"<short>\"`, and note shoal faults with "
+            f"`{cli} capability note --area <word> --result good|fault --note \"<short>\" "
+            f"--by {role.slug} --shoal {spec.sid}`.")
+
+
 def format_board(doc: dict, now: dt.datetime | None = None) -> str:
     """Compact per-provider text tables suitable for CLI output, briefs, or the daily spend note."""
     view = board_rows(doc, now=now)

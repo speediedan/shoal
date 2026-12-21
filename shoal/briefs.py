@@ -231,6 +231,11 @@ def brief_for(role: Role, spec: ShoalSpec) -> str:
         body += mcp_servers.brief_line(role, spec.sid)
     except Exception:  # noqa: BLE001 - a brief never fails on it
         pass
+    try:
+        import capability_board
+        body += capability_board.brief_line(role, spec)
+    except Exception:  # noqa: BLE001 - a brief never fails on it
+        pass
     return body + launch_config(role) + grants_block(role, spec) + note_block(role)
 
 
