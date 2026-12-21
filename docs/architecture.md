@@ -2165,7 +2165,8 @@ printed. Commands accept either a spreadsheet id or a `docs.google.com` URL: `in
 `--dry-run` (after reading and checking emptiness on `update`) and refuse rows wider than the target range allows.
 Every verified write logs one `sheets-write` system event in the caller's group ledger (`--shoal`/`--slug`, defaulting
 to `$SHOAL_ID`/`$SHOAL_SLUG`, or `--by` for the operator) carrying the spreadsheet id, title, range, row and column
-counts, and who wrote it; no cell contents are recorded.
+counts, and who wrote it; no cell contents are recorded. When `[sheets]` is configured on a host, `briefs.brief_for`
+adds one short line to every role's brief directing sheet reads and writes through `shoal sheets`.
 
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on

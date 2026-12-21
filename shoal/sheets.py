@@ -459,6 +459,14 @@ def _format_cell(val) -> str:
     return str(val)
 
 
+def brief_line(role=None, sid: str = "") -> str:
+    """One short brief line when `[sheets]` is configured on this host; '' otherwise."""
+    if not config.sheets_configured():
+        return ""
+    return (f"\n\nSHEETS: read and write Google Sheets with `{config.cli()} sheets` "
+            f"(no confirmation form, works headless); prefer it to an MCP server for writes.")
+
+
 def _log_write(args, op: str, spreadsheet_id: str, title: str, written_range: str, row_count: int, col_count: int) -> int:
     sid = str(getattr(args, "sid", "") or "").strip()
     who = str(getattr(args, "by", "") or getattr(args, "slug", "") or "").strip()

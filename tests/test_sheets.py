@@ -618,6 +618,35 @@ class SheetsTestCase(unittest.TestCase):
         self.assertNotIn(secret_cell, raw_ledger)
         self.assertNotIn("ANOTHER_PRIVATE_CELL", raw_ledger)
 
+    def test_brief_line_only_when_configured(self):
+        from unittest.mock import patch
+        import briefs
+        import config
+        from roles import Role, ShoalSpec
+
+        spec = ShoalSpec(sid="alpha", incarnation=1, dir=str(self.root), ledger={"dir": str(self.root / "no-ledger")})
+        roles = [
+            Role(slug="a", title="A", ecosystem=eco, doc=str(self.root / "doc.md"), fill="self")
+            for eco in ("claude", "codex", "muse", "google", "opencode")
+        ]
+
+        with patch.dict(os.environ, {"SHOAL_CONFIG": str(self.host_toml), "SHOAL_DATA_ROOT": str(self.data_root)}):
+            self._write_host_config(configured=False)
+            config._CACHE.clear()
+            for role in roles:
+                b = briefs.brief_for(role, spec)
+                self.assertNotIn("SHEETS:", b, f"unexpected sheets line for {role.ecosystem} when unconfigured")
+
+            self._write_host_config(configured=True)
+            config._CACHE.clear()
+            for role in roles:
+                b = briefs.brief_for(role, spec)
+                lines = [ln for ln in b.splitlines() if ln.startswith("SHEETS:")]
+                self.assertEqual(len(lines), 1, f"expected one SHEETS line for {role.ecosystem}, got {lines}")
+                self.assertIn("sheets", lines[0])
+                self.assertIn("headless", lines[0])
+                self.assertIn("MCP", lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

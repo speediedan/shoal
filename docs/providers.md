@@ -86,7 +86,7 @@ How SHOAL starts a session, sends it a prompt and wakes it:
 
 When an exec-per-wake turn (Muse, Codex, Google) ends on a provider usage limit (`exec_harness.quota_hint`), the runner releases its turn lock and asks `shoal quota-fallback-check` in the background to run `health.py`'s quota fallback check for that role alone under the same lock and rules.
 
-For Google Antigravity, a hosted MCP server may require a person to confirm each write in a form (MCP form elicitation); a headless turn cannot answer one, so such writes fail in a role while reads work.
+For Google Antigravity, a hosted MCP server may require a person to confirm each write in a form (MCP form elicitation); a headless turn cannot answer one, so such writes fail in a role while reads work; `shoal sheets` calls the Sheets REST API directly and is the headless path for both reads and writes.
 
 ## Semantic matcher model routes
 
