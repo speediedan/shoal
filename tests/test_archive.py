@@ -556,7 +556,256 @@ rc, out = archive(f"{L9}/u_xyz.md", "--cross-owner", "rewrite", "--by", "lane", 
 assert rc == 1 and "--strict" in out["refused"], out
 rc, out = archive(f"{L9}/u_xyz.md", "--cross-owner", "rewrite", "--by", "lane", "--no-strict", "--dry-run")
 assert rc == 0, out
+# a unique partial path whose file name carries a date or time stamp (YYYYMMDD, YYYY-MM-DD, YYYYMMDDTHHMM[Z]) is
+# rewritten even under --strict; undated, embedded-digit, or non-unique partial paths are not
+for fname in ("note_20261220T1830Z.md", "note_20261220T1830.md", "note_2026-12-20.md", "note_20261220.md"):
+    write(f"{L9}/{fname}", f"{fname}\n")
+write(f"{L9}/id_12320261220456.md", "digits\n")
+write("proj/other/dated.md",
+      "A: lane9/note_20261220T1830Z.md\n"
+      "B: lane9/note_20261220T1830.md\n"
+      "C: lane9/note_2026-12-20.md\n"
+      "D: lane9/note_20261220.md\n"
+      "E: lane9/id_12320261220456.md\n")
+git("add", "-A")
+git("commit", "-q", "-m", "dated partial-path mentions")
+rc, out = archive(f"{L9}/id_12320261220456.md", "--cross-owner", "rewrite", "--strict", "--dry-run")
+assert rc == 1 and "--strict" in out["refused"] and "id_12320261220456.md" in out["refused"], out
+for fname in ("note_20261220T1830Z.md", "note_20261220T1830.md", "note_2026-12-20.md", "note_20261220.md"):
+    rc, out = archive(f"{L9}/{fname}", "--cross-owner", "rewrite", "--strict")
+    assert rc == 0 and out["ok"], (fname, out)
+dated_after = open(os.path.join(REPO, "proj/other/dated.md")).read()
+for fname in ("note_20261220T1830Z.md", "note_20261220T1830.md", "note_2026-12-20.md", "note_20261220.md"):
+    assert f"archive/{L9}/{fname}" in dated_after, (fname, dated_after)
+assert "lane9/id_12320261220456.md" in dated_after, dated_after
+# a non-unique dated partial path: refs leaves it unresolved (never rewritten), and archive's strict guard refuses it
+write(f"{L9}/dup_20261220.md", "dup1\n")
+write("proj/other_dup/lane9/dup_20261220.md", "dup2\n")
+write("proj/other/dup_ref.md", "See lane9/dup_20261220.md here.\n")
+git("add", "-A")
+git("commit", "-q", "-m", "non-unique dated partial path")
+assert not archive_mod._dated_unique_suffix(
+    {"form": "suffix", "written": "lane9/dup_20261220.md", "target": f"{L9}/dup_20261220.md"},
+    archive_mod.refs.Repo(REPO),
+)
+rc, out = archive(f"{L9}/dup_20261220.md", "--cross-owner", "rewrite", "--strict", "--dry-run")
+assert rc == 0 and not any("dup_ref.md" in s for s in out["steps"]), out
 print("strict ok")
+
+# --finish-staged: a leftover staged archive (rename or delete+add, byte-identical copy, matching manifest line(s))
+# is finished by path so later archives into that folder succeed; anything else staged under archive/ is left alone
+# and reported with exit 1
+L10 = "proj/design/lane10"
+write(f"{L10}/s1.md", "s1\n")
+write(f"{L10}/s2.md", "s2\n")
+write(f"{L10}/s3.md", "s3\n")
+write(f"{L10}/s4.md", "s4\n")
+write(f"{L10}/s5.md", "s5\n")
+git("add", "-A")
+git("commit", "-q", "-m", "staged archive base")
+# nothing staged under archive/: exit 0
+rc, out = archive("--finish-staged")
+assert rc == 0 and out["ok"] and out["finished"] == [] and out["left"] == [], out
+# case A: brand new manifest staged with delete + add of s1.md, plus an unrelated staged change outside archive/
+M10 = f"archive/{L10}/MANIFEST.jsonl"
+os.makedirs(os.path.join(REPO, f"archive/{L10}"), exist_ok=True)
+git("mv", f"{L10}/s1.md", f"archive/{L10}/s1.md")
+ev1 = {"archive_path": f"archive/{L10}/s1.md", "by": "sweep", "event": "archive", "path": f"{L10}/s1.md",
+       "reason": "marked _arc", "refs": {"history": 0, "rewritten": []}, "ts": "2026-12-20T00:00:00Z"}
+write(M10, json.dumps(ev1, sort_keys=True) + "\n")
+git("add", M10)
+write("proj/README.md", "staged outside archive\n")
+git("add", "proj/README.md")
+before = state()
+rc, out = archive("--finish-staged", "--dry-run")
+assert rc == 0 and out["dry_run"] and len(out["finished"]) == 1 and out["left"] == [], out
+assert state() == before, "dry-run must not commit"
+rc, out = archive("--finish-staged")
+assert rc == 0 and out["ok"] and len(out["finished"]) == 1 and out["left"] == [], out
+subj = git("log", "-1", "--format=%s").strip()
+assert subj == f"archive: {L10}/s1.md (marked _arc) (finishing an archive left staged)", subj
+committed = git("show", "--no-renames", "--name-only", "--format=", "HEAD").split()
+assert sorted(committed) == sorted([f"{L10}/s1.md", f"archive/{L10}/s1.md", M10]), committed
+assert "M  proj/README.md" in git("status", "--porcelain"), "unrelated staged file stays staged"
+git("reset", "-q", "HEAD", "--", "proj/README.md")
+git("checkout", "--", "proj/README.md")
+# a later archive into that same folder now succeeds
+rc, out = archive(f"{L10}/s2.md", "--reason", "after finish")
+assert rc == 0 and out["ok"], out
+# case B: existing manifest staged with unmatched line (no rename): left alone and reported, exit 1
+ev_unmatched = {"archive_path": f"archive/{L10}/missing.md", "by": "sweep", "event": "archive",
+                "path": f"{L10}/missing.md", "reason": "marked _arc", "refs": {"history": 0, "rewritten": []},
+                "ts": "2026-12-20T00:01:00Z"}
+m10_orig = open(os.path.join(REPO, M10)).read()
+write(M10, m10_orig + json.dumps(ev_unmatched, sort_keys=True) + "\n")
+git("add", M10)
+before = state()
+rc, out = archive("--finish-staged")
+assert rc == 1 and not out["ok"] and out["finished"] == [] and any(M10 in x for x in out["left"]), out
+assert state() == before, "unmatched manifest must not be touched"
+# case C: valid rename of s3.md staged alongside the unmatched line in the same manifest: still left alone
+git("mv", f"{L10}/s3.md", f"archive/{L10}/s3.md")
+ev3 = {"archive_path": f"archive/{L10}/s3.md", "by": "sweep", "event": "archive", "path": f"{L10}/s3.md",
+       "reason": "marked _arc", "refs": {"history": 0, "rewritten": []}, "ts": "2026-12-20T00:02:00Z"}
+write(M10, m10_orig + json.dumps(ev_unmatched, sort_keys=True) + "\n" + json.dumps(ev3, sort_keys=True) + "\n")
+git("add", M10)
+before = state()
+rc, out = archive("--finish-staged")
+assert rc == 1 and out["finished"] == [] and any(M10 in x for x in out["left"]), out
+assert state() == before, "mixed manifest must not be touched"
+git("reset", "-q", "HEAD", "--", M10, f"{L10}/s3.md", f"archive/{L10}/s3.md")
+git("checkout", "--", M10, f"{L10}/s3.md")
+os.remove(os.path.join(REPO, f"archive/{L10}/s3.md"))
+# case D: staged archive copy whose content differs from HEAD:<path>: left alone and reported, exit 1
+git("rm", "-q", f"{L10}/s4.md")
+write(f"archive/{L10}/s4.md", "s4 modified\n")
+git("add", f"archive/{L10}/s4.md")
+ev4 = {"archive_path": f"archive/{L10}/s4.md", "by": "sweep", "event": "archive", "path": f"{L10}/s4.md",
+       "reason": "marked _arc", "refs": {"history": 0, "rewritten": []}, "ts": "2026-12-20T00:03:00Z"}
+write(M10, m10_orig + json.dumps(ev4, sort_keys=True) + "\n")
+git("add", M10)
+before = state()
+rc, out = archive("--finish-staged")
+assert rc == 1 and out["finished"] == [] and any(f"archive/{L10}/s4.md" in x for x in out["left"]), out
+assert state() == before, "differing archive copy must not be touched"
+git("reset", "-q", "HEAD", "--", M10, f"{L10}/s4.md", f"archive/{L10}/s4.md")
+git("checkout", "--", M10, f"{L10}/s4.md")
+os.remove(os.path.join(REPO, f"archive/{L10}/s4.md"))
+# case E: valid s5.md staged using delete + add (no git mv) alongside an unrelated stray file under archive/other/
+git("rm", "-q", f"{L10}/s5.md")
+write(f"archive/{L10}/s5.md", "s5\n")
+git("add", f"archive/{L10}/s5.md")
+ev5 = {"archive_path": f"archive/{L10}/s5.md", "by": "sweep", "event": "archive", "path": f"{L10}/s5.md",
+       "reason": "marked _arc", "refs": {"history": 0, "rewritten": []}, "ts": "2026-12-20T00:04:00Z"}
+write(M10, m10_orig + json.dumps(ev5, sort_keys=True) + "\n")
+git("add", M10)
+write("archive/other/stray.md", "stray\n")
+git("add", "archive/other/stray.md")
+rc, out = archive("--finish-staged")
+assert rc == 1 and len(out["finished"]) == 1 and any("archive/other/stray.md" in x for x in out["left"]), out
+assert git("log", "-1", "--format=%s").strip() == f"archive: {L10}/s5.md (marked _arc) (finishing an archive left staged)"
+assert "A  archive/other/stray.md" in git("status", "--porcelain"), "stray staged file under archive/ stays staged"
+git("reset", "-q", "HEAD", "--", "archive/other/stray.md")
+os.remove(os.path.join(REPO, "archive/other/stray.md"))
+print("finish-staged ok")
+
+# --refusals <state file>: record refused marks, notify operator seat (choosing the group whose role start-doc folder
+# holds the referring file, else the first group on this host) and the owning role (plain mail, no wake) once after
+# 24 h, print only when no group or seat is configured, and drop entries once the mark is gone or archived
+T_REF = os.path.join(T, "refusals-ledger")
+os.makedirs(T_REF)
+REF_ENV = dict(ENV, SHOAL_LEDGER_DIR=T_REF)
+
+
+def ledger_git(*args: str) -> str:
+    return subprocess.run(["git", *args], cwd=T_REF, env=REF_ENV, check=True, capture_output=True, text=True).stdout
+
+
+def archive_ref(*args: str) -> tuple[int, dict]:
+    r = subprocess.run([sys.executable, os.path.join(SHOALD, "cli.py"), "archive", *args, "--json"], env=REF_ENV,
+                       capture_output=True, text=True, cwd=REPO)
+    try:
+        return r.returncode, json.loads(r.stdout)
+    except ValueError:
+        raise AssertionError(r.stdout + r.stderr)
+
+
+def ledger_msgs(sid: str) -> list[dict]:
+    p = os.path.join(T_REF, "shoals", sid, "ledger", "shoal.jsonl")
+    return [json.loads(ln) for ln in open(p) if ln.strip()] if os.path.exists(p) else []
+
+
+ledger_git("init", "-q", "-b", "main")
+ledger_git("config", "user.email", "t@example.invalid")
+ledger_git("config", "user.name", "t")
+L11 = "proj/design/lane11"
+write(f"{L11}/plain_arc.md", "plain\n")
+write(f"{L11}/other_arc.md", "other\n")
+write("proj/role2/role2_start.md", "# role2\n")
+write("proj/role2/ref.md", "Mention lane11/plain_arc.md here.\n")
+write("proj/unowned/ref.md", "Mention lane11/other_arc.md here.\n")
+git("add", "-A")
+git("commit", "-q", "-m", "refusals base")
+for sid, role_slug, doc in (
+    ("g1", "lane1", os.path.join(LANE, "lane_start.md")),
+    ("g2", "role2", os.path.join(REPO, "proj/role2/role2_start.md")),
+):
+    sp = os.path.join(T_REF, "shoals", sid, "shoal.json")
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    json.dump({"shoal": sid, "dir": REPO, "ledger": {"dir": T_REF}, "roles": [{"slug": role_slug, "doc": doc}]},
+              open(sp, "w"))
+    os.makedirs(os.path.join(T_REF, "shoals", sid, "ledger"), exist_ok=True)
+    open(os.path.join(T_REF, "shoals", sid, "ledger", ".gitkeep"), "a").close()
+ledger_git("add", "-A")
+ledger_git("commit", "-q", "-m", "init refusal test ledger")
+
+REF_STATE = os.path.join(T, "arc-refusals.json")
+open(HOST, "w").write('[offline]\noperator_seats = ["op-seat"]\n')
+# first refusal creates the state file with notified False and sends no mail yet
+rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1 and "--strict" in out["refused"], out
+entries = json.load(open(REF_STATE))
+assert len(entries) == 1 and entries[0]["path"] == f"{L11}/plain_arc.md" and entries[0]["notified"] is False, entries
+assert entries[0]["first_refused"] and "--strict" in entries[0]["reason"], entries
+assert ledger_msgs("g1") == [] and ledger_msgs("g2") == []
+# fake clock via process_refusals: 23h59m does not notify
+import datetime as _dt
+_first = _dt.datetime.fromisoformat(entries[0]["first_refused"].replace("Z", "+00:00"))
+assert archive_mod.process_refusals(
+    REF_STATE, archive_mod.refs.Repo(REPO), now=_first + _dt.timedelta(hours=23, minutes=59)) == []
+assert json.load(open(REF_STATE))[0]["notified"] is False
+# simulate 25 h elapsed: notifies operator seat in g2 (owns proj/role2/ref.md) AND role2 (plain mail, kind note)
+entries[0]["first_refused"] = "2020-01-01T00:00:00Z"
+json.dump(entries, open(REF_STATE, "w"))
+rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1, out
+entries = json.load(open(REF_STATE))
+assert entries[0]["notified"] is True and entries[0]["first_refused"] == "2020-01-01T00:00:00Z", entries
+msgs_g2 = ledger_msgs("g2")
+op_msgs = [m for m in msgs_g2 if m.get("to") == "ext:op-seat"]
+role_msgs = [m for m in msgs_g2 if m.get("to") == "role2"]
+assert len(op_msgs) == 1 and len(role_msgs) == 1, msgs_g2
+assert ledger_msgs("g1") == [], "should route to g2 (referrer's role group), not g1"
+for m in (op_msgs[0], role_msgs[0]):
+    assert f"{L11}/plain_arc.md" in m["text"] and "proj/role2/ref.md" in m["text"], m
+assert role_msgs[0]["kind"] == "note" and role_msgs[0]["text"] == op_msgs[0]["text"], (role_msgs[0], op_msgs[0])
+# running again does not send a second notification
+rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1 and len(ledger_msgs("g2")) == 2, ledger_msgs("g2")
+# a refusal whose referrer is in no role's start-doc folder routes to the first group on this host (g1), no role mail
+rc, out = archive_ref(f"{L11}/other_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1, out
+entries = {e["path"]: e for e in json.load(open(REF_STATE))}
+entries[f"{L11}/other_arc.md"]["first_refused"] = "2020-01-01T00:00:00Z"
+json.dump(list(entries.values()), open(REF_STATE, "w"))
+rc, out = archive_ref(f"{L11}/other_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1, out
+msgs_g1 = ledger_msgs("g1")
+assert len(msgs_g1) == 1 and msgs_g1[0]["to"] == "ext:op-seat" and f"{L11}/other_arc.md" in msgs_g1[0]["text"], msgs_g1
+assert len(ledger_msgs("g2")) == 2
+# no seat configured: prints only (in notes under --json), sends no ledger message
+open(HOST, "w").write("")
+write(f"{L11}/noseat_arc.md", "noseat\n")
+git("add", f"{L11}/noseat_arc.md")
+git("commit", "-q", "-m", "noseat mark")
+write("proj/unowned/ref2.md", "Mention lane11/noseat_arc.md here.\n")
+git("add", "proj/unowned/ref2.md")
+git("commit", "-q", "-m", "noseat ref")
+rc, out = archive_ref(f"{L11}/noseat_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1, out
+entries = {e["path"]: e for e in json.load(open(REF_STATE))}
+entries[f"{L11}/noseat_arc.md"]["first_refused"] = "2020-01-01T00:00:00Z"
+json.dump(list(entries.values()), open(REF_STATE, "w"))
+rc, out = archive_ref(f"{L11}/noseat_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1 and any("no operator seat" in n or "noseat_arc.md" in n for n in out.get("notes", [])), out
+assert len(ledger_msgs("g1")) == 1 and len(ledger_msgs("g2")) == 2
+# once a mark is archived, its entry is dropped from the state file
+rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--no-strict", "--refusals", REF_STATE)
+assert rc == 0 and out["ok"], out
+remaining = [e["path"] for e in json.load(open(REF_STATE))]
+assert f"{L11}/plain_arc.md" not in remaining and f"{L11}/other_arc.md" in remaining, remaining
+open(HOST, "w").write("")
+print("refusals ok")
 
 subprocess.run(["rm", "-rf", T], check=True)
 print("test_archive OK")

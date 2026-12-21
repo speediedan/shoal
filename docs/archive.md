@@ -5,12 +5,13 @@ warm archive in the same repository, without breaking anything that still reads 
 it is deleted from the tree, and git history keeps it. Every step is one command, and every step is undone by one.
 
 ```bash
-shoal archive <path> [<path> ...] [--reason R] [--by WHO] [--cross-owner notify|rewrite] [--dry-run] [--json]
+shoal archive <path> [<path> ...] [--reason R] [--by WHO] [--cross-owner notify|rewrite] [--refusals FILE] [--dry-run] [--json]
                                                                                  # move to the warm archive
 shoal archive --restore <original path> [--dry-run] [--json]                    # back to where it was
 shoal archive --cold <original path> [...] [--force] [--dry-run] [--json]        # warm -> cold
 shoal archive --migrate <legacy path or folder> [...] [--cross-owner notify|rewrite] [--reason R] [--dry-run] [--json]
                                                                                  # legacy archive folder -> the layout
+shoal archive --finish-staged [--dry-run] [--json]                               # finish archives left staged
 ```
 
 Where files go comes from the repository's `.shoal/lifecycle.toml` ([`lifecycle.md`](lifecycle.md)): by default an
@@ -54,8 +55,10 @@ This is the one write a role may make outside its own directory, so it is a path
   after the run, yet its references now name the archive. Commit or remove those files first if the old path should
   keep meaning something.
 - **`--strict` refuses a partial path.** A unique partial path (`x/a.md`) can be prose about another repository's file
-  that happens to match, so with `--strict` the run refuses and lists such references instead of rewriting them. It is
-  the default whenever the writer (`--by`, else `$SHOAL_SLUG`) is not `user`, so a role's unattended run is strict
+  that happens to match, so with `--strict` the run refuses and lists such references instead of rewriting them, unless
+  the file name carries a date or time stamp (`YYYYMMDD`, `YYYY-MM-DD`, or `YYYYMMDDTHHMM[Z]`) and the partial path is a
+  suffix of exactly one tracked path in the repository (the one being archived), in which case it is rewritten. `--strict`
+  is the default whenever the writer (`--by`, else `$SHOAL_SLUG`) is not `user`, so a role's unattended run is strict
   without asking; a person who has checked the list passes `--no-strict`.
 - **A tracked symlink is repointed** in its own form: a relative link stays relative. (Only relative links are read as
   references today; an absolute one would stay absolute.) A symlink that is a start doc refuses the run: that role
@@ -130,3 +133,29 @@ first and pages of accepted notes after it, so the tail alone can omit the cause
 
 A `[hooks] commit` must commit every path it is given in one commit. Landing is judged by the manifests, so a hook that
 committed the manifests but not the moves would count as landed with the moves still staged.
+
+## Finishing staged archives (`--finish-staged`)
+
+If an earlier run left an archive staged in the index without committing it (which otherwise blocks later archives into
+the same folder because its manifest has uncommitted changes), `shoal archive --finish-staged [--dry-run]` inspects what
+is staged under the layout's archive root. Each manifest that has only append-only JSON event lines matching staged
+delete-plus-add (or rename) moves whose archive copy is byte-identical to `HEAD:<path>` is committed on its own, by
+path, with the usual archive message plus `(finishing an archive left staged)`. Anything else staged under the archive
+root (an unmatched manifest line, a non-append manifest edit, a copy that differs from `HEAD`, or a stray file) is left
+untouched, printed, and causes a non-zero exit so a caller can report it. A sweep caller runs
+`shoal archive --finish-staged` before running the sweep itself, and passes
+`--refusals <git dir>/arc-refusals.json` to `shoal archive`.
+
+## Recording and escalating refusals (`--refusals`)
+
+With `--refusals <file>`, a refused mark is recorded in that JSON array as `{path, reason, first_refused, notified}`
+(creating the file if absent; `referrers` is stored when the refusal names referring files). Repeated refusals keep
+`first_refused` and `notified`. On every non-dry-run call, entries whose mark is gone or archived are dropped.
+
+When an entry has stayed refused for at least 24 h and is not yet notified, one notification naming the mark, the
+reason, and (for a partial-path or live-reference refusal) the referring files is sent through `health.page_operator`
+to the host's operator seat (`[offline] operator_seats`), using the group whose spec lists a referring file's folder
+as a role's start-doc folder if one does, else the first group on this host. When a referring file lies in a role's
+start-doc folder, the same text is also sent to that role as plain mail (`kind: "note"`, no wake). The entry is then
+marked `notified: true`. If no group exists on this host or no operator seat is configured, the message is printed
+only (no ledger write) and marked notified.
