@@ -555,6 +555,18 @@ class SheetsTestCase(unittest.TestCase):
         self.assertIn("column", (r_app.stdout + r_app.stderr).lower())
         self.assertEqual([c for c in self.state.api_calls if c["method"] == "POST"], [])
 
+    def test_bare_sheet_name_range_is_unbounded(self):
+        import sheets
+        for name in ("Contacts", "Data2024", "Sheet1", "'My Notes'"):
+            self.assertIsNone(sheets.range_max_columns(name), name)
+        self.assertEqual(sheets.range_max_columns("A1"), 1)
+        self.assertEqual(sheets.range_max_columns("B2:D9"), 3)
+        self.assertEqual(sheets.range_max_columns("A:M"), 13)
+        self.assertEqual(sheets.range_max_columns("Contacts!A429:M446"), 13)
+        f = self._rows_file([["a", "b", "c"]])
+        r = self._run("append", self.state.spreadsheet_id, "Sheet1", "--from", f, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
     def test_quoted_sheet_name_with_spaces(self):
         f = self._rows_file([["note 1", "ok"]])
         r = self._run("update", self.state.spreadsheet_id, "'My Notes'!A1:B1", "--from", f)

@@ -40,6 +40,7 @@ _SHEET_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _URL_PATH_RE = re.compile(r"^/spreadsheets/(?:u/\d+/)?d/([A-Za-z0-9_-]+)(?:/|$)")
 _CELL_PART_RE = re.compile(r"^([A-Za-z]+)?(\d+)?(?::([A-Za-z]+)?(\d+)?)?$")
 _FRAC_RE = re.compile(r"\.(\d+)")
+_BARE_CELLS_RE = re.compile(r"^[A-Za-z]{0,3}(?:\d+(?::[A-Za-z]{0,3}\d*)?|:[A-Za-z]{0,3}\d*)$")
 
 
 class SheetsError(RuntimeError):
@@ -272,8 +273,10 @@ def range_max_columns(a1: str) -> int | None:
     if "!" in s:
         _sheet, part = s.rsplit("!", 1)
     else:
+        # Without "!", a bare word is a sheet name (unbounded) unless it reads as cells: at most three
+        # column letters, then a row number or a ":" (`A1`, `B2:D9`, `A:M`); `Contacts` and `Data2024` are sheets.
         part = s
-        if not _CELL_PART_RE.match(part):
+        if not _BARE_CELLS_RE.match(part):
             return None
     part = part.strip()
     if not part:
