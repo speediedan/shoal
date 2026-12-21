@@ -1532,6 +1532,10 @@ def cmd_status(spec: ShoalSpec) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:2] == ["report", "messaging"]:
+        import capability_board
+        return capability_board.main_messaging(raw_argv[2:])
     ap = argparse.ArgumentParser(prog="shoal",
                                  description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)

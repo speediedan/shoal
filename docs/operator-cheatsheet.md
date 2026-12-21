@@ -238,6 +238,20 @@ export S=<id> SPEC=<path to the group's spec>
     shoal capability cost --shoal $S --subject <role> --since <UTC> [--until <UTC>] [--json]
     ```
 
+- Optional user-level rolling capability board (`capability/models.json` at the top of the ledger repo, off by
+  default). Any role whose current model is listed in `--raters`, `user`, or an operator seat (`--by ext:<label>`)
+  may rate another role's work; the subject's model, effort and provider come from its spec:
+
+    ```bash
+    shoal capability enable --raters <model@effort>[,...] [--per-provider 3] [--window 10] [--max-age-days 30]
+    shoal capability disable
+    shoal capability status [--json]
+    shoal capability rate --shoal $S --subject <role> --task <kind> --result clean|fault [--note "<short>"] [--by <who>]
+    shoal capability board [--json]
+    shoal capability note --area <word> --result good|fault --note "<short>" [--by <who>] [--shoal $S]
+    shoal report messaging [--shoal $S|--all] [--hours 72] [--json] [--save]
+    ```
+
 ## Group lifecycle
 
 - Start a group (dry-run first). `--role` is `SLUG,ECOSYSTEM,TITLE,DOC[,fill=self|assigned|none][,aux][,model=M][,effort=E]`:

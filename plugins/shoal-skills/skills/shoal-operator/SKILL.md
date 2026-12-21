@@ -242,7 +242,9 @@ If you are the standby, run `shoal standby check` before EVERY write and stop wh
 
 On a schedule, after an upgrade, or when pages repeat, run the review in `shoal-health-review`. It
 proves each role's status, restarts stalled roles, and feeds every failure mode back into shoal
-and into the review itself.
+and into the review itself. Read `shoal capability board` (enable the optional rolling board once
+with `shoal capability enable --raters <model@effort>[,...]`) and `shoal report messaging --all`
+during the review to spot model regressions, unanswered peer requests, and stalled peer waits.
 
 ## Steering
 

@@ -3151,9 +3151,27 @@ def spend_check(spec, led, view, day: datetime.date) -> str:
             sent = any(e.get("spend_day") == day_text and e.get("spend_host") == host
                        and e.get("by") == SYSTEM_WRITER for journal in journals for e in journal.events(reload=True))
             if not sent:
+                text = (f"Spend check for {host}, {day_text} UTC (latest vs earlier daily median)\n"
+                        + "\n".join(alerts))
+                extra = []
+                try:
+                    import capability_board
+                    cb_root = led.root
+                    mdoc = capability_board.read_models(cb_root)
+                    if capability_board.is_enabled(mdoc):
+                        extra.append(capability_board.format_board(mdoc))
+                    msg_rep = capability_board.messaging_report(cb_root, pinned=groups, hours=72.0)
+                    extra.append(capability_board.format_messaging_summary(msg_rep))
+                    try:
+                        capability_board.save_messaging_summary(cb_root, msg_rep, sync=led.sync)
+                    except Exception:  # noqa: BLE001 - saving summary never breaks the note
+                        pass
+                except Exception:  # noqa: BLE001 - board/messaging summary never breaks the spend note
+                    pass
+                if extra:
+                    text += "\n\n" + "\n\n".join(extra)
                 led.append(SYSTEM_WRITER, "msg", to=f"ext:{seat['label']}", kind="note",
-                           text=f"Spend check for {host}, {day_text} UTC (latest vs earlier daily median)\n"
-                                + "\n".join(alerts), spend_day=day_text, spend_host=host)
+                           text=text, spend_day=day_text, spend_host=host)
             result = f"note to seat {worker.seat_name(seat, config.server())}"
         with open(checked, "a"):
             pass
