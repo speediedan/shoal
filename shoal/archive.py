@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reference-aware archival of role documents (docs/archive.md): warm archive, restore, and warm to cold.
 
-    shoal archive <path> [<path> ...] [--reason R] [--by WHO] [--cross-owner notify|rewrite] [--dry-run] [--json]
+    shoal archive <path> [<path> ...] [--reason R] [--by WHO] [--cross-owner notify|rewrite] [--refusals FILE]
+                  [--dry-run] [--json]
     shoal archive --restore <original path> [--by WHO] [--dry-run] [--json]
     shoal archive --cold <original path> [<path> ...] [--force] [--by WHO] [--dry-run] [--json]
     shoal archive --migrate <legacy path or folder> [...] [--cross-owner notify|rewrite] [--reason R] [--dry-run]
@@ -63,7 +64,10 @@ GIT_TIMEOUT_S = 120
 
 
 class Refused(Exception):
-    pass
+    def __init__(self, msg: str, paths: list[str] | None = None, referrers: list[str] | None = None):
+        super().__init__(msg)
+        self.paths = list(paths or [])
+        self.referrers = list(referrers or [])
 
 
 def _git(repo: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -183,10 +187,10 @@ def read_manifest(path: str) -> list[dict]:
 def _clean(plan: Plan, rel: str) -> None:
     """Refuse a path that is not tracked or carries uncommitted changes: an archive would sweep or strand them."""
     if rel not in plan.repo.mode:
-        raise Refused(f"{rel} is not tracked (an untracked file is its owner's to commit or delete first)")
+        raise Refused(f"{rel} is not tracked (an untracked file is its owner's to commit or delete first)", paths=[rel])
     st = _git(plan.repo.root, "status", "--porcelain", "--", rel).stdout.strip()
     if st:
-        raise Refused(f"{rel} has uncommitted changes ({st.split()[0]}): commit or discard them first")
+        raise Refused(f"{rel} has uncommitted changes ({st.split()[0]}): commit or discard them first", paths=[rel])
 
 
 def _spans(plan: Plan, targets: list[str], repo: refs.Repo | None = None, skip: set[str] = frozenset()) -> list[dict]:
@@ -398,22 +402,23 @@ def plan_archive(paths: list[str], reason: str, by: str, force: bool = False, cr
     for r in rels:
         if migrate:
             if top and (r == top or r.startswith(top + "/")):
-                raise Refused(f"{r} is already under the archive root {top}/: not a legacy folder to migrate")
+                raise Refused(f"{r} is already under the archive root {top}/: not a legacy folder to migrate", paths=[r])
             o = legacy_original(r)
             if o is None:
-                raise Refused(f"{r} is not in a legacy archive folder (no {', '.join(LEGACY)} segment to drop)")
+                raise Refused(f"{r} is not in a legacy archive folder (no {', '.join(LEGACY)} segment to drop)", paths=[r])
             if o in plan.repo.mode or os.path.lexists(os.path.join(plan.repo.root, o)):
-                raise Refused(f"{r}: its original path {o} is live again, so the mirror would mean two files")
+                raise Refused(f"{r}: its original path {o} is live again, so the mirror would mean two files", paths=[r])
             twin = next((x for x, y in origin.items() if y == o), None)
             if twin:
-                raise Refused(f"{twin} and {r} both had the original path {o}: migrate one, and rename or keep the other")
+                raise Refused(f"{twin} and {r} both had the original path {o}: migrate one, and rename or keep the other",
+                              paths=[twin, r])
             origin[r] = o
         _clean(plan, r)
         a = plan.archive_path(origin.get(r, r))
         if a == r or a.startswith("..") or os.path.isabs(a):
-            raise Refused(f"{r}: the layout maps it to {a!r}, outside the archive")
+            raise Refused(f"{r}: the layout maps it to {a!r}, outside the archive", paths=[r])
         if a in plan.repo.mode or os.path.lexists(os.path.join(plan.repo.root, a)):
-            raise Refused(f"{r}: {a} already exists in the archive")
+            raise Refused(f"{r}: {a} already exists in the archive", paths=[r])
     plan.old_new = {r: plan.archive_path(origin.get(r, r)) for r in rels}
     # every host's roots: a document here may be another host's standalone seat's start doc, which no file here names
     known = refs.roots(all_hosts=True)
@@ -431,7 +436,8 @@ def plan_archive(paths: list[str], reason: str, by: str, force: bool = False, cr
             roots.setdefault(t, whos)
     for r in rels:
         if r in roots:
-            raise Refused(f"{r} is a start doc ({'; '.join(refs.who_text(w) for w in roots[r])}): retire or move the role first")
+            raise Refused(f"{r} is a start doc ({'; '.join(refs.who_text(w) for w in roots[r])}): retire or move the role first",
+                          paths=[r])
     if cross_owner not in ("notify", "rewrite"):
         raise Refused(f"--cross-owner {cross_owner} is not defined yet: notify (refuse and list) or rewrite")
     # a directory the run empties is named like a file: a reference to it would dangle as surely as one to a moved file
@@ -444,7 +450,8 @@ def plan_archive(paths: list[str], reason: str, by: str, force: bool = False, cr
     if stranded and cross_owner == "rewrite":
         raise Refused("live documents name a directory whose files this run moves to different places, so no one path "
                       "replaces it:" + "".join(f"\n    {s['file']}:{s['line']} `{s['written']}`" for s in stranded[:8])
-                      + "\n  point those references at the files, or move the directory's files together")
+                      + "\n  point those references at the files, or move the directory's files together",
+                      paths=sorted({s["target"] for s in stranded}), referrers=sorted({s["file"] for s in stranded}))
     if live and cross_owner != "rewrite":
         blocked: dict[str, list[dict]] = {}
         for s in live:
@@ -452,13 +459,15 @@ def plan_archive(paths: list[str], reason: str, by: str, force: bool = False, cr
         lines = [f"{t} is still named by live documents:" + "".join(f"\n    {e['file']}:{e['line']}" for e in es[:8])
                  for t, es in sorted(blocked.items())]
         raise Refused("\n  ".join(lines) + "\n  point those references elsewhere (or keep the file), or "
-                      "--cross-owner rewrite, then archive it")
+                      "--cross-owner rewrite, then archive it",
+                      paths=sorted(blocked), referrers=sorted({s["file"] for s in live}))
     suffix = [s for s in live if s.get("form") == "suffix" and not _dated_unique_suffix(s, plan.repo)]
     if suffix and strict and cross_owner == "rewrite":
         # a unique partial path can be prose about another repository's file; an unattended run lists it for a person
         raise Refused("--strict: these references name an archived path only by a partial path, so they may mean "
                       "something else; check and fix them by hand, then run again:"
-                      + "".join(f"\n    {s['file']}:{s['line']} `{s['written']}`" for s in suffix[:8]))
+                      + "".join(f"\n    {s['file']}:{s['line']} `{s['written']}`" for s in suffix[:8]),
+                      paths=sorted({s["target"] for s in suffix}), referrers=sorted({s["file"] for s in suffix}))
     if live:
         _plan_rewrites(plan, live, roots)
     when = utcnow()
@@ -1054,6 +1063,162 @@ def finish_staged(any_path: str, dry_run: bool = False) -> dict:
     return {"ok": not left, "dry_run": dry_run, "finished": finished, "left": left, "notes": notes}
 
 
+REFUSAL_NOTIFY_HOURS = 24
+
+
+def _parse_utc(ts: str) -> datetime.datetime | None:
+    try:
+        return datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _load_refusals(path: str) -> list[dict]:
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return [e for e in data if isinstance(e, dict) and isinstance(e.get("path"), str)] if isinstance(data, list) else []
+
+
+def _save_refusals(path: str, entries: list[dict]) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(entries, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def _host_specs() -> list:
+    """Live (non-retired) group specs on this host from the ledger clone, sorted by group id."""
+    import glob
+    import config
+    import layout
+    import roles
+    root = config.ledger_dir()
+    files = sorted(glob.glob(os.path.join(root, layout.GROUPS_DIR, "*", layout.SPEC_FILE)))
+    out = []
+    for f in files:
+        try:
+            spec = roles.ShoalSpec.load(f)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if spec.retired_utc:
+            continue
+        if not roles.is_home(spec) and not any(roles.is_local(r, spec) for r in spec.roles):
+            continue
+        if not (spec.ledger or {}).get("dir"):
+            spec.ledger = {**(spec.ledger or {}), "dir": root}
+        out.append(spec)
+    return out
+
+
+def _matching_roles(specs: list, repo_root: str, referrers: list[str]) -> list[tuple]:
+    """Deduplicated (spec, role) pairs whose start-doc folder holds a referring file (deepest match per file)."""
+    role_dirs: list[tuple[str, object, object]] = []
+    for spec in specs:
+        for role in spec.roles:
+            if not role.doc:
+                continue
+            doc = os.path.expanduser(role.doc)
+            if not os.path.isabs(doc) and spec.dir:
+                doc = os.path.join(os.path.expanduser(spec.dir), doc)
+            role_dirs.append((os.path.realpath(os.path.dirname(os.path.normpath(doc))), spec, role))
+    role_dirs.sort(key=lambda x: len(x[0]), reverse=True)
+    out: list[tuple] = []
+    seen: set[tuple[str, str]] = set()
+    for ref_rel in referrers:
+        ref_abs = os.path.realpath(os.path.join(repo_root, ref_rel))
+        for rdir, spec, role in role_dirs:
+            if ref_abs.startswith(rdir + os.sep):
+                key = (spec.sid, role.slug)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((spec, role))
+                break
+    return out
+
+
+def _refusal_message(entry: dict) -> str:
+    """Concise operator/role notification text for a refused archive mark (fits health.page_operator's 500-char cap)."""
+    path = entry["path"]
+    reason = " ".join(str(entry.get("reason") or "").splitlines()).strip()
+    refs_list = list(entry.get("referrers") or [])
+    if refs_list:
+        ref_s = ", ".join(refs_list[:6]) + (f" (+{len(refs_list) - 6} more)" if len(refs_list) > 6 else "")
+        return f"archive refused (24h+): {path}; referring: {ref_s}; reason: {reason}"[:500]
+    return f"archive refused (24h+): {path}; reason: {reason}"[:500]
+
+
+def _notify_refusal(entry: dict, repo_root: str) -> list[str]:
+    """Send one notification to this host's operator seat (via health.page_operator) and plain mail (kind=note) to
+    any role whose start-doc folder holds a referring file; print only when no group or no operator seat is set."""
+    text = _refusal_message(entry)
+    specs = _host_specs()
+    if not specs:
+        return [f"no group on this host to notify: {text}"]
+    matched = _matching_roles(specs, repo_root, list(entry.get("referrers") or []))
+    target_spec = matched[0][0] if matched else specs[0]
+    import config
+    import health
+    from ledger import Ledger, SYSTEM_WRITER, View
+    if not config.operator_seats() or not health.operator_page_min(target_spec):
+        return [f"no operator seat configured for {target_spec.sid}: {text}"]
+    led = Ledger(target_spec.sid, root=target_spec.ledger_dir)
+    if not health.page_seat_list(View(led, target_spec)):
+        return [f"no operator seat configured for {target_spec.sid}: {text}"]
+    notes = [f"{target_spec.sid}: {health.page_operator(target_spec, text, {}, note=False)}"]
+    for role_spec, role in matched:
+        try:
+            Ledger(role_spec.sid, root=role_spec.ledger_dir).append(
+                SYSTEM_WRITER, "msg", to=role.slug, kind="note", text=text[:500])
+            notes.append(f"{role_spec.sid}: note to role {role.slug}")
+        except Exception as exc:  # noqa: BLE001 - role note never stops saving notified state
+            notes.append(f"{role_spec.sid}: note to role {role.slug} failed ({exc})")
+    return notes
+
+
+def process_refusals(state_path: str, repo: refs.Repo, refused_paths: list[str] | tuple[str, ...] = (),
+                     reason: str = "", referrers: list[str] | tuple[str, ...] = (),
+                     now: datetime.datetime | None = None) -> list[str]:
+    """Update the refusals state JSON: record refused marks, drop marks that are gone or archived, and notify once
+    for any mark that has stayed refused for at least 24 h."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    entries: dict[str, dict] = {e["path"]: dict(e) for e in _load_refusals(state_path)}
+    clean_refs = sorted(set(referrers))
+    for p in refused_paths:
+        if p in entries:
+            if reason:
+                entries[p]["reason"] = reason
+            if clean_refs:
+                entries[p]["referrers"] = clean_refs
+        else:
+            ev: dict = {"path": p, "reason": reason, "first_refused": stamp, "notified": False}
+            if clean_refs:
+                ev["referrers"] = clean_refs
+            entries[p] = ev
+    kept: list[dict] = []
+    notes: list[str] = []
+    for p, e in entries.items():
+        if p not in repo.mode and not os.path.lexists(os.path.join(repo.root, p)):
+            continue
+        if not e.get("notified"):
+            first_dt = _parse_utc(e.get("first_refused", ""))
+            if first_dt is not None and (now - first_dt) >= datetime.timedelta(hours=REFUSAL_NOTIFY_HOURS):
+                notes.extend(_notify_refusal(e, repo.root))
+                e["notified"] = True
+        kept.append(e)
+    _save_refusals(state_path, kept)
+    return notes
+
+
 def cmd_archive(a) -> int:
     by = a.by or os.environ.get("SHOAL_SLUG") or "user"
     # an unattended writer (a role, not a person) that rewrites other owners' documents is strict by default
@@ -1063,6 +1228,9 @@ def cmd_archive(a) -> int:
             if a.restore or a.cold or a.migrate:
                 raise Refused("--finish-staged is not used with --restore, --cold or --migrate")
             out = finish_staged(a.paths[0] if a.paths else os.getcwd(), dry_run=a.dry_run)
+            if a.refusals and not a.dry_run:
+                anchor = a.paths[0] if a.paths else os.getcwd()
+                out["notes"].extend(process_refusals(a.refusals, refs.Repo(anchor)))
             if a.json:
                 print(json.dumps(out, indent=1))
             else:
@@ -1101,11 +1269,29 @@ def cmd_archive(a) -> int:
             message = (f"{verb}: {what}" + (f" ({a.reason})" if a.reason and verb == "archive" else "")
                        + (f"; rewrote {n} reference(s) in {files} file(s)" if n else ""))
             out = dict(apply(plan, message), steps=steps, events=plan.events)
+            if a.refusals:
+                out["notes"].extend(process_refusals(a.refusals, refs.Repo(plan.repo.root)))
     except Refused as exc:
+        notes: list[str] = []
+        if a.refusals and not a.dry_run:
+            try:
+                repo = refs.Repo(a.paths[0] if a.paths else os.getcwd())
+                req_rels = exc.paths or [
+                    r for r in (repo.rel(os.path.abspath(os.path.expanduser(p))) for p in a.paths)
+                    if r and not r.startswith("..")
+                ]
+                notes = process_refusals(a.refusals, repo, req_rels, str(exc), exc.referrers)
+            except RuntimeError:
+                notes = []
         if a.json:
-            print(json.dumps({"ok": False, "refused": str(exc)}))
+            payload: dict = {"ok": False, "refused": str(exc)}
+            if notes:
+                payload["notes"] = notes
+            print(json.dumps(payload))
         else:
             print(f"REFUSED: {exc}")
+            for note in notes:
+                print(f"note: {note}")
         return 1
     if a.json:
         print(json.dumps(out, indent=1))
@@ -1114,6 +1300,8 @@ def cmd_archive(a) -> int:
             print(("[dry-run] would " if a.dry_run else "") + s)
         if not a.dry_run:
             print(f"committed {out['commit'][:12]}")
+        for note in out.get("notes", []):
+            print(f"note: {note}")
     return 0
 
 
@@ -1141,6 +1329,9 @@ def add_parser(sub) -> None:
     p.add_argument("--no-strict", action="store_true",
                    help="a person who has checked the partial-path references: rewrite them even as a role")
     p.add_argument("--by", default="", help="who, recorded in the manifest (default $SHOAL_SLUG, else user)")
+    p.add_argument("--refusals", default="", metavar="FILE",
+                   help="JSON state file recording refused marks; drops entries once gone or archived and notifies "
+                        "the operator seat (and owning role as plain mail) once after 24 h")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_archive)

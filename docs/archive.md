@@ -5,7 +5,7 @@ warm archive in the same repository, without breaking anything that still reads 
 it is deleted from the tree, and git history keeps it. Every step is one command, and every step is undone by one.
 
 ```bash
-shoal archive <path> [<path> ...] [--reason R] [--by WHO] [--cross-owner notify|rewrite] [--dry-run] [--json]
+shoal archive <path> [<path> ...] [--reason R] [--by WHO] [--cross-owner notify|rewrite] [--refusals FILE] [--dry-run] [--json]
                                                                                  # move to the warm archive
 shoal archive --restore <original path> [--dry-run] [--json]                    # back to where it was
 shoal archive --cold <original path> [...] [--force] [--dry-run] [--json]        # warm -> cold
@@ -143,4 +143,19 @@ delete-plus-add (or rename) moves whose archive copy is byte-identical to `HEAD:
 path, with the usual archive message plus `(finishing an archive left staged)`. Anything else staged under the archive
 root (an unmatched manifest line, a non-append manifest edit, a copy that differs from `HEAD`, or a stray file) is left
 untouched, printed, and causes a non-zero exit so a caller can report it. A sweep caller runs
-`shoal archive --finish-staged` before running the sweep itself.
+`shoal archive --finish-staged` before running the sweep itself, and passes
+`--refusals <git dir>/arc-refusals.json` to `shoal archive`.
+
+## Recording and escalating refusals (`--refusals`)
+
+With `--refusals <file>`, a refused mark is recorded in that JSON array as `{path, reason, first_refused, notified}`
+(creating the file if absent; `referrers` is stored when the refusal names referring files). Repeated refusals keep
+`first_refused` and `notified`. On every non-dry-run call, entries whose mark is gone or archived are dropped.
+
+When an entry has stayed refused for at least 24 h and is not yet notified, one notification naming the mark, the
+reason, and (for a partial-path or live-reference refusal) the referring files is sent through `health.page_operator`
+to the host's operator seat (`[offline] operator_seats`), using the group whose spec lists a referring file's folder
+as a role's start-doc folder if one does, else the first group on this host. When a referring file lies in a role's
+start-doc folder, the same text is also sent to that role as plain mail (`kind: "note"`, no wake). The entry is then
+marked `notified: true`. If no group exists on this host or no operator seat is configured, the message is printed
+only (no ledger write) and marked notified.

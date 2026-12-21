@@ -689,5 +689,123 @@ git("reset", "-q", "HEAD", "--", "archive/other/stray.md")
 os.remove(os.path.join(REPO, "archive/other/stray.md"))
 print("finish-staged ok")
 
+# --refusals <state file>: record refused marks, notify operator seat (choosing the group whose role start-doc folder
+# holds the referring file, else the first group on this host) and the owning role (plain mail, no wake) once after
+# 24 h, print only when no group or seat is configured, and drop entries once the mark is gone or archived
+T_REF = os.path.join(T, "refusals-ledger")
+os.makedirs(T_REF)
+REF_ENV = dict(ENV, SHOAL_LEDGER_DIR=T_REF)
+
+
+def ledger_git(*args: str) -> str:
+    return subprocess.run(["git", *args], cwd=T_REF, env=REF_ENV, check=True, capture_output=True, text=True).stdout
+
+
+def archive_ref(*args: str) -> tuple[int, dict]:
+    r = subprocess.run([sys.executable, os.path.join(SHOALD, "cli.py"), "archive", *args, "--json"], env=REF_ENV,
+                       capture_output=True, text=True, cwd=REPO)
+    try:
+        return r.returncode, json.loads(r.stdout)
+    except ValueError:
+        raise AssertionError(r.stdout + r.stderr)
+
+
+def ledger_msgs(sid: str) -> list[dict]:
+    p = os.path.join(T_REF, "shoals", sid, "ledger", "shoal.jsonl")
+    return [json.loads(ln) for ln in open(p) if ln.strip()] if os.path.exists(p) else []
+
+
+ledger_git("init", "-q", "-b", "main")
+ledger_git("config", "user.email", "t@example.invalid")
+ledger_git("config", "user.name", "t")
+L11 = "proj/design/lane11"
+write(f"{L11}/plain_arc.md", "plain\n")
+write(f"{L11}/other_arc.md", "other\n")
+write("proj/role2/role2_start.md", "# role2\n")
+write("proj/role2/ref.md", "Mention lane11/plain_arc.md here.\n")
+write("proj/unowned/ref.md", "Mention lane11/other_arc.md here.\n")
+git("add", "-A")
+git("commit", "-q", "-m", "refusals base")
+for sid, role_slug, doc in (
+    ("g1", "lane1", os.path.join(LANE, "lane_start.md")),
+    ("g2", "role2", os.path.join(REPO, "proj/role2/role2_start.md")),
+):
+    sp = os.path.join(T_REF, "shoals", sid, "shoal.json")
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    json.dump({"shoal": sid, "dir": REPO, "ledger": {"dir": T_REF}, "roles": [{"slug": role_slug, "doc": doc}]},
+              open(sp, "w"))
+    os.makedirs(os.path.join(T_REF, "shoals", sid, "ledger"), exist_ok=True)
+    open(os.path.join(T_REF, "shoals", sid, "ledger", ".gitkeep"), "a").close()
+ledger_git("add", "-A")
+ledger_git("commit", "-q", "-m", "init refusal test ledger")
+
+REF_STATE = os.path.join(T, "arc-refusals.json")
+open(HOST, "w").write('[offline]\noperator_seats = ["op-seat"]\n')
+# first refusal creates the state file with notified False and sends no mail yet
+rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1 and "--strict" in out["refused"], out
+entries = json.load(open(REF_STATE))
+assert len(entries) == 1 and entries[0]["path"] == f"{L11}/plain_arc.md" and entries[0]["notified"] is False, entries
+assert entries[0]["first_refused"] and "--strict" in entries[0]["reason"], entries
+assert ledger_msgs("g1") == [] and ledger_msgs("g2") == []
+# fake clock via process_refusals: 23h59m does not notify
+import datetime as _dt
+_first = _dt.datetime.fromisoformat(entries[0]["first_refused"].replace("Z", "+00:00"))
+assert archive_mod.process_refusals(
+    REF_STATE, archive_mod.refs.Repo(REPO), now=_first + _dt.timedelta(hours=23, minutes=59)) == []
+assert json.load(open(REF_STATE))[0]["notified"] is False
+# simulate 25 h elapsed: notifies operator seat in g2 (owns proj/role2/ref.md) AND role2 (plain mail, kind note)
+entries[0]["first_refused"] = "2020-01-01T00:00:00Z"
+json.dump(entries, open(REF_STATE, "w"))
+rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1, out
+entries = json.load(open(REF_STATE))
+assert entries[0]["notified"] is True and entries[0]["first_refused"] == "2020-01-01T00:00:00Z", entries
+msgs_g2 = ledger_msgs("g2")
+op_msgs = [m for m in msgs_g2 if m.get("to") == "ext:op-seat"]
+role_msgs = [m for m in msgs_g2 if m.get("to") == "role2"]
+assert len(op_msgs) == 1 and len(role_msgs) == 1, msgs_g2
+assert ledger_msgs("g1") == [], "should route to g2 (referrer's role group), not g1"
+for m in (op_msgs[0], role_msgs[0]):
+    assert f"{L11}/plain_arc.md" in m["text"] and "proj/role2/ref.md" in m["text"], m
+assert role_msgs[0]["kind"] == "note" and role_msgs[0]["text"] == op_msgs[0]["text"], (role_msgs[0], op_msgs[0])
+# running again does not send a second notification
+rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1 and len(ledger_msgs("g2")) == 2, ledger_msgs("g2")
+# a refusal whose referrer is in no role's start-doc folder routes to the first group on this host (g1), no role mail
+rc, out = archive_ref(f"{L11}/other_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1, out
+entries = {e["path"]: e for e in json.load(open(REF_STATE))}
+entries[f"{L11}/other_arc.md"]["first_refused"] = "2020-01-01T00:00:00Z"
+json.dump(list(entries.values()), open(REF_STATE, "w"))
+rc, out = archive_ref(f"{L11}/other_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1, out
+msgs_g1 = ledger_msgs("g1")
+assert len(msgs_g1) == 1 and msgs_g1[0]["to"] == "ext:op-seat" and f"{L11}/other_arc.md" in msgs_g1[0]["text"], msgs_g1
+assert len(ledger_msgs("g2")) == 2
+# no seat configured: prints only (in notes under --json), sends no ledger message
+open(HOST, "w").write("")
+write(f"{L11}/noseat_arc.md", "noseat\n")
+git("add", f"{L11}/noseat_arc.md")
+git("commit", "-q", "-m", "noseat mark")
+write("proj/unowned/ref2.md", "Mention lane11/noseat_arc.md here.\n")
+git("add", "proj/unowned/ref2.md")
+git("commit", "-q", "-m", "noseat ref")
+rc, out = archive_ref(f"{L11}/noseat_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1, out
+entries = {e["path"]: e for e in json.load(open(REF_STATE))}
+entries[f"{L11}/noseat_arc.md"]["first_refused"] = "2020-01-01T00:00:00Z"
+json.dump(list(entries.values()), open(REF_STATE, "w"))
+rc, out = archive_ref(f"{L11}/noseat_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+assert rc == 1 and any("no operator seat" in n or "noseat_arc.md" in n for n in out.get("notes", [])), out
+assert len(ledger_msgs("g1")) == 1 and len(ledger_msgs("g2")) == 2
+# once a mark is archived, its entry is dropped from the state file
+rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--no-strict", "--refusals", REF_STATE)
+assert rc == 0 and out["ok"], out
+remaining = [e["path"] for e in json.load(open(REF_STATE))]
+assert f"{L11}/plain_arc.md" not in remaining and f"{L11}/other_arc.md" in remaining, remaining
+open(HOST, "w").write("")
+print("refusals ok")
+
 subprocess.run(["rm", "-rf", T], check=True)
 print("test_archive OK")
