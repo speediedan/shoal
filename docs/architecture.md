@@ -2151,6 +2151,19 @@ off before the next process starts. A managed server is shoal's to switch: one t
 off at the next Google turn on that home (add a hold with `shoal mcp add ... --by <label>` instead). `next` names only the
 servers the role holds; the brief names the rest once.
 
+**Google Sheets REST helper** (`shoal/sheets.py`, `shoal sheets`). Hosted Sheets MCP servers ask a person to confirm
+each write through a form that a headless turn cannot answer. `shoal sheets` calls the Sheets v4 REST API directly over
+the Python standard library (`urllib`), using an existing OAuth sign-in on the host configured under `[sheets]`
+(`token_file` and `token_key`). Shoal only reads `token_file`. When the access token is within two minutes of expiry, it
+exchanges `refresh_token` (`grant_type=refresh_token`) and caches the fresh access token (mode `0600`, under
+`<data_root>/_sheets/token_cache.json`, guarded by `config.guard_write` and `fcntl.flock`). Missing config or a refused
+refresh fails with a clear message naming what to set or that the person must sign in again; tokens and secrets are never
+printed. Commands accept either a spreadsheet id or a `docs.google.com` URL: `info` (title and tab names), `get`
+(values), `update` (reads the range first, refuses non-empty ranges unless `--overwrite` is passed, writes with
+`valueInputOption=RAW`, then reads back with `UNFORMATTED_VALUE` and exits non-zero on mismatch), and `append`
+(`insertDataOption=INSERT_ROWS`, `RAW`, then reads back `updates.updatedRange` and compares). Both writes accept
+`--dry-run` (after reading and checking emptiness on `update`) and refuse rows wider than the target range allows.
+
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on
 2026-12-03 by a research role whose handover at its fixed limit could land inside a decide-and-submit window, and
@@ -2289,6 +2302,7 @@ generic default.
 | `[claude_mcp.servers] <short name>` | (file only) | none: a name for a server known by URL only, for the lists and for `shoal mcp add` |
 | `[claude_mcp] default`, `[claude_mcp.sessions] <slug or label>` | (file only) | none: the MCP servers a Claude session shoal starts may load, by name or URL pattern; `"all"` for every one (section 7, "MCP servers of a session") |
 | `[agy_mcp] managed` | (file only) | none: MCP server names shoal may switch on and off for Google Antigravity roles (`shoal/agy_mcp.py`); empty or unset turns the feature off |
+| `[sheets] token_file`, `[sheets] token_key` | (file only) | none: read-only OAuth token store JSON path and key used by `shoal sheets` (`shoal/sheets.py`); refreshed tokens are cached mode `0600` under `<data_root>/_sheets/token_cache.json` |
 
 **Provider accounts** (`shoal/accounts.py`). An account is a way to run one provider's CLI: the same CLI with an
 environment overlay (`[accounts.claude-2] provider = "claude"`, `env = { CLAUDE_CONFIG_DIR = "~/.claude-2" }`). Every

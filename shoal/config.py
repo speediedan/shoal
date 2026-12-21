@@ -439,6 +439,25 @@ def agy_mcp_managed() -> list[str]:
     return out
 
 
+def sheets() -> dict[str, str]:
+    """`[sheets]` in the host config: OAuth token store read by `shoal sheets` (`shoal/sheets.py`).
+
+    `token_file` points at an existing JSON file holding `{"<token_key>": {"client_id", "client_secret",
+    "token_url", "token": {"access_token", "refresh_token", "expiry"}}}`. Shoal only reads that file.
+    """
+    v = file_values().get("sheets")
+    t = v if isinstance(v, dict) else {}
+    token_file = _path(str(t.get("token_file") or "").strip())
+    token_key = str(t.get("token_key") or "").strip()
+    return {"token_file": token_file, "token_key": token_key}
+
+
+def sheets_configured() -> bool:
+    """True when both `[sheets] token_file` and `[sheets] token_key` are set in the host config."""
+    cfg = sheets()
+    return bool(cfg["token_file"] and cfg["token_key"])
+
+
 CLAUDE_SLICE_MAX = "25%"
 
 

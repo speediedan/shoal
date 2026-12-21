@@ -328,6 +328,14 @@
 # [agy_mcp]
 # managed = ["<server>"]
 
+# Direct Google Sheets REST API helper (`shoal sheets`). Points at an existing OAuth token store JSON
+# file of shape `{"<token_key>": {"client_id", "client_secret", "token_url", "token": {"access_token",
+# "refresh_token", "expiry"}}}`. Shoal reads this file only and caches refreshed access tokens (0600)
+# under its host-local data root. Never commit real paths or tokens.
+# [sheets]
+# token_file = "<path to existing OAuth token store JSON>"
+# token_key = "<key inside that JSON>"
+
 # The memory limit shared by every Claude session of this host's daemon services and the commands they run inline
 # (`shoal-claude.slice`, written by `shoal claude-daemon install`; run it again after a change). At the limit the kernel
 # kills the largest process, so leave the sessions (about 0.25 GiB each) plenty of room. Default 25% of the host's
