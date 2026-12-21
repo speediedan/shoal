@@ -703,3 +703,6 @@ def add_parsers(sub) -> None:
     q.add_argument("--until", default="", help="UTC end time (ISO 8601, default now)")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_cost)
+
+    import capability_board
+    capability_board.add_subparsers(csub)

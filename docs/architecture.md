@@ -665,6 +665,31 @@ with the model, where any later group that places it can read it. Design and alt
   whether its result will be read and by whom (every result, or one in M). The assessor's brief would name
   the duty to record. These wait for the maintainer's review of the record itself.
 
+### User-level capability board (`capability/models.json`)
+
+Beside the per-group `capability` ledger events above, `shoal/capability_board.py` maintains an optional, lighter,
+user-level store shared by every host at the top of the ledger repository (never under `shoals/<id>/`):
+`capability/models.json` holds both its settings and its rolling per-provider ratings. It is off by default;
+`shoal capability enable --raters <model@effort>[,...] [--per-provider 3] [--window 10] [--max-age-days 30]` turns it
+on, `shoal capability disable` turns it off while keeping stored data, and `shoal capability status` prints the
+settings and counts.
+
+- **Who writes.** Any role in any group whose current `(model, effort)` in its spec is listed in `raters`, plus `user`
+  and an operator seat (`--by ext:<label>`). A role never rates its own work. Inside a role's session, a non-rater
+  cannot spoof `--by user`. Writes go through `shoal capability rate --shoal <id> --subject <role> --task <kind>
+  --result clean|fault [--note "<short>"] [--by <who>]`, never raw git. The subject's model, effort and provider come
+  from the subject role's spec. Task kinds are free short words (`build`, `review`, `capture`, `census`,
+  `research-read`, ...); suggested, not enforced. Keys reuse `capability.key_of` semantics (dropping an effort suffix
+  already present in the model id).
+- **Concurrency.** Every write takes the ledger clone's lock, pulls, applies the edit onto the fresh JSON, commits
+  that single file, pushes, and retries on push rejection by rolling back only its own commit before pulling and
+  re-applying (same pattern as `persist_spec` in `shoal/cli.py`).
+- **Pruning.** On every `rate` (and when rendering `board`), each `(model@effort, kind)` keeps only the last `window`
+  results (default 10), any `model@effort` with no result within `max_age_days` (default 30) is dropped, and each
+  provider keeps only its `per_provider` (default 3) most recently rated `model@effort` entries.
+- **Reading.** `shoal capability board [--json]` prints one compact table per provider, newest first: `model@effort`,
+  `clean/n` per kind, and the date of the last result.
+
 ## 6. Watchers and where work runs
 
 | type | runs as | wakes | detected dead by |
