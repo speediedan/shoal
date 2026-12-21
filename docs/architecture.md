@@ -689,6 +689,15 @@ settings and counts.
   provider keeps only its `per_provider` (default 3) most recently rated `model@effort` entries.
 - **Reading.** `shoal capability board [--json]` prints one compact table per provider, newest first: `model@effort`,
   `clean/n` per kind, and the date of the last result.
+- **Shoal performance (`capability/shoal.json`).** The second top-level file holds two bounded lists:
+  1. `shoal report messaging [--shoal <id>|--all] [--hours 72] [--json] [--save]`, computed from the ledger only:
+     peer request (`msg` with `kind=request`) latency to the first linked answer (`--re`) or addressee's next write
+     as p50/p90 per harness pair (`claude`, `codex`, `opencode`, `google`, `muse`), requests unanswered after 3 h,
+     and hours each role spent waiting on another role (with the share where the holder was neither active nor
+     waiting on a run of its own). `--save` keeps the last 14 dated summaries.
+  2. `shoal capability note --area <word> --result good|fault --note "<short>" [--by <who>] [--shoal <id>]`, for a
+     rater role, `user`, or an operator seat (`ext:<label>`), recording free observations about shoal itself (keeps
+     the last 50).
 
 ## 6. Watchers and where work runs
 

@@ -286,5 +286,140 @@ class CapabilityBoardTest(unittest.TestCase):
         self.assertIs(cb._is_git_repo, orig_push)
 
 
+class MessagingReportAndNotesTest(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp(dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.remote, self.root = make_repo_with_remote(self.base)
+        self.roles = [
+            Role(slug="lead", ecosystem="claude", title="lead", doc="/x/l.md", fill="assigned",
+                 model="model-a", effort="high", session="sess-lead"),
+            Role(slug="coder", ecosystem="codex", title="coder", doc="/x/c.md", fill="assigned",
+                 model="model-b", effort="medium", session="sess-coder"),
+            Role(slug="reader", ecosystem="google", title="reader", doc="/x/r.md", fill="assigned",
+                 model="gemini-alpha-high", effort="high", session="sess-reader"),
+        ]
+        self.spec, self.sp = make_spec(self.root, "g1", self.roles)
+
+    def _write_events(self, sid: str, events_by_writer: dict[str, list[dict]]):
+        ldir = os.path.join(self.root, "shoals", sid, "ledger")
+        os.makedirs(ldir, exist_ok=True)
+        for writer, evs in events_by_writer.items():
+            path = os.path.join(ldir, f"{writer}.jsonl")
+            with open(path, "w") as fh:
+                for ev in evs:
+                    fh.write(json.dumps(ev) + "\n")
+
+    def test_messaging_report_p50_unanswered_and_stalled_peer_wait(self):
+        now = dt.datetime(2026, 12, 20, 12, 0, tzinfo=dt.timezone.utc)
+
+        def ts(hours_ago: float) -> str:
+            return (now - dt.timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # claude->codex requests:
+        #   r1: answered via --re in 10 min
+        #   r2: answered via addressee's next write (queue) in 30 min
+        #   r3: answered via --re in 50 min
+        #   => sorted [10, 30, 50], p50 = 30.0, p90 = 46.0
+        #   r4: sent 4h ago, unanswered -> counted as unanswered after 3h
+        # Peer waits:
+        #   lead waits on coder for 4h (from 6h ago to 2h ago):
+        #     - 6h ago to 4h ago (2h): coder is active (working) -> NOT stalled
+        #     - 4h ago to 2h ago (2h): coder is idle -> STALLED
+        #   reader waits on coder for 1h (from 5h ago to 4h ago):
+        #     - coder is active -> NOT stalled
+        #   lead waits on job:fit for 2h (from 2h ago to 0h ago):
+        #     - own run target -> NOT counted as peer wait
+        self._write_events("g1", {
+            "lead": [
+                {"id": "r1", "ts": ts(10.0), "by": "lead", "type": "msg", "to": "coder", "kind": "request", "text": "a"},
+                {"id": "r2", "ts": ts(9.0), "by": "lead", "type": "msg", "to": "coder", "kind": "request", "text": "b"},
+                {"id": "r3", "ts": ts(8.0), "by": "lead", "type": "msg", "to": "coder", "kind": "request", "text": "c"},
+                {"id": "r4", "ts": ts(4.0), "by": "lead", "type": "msg", "to": "coder", "kind": "request", "text": "d"},
+                {"id": "s1", "ts": ts(6.0), "by": "lead", "type": "state", "state": "waiting", "holder": "coder", "blocked_on": "coder"},
+                {"id": "s2", "ts": ts(2.0), "by": "lead", "type": "state", "state": "waiting", "holder": "ci", "target": "job:fit"},
+            ],
+            "coder": [
+                {"id": "a1", "ts": ts(10.0 - 10 / 60), "by": "coder", "type": "msg", "to": "lead", "re": "r1", "text": "ok"},
+                {"id": "q2", "ts": ts(9.0 - 30 / 60), "by": "coder", "type": "queue", "version": 1, "active": "x"},
+                {"id": "a3", "ts": ts(8.0 - 50 / 60), "by": "coder", "type": "msg", "to": "lead", "re": "r3", "text": "ok"},
+                {"id": "c1", "ts": ts(6.0), "by": "coder", "type": "state", "state": "active"},
+                {"id": "c2", "ts": ts(4.0), "by": "coder", "type": "state", "state": "idle"},
+            ],
+            "reader": [
+                {"id": "rs1", "ts": ts(5.0), "by": "reader", "type": "state", "state": "waiting", "holder": "coder"},
+                {"id": "rs2", "ts": ts(4.0), "by": "reader", "type": "state", "state": "active"},
+            ],
+        })
+        rep = cb.messaging_report(self.root, sid="g1", pinned={"g1": self.spec}, hours=72, now=now)
+        self.assertEqual(rep["requests"], 4)
+        self.assertEqual(rep["answered"], 3)
+        self.assertEqual(rep["unanswered_count"], 1)
+        self.assertEqual(rep["unanswered"][0]["id"], "r4")
+        pair = rep["pairs"]["claude->codex"]
+        self.assertEqual((pair["count"], pair["answered"]), (4, 3))
+        self.assertAlmostEqual(pair["p50_min"], 30.0, places=1)
+        self.assertAlmostEqual(pair["p90_min"], 46.0, places=1)
+        self.assertAlmostEqual(rep["wait_hours"]["lead"], 4.0, places=2)
+        self.assertAlmostEqual(rep["wait_hours"]["reader"], 1.0, places=2)
+        self.assertAlmostEqual(rep["total_wait_hours"], 5.0, places=2)
+        self.assertAlmostEqual(rep["stalled_wait_hours"], 2.0, places=2)
+
+        # 3-line summary for daily spend note
+        summary = cb.format_messaging_summary(rep)
+        self.assertEqual(len(summary.splitlines()), 3)
+        self.assertIn("1 unanswered >3h", summary)
+        self.assertIn("claude->codex", summary)
+        self.assertIn("2.0h", summary)
+
+    def test_save_keeps_last_14_and_note_keeps_last_50(self):
+        # Pre-seed 15 messaging saves via save_messaging_summary -> keeps 14
+        now = dt.datetime(2026, 12, 20, 12, 0, tzinfo=dt.timezone.utc)
+        for i in range(15):
+            rep = cb.messaging_report(self.root, sid="g1", pinned={"g1": self.spec}, hours=72,
+                                      now=now + dt.timedelta(minutes=i))
+            cb.save_messaging_summary(self.root, rep, sync=False)
+        sdoc = cb.read_shoal(self.root)
+        self.assertEqual(len(sdoc["messaging"]), 14)
+        self.assertEqual(sdoc["messaging"][0]["ts"], (now + dt.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertEqual(sdoc["messaging"][-1]["ts"], (now + dt.timedelta(minutes=14)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+        # Notes require enabled board and authorized writer; keep last 50
+        rc, out = run_cli("capability", "note", "--ledger-dir", self.root, "--area", "wake",
+                          "--result", "fault", "--note", "early", "--by", "user", "--no-sync")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("disabled", out.lower())
+
+        rc, out = run_cli("capability", "enable", "--ledger-dir", self.root, "--raters", "model-a@high", "--no-sync")
+        self.assertEqual(rc, 0, out)
+        # Non-rater role refused
+        rc, out = run_cli("capability", "note", "--ledger-dir", self.root, "--shoal", "g1", "--spec", self.sp,
+                          "--area", "wake", "--result", "fault", "--note", "nope", "--by", "coder", "--no-sync")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not a rater model", out)
+        # Rater role, user, and ext:<label> allowed; cap at 50
+        for i in range(52):
+            who = "lead" if i % 3 == 0 else ("ext:ops" if i % 3 == 1 else "user")
+            extra = ["--shoal", "g1", "--spec", self.sp] if who == "lead" else []
+            rc, out = run_cli("capability", "note", "--ledger-dir", self.root, *extra,
+                              "--area", "wake", "--result", "fault" if i % 2 else "good",
+                              "--note", f"obs-{i}", "--by", who, "--no-sync")
+            self.assertEqual(rc, 0, out)
+        sdoc = cb.read_shoal(self.root)
+        self.assertEqual(len(sdoc["notes"]), 50)
+        self.assertEqual(sdoc["notes"][0]["note"], "obs-2")
+        self.assertEqual(sdoc["notes"][-1]["note"], "obs-51")
+
+        # Also test `shoal report messaging` CLI dispatch
+        import cli
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            rc = cli.main(["report", "messaging", "--shoal", "g1", "--spec", self.sp,
+                           "--ledger-dir", self.root, "--hours", "72", "--json", "--save", "--no-sync"])
+        self.assertEqual(rc, 0, out_buf.getvalue())
+        self.assertEqual(json.loads(out_buf.getvalue())["scope"], "g1")
+        self.assertEqual(len(cb.read_shoal(self.root)["messaging"]), 14)
+
+
 if __name__ == "__main__":
     unittest.main()

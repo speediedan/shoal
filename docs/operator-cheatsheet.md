@@ -248,6 +248,8 @@ export S=<id> SPEC=<path to the group's spec>
     shoal capability status [--json]
     shoal capability rate --shoal $S --subject <role> --task <kind> --result clean|fault [--note "<short>"] [--by <who>]
     shoal capability board [--json]
+    shoal capability note --area <word> --result good|fault --note "<short>" [--by <who>] [--shoal $S]
+    shoal report messaging [--shoal $S|--all] [--hours 72] [--json] [--save]
     ```
 
 ## Group lifecycle

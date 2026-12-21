@@ -612,6 +612,425 @@ def cmd_board(a) -> int:
     return 0
 
 
+# ---- shoal notes (capability/shoal.json) -------------------------------------------------------
+
+def cmd_note(a) -> int:
+    from ledger_cli import session_role
+    from roles import ShoalSpec, find_spec
+
+    area = str(a.area or "").strip()
+    if not area:
+        print("ERROR: --area is required (nothing written)")
+        return 1
+    note = str(a.note or "").strip()
+    if not note:
+        print("ERROR: --note is required (nothing written)")
+        return 1
+
+    spec = None
+    sid = str(getattr(a, "sid", "") or "").strip()
+    spec_override = str(getattr(a, "spec", "") or "").strip()
+    if sid or spec_override or os.environ.get("SHOAL_SPEC"):
+        try:
+            sp = spec_override or (find_spec(sid, "") if sid else os.environ["SHOAL_SPEC"])
+            spec = ShoalSpec.load(sp)
+            if not sid:
+                sid = spec.sid
+        except OSError as exc:
+            if sid or spec_override:
+                print(f"ERROR: no spec for {sid or spec_override}: {exc}")
+                return 1
+            spec = None
+
+    mine = session_role(spec)
+    by = str(a.by or "").strip() or (mine or "user")
+    root = _resolve_root(a, spec)
+    _pull_if_sync(root, a.no_sync)
+    mdoc = read_models(root)
+    if not is_enabled(mdoc):
+        print(f"ERROR: {_disabled_msg()}")
+        return 1
+    st = settings_of(mdoc)
+    why = rater_refusal(st["raters"], spec, by, mine=mine)
+    if why:
+        print(f"ERROR: {why} (nothing written)")
+        return 1
+    ts = _fmt_utc(_utcnow())
+    entry = {
+        "ts": ts,
+        "area": area,
+        "result": a.result,
+        "note": note,
+        "by": by,
+        "group": sid,
+    }
+
+    def mutate(doc: dict):
+        doc["v"] = 1
+        doc.setdefault("messaging", [])
+        notes = doc.get("notes")
+        if not isinstance(notes, list):
+            notes = []
+        notes.append(entry)
+        doc["notes"] = notes[-NOTE_LIMIT:]
+        return doc, len(doc["notes"]), True
+
+    try:
+        _, count, pushed = update_json_file(
+            root, SHOAL_REL, default_shoal_doc, mutate,
+            f"capability: note {area} {a.result} by {by}", sync=not a.no_sync,
+        )
+    except BoardError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    suffix = "" if (pushed or a.no_sync) else " (saved locally; remote offline)"
+    print(f"noted {area} {a.result} by {by} ({count}/{NOTE_LIMIT} kept in {SHOAL_REL}){suffix}")
+    return 0
+
+
+# ---- ledger-driven messaging report ------------------------------------------------------------
+
+OWN_RUN_TARGETS = ("job:", "resv:", "lease:", "gh-run:", "az-build:", "pool:")
+
+
+def _percentile(vals: list[float], q: float) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    if len(s) == 1:
+        return round(float(s[0]), 2)
+    idx = q * (len(s) - 1)
+    lo = int(idx)
+    hi = min(lo + 1, len(s) - 1)
+    return round(float(s[lo] + (s[hi] - s[lo]) * (idx - lo)), 2)
+
+
+def _roles_named_in(text: str, role_slugs: list[str], but: str = "") -> list[str]:
+    if not text or not role_slugs:
+        return []
+    hits = []
+    for slug in role_slugs:
+        if slug == but:
+            continue
+        m = re.search(r"(?<![\w-])" + re.escape(slug) + r"(?![\w-])", text)
+        if m:
+            hits.append((m.start(), slug))
+    return [s for _, s in sorted(hits)]
+
+
+def _state_wait_holders(st: dict | None, role_slugs: list[str], role_set: set[str], slug: str) -> list[str]:
+    if not st or st.get("state") != "waiting":
+        return []
+    if str(st.get("target") or "").startswith(OWN_RUN_TARGETS):
+        return []
+    out: list[str] = []
+    b = str(st.get("blocked_on") or "").split(":", 1)[0].strip()
+    if b and b != slug and b in role_set:
+        out.append(b)
+    for r in _roles_named_in(str(st.get("holder") or ""), role_slugs, but=slug):
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def _holder_working_or_job(hs: dict | None) -> bool:
+    if not hs:
+        return False
+    if hs.get("state") == "active":
+        return True
+    return (hs.get("state") == "waiting"
+            and str(hs.get("target") or "").startswith(OWN_RUN_TARGETS))
+
+
+def _fmt_dur(minutes: float | None) -> str:
+    if minutes is None:
+        return "-"
+    if minutes >= 120:
+        return f"{minutes / 60:.1f}h"
+    if minutes >= 10:
+        return f"{minutes:.0f}m"
+    return f"{minutes:.1f}m"
+
+
+def messaging_report(root: str, *, sid: str = "", pinned: dict | None = None,
+                     hours: float = 72.0, now: dt.datetime | None = None) -> dict:
+    """Compute peer request latency, unanswered requests (>3h), and peer wait hours from the ledger only."""
+    from capability import _load_spec, group_ids
+    from ledger import Ledger
+
+    w1 = now or _utcnow()
+    hrs = max(0.01, float(hours))
+    w0 = w1 - dt.timedelta(hours=hrs)
+    sids = [sid] if sid else group_ids(root)
+    groups_read: list[str] = []
+    pair_latencies: dict[str, list[float]] = {}
+    pair_counts: dict[str, int] = {}
+    unanswered: list[dict] = []
+    wait_hours: dict[str, float] = {}
+    stalled_by_role: dict[str, float] = {}
+    total_requests = 0
+    total_answered = 0
+    total_wait_h = 0.0
+    total_stalled_h = 0.0
+
+    for gsid in sids:
+        led = Ledger(gsid, root=root, sync=False)
+        if not led.exists():
+            continue
+        spec = _load_spec(root, gsid, pinned)
+        if spec is None:
+            continue
+        groups_read.append(gsid)
+        role_harness = {r.slug: (r.ecosystem or "unknown") for r in spec.roles}
+        role_slugs = list(role_harness.keys())
+        role_set = set(role_slugs)
+
+        parsed: list[tuple[dt.datetime, int, dict]] = []
+        for idx, ev in enumerate(led.events(reload=True)):
+            t = _parse_utc(ev.get("ts", ""))
+            if t is not None:
+                parsed.append((t, idx, ev))
+        parsed.sort(key=lambda x: (x[0], x[1]))
+
+        # 1) Requests between roles and time to first linked answer (--re) or addressee's next write.
+        for pos, (t_req, _, ev) in enumerate(parsed):
+            if ev.get("type") != "msg" or ev.get("kind") != "request":
+                continue
+            if not (w0 <= t_req <= w1):
+                continue
+            frm = str(ev.get("by") or "")
+            to = str(ev.get("to") or "")
+            if frm not in role_set or to not in role_set or frm == to:
+                continue
+            req_id = str(ev.get("id") or "")
+            pair = f"{role_harness[frm]}->{role_harness[to]}"
+            total_requests += 1
+            pair_counts[pair] = pair_counts.get(pair, 0) + 1
+            first_resp: dt.datetime | None = None
+            for t_ev, _, other in parsed[pos + 1:]:
+                if other.get("by") != to:
+                    continue
+                is_linked = bool(req_id and other.get("type") == "msg" and other.get("re") == req_id)
+                is_next_write = (t_ev > t_req) or (t_ev == t_req)
+                if is_linked or is_next_write:
+                    first_resp = t_ev
+                    break
+            if first_resp is not None:
+                lat_min = max(0.0, (first_resp - t_req).total_seconds() / 60.0)
+                pair_latencies.setdefault(pair, []).append(lat_min)
+                total_answered += 1
+            else:
+                age_h = (w1 - t_req).total_seconds() / 3600.0
+                if age_h >= UNANSWERED_HOURS:
+                    unanswered.append({
+                        "group": gsid,
+                        "id": req_id,
+                        "ts": _fmt_utc(t_req),
+                        "by": frm,
+                        "to": to,
+                        "pair": pair,
+                        "age_h": round(age_h, 2),
+                    })
+
+        # 2) Peer wait hours and stalled peer wait hours from state timelines.
+        state_events: dict[str, list[tuple[dt.datetime, dict]]] = {s: [] for s in role_slugs}
+        for t_ev, _, ev in parsed:
+            if ev.get("type") == "state":
+                by = str(ev.get("by") or "")
+                if by in role_set and t_ev <= w1:
+                    state_events[by].append((t_ev, ev))
+
+        def state_at(slug: str, at: dt.datetime) -> dict | None:
+            cur = None
+            for ts_s, sev in state_events.get(slug, []):
+                if ts_s <= at:
+                    cur = sev
+                else:
+                    break
+            return cur
+
+        for slug in role_slugs:
+            evs = state_events.get(slug, [])
+            if not evs:
+                continue
+            for i, (t_start, sev) in enumerate(evs):
+                t_end = evs[i + 1][0] if i + 1 < len(evs) else w1
+                seg_a = max(t_start, w0)
+                seg_b = min(t_end, w1)
+                if seg_b <= seg_a:
+                    continue
+                holders = _state_wait_holders(sev, role_slugs, role_set, slug)
+                if not holders:
+                    continue
+                cuts = {seg_a, seg_b}
+                for h in holders:
+                    for ts_h, _ in state_events.get(h, []):
+                        if seg_a < ts_h < seg_b:
+                            cuts.add(ts_h)
+                ordered = sorted(cuts)
+                for a_t, b_t in zip(ordered, ordered[1:]):
+                    dt_h = (b_t - a_t).total_seconds() / 3600.0
+                    if dt_h <= 0:
+                        continue
+                    wait_hours[slug] = wait_hours.get(slug, 0.0) + dt_h
+                    total_wait_h += dt_h
+                    if not any(_holder_working_or_job(state_at(h, a_t)) for h in holders):
+                        stalled_by_role[slug] = stalled_by_role.get(slug, 0.0) + dt_h
+                        total_stalled_h += dt_h
+
+    pairs_out: dict[str, dict] = {}
+    for pair in sorted(pair_counts):
+        lats = pair_latencies.get(pair, [])
+        pairs_out[pair] = {
+            "count": pair_counts[pair],
+            "answered": len(lats),
+            "p50_min": _percentile(lats, 0.5),
+            "p90_min": _percentile(lats, 0.9),
+        }
+
+    unanswered.sort(key=lambda u: u["ts"])
+    return {
+        "ts": _fmt_utc(w1),
+        "scope": sid or "all",
+        "groups": groups_read,
+        "hours": round(hrs, 2),
+        "since": _fmt_utc(w0),
+        "until": _fmt_utc(w1),
+        "requests": total_requests,
+        "answered": total_answered,
+        "unanswered_count": len(unanswered),
+        "unanswered": unanswered,
+        "pairs": pairs_out,
+        "wait_hours": {k: round(v, 3) for k, v in sorted(wait_hours.items())},
+        "stalled_wait_hours_by_role": {k: round(v, 3) for k, v in sorted(stalled_by_role.items())},
+        "total_wait_hours": round(total_wait_h, 3),
+        "stalled_wait_hours": round(total_stalled_h, 3),
+    }
+
+
+def save_messaging_summary(root: str, report: dict, *, sync: bool = True) -> tuple[int, bool]:
+    """Save a compact dated messaging summary to `capability/shoal.json`, keeping the last 14."""
+    summary = {
+        "ts": report["ts"],
+        "scope": report["scope"],
+        "groups": report["groups"],
+        "hours": report["hours"],
+        "requests": report["requests"],
+        "answered": report["answered"],
+        "unanswered_count": report["unanswered_count"],
+        "pairs": report["pairs"],
+        "total_wait_hours": report["total_wait_hours"],
+        "stalled_wait_hours": report["stalled_wait_hours"],
+    }
+
+    def mutate(doc: dict):
+        doc["v"] = 1
+        doc.setdefault("notes", [])
+        hist = doc.get("messaging")
+        if not isinstance(hist, list):
+            hist = []
+        hist.append(summary)
+        doc["messaging"] = hist[-MESSAGING_LIMIT:]
+        return doc, len(doc["messaging"]), True
+
+    _, count, pushed = update_json_file(
+        root, SHOAL_REL, default_shoal_doc, mutate,
+        f"capability: messaging summary {report['scope']} {report['ts'][:10]}", sync=sync,
+    )
+    return count, pushed
+
+
+def format_messaging_summary(report: dict) -> str:
+    """Three-line messaging summary for the daily spend note."""
+    hrs = f"{report['hours']:g}"
+    n_groups = len(report.get("groups") or [])
+    line1 = (f"Messaging (last {hrs}h, {n_groups} group(s)): "
+             f"{report['requests']} req(s), {report['unanswered_count']} unanswered >3h")
+    pair_parts = [f"{p} {_fmt_dur(d['p50_min'])}/{_fmt_dur(d['p90_min'])}"
+                  for p, d in sorted((report.get("pairs") or {}).items()) if d.get("answered")]
+    line2 = "Latency p50/p90: " + (", ".join(pair_parts) if pair_parts else "none")
+    line3 = (f"Peer waits: {report['total_wait_hours']:.1f}h total, "
+             f"{report['stalled_wait_hours']:.1f}h with holder neither working nor running a job")
+    return "\n".join((line1, line2, line3))
+
+
+def format_messaging_report(report: dict) -> str:
+    lines = [
+        f"messaging report: scope={report['scope']} ({len(report['groups'])} group(s)), "
+        f"last {report['hours']:g}h ({report['since']} to {report['until']})"
+    ]
+    if report["pairs"]:
+        lines.append(f"{'pair':<20} {'req':>4} {'ans':>4} {'p50':>7} {'p90':>7}")
+        for pair, d in sorted(report["pairs"].items()):
+            lines.append(f"{pair:<20} {d['count']:>4} {d['answered']:>4} "
+                         f"{_fmt_dur(d['p50_min']):>7} {_fmt_dur(d['p90_min']):>7}")
+    else:
+        lines.append("no peer requests in window")
+    lines.append(f"unanswered >3h: {report['unanswered_count']}")
+    for u in report["unanswered"]:
+        lines.append(f"  {u['group']} {u['id']}: {u['by']}->{u['to']} ({u['pair']}), age {u['age_h']:.1f}h")
+    lines.append(f"peer waits: {report['total_wait_hours']:.1f}h total, "
+                 f"{report['stalled_wait_hours']:.1f}h stalled (holder neither working nor running a job)")
+    for slug, wh in sorted(report["wait_hours"].items()):
+        sh = report["stalled_wait_hours_by_role"].get(slug, 0.0)
+        lines.append(f"  {slug}: {wh:.1f}h waiting ({sh:.1f}h stalled)")
+    return "\n".join(lines)
+
+
+def cmd_messaging_report(a) -> int:
+    from roles import ShoalSpec, find_spec
+
+    pinned: dict = {}
+    spec = None
+    sid = "" if a.all else str(getattr(a, "sid", "") or "").strip()
+    if sid:
+        try:
+            spec = ShoalSpec.load(find_spec(sid, a.spec))
+            pinned[spec.sid] = spec
+            sid = spec.sid
+        except OSError as exc:
+            print(f"ERROR: no spec for {sid}: {exc}")
+            return 1
+    root = _resolve_root(a, spec)
+    _pull_if_sync(root, a.no_sync)
+    rep = messaging_report(root, sid=sid, pinned=pinned, hours=a.hours)
+    saved_note = ""
+    if a.save:
+        try:
+            count, pushed = save_messaging_summary(root, rep, sync=not a.no_sync)
+            saved_note = f"saved ({count}/{MESSAGING_LIMIT} in {SHOAL_REL})" + (
+                "" if (pushed or a.no_sync) else " [local only; remote offline]"
+            )
+        except BoardError as exc:
+            print(f"ERROR: {exc}")
+            return 1
+    if a.json:
+        print(json.dumps(rep, indent=2))
+        return 0
+    print(format_messaging_report(rep))
+    if saved_note:
+        print(saved_note)
+    return 0
+
+
+def main_messaging(argv: list[str]) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(
+        prog="shoal report messaging",
+        description="ledger-driven peer request latency, unanswered requests (>3h), and peer wait hours",
+    )
+    config.add_id_arg(ap, default="", help="only this group (default: --all)")
+    ap.add_argument("--all", action="store_true", help="every group in the ledger repository (default when --shoal omitted)")
+    ap.add_argument("--spec", default="")
+    ap.add_argument("--ledger-dir", default="")
+    ap.add_argument("--hours", type=float, default=72.0, help="window length in hours (default 72)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--save", action="store_true", help=f"save a dated summary to {SHOAL_REL} (keeps last {MESSAGING_LIMIT})")
+    ap.add_argument("--no-sync", action="store_true")
+    a = ap.parse_args(argv)
+    return cmd_messaging_report(a)
+
+
 def add_subparsers(csub) -> None:
     q = csub.add_parser("enable", help="enable the user-level rolling capability board and set rater models")
     q.add_argument("--raters", required=True,
@@ -656,3 +1075,14 @@ def add_subparsers(csub) -> None:
     q.add_argument("--json", action="store_true")
     q.add_argument("--no-sync", action="store_true")
     q.set_defaults(func=cmd_board)
+
+    q = csub.add_parser("note", help="record a free observation about shoal itself (rater model, user, or ext:<label>)")
+    q.add_argument("--area", required=True, help="short word naming the area (e.g. wake, handoff, brief)")
+    q.add_argument("--result", required=True, choices=NOTE_RESULTS)
+    q.add_argument("--note", required=True, help="short observation")
+    q.add_argument("--by", default="", help="writer: rater role slug, user, or ext:<label>")
+    config.add_id_arg(q, default="", help="group id when --by is a role slug")
+    q.add_argument("--spec", default="")
+    q.add_argument("--ledger-dir", default="")
+    q.add_argument("--no-sync", action="store_true")
+    q.set_defaults(func=cmd_note)
