@@ -558,5 +558,102 @@ rc, out = archive(f"{L9}/u_xyz.md", "--cross-owner", "rewrite", "--by", "lane", 
 assert rc == 0, out
 print("strict ok")
 
+# --finish-staged: a leftover staged archive (rename or delete+add, byte-identical copy, matching manifest line(s))
+# is finished by path so later archives into that folder succeed; anything else staged under archive/ is left alone
+# and reported with exit 1
+L10 = "proj/design/lane10"
+write(f"{L10}/s1.md", "s1\n")
+write(f"{L10}/s2.md", "s2\n")
+write(f"{L10}/s3.md", "s3\n")
+write(f"{L10}/s4.md", "s4\n")
+write(f"{L10}/s5.md", "s5\n")
+git("add", "-A")
+git("commit", "-q", "-m", "staged archive base")
+# nothing staged under archive/: exit 0
+rc, out = archive("--finish-staged")
+assert rc == 0 and out["ok"] and out["finished"] == [] and out["left"] == [], out
+# case A: brand new manifest staged with delete + add of s1.md, plus an unrelated staged change outside archive/
+M10 = f"archive/{L10}/MANIFEST.jsonl"
+os.makedirs(os.path.join(REPO, f"archive/{L10}"), exist_ok=True)
+git("mv", f"{L10}/s1.md", f"archive/{L10}/s1.md")
+ev1 = {"archive_path": f"archive/{L10}/s1.md", "by": "sweep", "event": "archive", "path": f"{L10}/s1.md",
+       "reason": "marked _arc", "refs": {"history": 0, "rewritten": []}, "ts": "2026-12-20T00:00:00Z"}
+write(M10, json.dumps(ev1, sort_keys=True) + "\n")
+git("add", M10)
+write("proj/README.md", "staged outside archive\n")
+git("add", "proj/README.md")
+before = state()
+rc, out = archive("--finish-staged", "--dry-run")
+assert rc == 0 and out["dry_run"] and len(out["finished"]) == 1 and out["left"] == [], out
+assert state() == before, "dry-run must not commit"
+rc, out = archive("--finish-staged")
+assert rc == 0 and out["ok"] and len(out["finished"]) == 1 and out["left"] == [], out
+subj = git("log", "-1", "--format=%s").strip()
+assert subj == f"archive: {L10}/s1.md (marked _arc) (finishing an archive left staged)", subj
+committed = git("show", "--no-renames", "--name-only", "--format=", "HEAD").split()
+assert sorted(committed) == sorted([f"{L10}/s1.md", f"archive/{L10}/s1.md", M10]), committed
+assert "M  proj/README.md" in git("status", "--porcelain"), "unrelated staged file stays staged"
+git("reset", "-q", "HEAD", "--", "proj/README.md")
+git("checkout", "--", "proj/README.md")
+# a later archive into that same folder now succeeds
+rc, out = archive(f"{L10}/s2.md", "--reason", "after finish")
+assert rc == 0 and out["ok"], out
+# case B: existing manifest staged with unmatched line (no rename): left alone and reported, exit 1
+ev_unmatched = {"archive_path": f"archive/{L10}/missing.md", "by": "sweep", "event": "archive",
+                "path": f"{L10}/missing.md", "reason": "marked _arc", "refs": {"history": 0, "rewritten": []},
+                "ts": "2026-12-20T00:01:00Z"}
+m10_orig = open(os.path.join(REPO, M10)).read()
+write(M10, m10_orig + json.dumps(ev_unmatched, sort_keys=True) + "\n")
+git("add", M10)
+before = state()
+rc, out = archive("--finish-staged")
+assert rc == 1 and not out["ok"] and out["finished"] == [] and any(M10 in x for x in out["left"]), out
+assert state() == before, "unmatched manifest must not be touched"
+# case C: valid rename of s3.md staged alongside the unmatched line in the same manifest: still left alone
+git("mv", f"{L10}/s3.md", f"archive/{L10}/s3.md")
+ev3 = {"archive_path": f"archive/{L10}/s3.md", "by": "sweep", "event": "archive", "path": f"{L10}/s3.md",
+       "reason": "marked _arc", "refs": {"history": 0, "rewritten": []}, "ts": "2026-12-20T00:02:00Z"}
+write(M10, m10_orig + json.dumps(ev_unmatched, sort_keys=True) + "\n" + json.dumps(ev3, sort_keys=True) + "\n")
+git("add", M10)
+before = state()
+rc, out = archive("--finish-staged")
+assert rc == 1 and out["finished"] == [] and any(M10 in x for x in out["left"]), out
+assert state() == before, "mixed manifest must not be touched"
+git("reset", "-q", "HEAD", "--", M10, f"{L10}/s3.md", f"archive/{L10}/s3.md")
+git("checkout", "--", M10, f"{L10}/s3.md")
+os.remove(os.path.join(REPO, f"archive/{L10}/s3.md"))
+# case D: staged archive copy whose content differs from HEAD:<path>: left alone and reported, exit 1
+git("rm", "-q", f"{L10}/s4.md")
+write(f"archive/{L10}/s4.md", "s4 modified\n")
+git("add", f"archive/{L10}/s4.md")
+ev4 = {"archive_path": f"archive/{L10}/s4.md", "by": "sweep", "event": "archive", "path": f"{L10}/s4.md",
+       "reason": "marked _arc", "refs": {"history": 0, "rewritten": []}, "ts": "2026-12-20T00:03:00Z"}
+write(M10, m10_orig + json.dumps(ev4, sort_keys=True) + "\n")
+git("add", M10)
+before = state()
+rc, out = archive("--finish-staged")
+assert rc == 1 and out["finished"] == [] and any(f"archive/{L10}/s4.md" in x for x in out["left"]), out
+assert state() == before, "differing archive copy must not be touched"
+git("reset", "-q", "HEAD", "--", M10, f"{L10}/s4.md", f"archive/{L10}/s4.md")
+git("checkout", "--", M10, f"{L10}/s4.md")
+os.remove(os.path.join(REPO, f"archive/{L10}/s4.md"))
+# case E: valid s5.md staged using delete + add (no git mv) alongside an unrelated stray file under archive/other/
+git("rm", "-q", f"{L10}/s5.md")
+write(f"archive/{L10}/s5.md", "s5\n")
+git("add", f"archive/{L10}/s5.md")
+ev5 = {"archive_path": f"archive/{L10}/s5.md", "by": "sweep", "event": "archive", "path": f"{L10}/s5.md",
+       "reason": "marked _arc", "refs": {"history": 0, "rewritten": []}, "ts": "2026-12-20T00:04:00Z"}
+write(M10, m10_orig + json.dumps(ev5, sort_keys=True) + "\n")
+git("add", M10)
+write("archive/other/stray.md", "stray\n")
+git("add", "archive/other/stray.md")
+rc, out = archive("--finish-staged")
+assert rc == 1 and len(out["finished"]) == 1 and any("archive/other/stray.md" in x for x in out["left"]), out
+assert git("log", "-1", "--format=%s").strip() == f"archive: {L10}/s5.md (marked _arc) (finishing an archive left staged)"
+assert "A  archive/other/stray.md" in git("status", "--porcelain"), "stray staged file under archive/ stays staged"
+git("reset", "-q", "HEAD", "--", "archive/other/stray.md")
+os.remove(os.path.join(REPO, "archive/other/stray.md"))
+print("finish-staged ok")
+
 subprocess.run(["rm", "-rf", T], check=True)
 print("test_archive OK")

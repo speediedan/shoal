@@ -11,6 +11,7 @@ shoal archive --restore <original path> [--dry-run] [--json]                    
 shoal archive --cold <original path> [...] [--force] [--dry-run] [--json]        # warm -> cold
 shoal archive --migrate <legacy path or folder> [...] [--cross-owner notify|rewrite] [--reason R] [--dry-run] [--json]
                                                                                  # legacy archive folder -> the layout
+shoal archive --finish-staged [--dry-run] [--json]                               # finish archives left staged
 ```
 
 Where files go comes from the repository's `.shoal/lifecycle.toml` ([`lifecycle.md`](lifecycle.md)): by default an
@@ -130,3 +131,14 @@ first and pages of accepted notes after it, so the tail alone can omit the cause
 
 A `[hooks] commit` must commit every path it is given in one commit. Landing is judged by the manifests, so a hook that
 committed the manifests but not the moves would count as landed with the moves still staged.
+
+## Finishing staged archives (`--finish-staged`)
+
+If an earlier run left an archive staged in the index without committing it (which otherwise blocks later archives into
+the same folder because its manifest has uncommitted changes), `shoal archive --finish-staged [--dry-run]` inspects what
+is staged under the layout's archive root. Each manifest that has only append-only JSON event lines matching staged
+delete-plus-add (or rename) moves whose archive copy is byte-identical to `HEAD:<path>` is committed on its own, by
+path, with the usual archive message plus `(finishing an archive left staged)`. Anything else staged under the archive
+root (an unmatched manifest line, a non-append manifest edit, a copy that differs from `HEAD`, or a stray file) is left
+untouched, printed, and causes a non-zero exit so a caller can report it. A sweep caller runs
+`shoal archive --finish-staged` before running the sweep itself.

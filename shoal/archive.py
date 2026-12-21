@@ -6,6 +6,7 @@
     shoal archive --cold <original path> [<path> ...] [--force] [--by WHO] [--dry-run] [--json]
     shoal archive --migrate <legacy path or folder> [...] [--cross-owner notify|rewrite] [--reason R] [--dry-run]
                   [--json]
+    shoal archive --finish-staged [--dry-run] [--json]
 
 `archive` moves tracked files to the repository's archive layout (`.shoal/lifecycle.toml` `[layout] archive`, by default
 `archive/<original path>`) and appends one event per file to that directory's manifest (`[layout] manifest`, by default
@@ -894,11 +895,163 @@ def describe(plan: Plan) -> list[str]:
     return out
 
 
+def _staged_status(root: str) -> dict[str, str]:
+    """{path: index status code} from `git diff --cached --name-status -z --no-renames`."""
+    raw = _git(root, "diff", "--cached", "--name-status", "-z", "--no-renames").stdout
+    parts = raw.split("\0")
+    out: dict[str, str] = {}
+    i = 0
+    while i + 1 < len(parts):
+        st, p = parts[i], parts[i + 1]
+        if st:
+            out[p] = st
+        i += 2
+    return out
+
+
+def _finish_staged_manifest(plan: Plan, m: str, mst: str, staged: dict[str, str],
+                            other_arch: dict[str, str]) -> tuple[list[tuple[str, str]], list[dict], bytes, str]:
+    """Validate one staged manifest and its matching staged archive moves.
+
+    Returns (pairs, events, new_bytes, "") when valid, else ([], [], b"", why)."""
+    root = plan.repo.root
+    if mst not in ("A", "M"):
+        return [], [], b"", f"{m}: staged as {mst}, not an appended manifest"
+    if _git(root, "diff", "--quiet", "--", m, check=False).returncode:
+        return [], [], b"", f"{m}: has unstaged changes"
+    new_bytes = _git_bytes(root, "cat-file", "blob", f":{m}")
+    old_bytes = _git_bytes(root, "cat-file", "blob", f"HEAD:{m}") if _ls_tree(root, "HEAD", m)[1] else b""
+    if old_bytes and not new_bytes.startswith(old_bytes):
+        return [], [], b"", f"{m}: manifest change is not append-only"
+    added = new_bytes[len(old_bytes):]
+    if old_bytes and not old_bytes.endswith(b"\n") and added.startswith(b"\n"):
+        added = added[1:]
+    try:
+        raw_lines = [ln for ln in added.decode("utf-8").splitlines() if ln.strip()]
+    except UnicodeDecodeError:
+        return [], [], b"", f"{m}: added manifest lines are not UTF-8"
+    if not raw_lines:
+        return [], [], b"", f"{m}: no manifest event lines added"
+    pairs: list[tuple[str, str]] = []
+    evs: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for ln in raw_lines:
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            return [], [], b"", f"{m}: added manifest line is not valid JSON"
+        if not isinstance(e, dict) or e.get("event") not in ("archive", "migrate"):
+            return [], [], b"", f"{m}: added line is not an archive or migrate event"
+        path_field = e.get("path")
+        orig = e.get("from") if e.get("event") == "migrate" else path_field
+        arch = e.get("archive_path")
+        if not (isinstance(orig, str) and orig and isinstance(path_field, str) and path_field
+                and isinstance(arch, str) and arch):
+            return [], [], b"", f"{m}: added event is missing path or archive_path"
+        if posixpath.normpath(plan.archive_path(path_field)) != posixpath.normpath(arch):
+            return [], [], b"", f"{m}: {arch} does not match the layout archive path for {path_field}"
+        if posixpath.normpath(plan.manifest_path(path_field)) != posixpath.normpath(m):
+            return [], [], b"", f"{m}: {path_field} does not belong to this manifest"
+        if (orig, arch) in seen:
+            return [], [], b"", f"{m}: duplicate event for {orig} -> {arch}"
+        if other_arch.get(arch) != "A":
+            return [], [], b"", f"{m}: no staged archive copy at {arch} for {orig}"
+        if staged.get(orig) != "D":
+            return [], [], b"", f"{m}: original path {orig} is not staged as deleted"
+        if _git(root, "diff", "--quiet", "--", arch, check=False).returncode:
+            return [], [], b"", f"{m}: staged archive copy {arch} has unstaged changes"
+        if os.path.lexists(os.path.join(root, orig)):
+            return [], [], b"", f"{m}: original path {orig} still exists in the working tree"
+        if not _ls_tree(root, "HEAD", orig)[1]:
+            return [], [], b"", f"{m}: {orig} is not in HEAD"
+        if _git_bytes(root, "cat-file", "blob", f":{arch}") != _git_bytes(root, "cat-file", "blob", f"HEAD:{orig}"):
+            return [], [], b"", f"{m}: {arch} differs from HEAD:{orig}"
+        seen.add((orig, arch))
+        pairs.append((orig, arch))
+        evs.append(e)
+    return pairs, evs, new_bytes, ""
+
+
+def finish_staged(any_path: str, dry_run: bool = False) -> dict:
+    """Finish archives left staged in the index (delete+add with byte-identical copy and matching manifest lines).
+    Anything else staged under the archive root is left untouched and reported in `left`."""
+    plan = Plan(any_path)
+    root = plan.repo.root
+    top = plan.layout["archive"].split("{", 1)[0].rstrip("/")
+    manifest_name = posixpath.basename(plan.layout["manifest"])
+    staged = _staged_status(root)
+    arch_staged = {p: st for p, st in staged.items() if top and p.startswith(top + "/")}
+    if not arch_staged:
+        return {"ok": True, "dry_run": dry_run, "finished": [], "left": [], "notes": []}
+    manifest_staged = {p: st for p, st in arch_staged.items() if posixpath.basename(p) == manifest_name}
+    other_arch = {p: st for p, st in arch_staged.items() if p not in manifest_staged}
+    claimed_arch: set[str] = set()
+    finished: list[dict] = []
+    left: list[str] = []
+    notes: list[str] = []
+    for m, mst in sorted(manifest_staged.items()):
+        pairs, evs, new_bytes, why = _finish_staged_manifest(plan, m, mst, staged, other_arch)
+        if why:
+            left.append(why)
+            continue
+        verb = "migrate" if all(e["event"] == "migrate" for e in evs) else "archive"
+        what = ", ".join(sorted({e["path"] for e in evs}))
+        reasons = sorted({str(e.get("reason") or "") for e in evs if e.get("reason")})
+        reason_s = f" ({'; '.join(reasons)})" if reasons and verb == "archive" else ""
+        message = f"{verb}: {what}{reason_s} (finishing an archive left staged)"
+        paths = sorted({p for orig, arch in pairs for p in (orig, arch)} | {m})
+        if dry_run:
+            claimed_arch.update(arch for _, arch in pairs)
+            finished.append({"manifest": m, "moves": [[o, a] for o, a in pairs], "message": message, "paths": paths})
+            continue
+        what_hook = "the commit hook exited" if plan.lc["trusted"] and plan.lc["values"]["hooks"]["commit"] else "git commit exited"
+        commit_why = ""
+        try:
+            rc, text = hook_commit(root, plan.lc, message, paths)
+            if rc:
+                commit_why = f"{what_hook} {rc}: {_failure_excerpt(text)}{_keep_output(root, text)}"
+        except subprocess.TimeoutExpired:
+            commit_why = "the commit hook did not finish in 600 s"
+        landed = False
+        if _ls_tree(root, "HEAD", m)[1]:
+            landed = _git_bytes(root, "cat-file", "blob", f"HEAD:{m}") == new_bytes
+        if not landed:
+            left.append(f"{m}: could not commit staged archive ({commit_why or 'the commit did not land'})")
+            continue
+        if commit_why:
+            notes.append(f"committed, but {commit_why}")
+        for orig, _ in pairs:
+            _prune_empty(root, posixpath.dirname(orig))
+        head = _git(root, "rev-parse", "HEAD").stdout.strip()
+        claimed_arch.update(arch for _, arch in pairs)
+        finished.append({"manifest": m, "moves": [[o, a] for o, a in pairs], "message": message, "commit": head,
+                         "paths": paths})
+    for p, st in sorted(other_arch.items()):
+        if p not in claimed_arch:
+            left.append(f"{p}: staged under {top}/ ({st}) without a matching staged archive set")
+    return {"ok": not left, "dry_run": dry_run, "finished": finished, "left": left, "notes": notes}
+
+
 def cmd_archive(a) -> int:
     by = a.by or os.environ.get("SHOAL_SLUG") or "user"
     # an unattended writer (a role, not a person) that rewrites other owners' documents is strict by default
     strict = a.strict or (by != "user" and a.cross_owner == "rewrite" and not a.no_strict)
     try:
+        if a.finish_staged:
+            if a.restore or a.cold or a.migrate:
+                raise Refused("--finish-staged is not used with --restore, --cold or --migrate")
+            out = finish_staged(a.paths[0] if a.paths else os.getcwd(), dry_run=a.dry_run)
+            if a.json:
+                print(json.dumps(out, indent=1))
+            else:
+                for item in out["finished"]:
+                    prefix = "[dry-run] would finish" if a.dry_run else f"finished {item['commit'][:12]}"
+                    print(f"{prefix}: {item['message']}")
+                for msg in out["left"]:
+                    print(f"left staged: {msg}")
+                for note in out["notes"]:
+                    print(f"note: {note}")
+            return 0 if out["ok"] else 1
         if a.cross_owner != "notify" and (a.restore or a.cold):
             raise Refused(f"--cross-owner {a.cross_owner} applies to archiving only")
         if a.migrate and (a.restore or a.cold):
@@ -950,6 +1103,9 @@ def add_parser(sub) -> None:
     p.add_argument("--cold", action="store_true", help="delete warm archived files from the tree (git history keeps them)")
     p.add_argument("--migrate", action="store_true", help="move files (or every tracked file under a directory) out of "
                    "a legacy nested archive folder into the layout's mirror of their original path, with migrate events")
+    p.add_argument("--finish-staged", action="store_true",
+                   help="commit archives left staged in the index (byte-identical copy and matching manifest lines); "
+                        "leave anything else staged under the archive root untouched and exit non-zero")
     p.add_argument("--force", action="store_true", help="with --cold: before [cold] warm_days have passed; archiving: "
                    "although a routed host's start-doc roots cannot be read")
     p.add_argument("--reason", default="", help="why, recorded in the manifest")
