@@ -500,6 +500,7 @@ shoal sheets info <id|URL> [--json]              # spreadsheet title and tab nam
 shoal sheets get <id|URL> <A1 range> [--json]    # read values via the Sheets REST API (headless, no MCP form)
 shoal sheets update <id|URL> <A1 range> --from <file.json|-> [--overwrite] [--dry-run]   # refuses non-empty unless --overwrite; RAW + read-back check
 shoal sheets append <id|URL> <A1 range> --from <file.json|-> [--dry-run]                 # INSERT_ROWS, RAW + read-back check
+# writes log a `sheets-write` ledger event (no cell contents) when --shoal/$SHOAL_ID and --slug/$SHOAL_SLUG (or --by) are set
 # host.toml:  [sheets] token_file = "<path to OAuth JSON>"  token_key = "<key>"  (read-only; refreshed tokens cached 0600)
 shoal standby status                             # on the standby's host: watching or acting, last check, past stand-ins
 shoal standby on --dry-run                       # then without: [standby] seat and primary in this host's config first

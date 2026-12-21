@@ -329,8 +329,10 @@ class SheetsTestCase(unittest.TestCase):
         }
         self.token_file.write_text(json.dumps(data, indent=2) + "\n")
 
-    def _write_host_config(self, configured: bool = True):
+    def _write_host_config(self, configured: bool = True, ledger_dir: str = ""):
         lines = [f'data_root = "{self.data_root}"']
+        if ledger_dir:
+            lines.append(f'ledger_dir = "{ledger_dir}"')
         if configured:
             lines += [
                 "",
@@ -339,6 +341,32 @@ class SheetsTestCase(unittest.TestCase):
                 f'token_key = "{self.token_key}"',
             ]
         self.host_toml.write_text("\n".join(lines) + "\n")
+
+    def _init_ledger(self, sid: str = "alpha") -> Path:
+        bare = self.root / "ledger-remote.git"
+        clone = self.root / "ledger-clone"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "config", "user.name", "selftest"], check=True)
+        subprocess.run(["git", "-C", str(clone), "config", "user.email", "selftest@example.invalid"], check=True)
+        import ledger as _ledger
+        led = _ledger.Ledger(sid, root=str(clone), sync=False)
+        led.init("test init")
+        self._write_host_config(configured=True, ledger_dir=str(clone))
+        return clone
+
+    def _read_system_events(self, clone: Path, sid: str = "alpha") -> list[dict]:
+        p = clone / "shoals" / sid / "ledger" / "shoal.jsonl"
+        if not p.is_file():
+            return []
+        out = []
+        for line in p.read_text().splitlines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if ev.get("event") == "sheets-write":
+                out.append(ev)
+        return out
 
     def _env(self, extra: dict | None = None) -> dict:
         env = os.environ.copy()
@@ -532,6 +560,63 @@ class SheetsTestCase(unittest.TestCase):
         r = self._run("update", self.state.spreadsheet_id, "'My Notes'!A1:B1", "--from", f)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.state.tabs["My Notes"], [["note 1", "ok"]])
+
+    def test_ledger_event_logged_without_cell_contents(self):
+        clone = self._init_ledger("alpha")
+        secret_cell = "SECRET_CELL_VALUE_999"
+        f = self._rows_file([[secret_cell, 42, True]])
+
+        # Role caller via $SHOAL_ID / $SHOAL_SLUG
+        r_upd = self._run(
+            "update", self.state.spreadsheet_id, "EmptyTab!A1:C1", "--from", f, "--no-sync",
+            env_extra={"SHOAL_ID": "alpha", "SHOAL_SLUG": "worker"},
+        )
+        self.assertEqual(r_upd.returncode, 0, r_upd.stderr + r_upd.stdout)
+
+        # Operator caller via --shoal / --by on append
+        f2 = self._rows_file([["ANOTHER_PRIVATE_CELL", 7, False]])
+        r_app = self._run(
+            "append", self.state.spreadsheet_id, "Sheet1!A1:C2", "--from", f2,
+            "--shoal", "alpha", "--by", "operator-1", "--no-sync",
+        )
+        self.assertEqual(r_app.returncode, 0, r_app.stderr + r_app.stdout)
+
+        # Dry-run and mismatch must not log events
+        r_dry = self._run(
+            "append", self.state.spreadsheet_id, "Sheet1!A1:C2", "--from", f2,
+            "--shoal", "alpha", "--slug", "worker", "--dry-run", "--no-sync",
+        )
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr + r_dry.stdout)
+
+        self.state.tamper_on_readback = {"row": 0, "col": 1, "value": 999}
+        r_bad = self._run(
+            "update", self.state.spreadsheet_id, "EmptyTab!A2:C2", "--from", f,
+            "--shoal", "alpha", "--slug", "worker", "--no-sync",
+        )
+        self.assertNotEqual(r_bad.returncode, 0)
+
+        events = self._read_system_events(clone, "alpha")
+        self.assertEqual(len(events), 2, events)
+        upd_ev, app_ev = events
+        self.assertEqual(upd_ev["type"], "system")
+        self.assertEqual(upd_ev["by"], "shoal")
+        self.assertEqual(upd_ev["op"], "update")
+        self.assertEqual(upd_ev["spreadsheet_id"], self.state.spreadsheet_id)
+        self.assertEqual(upd_ev["title"], "Experiment Tracker")
+        self.assertEqual(upd_ev["range"], "EmptyTab!A1:C1")
+        self.assertEqual(upd_ev["rows"], 1)
+        self.assertEqual(upd_ev["cols"], 3)
+        self.assertEqual(upd_ev["who"], "worker")
+
+        self.assertEqual(app_ev["op"], "append")
+        self.assertEqual(app_ev["range"], "Sheet1!A3:C3")
+        self.assertEqual(app_ev["rows"], 1)
+        self.assertEqual(app_ev["cols"], 3)
+        self.assertEqual(app_ev["who"], "operator-1")
+
+        raw_ledger = (clone / "shoals" / "alpha" / "ledger" / "shoal.jsonl").read_text()
+        self.assertNotIn(secret_cell, raw_ledger)
+        self.assertNotIn("ANOTHER_PRIVATE_CELL", raw_ledger)
 
 
 if __name__ == "__main__":

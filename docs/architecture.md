@@ -2163,6 +2163,9 @@ printed. Commands accept either a spreadsheet id or a `docs.google.com` URL: `in
 `valueInputOption=RAW`, then reads back with `UNFORMATTED_VALUE` and exits non-zero on mismatch), and `append`
 (`insertDataOption=INSERT_ROWS`, `RAW`, then reads back `updates.updatedRange` and compares). Both writes accept
 `--dry-run` (after reading and checking emptiness on `update`) and refuse rows wider than the target range allows.
+Every verified write logs one `sheets-write` system event in the caller's group ledger (`--shoal`/`--slug`, defaulting
+to `$SHOAL_ID`/`$SHOAL_SLUG`, or `--by` for the operator) carrying the spreadsheet id, title, range, row and column
+counts, and who wrote it; no cell contents are recorded.
 
 **Capped handover deferral** (`context.defer`, `context.deferral`). A role on an active critical path may defer its
 handover once at a time: `queue ... --defer-handover job:<name>|time:<ISO UTC> --defer-reason "<why>"`. Asked for on

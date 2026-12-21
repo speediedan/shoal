@@ -34,6 +34,7 @@ import config  # noqa: E402
 DEFAULT_API_BASE = "https://sheets.googleapis.com/v4"
 EXPIRY_MARGIN_S = 120
 HTTP_TIMEOUT_S = 30
+WRITE_EVENT = "sheets-write"
 _SAFE_ERR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SHEET_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _URL_PATH_RE = re.compile(r"^/spreadsheets/(?:u/\d+/)?d/([A-Za-z0-9_-]+)(?:/|$)")
@@ -458,6 +459,35 @@ def _format_cell(val) -> str:
     return str(val)
 
 
+def _log_write(args, op: str, spreadsheet_id: str, title: str, written_range: str, row_count: int, col_count: int) -> int:
+    sid = str(getattr(args, "sid", "") or "").strip()
+    who = str(getattr(args, "by", "") or getattr(args, "slug", "") or "").strip()
+    if not sid or not who:
+        return 0
+    from ledger import Ledger, LedgerError, SYSTEM_WRITER
+    led = Ledger(sid, root=(args.ledger_dir or None), sync=not args.no_sync)
+    if not led.exists():
+        print(f"WARNING: ledger for {sid} not found; {WRITE_EVENT} event not logged", file=sys.stderr)
+        return 0
+    try:
+        led.append(
+            SYSTEM_WRITER,
+            "system",
+            event=WRITE_EVENT,
+            op=op,
+            spreadsheet_id=spreadsheet_id,
+            title=title,
+            range=written_range,
+            rows=row_count,
+            cols=col_count,
+            who=who,
+        )
+    except LedgerError as exc:
+        print(f"ERROR: write succeeded, but logging {WRITE_EVENT} failed: {exc}", file=sys.stderr)
+        return 4
+    return 0
+
+
 def cmd_sheets(args) -> int:
     try:
         sid = extract_spreadsheet_id(args.spreadsheet)
@@ -513,7 +543,7 @@ def cmd_sheets(args) -> int:
                     print(f"  {m}", file=sys.stderr)
                 return 1
             print(f"updated {title!r} ({sid}) range {args.range}: {len(rows)} row(s), {width} col(s) (verified)")
-            return 0
+            return _log_write(args, "update", sid, title, args.range, len(rows), width)
 
         if args.sheets_cmd == "append":
             _rng, existing = _fetch_values(sid, args.range, token)
@@ -542,12 +572,22 @@ def cmd_sheets(args) -> int:
                     print(f"  {m}", file=sys.stderr)
                 return 1
             print(f"appended to {title!r} ({sid}) range {updated_range}: {len(rows)} row(s), {width} col(s) (verified)")
-            return 0
+            return _log_write(args, "append", sid, title, updated_range, len(rows), width)
 
         raise SheetsError(f"unknown sheets command: {args.sheets_cmd}")
     except SheetsError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+
+
+def _add_write_args(parser) -> None:
+    parser.add_argument("--from", dest="from_file", required=True, metavar="FILE_OR_DASH")
+    parser.add_argument("--dry-run", action="store_true", help="check and print plan without writing")
+    config.add_id_arg(parser, default=os.environ.get("SHOAL_ID", ""), help="group id for sheets-write ledger event (default $SHOAL_ID)")
+    parser.add_argument("--slug", default=os.environ.get("SHOAL_SLUG", ""), help="role slug (default $SHOAL_SLUG)")
+    parser.add_argument("--by", default="", help="operator label when not writing as a role")
+    parser.add_argument("--ledger-dir", default="")
+    parser.add_argument("--no-sync", action="store_true", help="local clone only (tests/offline)")
 
 
 def add_parser(sub) -> None:
@@ -568,16 +608,14 @@ def add_parser(sub) -> None:
     pu = ssub.add_parser("update", help="write rows to an empty range (or with --overwrite), then verify")
     pu.add_argument("spreadsheet", metavar="ID_OR_URL")
     pu.add_argument("range", metavar="RANGE")
-    pu.add_argument("--from", dest="from_file", required=True, metavar="FILE_OR_DASH")
     pu.add_argument("--overwrite", action="store_true", help="allow writing into a non-empty range")
-    pu.add_argument("--dry-run", action="store_true", help="check and print plan without writing")
+    _add_write_args(pu)
     pu.set_defaults(func=cmd_sheets)
 
     pa = ssub.add_parser("append", help="append rows to a table range, then verify")
     pa.add_argument("spreadsheet", metavar="ID_OR_URL")
     pa.add_argument("range", metavar="RANGE")
-    pa.add_argument("--from", dest="from_file", required=True, metavar="FILE_OR_DASH")
-    pa.add_argument("--dry-run", action="store_true", help="read table and print plan without writing")
+    _add_write_args(pa)
     pa.set_defaults(func=cmd_sheets)
 
 
