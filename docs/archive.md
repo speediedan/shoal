@@ -55,8 +55,10 @@ This is the one write a role may make outside its own directory, so it is a path
   after the run, yet its references now name the archive. Commit or remove those files first if the old path should
   keep meaning something.
 - **`--strict` refuses a partial path.** A unique partial path (`x/a.md`) can be prose about another repository's file
-  that happens to match, so with `--strict` the run refuses and lists such references instead of rewriting them. It is
-  the default whenever the writer (`--by`, else `$SHOAL_SLUG`) is not `user`, so a role's unattended run is strict
+  that happens to match, so with `--strict` the run refuses and lists such references instead of rewriting them, unless
+  the file name carries a date or time stamp (`YYYYMMDD`, `YYYY-MM-DD`, or `YYYYMMDDTHHMM[Z]`) and the partial path is a
+  suffix of exactly one tracked path in the repository (the one being archived), in which case it is rewritten. `--strict`
+  is the default whenever the writer (`--by`, else `$SHOAL_SLUG`) is not `user`, so a role's unattended run is strict
   without asking; a person who has checked the list passes `--no-strict`.
 - **A tracked symlink is repointed** in its own form: a relative link stays relative. (Only relative links are read as
   references today; an absolute one would stay absolute.) A symlink that is a start doc refuses the run: that role

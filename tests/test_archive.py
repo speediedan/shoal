@@ -556,6 +556,40 @@ rc, out = archive(f"{L9}/u_xyz.md", "--cross-owner", "rewrite", "--by", "lane", 
 assert rc == 1 and "--strict" in out["refused"], out
 rc, out = archive(f"{L9}/u_xyz.md", "--cross-owner", "rewrite", "--by", "lane", "--no-strict", "--dry-run")
 assert rc == 0, out
+# a unique partial path whose file name carries a date or time stamp (YYYYMMDD, YYYY-MM-DD, YYYYMMDDTHHMM[Z]) is
+# rewritten even under --strict; undated, embedded-digit, or non-unique partial paths are not
+for fname in ("note_20261220T1830Z.md", "note_20261220T1830.md", "note_2026-12-20.md", "note_20261220.md"):
+    write(f"{L9}/{fname}", f"{fname}\n")
+write(f"{L9}/id_12320261220456.md", "digits\n")
+write("proj/other/dated.md",
+      "A: lane9/note_20261220T1830Z.md\n"
+      "B: lane9/note_20261220T1830.md\n"
+      "C: lane9/note_2026-12-20.md\n"
+      "D: lane9/note_20261220.md\n"
+      "E: lane9/id_12320261220456.md\n")
+git("add", "-A")
+git("commit", "-q", "-m", "dated partial-path mentions")
+rc, out = archive(f"{L9}/id_12320261220456.md", "--cross-owner", "rewrite", "--strict", "--dry-run")
+assert rc == 1 and "--strict" in out["refused"] and "id_12320261220456.md" in out["refused"], out
+for fname in ("note_20261220T1830Z.md", "note_20261220T1830.md", "note_2026-12-20.md", "note_20261220.md"):
+    rc, out = archive(f"{L9}/{fname}", "--cross-owner", "rewrite", "--strict")
+    assert rc == 0 and out["ok"], (fname, out)
+dated_after = open(os.path.join(REPO, "proj/other/dated.md")).read()
+for fname in ("note_20261220T1830Z.md", "note_20261220T1830.md", "note_2026-12-20.md", "note_20261220.md"):
+    assert f"archive/{L9}/{fname}" in dated_after, (fname, dated_after)
+assert "lane9/id_12320261220456.md" in dated_after, dated_after
+# a non-unique dated partial path: refs leaves it unresolved (never rewritten), and archive's strict guard refuses it
+write(f"{L9}/dup_20261220.md", "dup1\n")
+write("proj/other_dup/lane9/dup_20261220.md", "dup2\n")
+write("proj/other/dup_ref.md", "See lane9/dup_20261220.md here.\n")
+git("add", "-A")
+git("commit", "-q", "-m", "non-unique dated partial path")
+assert not archive_mod._dated_unique_suffix(
+    {"form": "suffix", "written": "lane9/dup_20261220.md", "target": f"{L9}/dup_20261220.md"},
+    archive_mod.refs.Repo(REPO),
+)
+rc, out = archive(f"{L9}/dup_20261220.md", "--cross-owner", "rewrite", "--strict", "--dry-run")
+assert rc == 0 and not any("dup_ref.md" in s for s in out["steps"]), out
 print("strict ok")
 
 # --finish-staged: a leftover staged archive (rename or delete+add, byte-identical copy, matching manifest line(s))

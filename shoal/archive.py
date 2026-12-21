@@ -47,6 +47,7 @@ import datetime
 import json
 import os
 import posixpath
+import re
 import shlex
 import subprocess
 import sys
@@ -216,6 +217,27 @@ def _live_referrers(plan: Plan, targets: list[str]) -> dict[str, list[dict]]:
         if s["tier"] in ("live", "symlink"):
             named[s["target"]].append({"file": s["file"], "line": s["line"], "tier": s["tier"]})
     return named
+
+
+STAMP_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}"
+    r"(?:-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:T(?:[01]\d|2[0-3])[0-5]\dZ?(?!\d))?)"
+    r"(?!\d)"
+)
+
+
+def _dated_unique_suffix(s: dict, repo: refs.Repo) -> bool:
+    """True when a partial-path reference names a tracked file whose file name carries a date or time stamp
+    (YYYYMMDD, YYYY-MM-DD, or YYYYMMDDTHHMM[Z]) and is a suffix of exactly one tracked path (its target)."""
+    tok = s.get("written", "").rstrip("/")
+    target = s.get("target", "")
+    if not tok or not target or target not in repo.mode:
+        return False
+    if not STAMP_RE.search(posixpath.basename(target)):
+        return False
+    matches = [p for p in repo.mode if p == tok or p.endswith("/" + tok)]
+    return matches == [target]
 
 
 def _rewritten(s: dict, new: str) -> str:
@@ -431,7 +453,7 @@ def plan_archive(paths: list[str], reason: str, by: str, force: bool = False, cr
                  for t, es in sorted(blocked.items())]
         raise Refused("\n  ".join(lines) + "\n  point those references elsewhere (or keep the file), or "
                       "--cross-owner rewrite, then archive it")
-    suffix = [s for s in live if s.get("form") == "suffix"]
+    suffix = [s for s in live if s.get("form") == "suffix" and not _dated_unique_suffix(s, plan.repo)]
     if suffix and strict and cross_owner == "rewrite":
         # a unique partial path can be prose about another repository's file; an unattended run lists it for a person
         raise Refused("--strict: these references name an archived path only by a partial path, so they may mean "
