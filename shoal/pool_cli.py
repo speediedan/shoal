@@ -745,10 +745,9 @@ def run_placed(a, cmd: list[str], unit: str, p: dict) -> int:
     return 0
 
 
-def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
-    """A research job runs only inside a reservation its role owns, on that reservation's host, with no
-    lease of its own (the reservation holds it) and only the reservation's devices visible."""
-    import jobs
+def own_reservation(a, hosts: list[dict], now: float, where: str) -> tuple[dict, dict] | None:
+    """(host, reservation) for a job that names or needs a reservation: the one live, granted reservation its role owns on
+    `hosts` (`--reservation` picks one of several). None with a JOB-REFUSED line when there is none."""
     import pool_reserve
     owner = f"{a.sid}/{a.slug}"
     owned = [(h, r) for h in hosts for r in h.get("reservations") or []
@@ -762,7 +761,7 @@ def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
         print(f"JOB-REFUSED: {owner}'s reservation {', '.join(ended)} reached its --until and is being released; "
               f"take a new one first: {config.cli()} pool reserve --host <host> "
               f"--resources gpu@<uuid>|gpus:N|cpu-heavy --for {owner} --until <ISO|job:{a.name}>")
-        return 3
+        return None
     if not owned:
         mine = f" {a.reservation}" if a.reservation else ""
         waiting = [r["id"] for h in hosts for r in h.get("reservations") or []
@@ -771,17 +770,47 @@ def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
         if waiting:
             print(f"JOB-REFUSED: {owner}'s reservation {', '.join(waiting)} is still waiting for its grant (it holds "
                   f"nothing yet); run the job once `pool reserve` prints RESERVED")
-            return 3
+            return None
         print(f"JOB-REFUSED: a research job runs only inside a reservation its role owns, and {owner} holds no "
-              f"live reservation{mine} on {'the pinned host' if a.place != 'auto' else 'any pool host'}. Take one "
+              f"live reservation{mine} on {where}. Take one "
               f"first: {config.cli()} pool reserve --host <host> --resources gpu@<uuid>|gpus:N|cpu-heavy "
               f"--for {owner} --until <ISO|job:{a.name}>")
-        return 3
+        return None
     if len(owned) > 1:
         print(f"JOB-REFUSED: {owner} owns several reservations ({', '.join(r['id'] for _h, r in owned)}); "
               f"name one with --reservation")
+        return None
+    return owned[0]
+
+
+def check_reservation(a, host: str) -> dict | None:
+    """The reservation a job without `--place` names, read on the host it starts on: the job starts only inside it, as a
+    placed one does. The option was ignored there before (measured 2026-12-22: a launcher went on after its request had
+    ended ungranted, and its job started on a card reserved by another role). None with a JOB-REFUSED line otherwise."""
+    if host not in pool_names():
+        print(f"JOB-REFUSED: --reservation {a.reservation}: {host} is not a pool host, so it holds no reservation")
+        return None
+    for _ in range(2):  # one lost ssh round trip must not refuse a job whose reservation stands
+        got = gather(only=[host], cache_s=0)  # never the cached probe: the grant may be seconds old
+        if not got[host].get("error"):
+            break
+    else:
+        print(f"JOB-REFUSED: the reservations on {host} could not be read ({got[host]['error']}), so {a.reservation} "
+              f"could not be checked; run the job again")
+        return None
+    now = time.time()
+    own = own_reservation(a, capacities(got, now), now, f"{host}, where this job would start")
+    return own[1] if own else None
+
+
+def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
+    """A research job runs only inside a reservation its role owns, on that reservation's host, with no
+    lease of its own (the reservation holds it) and only the reservation's devices visible."""
+    import jobs
+    own = own_reservation(a, hosts, now, 'the pinned host' if a.place != 'auto' else 'any pool host')
+    if own is None:
         return 3
-    target, res = owned[0]
+    target, res = own
     if not target["fresh"]:
         print(f"JOB-REFUSED: the reservation's host {target['name']} is ineligible ({'; '.join(target['reasons'])})")
         return 3
@@ -821,13 +850,13 @@ def _run_research(a, cmd, unit, p, src, hosts, dem, now, home) -> int:
                                          "thread_mode", "critical", "cwd", "repo_path", "url", "sha", "repo", "ci_env", "class", "stage_home",
                                          "alert")}})
     save_meta(a.sid, unit, meta)
-    _attach(target["name"], home, res["id"], unit)
+    attach(target["name"], home, res["id"], unit)
     jobs._emit(a.sid, a.slug, "placed", f"{unit} on {target['name']} ({reason})", {"placement": decision})
     print(f"JOB-PLACED {unit} on {target['name']} ({reason})")
     return 0
 
 
-def _attach(host: str, home: str, rid: str, unit: str) -> None:
+def attach(host: str, home: str, rid: str, unit: str) -> None:
     """Record the job in its reservation on the reservation's host, so the reservation is kept while the job runs
     (pool_reserve.expire). Best effort: a reservation `--until job:<this job>` is kept by its name anyway."""
     import pool_reserve

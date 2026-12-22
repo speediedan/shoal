@@ -1302,7 +1302,9 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   (`CUDA_VISIBLE_DEVICES` for NVIDIA, `ROCR_VISIBLE_DEVICES` for AMD; the other vendor's selector, and
   `HIP_VISIBLE_DEVICES` beside ROCR, are unset, never set empty: ROCm PyTorch reads an empty
   `CUDA_VISIBLE_DEVICES` and sees no device); without one it is refused, and
-  it never moves.
+  it never moves. A job without `--place` that names a reservation (here or with `--on`) is checked the same way: it is refused
+  unless its role holds that reservation, granted and live, on the job's host, and is recorded in it. How it starts does
+  not change (no staging, and its own command picks the devices). An empty `--reservation ""` is an error.
 - **Azure agent rotation** (`shoal/agent_rotation.py`, `[azure_agent]` in the host config; on wherever
   `azure_org` is set). An Azure Pipelines self-hosted agent on a reserved host is outside the planner: its
   GPU job takes the host's leases itself and would wait on the reserved device until its lease budget ran
