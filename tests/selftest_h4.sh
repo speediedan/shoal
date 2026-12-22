@@ -1476,6 +1476,19 @@ PY2
   if [ "$WHEN" = "+1 hour" ]; then grep -q "^2 0" <<<"$OUT" || fail "watcher woke before the wait's time :: $OUT"
   else grep -q "^1 0" <<<"$OUT" && grep -q "^2 1 WAIT RESOLVED time:" <<<"$OUT" || fail "no wake on a time: wait that ended :: $OUT"; fi
 done
+# a `resv:` wait too: not while its request waits, within two ticks of its grant (on any pool host), and not on a host
+# that could not be read
+python3 - "/tmp/$SID/wait-tl" <<'PY2'
+import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.update(sub="research-window", target="resv:r01010101-abcd"); json.dump(d,open(p,"w"))
+PY2
+for RESV in waiting held unread; do
+  OUT=$(RESV=$RESV python3 -c "import os, sys; sys.path.insert(0, sys.argv[1]); import pool_reserve
+row = {'id': 'r01010101-abcd', 'for': '$SID/tl', 'host': 'other', 'state': os.environ['RESV']}
+pool_reserve.live_records = lambda enough=None: ([], ['other']) if os.environ['RESV'] == 'unread' else ([row], [])
+$WATCH_WAIT" "$SHOALD" "$SPEC")
+  if [ "$RESV" = held ]; then grep -q "^1 0" <<<"$OUT" && grep -q "^2 1 WAIT RESOLVED resv:" <<<"$OUT" || fail "no wake on a granted reservation :: $OUT"
+  else grep -q "^2 0" <<<"$OUT" || fail "watcher woke on a $RESV reservation :: $OUT"; fi
+done
 mv "/tmp/$SID/wait-tl.keep" "/tmp/$SID/wait-tl"
 # a finished item cannot sit in next (the role recorded it done, or a peer did)
 check "lists finished items: app#9301" $Q --slug tl --active app#9951:fix --next app#9301

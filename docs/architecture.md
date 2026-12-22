@@ -493,7 +493,7 @@ role of the program using GPUs for other work (that stays a rule by mail).
   notes when next items are parked behind a wait that covers only the active item;
 - a `transition` that re-declares the current wait without `--target` keeps its target;
 - with `waittargets`, a `local-ci`, `remote-ci` or `research-proto` wait needs a checkable target, and the role's
-  `ledger-watch` wakes it when a `job:`, `lease:` or `time:` target resolves (a `research-window` wait's too). The wake
+  `ledger-watch` wakes it when a `job:`, `lease:`, `time:` or `resv:` target resolves (a `research-window` wait's too). The wake
   comes on the second tick that sees the target resolved, so a session's own waiter acts first. Other targets are left to
   health's `wait-resolved`, 15 minutes later. Measured 2026-10-01: a
   detached job waiter reached no session, and the role slept for an hour past its job's end;
