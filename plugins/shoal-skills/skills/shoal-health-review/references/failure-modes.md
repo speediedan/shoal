@@ -74,8 +74,8 @@ Status is `open` (detected by this review only), `guarded` (a check or refusal i
   process is gone, and the role is still waiting.
 - **Detection:** the waiter was started with `setsid`/`nohup`/`&` in a harness that does not
   report background exits.
-- **Fix:** with `waittargets`, the ledger watcher wakes the role when a `job:`/`lease:` target
-  resolves. The protocol says to arm waiters the session owns.
+- **Fix:** with `waittargets`, the ledger watcher wakes the role when a `job:`, `lease:`, `time:`
+  or `resv:` target resolves. The protocol says to arm waiters the session owns.
 - **Metric:** `FM7:no_verdict_and_gap`
 - **Status:** guarded.
 

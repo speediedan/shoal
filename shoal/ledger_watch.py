@@ -380,9 +380,11 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
     for e in view.ledger.events():
         if e.get("type") == "withdraw" and item_key(e.get("item", "")) in mine:
             out.append((e["id"], f"WITHDRAWN {e.get('item')} by {e['by']}: {short(e.get('reason', ''), 80)}"))
-    # features.waittargets: a role waiting on a local target (a `job run` unit, a lease or a time) is woken
-    # when it resolves, whoever armed the waiter. A `time:` left to health's `wait-resolved` came 15 min late
-    # (measured 2026-12-17: three roles slept on past a window with two GPUs idle). A detached `job wait` reaches no
+    # features.waittargets: a role waiting on a target of its own (a `job run` unit, a lease, a time or a reservation) is
+    # woken when it resolves, whoever armed the waiter. A `time:` left to health's `wait-resolved` came 15 min late
+    # (measured 2026-12-17: three roles slept on past a window with two GPUs idle), and so did a `resv:` (measured
+    # 2026-12-22: a request granted on another host left both its GPUs empty for 11 min, since a headless role has no
+    # waiter of its own). A detached `job wait` reaches no
     # session (measured 2026-10-01: a job ended 27 s into a wait and the role slept on). Emitted on the second tick
     # that sees it resolved, so a session's own waiter acts first and replaces the wait.
     if (getattr(spec, "features", {}) or {}).get("waittargets"):
@@ -390,7 +392,7 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
             from state import read_wait
             w = read_wait(view.ledger.sid, slug) or {}
             target = w.get("target") or ""
-            if w.get("sub") in ("local-ci", "remote-ci", "research-proto", "research-window") and target.split(":", 1)[0] in ("job", "lease", "time"):
+            if w.get("sub") in ("local-ci", "remote-ci", "research-proto", "research-window") and target.split(":", 1)[0] in ("job", "lease", "time", "resv"):
                 import providers
                 pending, why = providers.resolve(target, slug, view.ledger.sid)
                 key = f"waitdone:{w.get('since_utc', '')}:{target}"
