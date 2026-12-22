@@ -487,6 +487,16 @@ check "PLACEMENT shoal-pooltest-pl-x1: farhost (research reservation $RID) scope
 grep -q -- "-p MemorySwapMax" "$S/last_check.out" && fail "--swap keeps swap for a research GPU job :: $(cat "$S/last_check.out")"
 check "JOB-REFUSED: a research job runs only inside a reservation its role owns" \
   env SHOAL_ROUTE_CACHE="$PL/rc2" $PENV $H job run --shoal pooltest --slug other --name x2 --class research --place auto --repo "$PL/poolrepo" --dry-run -- true
+# without --place the reservation named is checked too, on the host the job starts on
+check "holds no live reservation r-gone on homehost, where this job would start" \
+  $PJ --name x3 --class research --reservation r-gone --dry-run -- true
+check "holds no live reservation $RID on homehost, where this job would start" \
+  $PJ --name x3 --class research --reservation "$RID" --dry-run -- true
+check "holds no live reservation r-gone on farhost, where this job would start" \
+  $PJ --name x3 --class research --on farhost --cwd /tmp --reservation r-gone --dry-run -- true
+$PJ --name x3 --class research --on farhost --cwd /tmp --reservation "$RID" --dry-run -- true > "$S/last_check.out" 2>&1 \
+  || fail "a job on --on's host starts in its role's reservation there :: $(cat "$S/last_check.out")"
+check "ERROR: --reservation is empty" $PJ --name x3 --class research --reservation "" --dry-run -- true
 check "RELEASED $RID on farhost" $PENV $H pool release "$RID" --host farhost
 [ "$(cat "$PL/far-data/_pool/reservations.json")" = "{}" ] || fail "reservation record left behind"
 rm -f "$PL"/rc/pool-probe-*; pool_samples

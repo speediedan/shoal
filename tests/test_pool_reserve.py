@@ -1009,6 +1009,47 @@ class FewerSweeps(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertIn("reached its --until", out.getvalue())
 
+    def test_a_job_without_place_starts_only_in_the_reservation_it_names(self):
+        import jobs
+        started = []
+        recs = [{"id": "rWait", "state": "waiting", "for": "s/r"}, {"id": "rOther", "state": "held", "for": "s/other"},
+                {"id": "rMine", "state": "held", "for": "s/r", "until": "job:study", "devices": [{"uuid": "GPU-small"}]}]
+        caps = lambda got, now, *_: [{"name": n, "fresh": True, "reasons": [], "reservations": recs} for n in got]  # noqa: E731
+
+        def run(rid, gather=lambda only, cache_s: {only[0]: {}}, **kw):
+            a = argparse.Namespace(sid="s", slug="r", name="study", cmd=["--", "true"], reservation=rid, place="", on="",
+                                   job_class="research", needs="cpu", spec="", env=None, memory_high=None, memory_max=None,
+                                   memory_gib=0, dry_run=False, **kw)
+            out = io.StringIO()
+            with patch.object(self.pc, "pool_names", lambda: [config.server()]), patch.object(self.pc, "gather", gather), \
+                    patch.object(self.pc, "capacities", caps), patch.object(jobs, "unit_state", lambda u: {}), \
+                    patch.object(jobs, "admit", lambda *_: True), \
+                    patch.object(jobs, "_run_local", lambda *_: started.append(rid) or 0), \
+                    patch.object(self.pc, "attach", lambda host, home, r, unit: started.append("attached " + r)), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                return jobs.cmd_run(a), out.getvalue()
+
+        for rid, why in (("rGone", "holds no live reservation rGone"), ("rWait", "still waiting for its grant"),
+                         ("rOther", "holds no live reservation rOther")):
+            rc, out = run(rid)
+            self.assertEqual((rc, started), (3, []), f"{rid}: {out}")
+            self.assertIn(why, out)
+        rc, out = run(" ")
+        self.assertEqual((rc, started), (1, []), "an empty id is a request that was not granted")
+        self.assertIn("--reservation is empty", out)
+        reads = []
+
+        def flaky(only, cache_s):
+            reads.append(cache_s)
+            return {only[0]: {"error": "ssh: timed out"} if len(reads) < 2 else {}}
+        self.assertEqual(run("rMine", flaky)[0], 0)
+        self.assertEqual((started, reads), (["rMine", "attached rMine"], [0, 0]), "read again once, never from the cache")
+        rc, out = run("rMine", lambda only, cache_s: {only[0]: {"error": "ssh: timed out"}})
+        self.assertEqual((rc, len(started)), (3, 2), out)
+        self.assertIn("could not be checked", out)
+        self.assertEqual(run(None)[0], 0, "a job that names no reservation starts as before")
+        self.assertEqual(started[2:], [None])
+
 
 class MemoryPressure(unittest.TestCase):
     def setUp(self):

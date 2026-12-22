@@ -1535,6 +1535,13 @@ def cmd_run(a) -> int:
                 print(f"ERROR: --cpu-{kind} takes its lease only with --place auto|<host>; a job without --place takes it "
                       f"around its own command: `<lease helper> --lease cpu-{kind} -- <cmd>` (nothing started)")
                 return 1
+    resv = getattr(a, "reservation", None)
+    if resv is not None and not resv.strip():
+        print("ERROR: --reservation is empty: the request it came from gave no id, so nothing was granted (nothing started)")
+        return 1
+    if resv and getattr(a, "place", "") and getattr(a, "job_class", "ci") != "research":
+        print("ERROR: --reservation with --place is for --class research (a CI job takes its lease; nothing started)")
+        return 1
     a.thread_mode = thread_choice(a)
     a.env = accounts.unit_env() + list(a.env or [])  # the role's own account; an --env names another (the last wins)
     _view = None
@@ -1612,17 +1619,31 @@ def cmd_run(a) -> int:
             return 1
         import pool_cli  # placement judges each host's slice headroom itself (pool.compatible)
         return pool_cli.run_placed(a, cmd, unit, p)
+    rhost = ""
+    if resv:  # without --place too, the job starts only inside the reservation it names
+        import pool_cli
+        rhost = maintenance.server_of(getattr(a, "on", "") or "")
+        if pool_cli.check_reservation(a, rhost) is None:
+            return 3
     if getattr(a, "on", ""):
         if not admit(a, a.on):
             return 5
-        return _run_remote(a, cmd, unit, p)
+        return _in_reservation(a, rhost, unit, _run_remote(a, cmd, unit, p))
     st = unit_state(unit)
     if st.get("ActiveState") in ("active", "activating", "reloading"):
         print(f"JOB-ALREADY-RUNNING {unit} (follow it with `shoal job wait --shoal {a.sid} --slug {a.slug} --name {a.name}`)")
         return 4
     if not admit(a):
         return 5
-    return _run_local(a, cmd, unit, p)
+    return _in_reservation(a, rhost, unit, _run_local(a, cmd, unit, p))
+
+
+def _in_reservation(a, host: str, unit: str, rc: int) -> int:
+    """`rc`, after a started job that named its reservation is recorded in it, so the reservation lasts as long as it."""
+    if host and rc == 0 and not getattr(a, "dry_run", False):
+        import pool_cli
+        pool_cli.attach(host, config.server(), a.reservation, unit)
+    return rc
 
 
 DEFAULT_MEMORY_HIGH = "24G"
@@ -2440,8 +2461,9 @@ def add_parsers(sub) -> None:
     g.add_argument("--ref", default="", metavar="SHA", help="the commit to run (default: the checkout's HEAD)")
     g.add_argument("--est", type=float, default=0, metavar="MIN", help="duration prior in minutes")
     g.add_argument("--priority", type=int, default=0, help="planning order: lower places first (default 0)")
-    g.add_argument("--reservation", default="", metavar="ID",
-                   help="--class research: the reservation to run in (needed when the role owns several)")
+    g.add_argument("--reservation", default=None, metavar="ID",
+                   help="--class research: the reservation to run in (needed when the role owns several). With or without "
+                        "--place the job is refused unless its role holds it, granted and live, on the job's host")
     al = q.add_argument_group("alerts (the job keeps running; `job wait` returns JOB-ALERT and the watcher wakes the "
                               "role waiting on job:<name>)")
     al.add_argument("--alert-re", default="", metavar="REGEX",
