@@ -153,6 +153,26 @@ expect 0 $H msg --shoal t1shoal --by alpha --to ext:outside-seat --text "reply: 
 check "reply: defaults are fine" $H show --shoal t1shoal --slug ext:outside-seat
 expect 1 $H msg --shoal t1shoal --by alpha --to ext:outside-seat --text "x" --kind instruct >/dev/null
 expect 1 $H msg --shoal t1shoal --by user --to ext:outside-seat --text "x" --wake >/dev/null
+# a text too long to be meant (a command's output, run by the sender's own shell) is refused and written nowhere, nor shown
+LONGT=$(for i in $(seq 51); do echo "slip-line $i"; done)
+msgs() { cat "$A"/shoals/t1shoal/ledger/*.jsonl | grep -c '"type": *"msg"'; }
+NM=$(msgs)
+expect 1 $H msg --shoal t1shoal --by alpha --to beta --text "$LONGT" >/dev/null
+expect 1 $H msg --shoal t1shoal --by alpha --to beta --text "$(printf 'x%.0s' $(seq 6001))" >/dev/null
+check "51 line(s), the limit is 6000 bytes and 50 lines" $H msg --shoal t1shoal --by alpha --to beta --text "$LONGT" --dry-run
+$H msg --shoal t1shoal --by alpha --to beta --text "$LONGT" 2>&1 | grep -q "slip-line" && fail "a refused text is printed"
+expect 2 $H msg --shoal t1shoal --by alpha --to beta 2>/dev/null
+expect 2 $H msg --shoal t1shoal --by alpha --to beta --text x --text-file "$S/msg.txt" 2>/dev/null
+expect 1 $H msg --shoal t1shoal --by alpha --to beta --text-file "$S/no-such-file" >/dev/null
+: > "$S/msg.txt"; expect 1 $H msg --shoal t1shoal --by alpha --to beta --text-file "$S/msg.txt" >/dev/null
+[ "$(msgs)" = "$NM" ] || fail "a refused msg was written"
+# from a file or stdin the text arrives as written, and --long sends a long one
+printf 'see `last` and $(date)\n' > "$S/msg.txt"
+expect 0 $H msg --shoal t1shoal --by alpha --to beta --text-file "$S/msg.txt" >/dev/null
+printf 'from stdin `id`' | $H msg --shoal t1shoal --by alpha --to beta --text-file - >/dev/null || fail "msg from stdin"
+expect 0 $H msg --shoal t1shoal --by alpha --to beta --long --text "$LONGT" >/dev/null
+[ "$(msgs)" = "$((NM + 3))" ] || fail "msg --text-file / --long: $(msgs) messages, want $((NM + 3))"
+cat "$A"/shoals/t1shoal/ledger/alpha.jsonl | grep -qF 'see `last` and $(date)"' || fail "the file's text did not arrive as written"
 echo "== 5 board fill (synthetic board fixture, no GitHub read)"
 check "still has" $H fill --shoal t1shoal --slug alpha            # #372 offered + #554 pool open
 expect 0 $H claim --shoal t1shoal --slug alpha --item app#372:fix >/dev/null

@@ -273,6 +273,10 @@ Before, a holder that had the item queued but slept was woken by nothing (`block
 missing from its queue): measured 2026-12-11, challenge-data waited 22+ minutes on an idle looped-lens-data. A request
 between roles is acked by its recipient only: `msg --by user --re <it>` is refused (a role's ack signed `user` was not
 counted, and health paged for an answered request).
+`msg` refuses a text over 6,000 bytes or 50 lines (`msg_text.py`) and writes nothing, since the ledger is append-only and
+pushed: backticks inside double quotes once put a command's 1,138 lines of output into a message. `--text-file <path>` (`-`
+for stdin) passes a text that no shell reads, `--long` sends a long one on purpose. The app, the terminal menu and a
+handoff's checkpoint request add `--long` by themselves; shoal's own mail does not go through the command.
 So a peer's notice that a resource a waiting role needs is free goes as `--kind request --ack`: sent as `info`, it
 waited for the role's next boundary (measured 2026-12-02: a role waiting on one reservation slept about 4 h beside a
 GPU another had freed, its peer's mail saying so unread). `msg` keeps plain mail plain, and prints a one-line hint

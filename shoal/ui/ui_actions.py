@@ -35,6 +35,7 @@ for _p in (PKG, HERE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 import ask_answers  # noqa: E402
+import msg_text  # noqa: E402
 
 V = 1
 PLAN_TTL_S = 600
@@ -190,7 +191,8 @@ def build(verb: str, a) -> tuple[list[str], str, bool]:
         role = _role(spec, a.role, allow_all=True)
         if not (a.text or "").strip():
             raise ActError("msg needs --text")
-        args = ["msg", "--shoal", sid, "--by", "user", "--to", role, f"--text={a.text}"] + (["--wake"] if a.wake else [])
+        args = ["msg", "--shoal", sid, "--by", "user", "--to", role, f"--text={a.text}"] + (["--wake"] if a.wake else []) \
+            + msg_text.long_flag(a.text)
         cost = ("a * message with --wake starts a turn in EVERY role" if role == "*" and a.wake else
                 "a --wake starts one turn of that role (tokens)" if a.wake else "")
         return args, cost, True

@@ -22,6 +22,7 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import msg_text  # noqa: E402
 
 WAIT_S = 3600
 POLL_S = 5
@@ -422,7 +423,7 @@ def run(a) -> int:
                         "End at an idle or waiting boundary with `queue --restart-ready`, then stop this turn. "
                         "The operator will perform the handoff after that checkpoint; do not restart yourself.")
                 rc = subprocess.call([sys.executable, os.path.join(HERE, "cli.py"), "msg", "--shoal", spec.sid, "--spec", a.spec,
-                                      "--to", label, "--by", "user", "--kind", "request", "--ack", "--wake", "--text", text])
+                                      "--to", label, "--by", "user", "--kind", "request", "--ack", "--wake", "--text", text, *msg_text.long_flag(text)])
                 if rc:
                     raise HandoffError("the checkpoint request could not be delivered; no handoff performed")
                 sent_to = old
