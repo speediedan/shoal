@@ -363,6 +363,39 @@ class HolderMail(unittest.TestCase):
         self.assertEqual(view.wait_chain("r")["since"], ts(now - dt.timedelta(minutes=7)), "counted from the due time")
         view.last_by["h"] = ts(now - dt.timedelta(minutes=2))
         self.assertEqual(view.wait_chain("r")["since"], ts(now - dt.timedelta(minutes=2)), "a msg it wrote is movement")
+        self.assertIsNone(view.wait_chain("r", {"h"}), "its turn runs, whatever its last state says")
+        self.assertEqual(view.wait_chain("r", {"x"})["peer"], "h")
+
+    def test_a_wait_chain_page_leaves_out_a_running_turn_and_counts_from_the_last_write(self):
+        import health
+        from ledger import View as _View
+        now = dt.datetime.now(dt.timezone.utc)
+        for slug, holder in (("r", "h's table"), ("h", "its own")):
+            self.led.append(slug, "state", _commit=False, state="waiting", sub="research-window", holder=holder,
+                            target="time:2099-01-01T00:00:00Z")
+        view = _View(self.led, self.spec)
+
+        def found(cbusy, wrote_min):
+            for s in ("r", "h"):
+                view.states[s] = dict(view.states[s], ts=ts(now - dt.timedelta(minutes=70)))
+            view.last_by["h"] = ts(now - dt.timedelta(minutes=wrote_min))
+            return [c for c in health.evaluate(self.spec, view, cbusy) if c["condition"] == "wait-chain"]
+        sess = self.spec.role("h").session
+        self.assertEqual(found({sess: "busy"}, 60), [], "the peer's turn runs")
+        for state in ("idle", "blocked"):
+            self.assertEqual([c["slug"] for c in found({sess: state}, 60)], ["r"], state)
+        ladders: dict = {}
+
+        def counted(wrote_min):
+            c, = found({}, wrote_min)
+            return health.ladder_of(ladders, "k", c)["since"]
+        self.assertEqual(counted(29), ts(now - dt.timedelta(minutes=29)))
+        self.assertEqual(counted(5), ts(now - dt.timedelta(minutes=5)), "it wrote again: the 30 minutes start anew")
+        ladders["k"]["step"] = 1
+        self.assertEqual(counted(1), ts(now - dt.timedelta(minutes=5)), "paged once: later writes do not page again")
+        fixed = {"since": ts(now), "step": 0}
+        self.assertIs(health.ladder_of({"k": fixed}, "k", {"since": ts(now + dt.timedelta(minutes=9))}), fixed)
+        self.assertEqual(fixed["since"], ts(now), "other conditions count from their first sighting")
 
 
 class Cost(unittest.TestCase):

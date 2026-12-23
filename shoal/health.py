@@ -288,6 +288,16 @@ def utcnow() -> datetime.datetime:
         minutes=float(config.env("HEALTH_SHIFT_MIN", "0") or 0))
 
 
+def ladder_of(ladders: dict, k: str, c: dict) -> dict:
+    """The ladder of a condition, begun at its first sighting. One whose `since` can move on under the same key (`moves`)
+    counts from the latest, until its first step is taken: measured 2026-12-23, two wait-chain pages came 30 min after the
+    first sighting although the peer had written several times since."""
+    lad = ladders.setdefault(k, {"since": c["since"] if not c.get("first_seen") else iso(), "step": 0})
+    if c.get("moves") and not lad["step"] and c["since"] > lad["since"]:
+        lad["since"] = c["since"]
+    return lad
+
+
 def iso(dt: datetime.datetime | None = None) -> str:
     return (dt or utcnow()).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1585,12 +1595,13 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
         # 30 min, keyed by the peer's state, so a new stall is news again (measured 2026-12-15 to 12-18: 118 role-hours
         # of waits on peers, 42 of them while the peer named was neither working nor running a job of its own)
         if role_status == "waiting":
-            ch = view.wait_chain(slug)
+            ch = view.wait_chain(slug, {r.slug for r in spec.roles if r.session and r.ecosystem == "claude" and any(
+                v == "busy" and k.startswith(r.session) for k, v in cbusy.items())})
             if ch is not None:
                 ps = ch["peer_state"]
                 what = str(ps.get("holder") or ps.get("target") or ps.get("sub") or "")[:100]
                 out.append({"slug": slug, "condition": "wait-chain", "key": f"chain:{ch['peer']}:{ps.get('id', '')}",
-                            "since": ch["since"] or iso(),
+                            "since": ch["since"] or iso(), "moves": True,
                             "detail": f"waits on {ch['peer']} ({str((view.role_state(slug) or {}).get('holder') or '')[:80]}), "
                                       f"which is itself {ps.get('state')}" + (f" ({what})" if what else "")
                                       + f" since {ps.get('ts', '?')}: wake {ch['peer']} if its part is due, or tell "
@@ -3401,7 +3412,7 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     for c in conds:
         k = lad_key = f"{c['slug']}|{c['condition']}|{c['key']}"
         live_keys.add(k)
-        lad = ladders.setdefault(k, {"since": c["since"] if not c.get("first_seen") else iso(), "step": 0})
+        lad = ladder_of(ladders, k, c)
         a = age_min(lad["since"]) or 0.0
         if c["condition"] == "wait-validity":
             v = float(health_cfg(spec).get("validity_wake_min", 90))
