@@ -60,6 +60,7 @@ from ledger import Ledger, LedgerError, View, fmt_item, item_key, short  # noqa:
 from roles import ShoalSpec, canon_wake, find_spec, is_detached_wake, mail_read_since, retired_text, state_dir  # noqa: E402
 import config  # noqa: E402
 import offline_return  # noqa: E402
+import request_nudge  # noqa: E402
 import wake_economy  # noqa: E402
 
 TOOL_PATH = config.tool_path()
@@ -1131,6 +1132,11 @@ def cmd_ledger_watch(a) -> int:
         if board_now:
             last_board = time.time()
         view = View(led, spec)
+        if persistent:
+            try:  # for a turn that runs now: its next tool call shows the request (request_nudge.py)
+                request_nudge.write(view, sid, slug)
+            except Exception as exc:  # noqa: BLE001 - a hint never costs a wake
+                print(f"{now_iso()} request-nudge error: {short(str(exc), 120)}", file=sys.stderr)
         acts = actionable(view, slug, role, spec, board=board_now and not a.no_board)
         delivered = set(filter(None, sc.get("delivered", "").split(",")))
         new = [(i, d) for i, d in acts if i not in delivered]

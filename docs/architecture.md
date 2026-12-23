@@ -260,7 +260,11 @@ boundary may be hours away; measured 2026-12-08, a role slept 2.5 h on three off
 claim on, or withdrawal of, its active item; a health wake request. **Msgs are mail**: `next`
 prints them, and they wake nobody unless `user` sends one with `--wake`, or a peer role sends a `request` with
 `--ack` to a role between turns (idle, or waiting): that one wakes it at once rather than at the health ladder's
-10-minute unacked-work wake (`ledger_watch.peer_request_wakes`). A working role reads it at its boundary.
+10-minute unacked-work wake (`ledger_watch.peer_request_wakes`). A working role reads it at its boundary, and a Claude
+role sees it before that: its watcher writes each unread request that asks for an ack to `/tmp/<id>/nudge-<slug>` at every
+tick, and a PostToolUse hook in its launch settings shows it beside the next tool call's output, once, then every 10 minutes
+while it is unread (`request_nudge.py`; never in a subagent's call, and one shell test when nothing waits). The hook comes
+with a role's next start.
 A direct msg from a role the waiter's wait names also wakes it, whatever its kind (`ledger_watch.holder_mail_wakes`):
 the `blocked_on` role, and the roles its `holder` text names as whole slugs (`View.wait_holders`, `View.roles_named`),
 unless it waits on a run of its own (a job, a reservation, a lease, CI). The blocker speaks for the wait itself (measured
