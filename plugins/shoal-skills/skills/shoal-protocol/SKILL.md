@@ -27,7 +27,8 @@ not repeated here: do what the line says.
    check, or `queue --idle` when nothing is workable. Otherwise go on with the next item.
 3. **Only work wakes a role.** Mail does not: read it at the boundary. Do what a request asks, as asked, or say in the ack what
    stops it and until when: an ack that accepts and then does less, or later, is a silent refusal. To tell a waiting peer that
-   something it needs is free, send `msg --kind request --ack`, which does wake it.
+   something it needs is free, send `msg --kind request --ack`, which does wake it. A text with backticks or `$` goes in a
+   file (`msg --text-file <path>`): inside double quotes your shell runs them, and their output is pushed.
 4. **Work moves by an offer, or by handing over a claim** (`release --kind handoff --to <role>`), never by mail. That holds too
    when the maintainer's answer delegates your item to a peer. Never drive another session's terminal: every wake goes through
    shoal.

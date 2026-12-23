@@ -127,6 +127,7 @@ export S=<id> SPEC=<path to the group's spec>
     ```bash
     shoal msg --shoal $S --to <role> --text "FYI: <note>"
     shoal msg --shoal $S --to <role> --wake --text "<question>? Answer first-person."
+    shoal msg --shoal $S --to <role> --text-file <path>   # no shell reads the text; over 6,000 bytes or 50 lines: --long
     ```
 
   Between roles, `--wake` is not honoured: a peer's `--kind request --ack` is what wakes a role that is idle or

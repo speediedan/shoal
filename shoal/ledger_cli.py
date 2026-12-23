@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ledger import OFFER_WRITERS, SYSTEM_WRITERS  # noqa: E402
 import config  # noqa: E402
+import msg_text  # noqa: E402
 
 from ledger import (DEFAULT_PRIO, Ledger, LedgerError, View, ensure_clone, ensure_gitattributes, ensure_gitignore, fmt_item,  # noqa: E402
                     item_key, lint, render_all, render_role, split_item,
@@ -338,6 +339,23 @@ def cmd_done(a) -> int:
 
 @_guard
 def cmd_msg(a) -> int:
+    path = getattr(a, "text_file", "")
+    if path:
+        try:
+            a.text = msg_text.read(path)
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"ERROR: --text-file {path}: {e} (nothing written)")
+            return 1
+    if path and not a.text.strip():
+        print(f"ERROR: --text-file {path} holds no text (nothing written)")
+        return 1
+    over = "" if getattr(a, "long", False) else msg_text.oversize(a.text)
+    if over:
+        # the text itself is not printed: a slip may have put something into it that belongs in no log either
+        print(f"ERROR: the text is {over} (nothing written). Was command output meant to be in it? Backticks and $( ) "
+              "inside double quotes run in your shell: write the text to a file and pass --text-file <path>. Put long "
+              "results in a document or an issue and send its link; --long sends the text as it is")
+        return 1
     spec = _spec(a)
     led = _ledger(a, spec)
     by = _writer(a, spec, allow_ext=True)
@@ -912,7 +930,12 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("msg", help="message a role, everyone (*), or the user")
     common(p, by=True)
     p.add_argument("--to", required=True)
-    p.add_argument("--text", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--text", default="")
+    g.add_argument("--text-file", default="", metavar="PATH",
+                   help="read the text from a file (- for stdin), so that no shell reads it")
+    p.add_argument("--long", action="store_true",
+                   help=f"send a text over {msg_text.MAX_BYTES} bytes or {msg_text.MAX_LINES} lines")
     p.add_argument("--wake", action="store_true",
                    help="wake the target now (honoured only when sent by user; msgs are otherwise mail)")
     p.add_argument("--kind", default="info", help="request: operational response tracked by the health ladder; info: plain mail")
