@@ -339,16 +339,17 @@ def cmd_done(a) -> int:
 
 @_guard
 def cmd_msg(a) -> int:
-    if a.text_file:
+    path = getattr(a, "text_file", "")
+    if path:
         try:
-            a.text = msg_text.read(a.text_file)
+            a.text = msg_text.read(path)
         except (OSError, UnicodeDecodeError) as e:
-            print(f"ERROR: --text-file {a.text_file}: {e} (nothing written)")
+            print(f"ERROR: --text-file {path}: {e} (nothing written)")
             return 1
-    if a.text_file and not a.text.strip():
-        print(f"ERROR: --text-file {a.text_file} holds no text (nothing written)")
+    if path and not a.text.strip():
+        print(f"ERROR: --text-file {path} holds no text (nothing written)")
         return 1
-    over = "" if a.long else msg_text.oversize(a.text)
+    over = "" if getattr(a, "long", False) else msg_text.oversize(a.text)
     if over:
         # the text itself is not printed: a slip may have put something into it that belongs in no log either
         print(f"ERROR: the text is {over} (nothing written). Was command output meant to be in it? Backticks and $( ) "
