@@ -988,18 +988,19 @@ class View:
 
     CHAIN_CLOCK_MAX_MIN = 120  # a peer that set itself a check this soon is moving; one set for tomorrow is not
 
-    def wait_chain(self, slug: str) -> dict | None:
+    def wait_chain(self, slug: str, busy: frozenset | set = frozenset()) -> dict | None:
         """The first peer `slug` waits on (wait_holders) that is itself not moving: not active, and not waiting on a
         run of its own. {peer, peer_state, since} with `since` the later of the two state writes, else None (measured
         2026-12-15 to 12-18: 118 role-hours of waits on peers, 42 of them while the named peer was stalled itself).
         A peer waiting for a `time:` of its own wakes itself then: until it is due, when that is soon
         (CHAIN_CLOCK_MAX_MIN), it is moving, and after it `since` counts from the due time. Anything the peer wrote
         since its state counts as movement too. Measured 2026-12-18 and 12-19: the first two pages were both false, one
-        a minute before the peer's own check, the other while the peer, woken by it, was sending its result."""
+        a minute before the peer's own check, the other while the peer, woken by it, was sending its result.
+        `busy`: roles whose turn is known to run now; whatever their last state says, they are moving."""
         mine = self.states.get(slug) or {}
         for p in self.wait_holders(slug):
             ps = self.states.get(p) or {}
-            if not ps or ps.get("state") == "active" or (ps.get("state") == "waiting" and str(ps.get("target") or "").startswith(self.OWN_RUN_TARGETS)):
+            if not ps or p in busy or ps.get("state") == "active" or (ps.get("state") == "waiting" and str(ps.get("target") or "").startswith(self.OWN_RUN_TARGETS)):
                 continue
             moved = [str(mine.get("ts") or ""), str(ps.get("ts") or ""), self.last_by.get(p, "")]
             kind, _, due = str(ps.get("target") or "").partition(":")
