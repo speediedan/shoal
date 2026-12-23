@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import accounts  # noqa: E402
 import claude_daemon  # noqa: E402
 import config  # noqa: E402
+import request_nudge  # noqa: E402
 
 TOOL_PATH = config.tool_path()
 
@@ -1371,6 +1372,7 @@ class ClaudeBackend(Backend):
     ecosystem = "claude"
     supports_accounts = True
     mcp_extra: tuple[str, ...] = ()  # servers the role added to its host's list (mcp_servers.py); the launcher sets it
+    hooks: dict | None = None  # a role's session hooks (request_nudge.py); the launcher sets them
 
     def __init__(self, account: str = ""):
         self.account = account
@@ -1651,7 +1653,7 @@ class ClaudeBackend(Backend):
             argv += ["--model", model]
         if effort:
             argv += ["--effort", effort]
-        argv += claude_mcp_flags(name or title, self.account, self.mcp_extra)
+        argv += request_nudge.add_to_flags(claude_mcp_flags(name or title, self.account, self.mcp_extra), self.hooks)
         # The job records its launch options and every later wake reuses them, so the window is set here only: a resume
         # that names an option starts a copy of the session instead (measured 2026-12-15).
         k = config.claude_compact_k()

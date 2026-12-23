@@ -37,7 +37,7 @@ PREFIX = "RETIRE_HOST "
 SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,}$")
 # what shoal itself writes in a shoal's scratch directory; any other name there is someone's file and is kept
 TMP_OWN = re.compile(r"^(tick|hb|wait|wake|mail-read|ledger-watch|context|handover|reply|sources|prune|unpark|offline|lanes"
-                     r"|pipeline|health|ui)[-.]|^(heartbeat\.state|watch\.log|role-time-native.*\.json|jobs|watches)$")
+                     r"|pipeline|health|ui|nudge)[-.]|^(heartbeat\.state|watch\.log|role-time-native.*\.json|jobs|watches)$")
 TMP_KEPT = "state-kept"  # under the data directory
 KINDS = {"reports": "reports", "telemetry": "telemetry", "jobs": "logs", "briefs": "records", "roles": "records",
          "contexts": "records", "matcher": "records", "retirement": "records", TMP_KEPT: "records", "legacy-di": "records"}

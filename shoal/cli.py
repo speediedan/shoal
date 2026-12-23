@@ -119,6 +119,7 @@ import detach as _detach  # noqa: E402
 import gpu_watch as _gpu_watch  # noqa: E402
 import standby as _standby  # noqa: E402
 import mcp_servers as _mcp_servers  # noqa: E402
+import request_nudge as _request_nudge  # noqa: E402
 import sheets as _sheets  # noqa: E402
 import retirement as _retirement  # noqa: E402
 from roles import (ECOSYSTEMS, SHOAL_DATA_ROOT, ShoalSpec, Role, default_spec_path, host_of, is_local,  # noqa: E402
@@ -776,6 +777,7 @@ def stage_restart(spec: ShoalSpec, old_sessions: list[str], launched: dict[str, 
                 role.session = f"cc_DRYRUN_{role.slug}"
             else:
                 be.mcp_extra = _mcp_servers.at_launch(spec, role, led)
+                be.hooks = _request_nudge.hook(spec.sid, role.slug)
                 if be.mcp_extra:
                     print(f"  MCP servers it added: {', '.join(be.mcp_extra)}")
                 try:
