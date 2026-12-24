@@ -96,7 +96,8 @@ class WaitOnTheJobsHost(Base):
 
     def test_oom_in_host_dir_named(self):
         self.host_files(rc=None, result="oom-kill killed KILL")
-        rc, out = self.wait([ACTIVE, GONE])
+        with mock.patch.object(jobs.time, "sleep"):
+            rc, out = self.wait([ACTIVE, GONE, GONE])  # one more look, for a record that names systemd-oomd
         self.assertEqual(rc, 1)
         self.assertIn("result=oom-kill", out)
 

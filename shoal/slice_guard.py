@@ -20,6 +20,14 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   cannot be read is excluded only when a readable stalled child exists. Nor a child that holds under PICK_MIN_FRAC of
   what the largest job holds: a job starting up under a full slice is the one that reclaims, and stopping it frees
   nothing (2026-12-17: a job 12 s old with 9 MB was stopped for the 33 GiB of its three neighbours);
+- of the jobs it may pick, one that started in the FRESH_S before goes first when it holds at least FRESH_MIN_FRAC of
+  what the picked one holds (the youngest, then the largest): it is what filled the slice, and it loses minutes where
+  the other loses its run (2026-12-24: in four of four stops a job 1.5 to 4 min old stood beside the one stopped, which
+  had run for up to an hour);
+- it waits GONE_SETTLE_S after a job left the slice under pressure before it stops another one: what that job held has
+  just come free. systemd-oomd, where it watches the slice, has the same limit and window (2026-12-24: three of four
+  stops came one second after its kill, two jobs for one spell). Such a kill is looked up in its journal and
+  recorded like earlyoom's (`explain_oomd`), so the job's verdict names it and not a limit of its own;
 - it writes why to `<unit>.guard` (jobs.guard_path), so the job's `wait` reads `JOB-VERDICT ... result=guard-stop`
   with the measured pressure, the job's memory peak and what to do, then runs `systemctl --user stop <unit>`;
 - at most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must stay high for a fresh
@@ -101,6 +109,8 @@ SLICE_RETRY_S = 60.0    # how often systemd is asked while the slice is not foun
 STALL_CHECK_S = 30.0    # how often a sustained host-pressure spell re-reads the jobs (samples, logs, /proc)
 OWN_CAP_FRAC = 0.9      # a job at or above this share of its own memory.high is at its cap
 CHILD_STALL_MIN_PCT = 1.0  # a child's own full avg10 below this reads as not stalled (never picked, issue #347)
+FRESH_MIN_FRAC = 0.5    # a job that just started goes before the picked one when it holds this share of what that one holds
+GONE_SETTLE_S = 15.0    # how long after a job left a slice under pressure the next stop waits for its memory to come back
 PICK_MIN_FRAC = 0.1     # ... and one holding less than this share of the largest job's memory frees nothing: not picked
 RAISE_STEP = 1.5        # how far one raise lifts a throttled job's own memory.high
 CHILD_RAISE_PCT = 25.0  # a job's own full avg10 from which it is raised whatever the slice's reads (job_tick)
@@ -324,7 +334,8 @@ class SliceGuard:
     delays the next sample."""
 
     def __init__(self, root: str | None = None, settings=None, stop=None, notify=None, lookup=None, samples=None,
-                 proc: str = "/proc", set_memory=None, memory=None, kill=None, uid: int | None = None, kills=None, spawn=None):
+                 proc: str = "/proc", set_memory=None, memory=None, kill=None, uid: int | None = None, kills=None, spawn=None,
+                 oomd=None):
         self.root = (root or jobs.cgroup_root()).rstrip("/")
         self._samples = samples or default_samples
         self.proc = proc
@@ -338,6 +349,7 @@ class SliceGuard:
         self._kill = kill or host_memory.kill_cgroup
         self.uid = uid
         self._kills = kills or host_memory.earlyoom_kills
+        self._oomd = oomd or host_memory.oomd_kills
         self._spawn = spawn or (lambda fn: threading.Thread(target=fn, daemon=True, name="slice-guard-kill").start())
         self.short = host_memory.HostShort(proc)
         self.own_stalls = OwnStalls()
@@ -361,6 +373,8 @@ class SliceGuard:
         self.high_base: dict[str, int] = {}  # child -> memory.events high when the window opened
         self.peak: dict[str, int] = {}   # child -> the largest memory.current seen in the window
         self.full_max = 0.0
+        self.last_kids: set[str] = set()  # the jobs of the last tick under pressure
+        self.gone_at = None              # when a job last left the slice under pressure
 
     def slice_dir(self, now: float) -> str:
         """The slice's cgroup dir under the root, "" while it is unknown. systemd is asked at most every
@@ -403,6 +417,9 @@ class SliceGuard:
             out["stop"] = stalled
             return out
         kids = self.children(d)
+        for k in sorted(self.last_kids - set(kids)):  # also on the tick whose pressure already fell for it
+            self.gone_at = now
+            self.explain_oomd(k[:-len(".service")], self.peak.get(k), now)
         if full < s["full"]:
             self.reset()
             raised = self.job_tick(d, kids, s, now)
@@ -414,6 +431,7 @@ class SliceGuard:
             self.base = {k: v for k in kids if (v := pgscan(os.path.join(d, k))) is not None}
             self.high_base = {k: v for k in kids if (v := high_events(os.path.join(d, k))) is not None}
         self.full_max = max(self.full_max, full)
+        self.last_kids = set(kids)
         for k in kids:
             cur = _int(_read(os.path.join(d, k, "memory.current")))
             if cur is not None:
@@ -434,7 +452,9 @@ class SliceGuard:
             return out
         if self.last_stop is not None and now - self.last_stop < s["cooldown_s"]:
             return out
-        pick = self.pick(d, kids)
+        if self.gone_at is not None and now - self.gone_at < GONE_SETTLE_S:
+            return out
+        pick = self.pick(d, kids, now)
         if pick is None:
             return out
         out["stop"] = self.act(d, pick, s, now, held)
@@ -681,7 +701,7 @@ class SliceGuard:
             return {"why": f"systemd refused the raise ({err})"}
         return {"from_bytes": high, "high_bytes": new, "max_bytes": mx}
 
-    def pick(self, d: str, kids: list[str]):
+    def pick(self, d: str, kids: list[str], now: float | None = None):
         """(child, "pgscan", delta) for the job with the most reclaim since the window opened, else (child,
         "memory", current bytes) for the largest; None when the slice holds no job unit. A child whose own
         full pressure is readable and near zero is never a candidate (#347): where any child reads stalled
@@ -690,7 +710,8 @@ class SliceGuard:
         is a candidate, as before. Of those, one that holds next to nothing beside the largest job is none
         (PICK_MIN_FRAC): its stop would free nothing. A critical job (`job run --critical`, the only units with a
         memory.low) is picked only when no other job holds that much: where it alone stalls, the largest of the others
-        goes, since what they hold is what it lacks."""
+        goes, since what they hold is what it lacks. With `now`, a candidate that just started is (child, "fresh", its age in
+        seconds) in the place of the one found that way (module doc)."""
         use = {k: v for k in kids if (v := _int(_read(os.path.join(d, k, "memory.current")))) is not None}
         floor = PICK_MIN_FRAC * max(use.values(), default=0)
         known = {k: v for k in kids if (v := child_full10(os.path.join(d, k))) is not None}
@@ -708,12 +729,50 @@ class SliceGuard:
             delta = v - self.base.get(k, 0)
             if delta > 0 and (best is None or delta > best[2]):
                 best = (k, "pgscan", delta)
-        if best is not None:
+        if best is None:
+            for k in kids:
+                if k in use and (best is None or use[k] > best[2]):
+                    best = (k, "memory", use[k])
+        if best is None or now is None or best[0] not in use:
             return best
-        for k in kids:
-            if k in use and (best is None or use[k] > best[2]):
-                best = (k, "memory", use[k])
-        return best
+        ages = {k: a for k in kids if use.get(k, 0) >= FRESH_MIN_FRAC * use[best[0]] and (a := self.age(d, k, now)) is not None}
+        young = [k for k, a in ages.items() if 0 <= a <= FRESH_S]
+        if not young:
+            return best
+        first = min(young, key=lambda k: (ages[k], -use[k]))
+        return best if first == best[0] else (first, "fresh", round(ages[first]))
+
+    def age(self, d: str, child: str, now: float) -> float | None:
+        """How long ago a job started, in seconds: by its record here, else (started from another host, which holds the record)
+        by its oldest process; None when neither says."""
+        try:
+            meta = jobs.unit_owner(child[:-len(".service")]).get("meta") or {}
+            return now - calendar.timegm(time.strptime(str(meta.get("started_utc")), "%Y-%m-%dT%H:%M:%SZ"))
+        except (OSError, ValueError):
+            pass
+        ticks = []
+        for pid in cgroup_pids(os.path.join(d, child)):
+            f = _read(os.path.join(self.proc, str(pid), "stat")).rpartition(")")[2].split()
+            if len(f) > 19 and f[19].isdigit():
+                ticks.append(int(f[19]))
+        up = _read(os.path.join(self.proc, "uptime")).split()
+        try:
+            return float(up[0]) - min(ticks) / os.sysconf("SC_CLK_TCK")
+        except (IndexError, ValueError):
+            return None
+
+    def beside(self, d: str, now: float) -> list[dict]:
+        """What every job in the slice held at a stop, for judging the choice later: {"unit", "held_bytes", "full10",
+        "high_bytes", "pgscan_delta", "age_s"}, the largest first."""
+        out = []
+        for k in self.children(d):
+            cdir = os.path.join(d, k)
+            scan, age = pgscan(cdir), self.age(d, k, now)
+            out.append({"unit": k[:-len(".service")], "held_bytes": host_memory.held(cdir), "full10": child_full10(cdir),
+                        "high_bytes": limit(os.path.join(cdir, "memory.high")),
+                        "pgscan_delta": None if scan is None else scan - self.base.get(k, 0),
+                        "age_s": None if age is None else round(age)})
+        return sorted(out, key=lambda o: -(o["held_bytes"] or 0))
 
     def act(self, d: str, pick, s: dict, now: float, held: float, why: dict | None = None, stop=None) -> dict:
         """Record why, stop the unit (`stop`, else self._stop) and tell its owner. `why` is the evidence of a stall
@@ -738,6 +797,10 @@ class SliceGuard:
                     "child_full10": child_full10(cdir)})
         if how == "pgscan":
             rec["pgscan_delta"] = n
+        elif how == "fresh":
+            rec["age_s"] = n
+        if how in ("pgscan", "memory", "fresh"):
+            rec["jobs"] = self.beside(d, now)
         if why:
             rec.update(why)
             rec.pop("full10_max", None)  # the slice's avg10 played no part
@@ -782,14 +845,9 @@ class SliceGuard:
         for k in self.children(d):
             if k == child:
                 continue
-            unit = k[:-len(".service")]
-            try:
-                began = calendar.timegm(time.strptime(str((jobs.unit_owner(unit).get("meta") or {}).get("started_utc")),
-                                                      "%Y-%m-%dT%H:%M:%SZ"))
-            except (OSError, ValueError):
-                continue
-            if 0 <= now - began <= FRESH_S:
-                out.append({"unit": unit, "age_s": round(now - began), "held_bytes": host_memory.held(os.path.join(d, k))})
+            age = self.age(d, k, now)
+            if age is not None and 0 <= age <= FRESH_S:
+                out.append({"unit": k[:-len(".service")], "age_s": round(age), "held_bytes": host_memory.held(os.path.join(d, k))})
         return sorted(out, key=lambda o: o["age_s"])
 
     def explain_kill(self, job: dict) -> None:
@@ -797,14 +855,47 @@ class SliceGuard:
         so in the job's record, to its role and to the operator. Nothing is written when the journal does not name it."""
         self._spawn(lambda: self._explain(job))
 
-    def _explain(self, job: dict) -> dict:
-        hit = None
+    def explain_oomd(self, unit: str, peak: int | None, now: float) -> None:
+        """The same for a job that left the slice under pressure: its record names systemd-oomd when that killed it."""
+        self._spawn(lambda: self._explain_oomd(unit, peak, now))
+
+    def _explain_oomd(self, unit: str, peak: int | None, now: float) -> dict:
+        pct = self._looked_up(lambda: self._oomd(now - 10).get(unit))
+        if pct is None:
+            return {}
+        owner = jobs.unit_owner(unit)
+        rec = {"unit": unit, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "host": config.server(),
+               "killer": "systemd-oomd", "slice": jobs.JOBS_SLICE, "slice_pct": pct, "peak_bytes": peak,
+               "sid": owner.get("sid", ""), "slug": owner.get("slug", ""), "name": owner.get("name", "")}
+        try:
+            jobs.write_guard(jobs.guard_path(unit, owner), rec)
+        except OSError as exc:
+            rec["record_error"] = str(exc)[:160]
+        return self._told(rec)
+
+    @staticmethod
+    def _looked_up(look):
+        """The first answer of a journal lookup that is not None, over KILL_LOOKS looks."""
         for i in range(KILL_LOOKS):
-            hit = self._kills(job["ts"] - 5).get(job["pid"])
-            if hit:
-                break
+            hit = look()
+            if hit is not None:
+                return hit
             if i + 1 < KILL_LOOKS:
                 time.sleep(KILL_LOOK_S)
+        return None
+
+    def _told(self, rec: dict) -> dict:
+        """Emit a `job-host-kill` event for a kill by the host and tell the job's role and the operator."""
+        if rec["sid"]:
+            jobs._emit(rec["sid"], rec["slug"] or "?", "job-host-kill", f"{rec['unit']}: {jobs.guard_detail(rec)}"[:200])
+        try:
+            self._notify(rec)
+        except Exception as exc:  # noqa: BLE001 - telling never stops the sampler
+            rec["notify_error"] = str(exc)[:160]
+        return rec
+
+    def _explain(self, job: dict) -> dict:
+        hit = self._looked_up(lambda: self._kills(job["ts"] - 5).get(job["pid"]))
         if not hit:
             return {}
         unit, owner = job["unit"], jobs.unit_owner(job["unit"])
@@ -828,13 +919,7 @@ class SliceGuard:
                     os.remove(path)
                 except OSError:
                     pass
-        if rec["sid"]:
-            jobs._emit(rec["sid"], rec["slug"] or "?", "job-host-kill", f"{unit}: {jobs.guard_detail(rec)}"[:200])
-        try:
-            self._notify(rec)
-        except Exception as exc:  # noqa: BLE001 - telling never stops the sampler
-            rec["notify_error"] = str(exc)[:160]
-        return rec
+        return self._told(rec)
 
 
 def default_samples(since: float, host: str = "", directory: str = "") -> list[dict]:

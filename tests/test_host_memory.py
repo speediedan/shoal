@@ -372,6 +372,16 @@ class Outside(HostCase):
         with mock.patch.object(host_memory.subprocess, "run", side_effect=OSError):
             self.assertEqual(host_memory.earlyoom_kills(T0), {})
 
+    def test_systemd_oomd_s_journal(self):
+        base = "/user.slice/user-1.slice/user@1.service/shoal.slice/shoal-jobs.slice"
+        out = (f"Considered 3 cgroups for killing, top candidates were:\n        Path: {base}/{TRAIN}.service\n"
+               f"Killed {base}/{CAPTURE}.service due to memory pressure for {base} being 78.50% > 60.00% for > 30s with "
+               "reclaim activity\n")
+        with mock.patch.object(host_memory.subprocess, "run", lambda *a, **k: mock.Mock(stdout=out)):
+            self.assertEqual(host_memory.oomd_kills(T0), {CAPTURE: 78.5})
+        with mock.patch.object(host_memory.subprocess, "run", side_effect=OSError):
+            self.assertEqual(host_memory.oomd_kills(T0), {})
+
     def explain(self, kills, running=False):
         self.host(0, 2 * GIB)
         job = {"pid": 30, "unit": CAPTURE, "rss_mib": 15000, "ts": T0, "avail_bytes": 2 * GIB, "total_bytes": RAM,

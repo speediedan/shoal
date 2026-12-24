@@ -264,6 +264,20 @@ def earlyoom_kills(since: float) -> dict[int, tuple[str, int]]:
     return {int(m[2]): (m[1], int(m[3])) for m in EARLYOOM_RE.finditer(r.stdout)}
 
 
+OOMD_RE = re.compile(r"Killed \S*/(\S+)\.service due to memory pressure for \S+ being ([\d.]+)%")
+
+
+def oomd_kills(since: float) -> dict[str, float]:
+    """{unit: the pressure in percent it was killed at} of what systemd-oomd ended since `since`, from its journal; {} where it
+    does not run or this user may not read the system journal."""
+    try:
+        r = subprocess.run(["journalctl", "-u", "systemd-oomd", "--since", f"@{int(since)}", "-o", "cat", "--no-pager"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return {m[1]: float(m[2]) for m in OOMD_RE.finditer(r.stdout)}
+
+
 class Outside:
     """The large processes beside the jobs, across ticks (module doc). `tick` takes the sampler's largest processes
     (resource_usage.top_processes) and returns (events, vanished): `vanished` lists the job processes that went away while

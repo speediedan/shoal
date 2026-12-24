@@ -137,8 +137,9 @@
 # research_gpu_no_swap = true
 # The jobs-slice memory guard (`shoal resources watch`, the shoal-resources user service): when the slice's own `full`
 # memory pressure (avg10) stays at or above psi_guard_full percent for psi_guard_seconds, it stops the one job unit in
-# the slice with the most reclaim (else the largest), at most one per psi_guard_cooldown_s, and tells its role and the
-# operator. false turns it off. Default: true, 60, 30, 300
+# the slice with the most reclaim (else the largest; a job that just started and holds half as much goes first), at most one
+# per psi_guard_cooldown_s, and tells its role and the operator. Set 20 seconds where systemd-oomd watches the slice: its own
+# window is 30. false turns it off. Default: true, 60, 30, 300
 # psi_guard = true
 # psi_guard_full = 60
 # psi_guard_seconds = 30

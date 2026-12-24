@@ -931,8 +931,10 @@ class Verdict(unittest.TestCase):
 
     def test_local_oom_from_result_file(self):
         Path(self.p["result"]).write_text("oom-kill killed KILL\n")
-        rc, out = self.wait_local({"LoadState": "not-found", "ActiveState": "inactive"})
-        self.assertEqual(rc, 1)
+        slept = []
+        with mock.patch.object(jobs.time, "sleep", slept.append):  # one look for a record that names systemd-oomd
+            rc, out = self.wait_local({"LoadState": "not-found", "ActiveState": "inactive"})
+        self.assertEqual((rc, slept), (1, [jobs.KILL_RECORD_S]))
         self.assertIn("JOB-VERDICT u result=oom-kill exit=-", out)
         self.assertIn("MemoryMax=16G", out)
         self.assertIn("shoal-jobs.slice", out)
@@ -956,7 +958,8 @@ class Verdict(unittest.TestCase):
 
     def test_local_oom_from_unit_result_beats_rc(self):
         Path(self.p["rc"]).write_text("137\n")
-        rc, out = self.wait_local({"LoadState": "loaded", "ActiveState": "failed", "Result": "oom-kill"})
+        with mock.patch.object(jobs.time, "sleep"):
+            rc, out = self.wait_local({"LoadState": "loaded", "ActiveState": "failed", "Result": "oom-kill"})
         self.assertIn("result=oom-kill exit=137", out)
 
     def test_local_ordinary_failure_unchanged(self):
@@ -970,6 +973,7 @@ class Verdict(unittest.TestCase):
               "boot_id": "b1", "result": "oom-kill killed KILL"}
         meta = dict(self.meta, host="fakehost", boot_id="b1", log="/r/u.log")
         with mock.patch.object(jobs, "remote_state", return_value=st), mock.patch.object(jobs, "_emit"), \
+                mock.patch.object(jobs.time, "sleep"), \
                 mock.patch.object(jobs, "_ssh", return_value=ok("tail\n")), redirect_stdout(io.StringIO()) as out:
             rc = jobs._wait_remote(self.a, "u", meta)
         self.assertEqual(rc, 1)

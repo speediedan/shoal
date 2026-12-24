@@ -1345,9 +1345,10 @@ def guard_word(rec: dict) -> str:
 
 
 def killed_unexplained(rc, guard: dict, result: str) -> bool:
-    """A job that ended on SIGTERM or SIGKILL with no record of why: the host's killer is looked up beside the sampler's
-    fast path, so its record can come a few seconds after the job's end (KILL_RECORD_S)."""
-    return rc in (143, 137) and not guard and result != "oom-kill"
+    """A job that ended on SIGTERM or SIGKILL, or as `oom-kill` (systemd says so for a kill by systemd-oomd too), with no
+    record of why: the host's killer is looked up beside the sampler's fast path, so its record can come a few seconds after
+    the job's end (KILL_RECORD_S)."""
+    return not guard and (rc in (143, 137) or result == "oom-kill")
 
 
 KILL_RECORD_S = 8.0
@@ -1355,6 +1356,11 @@ KILL_RECORD_S = 8.0
 
 def guard_detail(rec: dict) -> str:
     """What the guard measured and what the owner should do: the verdict's explanation, the role's mail and the page."""
+    if rec.get("killer") == "systemd-oomd":
+        return (f"ended by the host's systemd-oomd at {rec.get('ts', '?')}, not by shoal and not at a limit of its own: the memory "
+                f"pressure of {JOBS_SLICE} stood at {rec.get('slice_pct', '?')}% for its whole window, and it takes the job that "
+                f"reclaims the most, which need not be the one that filled the slice; this one's memory peak in that spell was "
+                f"{gib(rec.get('peak_bytes'))}. Relaunch it from its last resume-safe checkpoint once there is room")
     if rec.get("killer"):
         top, what = rec.get("top") or {}, "nothing outside the jobs held much then"
         if top:
@@ -1387,7 +1393,9 @@ def guard_detail(rec: dict) -> str:
     new = (f" Jobs that had just started beside it: {new}. The slice was filled by all of them together: start one large job, "
            f"then the next when it has reached its size.") if new else ""
     how = (f"it had the most reclaim in the slice ({rec['pgscan_delta']} pages scanned over the window)"
-           if rec.get("picked_by") == "pgscan" else "it held the most memory in the slice")
+           if rec.get("picked_by") == "pgscan" else
+           f"it had started only {round((rec.get('age_s') or 0) / 60, 1):g} min before and held enough to matter, so it loses the least"
+           if rec.get("picked_by") == "fresh" else "it held the most memory in the slice")
     peak = rec.get("peak_bytes") or rec.get("current_bytes")
     return (f"stopped by the {JOBS_SLICE} memory guard at {rec.get('ts', '?')}: the slice's full memory pressure "
             f"stayed at or above {rec.get('threshold', '?')}% (avg10) for {rec.get('sustained_s', '?')} s, peak "
