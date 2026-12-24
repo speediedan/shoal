@@ -611,8 +611,10 @@ shoal standby tick --dry-run                     # what the next check would do:
   page naming it: find that command's owner and have it run as a job unit. The same page says when the host stalled so
   hard that the sampler could not write, or that the sampler stopped. A note (no wake) tells you when a command neared or
   was killed at the memory limit the sessions share, or when one outside every job unit passes `outside_gib = 8`: it is then
-  ended before any job if memory runs out. `HOST-OOM <unit>` says that the host's own killer (earlyoom) ended a job, and
-  what held the most. `[jobs] host_guard`, `host_guard_avail_frac`, `host_guard_stall_pct`
+  ended before any job if memory runs out. `HOST-OOM <unit>` says that the host's own killer ended a job: earlyoom, and
+  what held the most, or systemd-oomd, for the pressure of the whole jobs slice. Where systemd-oomd watches that slice
+  (`systemctl --user show shoal-jobs.slice -p ManagedOOMMemoryPressure` reads `kill`), set `psi_guard_seconds = 20`, so that
+  the guard, which chooses better, acts before its 30 s. `[jobs] host_guard`, `host_guard_avail_frac`, `host_guard_stall_pct`
   and `session_units` in the host config.
 - `job run` sets `OMP_NUM_THREADS` to the job's share of the host's cores when nothing else does (`--threads N` to choose, 0
   to leave it alone). `job run --critical "<why>" --memory-gib N` makes a job the last one the memory guard and the host's

@@ -855,7 +855,7 @@ minutes and the slice, then the whole host, livelocked in reclaim, memory PSI fu
 about 20% because it counted hot page cache, until the kernel's global OOM killer fired; later that day two jobs sat
 pinned at the ceiling for one to two hours at full 30 to 60%, GPUs idle, starving their neighbours, until a human
 stopped them. earlyoom, which fires below 4% available, never acted, and systemd-oomd cannot watch a user slice on
-systemd 249). `resources watch` therefore runs a guard on its fast path (`shoal/slice_guard.py`, every 2 s, no
+systemd 249; where it can, see below). `resources watch` therefore runs a guard on its fast path (`shoal/slice_guard.py`, every 2 s, no
 sudo): it reads `shoal-jobs.slice`'s own `memory.pressure` (the slice's `ControlGroup`, as `jobs.slice_usage_script`
 finds it, looked up at most every 5 min and kept when systemd cannot be asked; under `SHOAL_CGROUP_ROOT` or
 `/sys/fs/cgroup`) into each fast record (`jobs_slice`). When the slice's `full` avg10 stays at or above `[jobs]
@@ -863,10 +863,23 @@ psi_guard_full` (60%) for `psi_guard_seconds` (30 s) with no dip, it picks the j
 reclaim over that window (the child cgroup's `memory.stat` `pgscan` delta), or, where the kernel reports no
 `pgscan`, the one with the largest `memory.current`, and runs `systemctl --user stop <unit>`. A job that holds under
 a tenth of what the largest job holds is never picked (`PICK_MIN_FRAC`): one that starts under a full slice is the one
-that reclaims, and its stop frees nothing (2026-12-17: 9 MB stopped for its neighbours' 33 GiB). Only a direct child of
+that reclaims, and its stop frees nothing (2026-12-17: 9 MB stopped for its neighbours' 33 GiB). Of the jobs it may pick,
+one that started in the 10 min before (`FRESH_S`; by its record, else by its oldest process) goes in the place of the one
+found that way when it holds at least half as much (`FRESH_MIN_FRAC`), the youngest first: it is what filled the slice, and
+it loses minutes where the other loses its run. On 2026-12-24 that held in four of four stops: the job stopped had run
+for 37, 66 and 84 minutes (one left no record), beside one 1.5 to 4 min old that held 0.6 to 1.6 times as much. The record of a stop lists what every job in the
+slice held (`jobs`), so that this choice can be judged on later stops. Only a direct child of
 the slice named like a job unit (`shoal-*.service`) is a candidate: never the slice, a session, a watcher or
 anything outside it. At most one stop per `psi_guard_cooldown_s` (300 s), and after a stop the pressure must hold
-for a fresh window before the next. A job throttled at its OWN unit `MemoryHigh` shows in the slice's pressure too
+for a fresh window before the next. Nor is a job stopped in the 15 s (`GONE_SETTLE_S`) after another left the slice under
+pressure: what that one held has just come free. systemd-oomd is the case in point: on systemd 255 it does watch a user slice
+with `ManagedOOMMemoryPressure=kill`, and at 60% for 30 s it has this guard's own limit and window. In three of those four
+stops it had killed another job one second earlier. Its pick knows no critical job, no cap that could be raised and no fresh
+one, so on such a host let the guard act first: `psi_guard_seconds = 20` (of 44 spells that reached 20 s in eight days of
+records, 3 ended by themselves before 30), or a higher `ManagedOOMMemoryPressureLimit`. A job that left the slice under
+pressure is looked up in systemd-oomd's journal (`host_memory.oomd_kills`); when it is named there, its record, its role and
+the operator read `HOST-OOM ... ended by the host's systemd-oomd ..., not at a limit of its own`, where `result=oom-kill`
+alone blamed the job's own ceilings (`SliceGuard.explain_oomd`). A job throttled at its OWN unit `MemoryHigh` shows in the slice's pressure too
 (2026-12-13: a CPU fit at its own 6G cap read as 74% slice pressure while the slice held 9 GiB of 40, and was stopped).
 So when the slice's use is below `[jobs] psi_guard_slice_frac` (0.9) of its own ceiling (`memory.high`,
 else `memory.max`), the host's `full` avg10 (the cgroup root's `memory.pressure`) is below the threshold, and one or

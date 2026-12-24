@@ -209,6 +209,106 @@ class Guard(GuardCase):
         made = self.run_for(self.guard(), 0, 30, full=75, during=grow)
         self.assertEqual([m["unit"] for m in made], [TRAIN])
 
+    # ---- the job that just filled the slice goes first (2026-12-24) ----------------------------------------------
+
+    def started(self, unit, ago, at=30.0):
+        """Give `unit` a record that says it started `ago` seconds before the tick at `at`."""
+        self.record(unit, "tl", unit[-5:])
+        p = Path(jobs.paths(SID, unit)["meta"])
+        meta = dict(json.loads(p.read_text()), started_utc=slice_guard.time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", slice_guard.time.gmtime(T0 + at - ago)))
+        p.write_text(json.dumps(meta))
+
+    def held_run(self, held, ages, critical=(), end=30, guard=None):
+        """One window over jobs holding `held` GiB, the first with the most reclaim, all of them stalled."""
+        import shutil
+        for k in (CAPTURE, TRAIN):
+            shutil.rmtree(self.slice / f"{k}.service", ignore_errors=True)
+        for i, (name, gib_) in enumerate(held.items()):
+            self.job(name, cur=int(gib_ * GIB), pgscan=0)
+            self.child_pressure(name, 30)
+            if name in ages:
+                self.started(name, ages[name])
+            if name in critical:
+                (self.slice / f"{name}.service" / "memory.low").write_text("1\n")
+        def grow(t):
+            for i, (name, gib_) in enumerate(held.items()):
+                d = self.slice / f"{name}.service"
+                if d.is_dir():
+                    (d / "memory.stat").write_text(f"anon {int(gib_ * GIB)}\nfile 0\npgscan {int(t) * (9000 if i == 0 else 100)}\n")
+        return self.run_for(guard or self.guard(), 0, end, full=78, during=grow)
+
+    def test_a_job_that_just_started_goes_before_one_that_ran_long(self):
+        old, new, newer = (f"shoal-{SID}-tl-{n}" for n in ("older", "newaa", "newbb"))
+        # the four stops of 2026-12-24 (GiB held, seconds of age): the old job was stopped each time
+        for old_held, fresh in ((20.4, {new: (12.1, 151), newer: (12.4, 382)}), (15.0, {new: (12.1, 223)}),
+                                (12.2, {new: (14.1, 92), newer: (13.6, 92)}), (18.5, {new: (28.8, 93), newer: (12.9, 400)})):
+            made = self.held_run({old: old_held, **{k: v[0] for k, v in fresh.items()}},
+                                 {old: 4000, **{k: v[1] for k, v in fresh.items()}})
+            self.assertEqual([(m["unit"], m["picked_by"], m["age_s"]) for m in made], [(new, "fresh", fresh[new][1])], old_held)
+            self.assertEqual({j["unit"] for j in made[0]["jobs"]}, {old, *fresh})
+            self.assertIn("min before and held enough to matter", slice_guard.notice_text(made[0]))
+            for k in (old, new, newer):
+                import shutil
+                shutil.rmtree(self.slice / f"{k}.service", ignore_errors=True)
+        rec = made[0]["jobs"][0]
+        self.assertEqual((rec["unit"], rec["held_bytes"], rec["full10"], rec["age_s"]), (new, int(28.8 * GIB), 30.0, 93))
+
+    def test_a_fresh_job_that_would_free_little_or_is_critical_stays(self):
+        old, new = f"shoal-{SID}-tl-older", f"shoal-{SID}-tl-newaa"
+        self.assertEqual([m["unit"] for m in self.held_run({old: 20, new: 9}, {old: 4000, new: 60})], [old])
+        self.assertEqual([m["unit"] for m in self.held_run({old: 20, new: 15}, {old: 4000, new: 60}, critical=(new,))], [old])
+        (self.slice / f"{new}.service" / "memory.low").unlink()
+        self.assertEqual([m["unit"] for m in self.held_run({old: 20, new: 15}, {old: 4000, new: 700})], [old])
+        self.assertEqual([m["picked_by"] for m in self.held_run({old: 20, new: 15}, {old: 60, new: 300})], ["pgscan"])
+
+    def test_the_age_of_a_job_started_from_another_host(self):
+        g, d = self.guard(), self.slice / f"{TRAIN}.service"
+        self.assertIsNone(g.age(str(self.slice), f"{TRAIN}.service", T0))
+        (d / "cgroup.procs").write_text("41\n42\n")
+        hz = os.sysconf("SC_CLK_TCK")
+        for pid, start in ((41, 900), (42, 950)):
+            (T / "proc" / str(pid)).mkdir(parents=True, exist_ok=True)
+            (T / "proc" / str(pid) / "stat").write_text(f"{pid} (a b) S " + " ".join(["0"] * 18) + f" {start * hz} 0\n")
+        (T / "proc" / "uptime").write_text("1000.0 5.0\n")
+        self.assertEqual(g.age(str(self.slice), f"{TRAIN}.service", T0), 100.0)
+
+    # ---- a job that another killer ended (systemd-oomd, 2026-12-24) ------------------------------------------------
+
+    def gone_run(self, kills, at=28, end=60, full_after=78):
+        """TRAIN leaves the slice at `at`; returns (guard, stops)."""
+        import shutil
+        g = slice_guard.SliceGuard(notify=self.told.append, proc=str(T / "proc"), oomd=lambda since: kills,
+                                   spawn=lambda fn: fn(), memory=lambda: {"total_bytes": 64 * GIB, "available_bytes": 40 * GIB})
+        def during(t):
+            self.set_psi(78 if t < at else full_after)
+            self.scan(CAPTURE, 1000 + int(t) * 500)
+            if t == at:
+                shutil.rmtree(self.slice / f"{TRAIN}.service")
+        with mock.patch.object(slice_guard.time, "sleep", lambda s: None), mock.patch.object(jobs, "_emit"):
+            return g, self.run_for(g, 0, end, during=during)
+
+    def test_no_second_job_is_stopped_right_after_one_left(self):
+        self.record(TRAIN, "up", "train")
+        _, made = self.gone_run({TRAIN: 78.5}, end=40)
+        self.assertEqual(made, [])  # its window was full at 30 s, two seconds after the other's end
+        self.assertEqual([(t["unit"], t["killer"]) for t in self.told], [(TRAIN, "systemd-oomd")])
+        rec = jobs.parse_guard(jobs._read_raw(jobs.guard_path(TRAIN)))
+        self.assertEqual((jobs.guard_word(rec), rec["peak_bytes"], rec["slug"]), ("host-oom", 6 * GIB, "up"))
+        text = slice_guard.notice_text(self.told[0])
+        for part in (f"HOST-OOM {TRAIN} on ", "systemd-oomd", "not at a limit of its own", "stood at 78.5%", "6.0 GiB"):
+            self.assertIn(part, text)
+
+    def test_pressure_that_stays_after_it_stops_one(self):
+        _, made = self.gone_run({}, end=60)
+        self.assertEqual([m["unit"] for m in made], [CAPTURE])
+        self.assertEqual(made[0]["ts"], slice_guard.time.strftime("%Y-%m-%dT%H:%M:%SZ", slice_guard.time.gmtime(T0 + 44)))
+        self.assertEqual([t.get("killer") for t in self.told], [None])  # it ended by itself: nothing claimed
+
+    def test_a_kill_is_named_when_the_pressure_fell_at_once(self):
+        _, made = self.gone_run({TRAIN: 63.0}, full_after=50)
+        self.assertEqual((made, [t["unit"] for t in self.told]), ([], [TRAIN]))
+
     def test_after_the_cooldown_a_fresh_window_is_needed(self):
         g = self.guard()
         self.run_for(g, 0, 40, full=75, during=lambda t: self.scan(TRAIN, 1000 + int(t) * 50))
