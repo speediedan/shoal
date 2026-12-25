@@ -661,6 +661,138 @@ class AllOrNothing(unittest.TestCase):
         self.assertEqual(argv[-7:], ["--lease", "cpu-heavy", "--timeout", "0", "--hold", "--pidfile", "/p.pid"])
 
 
+class Extend(unittest.TestCase):
+    """`pool extend`: a held reservation gets a later end under the same id (measured 2026-12-24: a holder whose
+    scripts name the id could not take a new reservation instead)."""
+
+    def setUp(self):
+        self.h = Host()
+        self.addCleanup(self.h.close)
+        self.pr = self.h.pr
+
+    @staticmethod
+    def at(s):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + s))
+
+    def waiting(self, rid, want, owner):
+        with self.pr._locked():
+            d = self.pr.load()
+            d[rid] = {"id": rid, "for": owner, "until": "job:x", "state": "waiting", "want": want, "pid": os.getpid(),
+                      "pid_start": "", "host": "testhost", "queued_ts": 1000.0, "holds": [], "devices": [],
+                      "cpu": False, "waiting": "behind"}
+            self.pr._save(d)
+
+    def refused(self, why, *args, **kw):
+        before = self.pr.load()
+        with self.assertRaises(ValueError) as cm:
+            self.pr.extend(*args, emit=False, **kw)
+        self.assertIn(why, str(cm.exception))
+        self.assertEqual(self.pr.load(), before, "a refused extension changes nothing")
+
+    def test_a_later_end_in_place(self):
+        pr = self.pr
+        was, new = self.at(3600), self.at(7200)
+        rec = pr.reserve("gpu@GPU-big", "s/a", was)
+        got = []
+        with patch.object(pr, "_emit", side_effect=lambda r, kind, note, extra=None: got.append((r["for"], kind, note))):
+            out = pr.extend(rec["id"], new, note="one more fit", by="a")
+        self.assertEqual((out["was"], out["until"], out["forced_past"], out["unchanged"]), (was, new, [], False))
+        cur = pr.load()[rec["id"]]
+        self.assertEqual((cur["until"], cur["holds"], cur["granted_utc"]), (new, rec["holds"], rec["granted_utc"]))
+        self.assertEqual([g[:2] for g in got], [("s/a", "reservation-extended")])
+        self.assertIn(f"extended to {new} (was {was}) by a: one more fit", got[0][2])
+        self.assertEqual(pr.report()[0]["extended"]["was"], was)
+        self.assertEqual(pr.expire(now=pr.pool._epoch(was) + 5, emit=False), [], "the old end no longer ends it")
+        self.assertEqual([r["id"] for r in pr.expire(now=pr.pool._epoch(new) + 5, emit=False)], [rec["id"]])
+        self.assertEqual(self.h.held_by(), {})
+
+    def test_refusals_say_why(self):
+        pr = self.pr
+        rec = pr.reserve("gpu@GPU-big", "s/a", self.at(3600))
+        rid = rec["id"]
+        self.waiting("rW", "gpu@GPU-small", "s/w")
+        self.refused("no reservation r0101-none", "r0101-none", self.at(7200), by="a")
+        self.refused("not granted yet (waiting)", "rW", self.at(7200), by="w")
+        self.refused("belongs to s/a, not b", rid, self.at(7200), by="b")
+        self.refused("--force is the operator's", rid, self.at(7200), by="a", force=True)
+        self.refused("before its present end", rid, self.at(1800), by="a")
+        self.refused("already past", rid, self.at(-60), by="a")
+        self.refused("an ISO time with a zone", rid, "tomorrow", by="a")
+        with patch.object(pr, "_pid_alive", return_value=False):
+            self.refused("its holder is gone", rid, self.at(7200), by="a")
+        self.assertTrue(pr.extend(rid, rec["until"], by="a", emit=False)["unchanged"])
+        self.assertNotIn("extended", pr.load()[rid])
+        # rW wants the other card, so it is in nobody's way
+        self.assertFalse(pr.extend(rid, self.at(7200), by="a", emit=False)["unchanged"])
+        pr.release(rid)
+
+    def test_a_waiting_request_of_another_owner_needs_the_operators_force(self):
+        pr = self.pr
+        rec = pr.reserve("gpu@GPU-big,cpu-heavy", "s/a", self.at(3600))
+        rid, new = rec["id"], self.at(7200)
+        for want in ("gpu@GPU-big", "gpus:1", "cpu-heavy"):
+            with self.subTest(want=want):
+                self.waiting("rW", want, "s/w")
+                self.refused(f"holds what rW (s/w: {want}) waits for", rid, new, by="a")
+                self.refused("extends it with --force", rid, new, by="ext:operator")
+        got, out = [], io.StringIO()
+        with patch.object(pr, "_emit", side_effect=lambda r, kind, note, extra=None: got.append((r["for"], kind, note))), \
+                contextlib.redirect_stdout(out):
+            rc = pr.cmd_extend(argparse.Namespace(id=rid, until=new, host="", note="", by="ext:operator", force=True,
+                                                  json=False))
+        self.assertEqual(rc, 0)
+        self.assertIn(f"EXTENDED {rid} on testhost for s/a until {new}", out.getvalue())
+        self.assertIn("still waiting for it: rW (s/w)", out.getvalue())
+        self.assertEqual([g[:2] for g in got], [("s/a", "reservation-extended"), ("s/w", "reservation-extended")])
+        self.assertIn("which your rW waits for", got[1][2])
+        # a request of the same owner is no reason to refuse
+        self.waiting("rW", "gpus:1", "s/a")
+        self.assertEqual(pr.extend(rid, self.at(9000), by="a", emit=False)["forced_past"], [])
+        pr.release(rid)
+
+    def test_a_new_job_end_ignores_the_file_of_its_earlier_run(self):
+        import jobs
+        pr = self.pr
+        rec = pr.reserve("gpu@GPU-big", "resvtest/r", self.at(3600))
+        rc = Path(jobs.paths("resvtest", jobs.unit_name("resvtest", "r", "more"))["rc"])
+        rc.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, rc.parent.parent, True)
+        rc.write_text("0\n")  # it ran once already under this reservation
+        os.utime(rc, (time.time() + 1, time.time() + 1))
+        with patch.object(jobs, "unit_state", return_value={}):
+            pr.extend(rec["id"], "job:more", by="r", emit=False)
+            self.assertEqual(pr.expire(emit=False), [])
+            rc.write_text("0\n")
+            os.utime(rc, (time.time() + 9, time.time() + 9))
+            self.assertEqual([r["id"] for r in pr.expire(emit=False)], [rec["id"]])
+
+    def test_an_extension_during_a_sweep_that_had_decided_to_end_it_stands(self):
+        pr = self.pr
+        was, new = self.at(3600), self.at(7200)
+        rec = pr.reserve("gpu@GPU-big", "s/a", was)
+
+        def extended_meanwhile(r):  # the sweep has read the old end and found it past; the owner extends now
+            pr.extend(rec["id"], new, by="a", emit=False)
+            return []
+        with patch.object(pr, "running_jobs", side_effect=extended_meanwhile):
+            self.assertEqual(pr.expire(now=pr.pool._epoch(was) + 5, emit=False), [])
+        self.assertEqual(pr.load()[rec["id"]]["until"], new)
+        self.assertEqual(list(self.h.held_by()), ["GPU-big"], "its hold was not released")
+        pr.release(rec["id"])
+
+    def test_one_kept_past_its_end_for_a_running_job_is_extended(self):
+        pr = self.pr
+        was, new = self.at(3600), self.at(7200)
+        rec = pr.reserve("gpu@GPU-big", "s/a", was)
+        with patch.object(pr, "running_jobs", return_value=["unit-x"]):
+            pr.expire(now=pr.pool._epoch(was) + 5, emit=False)
+        self.assertIn("kept", pr.load()[rec["id"]])
+        pr.extend(rec["id"], new, by="user", emit=False)
+        self.assertNotIn("kept", pr.load()[rec["id"]])
+        self.assertEqual(pr.expire(now=pr.pool._epoch(was) + 10, emit=False), [])
+        pr.release(rec["id"])
+
+
 class QueueMove(unittest.TestCase):
     """`pool move`: the operator reorders this host's waiting requests (measured 2026-12-06: reordering a queue by
     `pool release` and a re-file killed the role's launcher each time). The order is each record's `queued_ts`."""

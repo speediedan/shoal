@@ -479,6 +479,7 @@ shoal upgrade --spec $SPEC --enable placement    # queue transfers of placed job
 shoal pool reserve --host <host> --resources gpu@<uuid> --for $S/<role> --until job:<job>   # one GPU for research
 shoal pool reserve --host <host> --resources gpus:2 --for $S/<role> --until job:<job>  # two, all or nothing
 shoal pool release <id> --host <host>            # also cancels a request still waiting (it holds nothing)
+shoal pool extend <id> --until <ISO|job:NAME> --host <host>   # a later end, same id; --force past a waiting request (operator)
 shoal pool move <id> --after <id2> --note "<why>"  # on the host: put a waiting request behind another (operator only)
 shoal pool move <id> --before <id2>|--first|--last # ahead of another, or first or last in this host's line
 shoal maintenance on --server <host> --until +90m --note "<why>" --wake   # before a deliberate reboot, reset or hang test
@@ -527,6 +528,9 @@ shoal standby tick --dry-run                     # what the next check would do:
   <id>` cancels it, and its `pool reserve` exits `RESERVE-CANCELLED`. A request whose process ended is dropped, its owner is told, and the
   same request filed again within 30 min keeps its place. A reservation whose `--until` passed, or whose
   holder died, is kept while a job placed in it still runs (`kept while <unit> runs` in `pool status`).
+- A held reservation that needs longer is extended, not reserved again: `shoal pool extend <id> --until <ISO|job:NAME>`
+  keeps its id and holds, so scripts that name it go on. Its owner or the operator may; while another owner's request
+  waits on that host for any of what it holds, only the operator with `--force`.
 - Waiting requests on a host are granted in line, first filed first, each waiting only for those ahead of it that
   want any of the same (`gpus:N` competes with every GPU request); `pool status` numbers them (`waiting 1. <id>`).
   To reorder, run `shoal pool move <id> --after|--before <id2>` (or `--first`, `--last`) on that host: the request

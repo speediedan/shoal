@@ -89,5 +89,7 @@ would sit ahead of CI builds (2026-11-08: a CI GPU held for six hours ahead of t
   same request again within 30 min and it keeps its place.
 - Release it, or drop a request you no longer need, with `shoal pool release <id> --host <host>`, as soon as the research is done:
   its devices are out of everyone's CI.
+- Need it longer? `shoal pool extend <id> --until <ISO|job:<name>> --host <host>` keeps the id and the devices. It is refused while
+  another role's request waits for any of them: then ask the operator.
 - Requests are granted in line (`pool status` numbers them). Only the operator reorders it: ask, rather than cancel and file
   again to get ahead.
