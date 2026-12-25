@@ -3707,6 +3707,7 @@ park.stop_session = flaky_stop
 out = health.context_restart(spec, "/s.json", role, False, ("--set-ecosystem=up:codex",))
 rec = health.restart_record(spec.sid, "up")
 assert out.startswith("restarting on a fresh session") and len(calls) == 2 and len(SPAWNS) == 1, (out, calls)
+assert SPAWNS[0][-1] == f"--replacing={role.session}", SPAWNS  # so a park that lands meanwhile holds
 assert rec["state"] == "launched" and rec["fails"] == 1 and rec["extra"] == ["--set-ecosystem=up:codex"], rec
 # --- the detached restart ended with the spec still naming the old session: a failure, with its log's line, retried
 import time

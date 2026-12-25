@@ -2667,8 +2667,10 @@ def context_restart(spec: ShoalSpec, spec_path: str, role, dry_run: bool = False
     if role is None or not spec_path:
         return "FAILED (no role or spec path)"
     argv = shlex.split(config.cli()) + ["restart", "--spec", spec_path, "--only", role.slug, *extra]
+    if role.session:
+        argv.append(f"--replacing={role.session}")  # a role parked before the detached restart runs stays parked
     if dry_run:
-        return "would restart (dry-run): " + " ".join(argv[-(4 + len(extra)):])
+        return "would restart (dry-run): " + " ".join(argv[argv.index("--spec"):])
     log = os.path.join(state_dir(spec.sid), f"context-restart-{role.slug}.log")
     guard = None
     ended = ""  # the detached watcher this ended, which a failure re-arms

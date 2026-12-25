@@ -956,6 +956,23 @@ def cmd_restart(args: argparse.Namespace) -> int:
 OLD_SESSION_WAIT_S = 30
 
 
+def restart_only(args: argparse.Namespace) -> list[str]:
+    return [s.strip() for s in str(getattr(args, "only", "") or "").split(",") if s.strip()]
+
+
+def not_replaceable(spec: ShoalSpec, slug: str, session: str) -> str:
+    """Why a restart meant to replace `session` must not touch `slug` now ('' when the role still holds that session)."""
+    r = spec.role(slug)
+    if r is None:
+        return f"{slug or '(no role named)'}: --replacing needs --only with a role of this shoal"
+    if r.session == session:
+        return ""
+    if r.parked and not r.session:
+        return (f"{slug}: parked by {r.parked.get('by') or '?'} at {r.parked.get('at', '?')}, after this restart was "
+                f"decided: it stays parked (`shoal unpark` brings it back)")
+    return f"{slug}: its session is {r.session[:8] or 'none'} now, not {session[:8]}: another restart or stop came first"
+
+
 def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
     if spec.retired_utc:
         print(f"REFUSED: {retired_text(spec)}")
@@ -964,6 +981,15 @@ def run_restart(spec: ShoalSpec, args: argparse.Namespace) -> int:
     if errs:
         print("spec invalid:", *errs, sep="\n  ")
         return 1
+    replacing = getattr(args, "replacing", "")
+    if replacing:
+        # a restart decided for one session (the quorum's, a handoff's) and run seconds later: a role parked in between
+        # stays parked. Naming it with --only would read as an unpark (measured 2026-12-25: a pending context handover
+        # relaunched a role 11 s after its park, and the ledger said the maintainer had unparked it)
+        gone = [why for why in (not_replaceable(spec, slug, replacing) for slug in restart_only(args) or [""]) if why]
+        if gone:
+            print("NOT RESTARTED:", *gone, sep="\n  ")
+            return 0
     stages = args.stages or ",".join(ALL_STAGES)
     dry = args.dry_run
     launched = dict(kv.split(":", 1) for kv in (getattr(args, "consumer_launched", None) or []))
@@ -1611,6 +1637,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--save-spec", default="", help="(default: the --spec path itself)")
     p.add_argument("--by", default="", help="who relaunches a parked role, for its `role-unparked` event (default "
                                             "$SHOAL_SLUG, else user)")
+    p.add_argument("--replacing", default="", help=argparse.SUPPRESS)  # the session an automatic restart was decided for
     p.add_argument("--unpark-cause", default="", help=argparse.SUPPRESS)  # `unpark` and the quorum say what they are
     p.add_argument("--unpark-note", default="", help=argparse.SUPPRESS)
     p.add_argument("--force", action="store_true", help="no effect: a retired shoal comes back with `shoal unretire`")
