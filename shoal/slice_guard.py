@@ -294,7 +294,9 @@ class OwnStalls:
     The same holds for the slice at ITS memory.high (2026-12-17: three jobs declared 43 GiB in a 32 GiB slice, the host had
     15.6 GiB left, and the largest job was killed at once "because the HOST ran out of memory"): its stalled time is the
     slice rule's to judge, over its window, while the host has HOST_LOW_FRAC of RAM available and no job holds
-    HOST_FILL_FRAC."""
+    HOST_FILL_FRAC; and whatever a job holds where the host would keep HOST_LOW_FRAC even with the slice grown to its
+    MemoryMax (2026-12-25: 88 GiB of a slice of 88 left 28 of 123 GiB available, one tick stood still, and a capture that
+    held 50 GiB after 3 hours was killed for the host)."""
 
     def __init__(self):
         self.prev: dict[str, int] = {}
@@ -309,6 +311,9 @@ class OwnStalls:
         high, cur = limit(os.path.join(d, "memory.high")), _int(_read(os.path.join(d, "memory.current")))
         if not high or cur is None or cur < OWN_CAP_FRAC * high:
             return 0
+        smax = limit(os.path.join(d, "memory.max"))
+        if smax and avail - max(0, smax - cur) >= HOST_LOW_FRAC * ram:
+            return total - prev  # however it is filled, the slice cannot take the host's last memory
         held = [host_memory.held(os.path.join(d, k)) for k in kids]
         return 0 if any(h is None or h >= HOST_FILL_FRAC * ram for h in held) else total - prev
 
