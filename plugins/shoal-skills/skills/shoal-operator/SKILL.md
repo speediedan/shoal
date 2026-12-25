@@ -223,6 +223,10 @@ owner and have it run as a job unit. A note `a command outside every job unit ho
 request that should not run any more is cancelled with `shoal pool release <id> --host <host>` even before its
 grant (`pool status` lists it as `waiting ..., holding nothing`); never kill its hold processes by pid.
 
+A role that needs its reservation longer runs `shoal pool extend <id> --until <ISO|job:NAME> --host <host>`: same id, same
+holds. While another owner's request waits for any of it the command refuses, and the role asks you: decide between the two,
+then extend it with `--force`, or let it end.
+
 Waiting research requests on a host are granted in line (`pool status` numbers them, `waiting 1. <id>`). As the GPU
 arbiter, reorder that line with `shoal pool move <id> --after <id2>` (or `--before <id2>`, `--first`, `--last`) on
 the host the requests wait on, with `--note "<why>"`: the request keeps waiting with its launcher intact and takes its

@@ -6,6 +6,7 @@
         --until <ISO|job:NAME> [--note TEXT] [--timeout-min M]
     shoal pool release <id> [--host H]
     shoal pool move <id> (--after <id2> | --before <id2> | --first | --last) [--note TEXT] [--by BY]
+    shoal pool extend <id> --until <ISO|job:NAME> [--host H] [--note TEXT] [--by BY] [--force]
 
 A reservation is one or more held leases, taken with the host's lease helper in background-holder mode
 (`--hold --pidfile`): one device per hold (`gpu@<uuid>` names it, `gpus:N` takes N best-fit devices),
@@ -35,6 +36,9 @@ acquire.lock and the reservations lock, so an operator puts one waiting request 
 cancelling it (measured 2026-12-06: reordering a host's queue by `pool release` and a re-file killed the role's
 launcher each time). A waiting `pool reserve` reads its own key from the file at every poll and again under
 acquire.lock before it picks, so the new order holds from its next look, without a restart.
+
+A held reservation gets a later end in place with `pool extend`: same id, same holds, so scripts that name the id keep
+working. It is refused while another owner's request waits here for any of what it holds, unless the operator forces it.
 
 A hold outlives its caller: it runs in its own `systemd-run --user --scope` where one is available (measured
 2026-11-25: a hold taken from inside a launcher job unit died with that unit seconds later, the reservation was
@@ -1081,13 +1085,18 @@ def _acquire(rec: dict, items: list[dict], lease_cmd: str, gpus: dict, timeout_m
                 signal.signal(s, h)
 
 
-def release(rid: str, reason: str = "released") -> dict | None:
+def release(rid: str, reason: str = "released", seen: dict | None = None) -> dict | None:
     """Release a reservation's holds and drop its record; cancel a request still waiting for its grant (its
-    `pool reserve` exits RESERVE-CANCELLED). None when there is no such reservation or request here."""
+    `pool reserve` exits RESERVE-CANCELLED). None when there is no such reservation or request here. `seen`: the
+    record a sweep decided on; when the one read under the lock has another grant or another end (a `pool extend`
+    since), nothing is released and the next sweep decides again."""
     lease_cmd = config.lease_cmd()
     with _locked():
         d = load()
         rec = d.get(rid)
+        if seen is not None and (rec is None or state_of(rec) != "held" or any(
+                rec.get(k) != seen.get(k) for k in ("granted_utc", "until"))):
+            return None
         if rec is not None and state_of(rec) == "held":
             d.pop(rid)
             with contextlib.suppress(Exception):  # only names the last holder; a release goes on without it
@@ -1291,6 +1300,81 @@ def _emit_move(rec: dict, out: dict) -> None:
         _emit({"id": rows[0]["id"], "for": owner, "host": host}, "reservation-moved",
               f"{rid} ({rec.get('for')}) moved {'ahead of' if side == 'behind' else 'behind'} your {ids} on {host}: "
               f"now {pos} of {n} in line{tail}", extra)
+
+
+class ExtendRefused(ValueError):
+    """`pool extend` will not change that reservation's end (the reason says why)."""
+
+
+def _held(rec: dict) -> set[str]:
+    """What a held reservation holds, in the terms of `_wants`."""
+    return {f"gpu@{d.get('uuid')}" for d in rec.get("devices") or []} | ({"cpu"} if rec.get("cpu") else set())
+
+
+def extend(rid: str, until: str, note: str = "", by: str = "", force: bool = False, now: float | None = None,
+           emit: bool = True) -> dict:
+    """Give held reservation `rid` a later end, in place: its id, holds and placed jobs stay (measured 2026-12-24: a
+    holder whose scripts name the id could not take a new reservation instead). Decided under acquire.lock and the
+    reservations lock, so no grant and no release is mid-way; a sweep that had already decided to end it finds
+    another `until` under the lock and leaves it (`release(seen=)`).
+
+    Refused: a request not granted yet, one whose holder is gone with no job on it, an earlier end, a role that does
+    not own it, and, unless the operator forces it, one that holds something another owner's request waits for here.
+    Returns {"id", "host", "for", "until", "was", "by", "note", "forced_past": [the requests that wait on],
+    "unchanged"}; raises ExtendRefused, or ValueError for an `until` that is none. The owner, and with `force` each
+    owner in `forced_past`, gets a `reservation-extended` event."""
+    now = time.time() if now is None else now
+    until = parse_until(until, now)
+    by = by or config.env("SLUG", "") or "user"
+    here = config.server()
+    operator = by == "user" or by.startswith("ext:")
+    with _acquire_locked(), _locked():
+        d = load()
+        rec = d.get(rid)
+        if not isinstance(rec, dict):
+            raise ExtendRefused(f"no reservation {rid} on {here} (`{config.cli()} pool status` lists each host's; name "
+                                "its host with --host)")
+        owner = str(rec.get("for") or "")
+        if state_of(rec) != "held":
+            raise ExtendRefused(f"{rid} is not granted yet ({state_of(rec)}): only a held reservation has an end to "
+                                "move")
+        if not alive(rec):
+            raise ExtendRefused(f"{rid}: its holder is gone, so it holds nothing (the sweep drops it): reserve again")
+        if not operator and by != owner.partition("/")[2]:
+            raise ExtendRefused(f"{rid} belongs to {owner}, not {by}: only its owner or the operator extends it")
+        if force and not operator:
+            raise ExtendRefused("--force is the operator's: ask the operator to put it ahead of the waiting request")
+        was = str(rec.get("until") or "")
+        old_t, new_t = (None if u.startswith("job:") else pool._epoch(u) for u in (was, until))
+        if old_t is not None and new_t is not None and new_t < old_t:
+            raise ExtendRefused(f"{until} is before its present end, {was} (to end it now: `{config.cli()} pool release "
+                                f"{rid}`)")
+        same = until == was or (old_t is not None and old_t == new_t)
+        rows = [] if same else [r for r in queue(d) if r.get("for") != owner and _overlap(_held(rec), _wants(r))]
+        if rows and not force:
+            raise ExtendRefused(f"{rid} holds what " + ", ".join(f"{r['id']} ({r.get('for')}: {r.get('want')})"
+                                                                 for r in rows)
+                                + f" waits for on {here}: it ends as agreed ({was}), unless the operator extends it "
+                                  "with --force")
+        if not same:
+            import pool_cli
+            rec["until"] = until
+            rec["rc_marks"] = _rc_marks(rec)  # an exit file that stands now is not the new end's job ending
+            for k in ("kept", "job_seen", "job_gone_since"):
+                rec.pop(k, None)
+            rec["extended"] = {"utc": pool_cli.utc(now), "by": by, "was": was, "note": note}
+            _save(d)
+    out = {"id": rid, "host": here, "for": owner, "until": until, "was": was, "by": by, "note": note,
+           "forced_past": [{k: r.get(k) for k in ("id", "for", "want")} for r in rows], "unchanged": same}
+    if emit and not same:
+        tail = f" by {by}" + (f": {note}" if note else "")
+        extra = {"extend": {k: out[k] for k in ("was", "by", "note", "forced_past")}}
+        _emit(rec, "reservation-extended", f"{rid} on {here} extended to {until} (was {was}){tail}", extra)
+        for o in dict.fromkeys(str(r.get("for")) for r in rows):
+            ids = ", ".join(r["id"] for r in rows if str(r.get("for")) == o)
+            _emit({"id": rid, "for": o, "host": here}, "reservation-extended",
+                  f"{rid} ({owner}), which your {ids} waits for on {here}, extended to {until} (was {was}){tail}", extra)
+    return out
 
 
 RUNNING = ("active", "activating", "deactivating", "reloading")
@@ -1519,7 +1603,7 @@ def expire(now: float | None = None, emit=True, peers: bool = False, only: set |
                     _emit(rec, "reservation-kept", f"{rid} {reason}, but {', '.join(running)} still runs on it: kept "
                                                    f"until that ends" + (f" ({note['rehold']})" if lost else ""))
                 continue
-            r = release(rid, reason)
+            r = release(rid, reason, seen=rec)
             if r is not None:
                 out.append(r)
                 if emit:
@@ -1537,7 +1621,7 @@ def report() -> list[dict]:
     """The reservations, and the requests still waiting for theirs, as `pool probe` reports them; a live waiting
     request carries its `position` in line."""
     keys = ("id", "for", "until", "note", "devices", "cpu", "created_utc", "state", "want", "waiting", "waiting_since",
-            "granted_utc", "jobs", "kept", "moved", "granted_with_procs")
+            "granted_utc", "jobs", "kept", "moved", "extended", "granted_with_procs")
     d = load()
     line = {r["id"]: n + 1 for n, r in enumerate(queue(d))}  # a waiting request's place in line (1 is next)
     return [{k: r.get(k) for k in keys} | {"state": state_of(r), "alive": alive(r)}
@@ -1718,6 +1802,32 @@ def cmd_move(a) -> int:
     return 0
 
 
+def cmd_extend(a) -> int:
+    by = a.by or config.env("SLUG", "") or "user"
+    if a.host and a.host != config.server():
+        args = ["pool", "extend", a.id, "--until", a.until, "--note", a.note, "--by", by, "--json"]
+        rc, out, err = _remote(a.host, args + (["--force"] if a.force else []), 120)
+        if rc != 0 or not out or out.get("error"):
+            why = (out or {}).get("error") or err
+            print(json.dumps({"error": why}) if a.json else f"EXTEND-REFUSED on {a.host}: {why}")
+            return rc or 2
+    else:
+        try:
+            out = extend(a.id, a.until, note=a.note, by=by, force=a.force)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}) if a.json else f"EXTEND-REFUSED: {exc}")
+            return 1
+    if a.json:
+        print(json.dumps(out))
+    elif out["unchanged"]:
+        print(f"UNCHANGED {out['id']} on {out['host']}: it already ends at {out['was']}")
+    else:
+        past = ", ".join(f"{r['id']} ({r['for']})" for r in out["forced_past"])
+        print(f"EXTENDED {out['id']} on {out['host']} for {out['for']} until {out['until']} (was {out['was']}) by "
+              f"{out['by']}" + (f"; still waiting for it: {past}" if past else ""))
+    return 0
+
+
 def cmd_attach(a) -> int:
     rec = attach(a.id, a.unit)
     print(json.dumps(rec if rec is not None else {"error": f"no reservation {a.id}"}))
@@ -1754,6 +1864,17 @@ def add_parsers(ps) -> None:
     q.add_argument("--by", default="", help="who moved it (default $SHOAL_SLUG, else user)")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_move)
+    q = ps.add_parser("extend", help="give a held reservation a later end, under the same id (its owner or the "
+                                     "operator)")
+    q.add_argument("id")
+    q.add_argument("--until", required=True, metavar="ISO|job:NAME", help="the new end")
+    q.add_argument("--host", default="", help="the pool host holding it (default this one)")
+    q.add_argument("--note", default="", help="why, recorded in the record and the event")
+    q.add_argument("--by", default="", help="who extends it (default $SHOAL_SLUG, else user)")
+    q.add_argument("--force", action="store_true",
+                   help="the operator only: although another owner's request waits for what it holds")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_extend)
     q = ps.add_parser("attach", help="record a research job placed in a reservation (job run --class research does)")
     q.add_argument("id")
     q.add_argument("unit")

@@ -1404,8 +1404,10 @@ def cmd_status(a) -> int:
                 continue
             devs = ", ".join(d.get("uuid", "?") for d in r.get("devices") or []) or "no GPU"
             kept = r.get("kept") or {}
+            ext = r.get("extended") or {}
             print(f"  reserved {r.get('id')} for {r.get('for')}: {devs}{' + cpu-heavy' if r.get('cpu') else ''} "
                   f"until {r.get('until')} (out of the CI pool)"
+                  + (f"; extended by {ext.get('by')} at {ext.get('utc')}, was {ext.get('was')}" if ext else "")
                   + (f"; {kept.get('why')}, kept while {', '.join(kept.get('jobs') or [])} runs" if kept else ""))
         import agent_rotation
         rot = h.get("agent_rotation") or {}

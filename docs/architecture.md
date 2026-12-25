@@ -1303,6 +1303,16 @@ helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pu
   unit into `shoal-reserve-<role>-<pid>.scope` (`watch_scope.move_request`), because a direct wake stops and resumes
   that session and ended every request waiting in its cgroup; under `nohup` it ignores a hangup. A command chained
   behind it in the session's shell still ends with the session, so a role waits on `resv:<id>`.
+  **Extending.** `shoal pool extend <id> --until <ISO|job:NAME> [--host H] [--note] [--by] [--force]` gives a held
+  reservation a later end in place: same id, holds and placed jobs (measured 2026-12-24: a holder whose scripts name
+  the id could not take a new reservation instead). It writes the new `until`, takes the `rc_marks` again (so an exit
+  file that already stands does not end a `job:` target) and records `extended` (when, by, the end it had, note), under
+  `acquire.lock` and the reservations lock. The sweep releases only the grant and end it decided on
+  (`release(seen=)`), so an extension that comes while a sweep is about to end the reservation stands. Refused: a
+  request not granted yet, a holder that is gone, an earlier time, a `--by` (default `$SHOAL_SLUG`) that is another
+  role, and, while another owner's request waiting on the host wants any of what it holds, everyone but the operator
+  (`user` or `ext:<label>`) with `--force`. The owner, and each owner it was forced past, gets a
+  `reservation-extended` event.
   A request whose record vanished while it waits (an older `expire`, in a `resources watch` started before an upgrade,
   drops a record with no holds) writes it back. A record written
   before states existed reads as `held`, so reservations standing at an upgrade carry on unchanged.
