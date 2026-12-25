@@ -59,6 +59,10 @@ available memory, which never fell far enough, and systemd-oomd cannot watch a u
   a model at its 14 GiB cap was stalled 48% of the time for 13 min, beside 36 GiB of free slice, and the slice read
   19%). The job's own full avg10 at CHILD_RAISE_PCT for `psi_guard_seconds`, at its cap and with its `high` count
   rising. This rule only raises: where there is no room nobody is told (health's `job-throttled` says it after a while);
+- where the slice is full as well (its effective use at `psi_guard_slice_frac` of its ceiling or more), no raise is possible and
+  the pressure does not end by telling: it STOPS the job stalled at its own cap (`no_room`; its own full avg10 at the
+  threshold, never a critical one). 2026-12-25: a job 4 min old stood at 15.7 GiB of its 14 GiB cap in a full slice, its
+  role was told, and 8 s later systemd-oomd ended a neighbour that held 24 GiB and was at no limit of its own;
 - it STOPS a job that is stalled at its own cap under host pressure (2026-12-14: two GPU jobs that offloaded model
   layers to CPU RAM sat at their own MemoryHigh for 20 to 100 minutes with their GPUs at 0% and no log output, the
   host's memory PSI full avg300 near 22% for an hour, and the rule above never fired because the slice's avg10 stayed
@@ -290,7 +294,9 @@ class OwnStalls:
     The same holds for the slice at ITS memory.high (2026-12-17: three jobs declared 43 GiB in a 32 GiB slice, the host had
     15.6 GiB left, and the largest job was killed at once "because the HOST ran out of memory"): its stalled time is the
     slice rule's to judge, over its window, while the host has HOST_LOW_FRAC of RAM available and no job holds
-    HOST_FILL_FRAC."""
+    HOST_FILL_FRAC; and whatever a job holds where the host would keep HOST_LOW_FRAC even with the slice grown to its
+    MemoryMax (2026-12-25: 88 GiB of a slice of 88 left 28 of 123 GiB available, one tick stood still, and a capture that
+    held 50 GiB after 3 hours was killed for the host)."""
 
     def __init__(self):
         self.prev: dict[str, int] = {}
@@ -305,6 +311,9 @@ class OwnStalls:
         high, cur = limit(os.path.join(d, "memory.high")), _int(_read(os.path.join(d, "memory.current")))
         if not high or cur is None or cur < OWN_CAP_FRAC * high:
             return 0
+        smax = limit(os.path.join(d, "memory.max"))
+        if smax and avail - max(0, smax - cur) >= HOST_LOW_FRAC * ram:
+            return total - prev  # however it is filled, the slice cannot take the host's last memory
         held = [host_memory.held(os.path.join(d, k)) for k in kids]
         return 0 if any(h is None or h >= HOST_FILL_FRAC * ram for h in held) else total - prev
 
@@ -445,9 +454,15 @@ class SliceGuard:
             if k not in own:
                 own.append(k)
         if own:
-            told = self.tell_own_cap(d, own, s, now, held)
+            stuck = self.no_room(d, own, s)
+            told = self.tell_own_cap(d, own, s, now, held, raise_only=bool(stuck))
             if told:
                 out["self_throttled"] = told
+            elif stuck:  # the window stays open: tried again each tick until a raise, a stop or the end of the pressure
+                if (self.last_stop is None or now - self.last_stop >= s["cooldown_s"]) and (
+                        self.gone_at is None or now - self.gone_at >= GONE_SETTLE_S):
+                    out["stop"] = self.act(d, (stuck, "own-cap", limit(os.path.join(d, stuck, "memory.high"))), s, now, held)
+                return out
             self.reset()  # a fresh window: the slice is not what holds the pressure
             return out
         if self.last_stop is not None and now - self.last_stop < s["cooldown_s"]:
@@ -585,6 +600,23 @@ class SliceGuard:
             if v is not None and k in self.high_base and v > self.high_base[k]:
                 out.append(k)
         return out
+
+    def no_room(self, d: str, own: list[str], s: dict) -> str:
+        """The self-throttled job to stop because the slice is full too: nothing can be raised, so it stands still and the
+        whole slice with it (module doc). "" while the slice's effective use is under `slice_frac` of its ceiling (a raise
+        was possible, or something else refused it), or when it cannot be read. The one that holds the most, never a
+        critical job."""
+        use, ceiling = slice_use(d)
+        if use is None or not ceiling or use < s.get("slice_frac", 0.9) * ceiling:
+            return ""
+        held = []
+        for k in own:
+            cdir = os.path.join(d, k)
+            high, cur = limit(os.path.join(cdir, "memory.high")), _int(_read(os.path.join(cdir, "memory.current")))
+            if high and cur is not None and cur >= OWN_CAP_FRAC * high and not critical(cdir) \
+                    and (child_full10(cdir) or 0) >= s["full"]:
+                held.append((cur, k))
+        return max(held, default=(0, ""))[1]
 
     def own_cap_explained(self, d: str, kids: list[str], s: dict) -> list[str]:
         """Children that explain the slice pressure by themselves, whatever the slice or the host holds: their
@@ -799,7 +831,9 @@ class SliceGuard:
             rec["pgscan_delta"] = n
         elif how == "fresh":
             rec["age_s"] = n
-        if how in ("pgscan", "memory", "fresh"):
+        elif how == "own-cap":
+            rec["unit_high_bytes"] = n
+        if how in ("pgscan", "memory", "fresh", "own-cap"):
             rec["jobs"] = self.beside(d, now)
         if why:
             rec.update(why)

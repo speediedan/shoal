@@ -600,7 +600,8 @@ shoal standby tick --dry-run                     # what the next check would do:
   It does the same for one job stalled at its own cap (its own `full` avg10 at 25% for 30 s) while the slice is calm.
   Where there is no room, or with `psi_guard_raise = false`, you and its role get `UNIT-CAP ... not raised: <why>`
   (relaunch it smaller, or with a larger `--memory-gib` where that fits). The same handling fires whatever the slice holds when that one job's own pressure is at the threshold
-  and it sits at its own cap; and a stop never takes a job whose own pressure reads near zero. Tune or turn it off under `[jobs]` in the
+  and it sits at its own cap, but in a full slice, where no raise is possible, that job is stopped (`it stood still at its OWN
+  cap`: relaunch it with a larger `--memory-gib`); and a stop never takes a job whose own pressure reads near zero. Tune or turn it off under `[jobs]` in the
   host config: `psi_guard = false`, `psi_guard_full = 60`, `psi_guard_seconds = 30`, `psi_guard_cooldown_s = 300`,
   `psi_guard_slice_frac = 0.9` (read each tick; no restart). The journal lines are `jobs_slice_guard_stop` and
   `jobs_slice_guard_own_cap`. It also stops a job STALLED at its own cap: the host's memory pressure (full avg300)

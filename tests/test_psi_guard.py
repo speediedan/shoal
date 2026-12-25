@@ -570,6 +570,51 @@ class Guard(GuardCase):
         self.assertEqual(self.stops(), [])
         self.assertEqual([(x["unit"], x["own_cap"], x["child_full10"]) for x in told], [(TRAIN, True, 85.0)])
 
+    def stuck_run(self, slice_cur=88, avail=28, critical=False, end=40, before=None):
+        """The spell of 2026-12-25: TRAIN stands at 15.7 GiB of its 14 GiB cap in a slice of 88, CAPTURE holds 24."""
+        self.slice_stat(int(slice_cur * GIB), 88 * GIB)
+        Path(ENV["SHOAL_CGROUP_ROOT"], "memory.pressure").write_text(psi(82))
+        self.job(CAPTURE, cur=24 * GIB, pgscan=0)
+        self.unit_high(28, name=CAPTURE)
+        (self.slice / f"{CAPTURE}.service" / "memory.current").write_text(f"{24 * GIB}\n")
+        self.unit_high(14, 18)
+        (self.slice / f"{TRAIN}.service" / "memory.current").write_text(f"{int(15.7 * GIB)}\n")
+        self.child_pressure(TRAIN, 87)
+        self.child_pressure(CAPTURE, 40)
+        if critical:
+            (self.slice / f"{TRAIN}.service" / "memory.low").write_text("1\n")
+        g = self.guard(total=123 * GIB, avail=avail * GIB)
+        if before:
+            before(g)
+        return self.run_for(g, 0, end, full=82, during=lambda t: self.scan(CAPTURE, int(t) * 9000))
+
+    def test_a_job_stuck_at_its_own_cap_in_a_full_slice_is_stopped(self):
+        made = self.stuck_run()
+        self.assertEqual([(m["unit"], m["picked_by"], m["unit_high_bytes"]) for m in made], [(TRAIN, "own-cap", 14 * GIB)])
+        self.assertEqual([t.get("own_cap") for t in self.told], [None])  # one notice, not "NOT stopped" and then the stop
+        text = slice_guard.notice_text(self.told[0])
+        for part in (f"GUARD-STOP {TRAIN} on ", "stood still at its OWN cap (15.7 GiB of a 14.0 GiB MemoryHigh)", "larger --memory-gib"):
+            self.assertIn(part, text)
+        self.assertEqual(self.raises(), [])
+
+    def test_it_is_raised_or_told_where_that_helps(self):
+        self.assertEqual(self.stuck_run(slice_cur=60), [])  # room in the slice: raised
+        self.assertEqual(len(self.raises()), 1)
+        self.told.clear()
+        self.assertEqual(self.stuck_run(slice_cur=60, avail=1), [])  # the host has none, the slice is not full: told
+        self.assertEqual([t.get("own_cap") for t in self.told], [True])
+
+    def test_a_critical_job_stuck_at_its_cap_is_told_and_waits(self):
+        self.assertEqual(self.stuck_run(critical=True), [])
+        self.assertIn("NOT stopped", slice_guard.notice_text(self.told[0]))
+
+    def test_the_stuck_job_waits_out_the_cooldown_and_a_neighbour_s_end(self):
+        def stopped(g):
+            g.last_stop = T0 - 250
+        self.assertEqual(self.stuck_run(before=stopped, end=48), [])
+        made = self.stuck_run(before=stopped, end=60)
+        self.assertEqual([m["ts"][-3:-1] for m in made], [slice_guard.time.strftime("%S", slice_guard.time.gmtime(T0 + 50))])
+
     def test_the_guard_never_stops_a_job_whose_own_pressure_is_near_zero(self):
         # The slice is genuinely at its ceiling share, so no own-cap tell: the stop must take the stalled
         # TRAIN (own full 80, little reclaim), never the healthy CAPTURE (own full 0, most reclaim).

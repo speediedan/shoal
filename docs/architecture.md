@@ -906,7 +906,10 @@ plain current when stat reports none), because raw current counts file cache tha
 job). Independently, whatever the slice or the host holds, a child whose own `memory.pressure` full avg10 is at the
 threshold and whose `memory.current` is at least 90% of its own `memory.high` is told the same way and nothing is
 stopped, because that child explains the slice pressure by itself (the stall rule below may still stop it later on
-its own evidence). When any of the first rule's three inputs cannot be read it stops as before, and a stop never
+its own evidence). Unless the slice is full as well: with its effective use at `psi_guard_slice_frac` of its ceiling or
+more and no raise possible, telling ends nothing, so that child itself is stopped (`SliceGuard.no_room`, `picked_by`:
+`own-cap`; never a critical job, and within the cooldown). On 2026-12-25 a job 4 minutes old stood at 15.7 GiB of its 14 GiB
+cap in a full 88 GiB slice; its role was told, and 8 s later systemd-oomd ended a neighbour of 24 GiB that was at no limit. When any of the first rule's three inputs cannot be read it stops as before, and a stop never
 takes a child whose own full avg10 reads near zero (under 1%): when any child reads stalled only those are
 candidates, and when every readable child is near zero the guard stops nothing (a child whose pressure cannot be
 read is excluded only when a readable stalled child exists; with no pressure readable anywhere it picks as before).
@@ -958,7 +961,9 @@ available, had the largest job beside it killed, and stalled on just the same. S
 `memory.high`, while 15% of RAM is available (`HOST_LOW_FRAC`, shoal#377): that is the slice rule's to judge, over its window.
 On the same day a slice at 32.3 of 32 GiB, with 15.6 GiB available, had a job killed at once "because the HOST ran out of
 memory". Over that week's records the spells led by the slice never had less than 21% available unless something outside the jobs filled the host. A job that itself holds 40% of RAM or more is
-not excused: on 2026-12-12 a 35 GiB job did fill the host. The rule uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
+not excused, unless 15% of RAM would stay available with the slice grown to its `MemoryMax`: on 2026-12-12 a 35 GiB job did
+fill a 62 GiB host, but on 2026-12-25 a full slice of 88 GiB left 28 of 123 GiB available, and one tick of stall had a 50 GiB
+capture killed after 3 hours for a host that was not short. The rule uses no window: on 2026-12-16 the sampler itself froze 2 s after the first stall, with `full` avg10 at 2.7%.
 The obvious rule, `full` avg10 at 40% or more for 4 s, fired in 47 spells over 188 hours of records from two hosts, nearly
 all of them one job reclaiming inside its own slice; this one fired only in the spells of that week that led to a global
 OOM kill or a host that stopped answering. Then:

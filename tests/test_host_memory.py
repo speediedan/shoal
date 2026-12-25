@@ -183,6 +183,23 @@ class Stop(HostCase):
                 self.host(1_578_000, avail)
                 self.assertEqual(g.tick(T0 + 2)["stop"]["unit"], CAPTURE)
 
+    def test_a_full_slice_that_cannot_fill_the_host_costs_no_large_job(self):
+        """2026-12-25, scaled to this host: the slice at its limit, a job of 40% of RAM in it, 23% available."""
+        def run(mx, avail=int(.23 * RAM)):
+            g = self.two_jobs(int(.41 * RAM), int(.5 * RAM))
+            (self.slice / "memory.current").write_text(f"{int(.71 * RAM)}\n")
+            (self.slice / "memory.high").write_text(f"{int(.71 * RAM)}\n")
+            (self.slice / "memory.max").write_text(f"{mx}\n")
+            (self.slice / "memory.pressure").write_text("full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+            g.tick(T0 + 1)
+            (self.slice / "memory.pressure").write_text("full avg10=4.00 avg60=0.00 avg300=0.00 total=340000\n")
+            self.host(342_000, avail)
+            with mock.patch.object(jobs, "_emit"):
+                return (g.tick(T0 + 3).get("stop") or {}).get("unit")
+        self.assertIsNone(run(int(.77 * RAM)))
+        self.assertEqual(run(int(.85 * RAM)), TRAIN)  # grown to its MemoryMax it would leave 9%
+        self.assertEqual(run("max"), TRAIN)
+
     def test_a_stop_names_the_jobs_that_had_just_started(self):
         self.job(CAPTURE, cur=12 * GIB)
         self.job(TRAIN, cur=11 * GIB)

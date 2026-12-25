@@ -1395,7 +1395,10 @@ def guard_detail(rec: dict) -> str:
     how = (f"it had the most reclaim in the slice ({rec['pgscan_delta']} pages scanned over the window)"
            if rec.get("picked_by") == "pgscan" else
            f"it had started only {round((rec.get('age_s') or 0) / 60, 1):g} min before and held enough to matter, so it loses the least"
-           if rec.get("picked_by") == "fresh" else "it held the most memory in the slice")
+           if rec.get("picked_by") == "fresh" else
+           f"it stood still at its OWN cap ({gib(rec.get('current_bytes'))} of a {gib(rec.get('unit_high_bytes'))} MemoryHigh) with "
+           f"no room in the slice to raise it: declare a larger --memory-gib"
+           if rec.get("picked_by") == "own-cap" else "it held the most memory in the slice")
     peak = rec.get("peak_bytes") or rec.get("current_bytes")
     return (f"stopped by the {JOBS_SLICE} memory guard at {rec.get('ts', '?')}: the slice's full memory pressure "
             f"stayed at or above {rec.get('threshold', '?')}% (avg10) for {rec.get('sustained_s', '?')} s, peak "
