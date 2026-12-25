@@ -273,7 +273,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_role_restart_that_ends_without_a_replacement_is_reported_loudly(self):
         # 2026-11-25: a handoff stopped its role's session, then its launch failed: it must say so, not wait it out
-        role = types.SimpleNamespace(slug="core", session="old-session", ecosystem="claude", doc=str(self.doc))
+        role = types.SimpleNamespace(slug="core", session="old-session", ecosystem="claude", doc=str(self.doc), parked={})
         spec = types.SimpleNamespace(sid="example", ledger_dir="", dir=str(self.root), role=lambda _: role)
         log = self.root / "context-restart-core.log"
         def handoff(*args, **kwargs):
@@ -292,6 +292,23 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("FAIL: auto-launch failed", msg)
         self.assertIn("has no running session until a restart takes", msg)
         self.assertIn("shoal restart --spec /example/spec.json --only core", msg)
+
+    def test_role_parked_while_its_handoff_runs_is_reported_as_parked(self):
+        # 2026-12-25: the restart leaves such a role alone; its handoff says so instead of promising a relaunch
+        role = types.SimpleNamespace(slug="core", session="old-session", ecosystem="claude", doc=str(self.doc), parked={})
+        spec = types.SimpleNamespace(sid="example", ledger_dir="", dir=str(self.root), role=lambda _: role)
+        def handoff(*args, **kwargs):
+            role.session, role.parked = "", {"by": "ext:op", "at": "2026-12-25T12:11:05Z"}
+            return 0
+        self.args.session, self.args.spec, self.args.only, self.args.expected_session = "", "/example/spec.json", "core", "old-session"
+        import health
+        with patch("roles.ShoalSpec.load", return_value=spec), patch("roles.is_local", return_value=True), \
+             patch("roles.state_dir", return_value=str(self.root)), patch.object(flow, "preflight"), \
+             patch.object(flow, "role_ready", return_value=True), patch("ledger.Ledger"), patch("ledger.View"), \
+             patch.object(park, "handoff", side_effect=handoff), patch.object(health, "restart_lock_held", return_value=False), \
+             patch.object(backends, "claude_untrusted", return_value=""):
+            with self.assertRaisesRegex(flow.HandoffError, "core was parked by ext:op while its handoff ran, so it stays parked"):
+                flow.run(self.args)
 
     def test_standalone_launch_failure_after_the_stop_is_loud_and_keeps_the_registry(self):
         events = []
