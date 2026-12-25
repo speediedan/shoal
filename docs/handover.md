@@ -37,6 +37,7 @@ on the role's own host, optionally moving it to another model or provider (also 
   A Claude session with a client attached is refused too: the client keeps its worker alive, so the stop would fail.
 - **A note for the new session.** `--note TEXT` goes into its first prompt after the start doc, this handoff only.
 - **One at a time.** It shares a per-role lock with the quorum's restart, held until the detached restart exits.
+  A role parked before that restart runs stays parked.
 - **What it does not prove.** A login on the new provider is not checked, and the restart runs detached: a failure after the
   old session stops shows in `context-restart-<role>.log` and as the role's health conditions. On a provider change the model and effort,
   unless given, go back to the provider's defaults, and the old provider's incarnations are not auto-pruned

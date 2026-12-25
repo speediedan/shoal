@@ -589,6 +589,20 @@ r = argparse.Namespace(spec=path, only="newbie", stages="restart", dry_run=False
                        keep=[], seq=[], defer_consumers=False, probe_claude=False, no_verify=False, set_model=[],
                        set_ecosystem=[], set_account=[], set_effort=[], set_provider_pin=[], note=[], by="user")
 assert cli.run_restart(ShoalSpec.load(path), r) == 0 and seen["hook"] is False, seen
+# a restart decided for a session (health.context_restart passes --replacing) leaves a role parked meanwhile parked, and
+# one whose session another restart replaced alone; with the session it was decided for it goes ahead
+def replacing(sid):
+    seen.clear()
+    return cli.run_restart(ShoalSpec.load(path), argparse.Namespace(**{**vars(r), "replacing": sid})), dict(seen)
+s = ShoalSpec.load(path); held = s.role("newbie").session
+s.role("newbie").session, s.role("newbie").parked = "", {"at": "2026-12-25T12:11:05Z", "by": "ext:op", "session": held}
+s.save(path)
+assert replacing(held) == (0, {}), "a pending restart undid a park"
+assert ShoalSpec.load(path).role("newbie").parked and not ShoalSpec.load(path).role("newbie").session
+s = ShoalSpec.load(path); s.role("newbie").session, s.role("newbie").parked = "ses_OTHER", {}; s.save(path)
+assert replacing(held) == (0, {}) and ShoalSpec.load(path).role("newbie").session == "ses_OTHER"
+rc, did = replacing("ses_OTHER")
+assert rc == 0 and did and ShoalSpec.load(path).role("newbie").session == "ses_TESTNEWnewbie", (rc, did)
 t = not_a_role_text(ShoalSpec.load(path), "ghost")
 assert "wait a minute" in t and "Never run add-role" in t and "newbie" in t, t
 print("add-role spec-first ok")

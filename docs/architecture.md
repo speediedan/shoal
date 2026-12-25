@@ -1555,6 +1555,9 @@ run takes at most one step per instance, and a cleared condition resets its ladd
 restart of a role runs (it holds `context-restart-<slug>.lock`), `request_wake` wakes nothing: the spec still names the
 old session, and a wake would resume it beside the new one (measured 2026-12-16: one run started a context restart and
 sent an `unacked-work` wake 2 s later, and two sessions held the role). The new session reads the ledger at its start.
+An automatic restart or a handoff names the session it was decided for (`restart --replacing <session>`): when the detached
+restart runs and the role no longer holds it, nothing starts, so a role parked in between stays parked (measured
+2026-12-25: a pending context handover relaunched a role 11 s after its park, recorded as an unpark by the maintainer).
 
 | condition | evidence | ladder (minutes) |
 | --- | --- | --- |

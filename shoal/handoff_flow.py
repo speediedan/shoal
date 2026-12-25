@@ -458,6 +458,9 @@ def run(a) -> int:
             if fresh is not None and bool(fresh.session) and fresh.session != old:
                 return True
             if not health.restart_lock_held(spec.sid, label):
+                if fresh is not None and fresh.parked and not fresh.session:
+                    raise HandoffError(f"{label} was parked by {fresh.parked.get('by') or '?'} while its handoff ran, so it "
+                                       f"stays parked and no new session started; `shoal unpark` brings it back")
                 # the restart has ended and the spec still names the old session: it failed. Its old session is stopped,
                 # so say it loudly; the quorum relaunches the role from its start doc (health.restart_retries)
                 raise HandoffFailed(
