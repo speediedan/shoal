@@ -540,6 +540,27 @@ class OwnJobEndWakes(Base):
         self.ended(rc=0, ago=400)
         self.assertEqual(self.wakes(peers=("wsl",)), [])
 
+    def notes(self, delivered=(), target="job:other"):
+        with mock.patch("state.read_wait", return_value={"target": target}):
+            return ledger_watch.own_job_fail_notes(self.View(state="active"), SLUG, set(delivered), now=self.now)
+
+    def test_a_failure_during_a_turn_is_noted_for_it(self):
+        self.ended(rc=1, ago=150)
+        (run, end, text), = self.notes()
+        self.assertEqual(run, f"{UNIT}@2026-12-17T11:04:48Z")
+        self.assertIn(f"job:{NAME} (exit 1, ended {end[11:16]}Z; log /x.log)", text)
+        self.assertEqual(self.wakes(state="active"), [], "no wake in the middle of a turn")
+        self.assertEqual(self.notes(delivered=[f"jobfail:{run}"]), [], "a wake told it")
+        self.assertEqual(self.notes(target=f"job:{NAME}"), [], "the wait's own job is the wait's news")
+        for rc, ago in ((0, 150), (1, 60), (1, 1900), ("", 150)):
+            with self.subTest(rc=rc, ago=ago):
+                self.ended(rc=rc, ago=ago)
+                self.assertEqual(self.notes(), [])
+        os.remove(self.p["rc"])  # started again under its name
+        self.assertEqual(self.notes(), [])
+        self.ended(rc=3, ago=150, host="far")
+        self.assertIn(" on far; log", self.notes()[0][2])
+
     def test_a_job_on_another_host_counts_and_is_not_asked_about_once_over(self):
         self.ended(rc=0, ago=900, host="farhost")
         w = self.wakes(peers=("wsl",))

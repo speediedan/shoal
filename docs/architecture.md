@@ -264,7 +264,10 @@ prints them, and they wake nobody unless `user` sends one with `--wake`, or a pe
 role sees it before that: its watcher writes each unread request that asks for an ack to `/tmp/<id>/nudge-<slug>` at every
 tick, and a PostToolUse hook in its launch settings shows it beside the next tool call's output, once, then every 10 minutes
 while it is unread (`request_nudge.py`; never in a subagent's call, and one shell test when nothing waits). The hook comes
-with a role's next start.
+with a role's next start. The same note shows, once, a job of the role's own that failed 2 to 30 minutes ago
+(`ledger_watch.own_job_fail_notes`, with `waittargets`), unless its wait names the job or a `JOB-FAILED` wake told it: that
+wake is for a role that sleeps, and nothing is delivered in the middle of a turn (measured 2026-12-25: a job fell over early
+in a 17 minute turn, its reservation ended with it, and the GPU stood empty until a peer wrote).
 A direct msg from a role the waiter's wait names also wakes it, whatever its kind (`ledger_watch.holder_mail_wakes`):
 the `blocked_on` role, and the roles its `holder` text names as whole slugs (`View.wait_holders`, `View.roles_named`),
 unless it waits on a run of its own (a job, a reservation, a lease, CI). The blocker speaks for the wait itself (measured
