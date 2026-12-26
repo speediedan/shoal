@@ -178,7 +178,7 @@ def _is_member(spans, slug, now) -> bool:
 def _blocker_records(spec, view, slug, q):
     """Per-item blocker validity for the snapshot: `blockers.check` with `live=False` (no provider
     call from an accounting loop), the expiry the integrator must split at, and the evidence kind.
-    Role and ask blockers are judged from the ledger itself; the rest are age-only here."""
+    Role, order and ask blockers are judged from the ledger itself; the rest are age-only here."""
     if not q:
         return {}
     cfg = blockers.cfg(spec) or blockers.DEFAULTS
@@ -189,10 +189,10 @@ def _blocker_records(spec, view, slug, q):
         b = str(b)
         status, _why = blockers.check(spec, view, slug, q, k, b, meta.get(k) or meta.get(item), live=False)
         since = _epoch((meta.get(k) or meta.get(item) or {}).get("since") or q.get("ts"))
-        ttl_min = cfg["hold_ttl_min"] if blockers.kind(b) == "hold" else cfg["peer_ttl_min"]
+        ttl_min = cfg[{"hold": "hold_ttl_min", "order": "proven_max_min"}.get(blockers.kind(b), "peer_ttl_min")]
         out[k] = {"blocker": b, "status": status,
                   "expires_at": (since + ttl_min * 60.0) if since is not None and status == "live" else None,
-                  "evidence": "ledger" if blockers.kind(b) in ("role", "ask") else "age-only"}
+                  "evidence": "ledger" if blockers.kind(b) in ("role", "ask", "order") else "age-only"}
     return out
 
 

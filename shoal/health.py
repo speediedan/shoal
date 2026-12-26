@@ -1555,7 +1555,7 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                         "detail": f"{role_status} while next items have no current blocker ({', '.join(free)}"
                                   f"{why_stale}): "
                                   f"pop one (`queue --active <item>`) or record why each cannot start "
-                                  f"(`queue --blocked ITEM=<role>:<repo#n>|ask:..|upstream:<target>|lease:<key>|"
+                                  f"(`queue --blocked ITEM=<role>:<repo#n>|ask:..|upstream:<target>|lease:<key>|order:<role>|"
                                   f"<its own run: job:<name>|gh-run:<owner/repo>:<id>|az-build:<id>|time:<ISO UTC>>|"
                                   f"hold:<why>`); a busy lease is a wait on `lease:<key>`, never idle"})
             # a blocker that cleared is news, unlike the rest of parked-work: nothing else wakes the role, and without
@@ -1589,7 +1589,7 @@ def evaluate(spec: ShoalSpec, view, cbusy: dict[str, str]) -> list[dict]:
                         "first_seen": True,  # the ladder runs from this sighting: wake now, page 240 min later
                         "detail": f"{k} held since {first} ({age / 60:.1f} h, re-recorded {n}x): {b[:120]}. "
                                   f"A hold this old is a question: record it as an ask (`queue --ask`) or name "
-                                  f"a checkable blocker (`<role>:<repo#n>`, `upstream:<target>`); a hold still "
+                                  f"a checkable blocker (`<role>:<repo#n>`, `upstream:<target>`, `order:<role>`); a hold still "
                                   f"standing 4 h after this wake pages the maintainer"})
         # a wait on a peer that is itself not moving (View.wait_chain): one page to the operator seat once both have stood
         # 30 min, keyed by the peer's state, so a new stall is news again (measured 2026-12-15 to 12-18: 118 role-hours

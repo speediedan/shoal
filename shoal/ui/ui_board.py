@@ -110,6 +110,8 @@ def progress(blocker: str = "", stale_kind: str = "", wait: dict | None = None, 
     k = blockers.kind(b)
     if k == "role":
         return out("blocked", "issue", ref_key(b.split(":", 1)[1]) or b.split(":", 1)[0])
+    if k == "order":
+        return out("blocked", "issue", blockers.orderer(b))
     if k == "upstream":
         rest = b.split(":", 1)[1] if ":" in b else ""
         return out("blocked", "upstream", ref_key(rest) or rest)

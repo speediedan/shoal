@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -776,6 +777,13 @@ class Answered(Fixture):
         self.assertIn("docs", [b["role"] for b in self.view(self.old).blocked_by("tune")])
         o("tune", "release", item="app#2", kind="decline", reason="no")
         self.assertNotIn("docs", [b["role"] for b in self.view(self.old).blocked_by("tune")])
+
+    def test_an_order_blocker_keeps_the_role_it_waits_for(self):
+        role = lambda *names: types.SimpleNamespace(role=lambda n: n if n in names else None)  # noqa: E731
+        src, tgt = types.SimpleNamespace(sid="old", spec=role("lead", "tune")), types.SimpleNamespace(sid="new", spec=role())
+        rw = lambda names: move_role.Rewriter(src, tgt, "tune", names).blocker("order:lead:a new dataset")  # noqa: E731
+        self.assertEqual(rw({"lead": "head", "tune": "tune"}), "order:head:a new dataset", "both move: by its new name")
+        self.assertEqual(rw({"tune": "tune"}), "hold:old/lead:a new dataset", "it stays: a role of another shoal orders nothing here")
 
     def test_the_graph_draws_a_moved_role_at_its_new_shoal(self):
         import ui_graph

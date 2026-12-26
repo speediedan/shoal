@@ -236,6 +236,11 @@ a bare provider target, `job:<name>`, `gh-run:<owner/repo>:<id>`, `az-build:<id>
 `resv:<reservation id>` (kind `run`), is the item's own run (its PR's CI, a gate, a research job or window): not a dependency, so the board reads the
 item in progress, and it clears, waking the role once, when its provider says the run ended. `queue` normalizes it and
 refuses a malformed one.
+`order:<role>[:<why>]` is a rest on purpose until that role asks for the item. A request or an offer from it after the
+blocker was recorded clears it (plain mail does not), waking the resting role once; it is refused, or stale, when that role
+is parked or not in the shoal, and gets one look a day (`proven_max_min`). The named role's `next` prints `ORDER AWAITED`, so
+the rest stays known to the one who can end it. Measured 2026-12-26: a role resting at its lead's word recorded a `hold:`,
+which expired after 240 minutes and was paged as parked work; recording it again would have cost a cold turn every 4 h.
 `hold:<why>` is unverifiable, so it expires after `hold_ttl_min`, and role and provider blockers
 after `peer_ttl_min`. A hold is free text naming nothing shoal or the board can follow (measured 2026-11-19: 80 of
 the 118 distinct holds recorded that day described the item's own job, hosted run or gate, and the board read every

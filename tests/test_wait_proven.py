@@ -517,6 +517,73 @@ class ProvenBlockers(unittest.TestCase):
         self.assertEqual(blockers.check(SPEC, View(), "role", q, "repo#1", q["next_blocked"]["repo#1"], q["next_blocked_meta"]["repo#1"])[0], "expired")
 
 
+class Orders(unittest.TestCase):
+    """`order:<role>[:<why>]`: an item that rests on purpose until a role asks for it."""
+
+    def setUp(self):
+        roles = {n: types.SimpleNamespace(slug=n, parked={}, session="s") for n in ("lead", "role", "peer")}
+        self.roles = roles
+        self.spec = types.SimpleNamespace(sid="example", features={"blockers": True}, roles=list(roles.values()), role=roles.get)
+
+    def view(self, msgs=(), offers=(), queues=None):
+        v = View(msgs)
+        v.queue = lambda slug: [o for o in offers if o["to"] == slug]
+        v.current_queue = lambda slug: (queues or {}).get(slug)
+        return v
+
+    def q(self, blocker="order:lead:a new dataset", since=300):
+        return {"next": ["repo#1:fix"], "next_blocked": {"repo#1": blocker}, "next_blocked_meta": {"repo#1": {"since": ago(since), "first": ago(since)}}}
+
+    def check(self, view, since=300, blocker="order:lead:a new dataset", live=True):
+        q = self.q(blocker, since)
+        return blockers.check(self.spec, view, "role", q, "repo#1", blocker, q["next_blocked_meta"]["repo#1"], live=live)
+
+    def msg(self, by="lead", kind="request", age=10, to="role"):
+        return {"id": "m1", "by": by, "to": to, "kind": kind, "ts": ago(age)}
+
+    def test_it_names_its_role(self):
+        self.assertEqual([blockers.orderer(b) for b in ("order:lead", "order:lead:why: so", "hold:x", "lead:repo#1")], ["lead", "lead", "", ""])
+        self.assertEqual(blockers.kind("order:lead"), "order")
+
+    def test_it_outlives_a_hold_and_gets_one_look_a_day(self):
+        for live in (True, False):
+            self.assertEqual(self.check(self.view(), 300, live=live)[0], "live")
+            self.assertEqual(self.check(self.view(), 1430, live=live)[0], "live")
+            self.assertEqual(self.check(self.view(), 1450, live=live)[0], "expired")
+        self.assertEqual(blockers.long_holds(self.spec, self.q(since=1000)), [], "never a question for the maintainer")
+
+    def test_only_a_later_request_or_offer_of_that_role_clears_it(self):
+        self.assertEqual(self.check(self.view([self.msg()]))[0], "resolved")
+        offer = {"by": "lead", "to": "role", "item": "repo#1", "ts": ago(5)}
+        self.assertEqual(self.check(self.view(offers=[offer]))[0], "resolved")
+        for m in (self.msg(kind="info"), self.msg(by="peer"), self.msg(age=400), self.msg(to="peer")):
+            self.assertEqual(self.check(self.view([m]))[0], "live", m)
+        self.assertEqual(self.check(self.view(offers=[dict(offer, by="peer")]))[0], "live")
+        self.assertEqual(blockers.cleared({"repo#1": "resolved: lead sent a request"}, self.q()), {"repo#1": "resolved: lead sent a request"})
+
+    def test_a_role_that_cannot_order_ends_the_rest(self):
+        self.assertEqual(self.check(self.view(), blocker="order:nobody")[0], "expired")
+        self.assertEqual(self.check(self.view(), blocker="order:role")[0], "expired", "never its own word")
+        self.roles["lead"].parked, self.roles["lead"].session = {"at": ago(1)}, ""
+        self.assertEqual(self.check(self.view())[0], "expired")
+
+    def test_the_named_role_sees_who_rests_on_its_word(self):
+        v = self.view(queues={"role": self.q()})
+        got = blockers.orders_awaited(self.spec, v, "lead")
+        self.assertEqual([(o["role"], o["item"], o["why"]) for o in got], [("role", "repo#1", "a new dataset")])
+        self.assertEqual(blockers.orders_awaited(self.spec, v, "peer"), [])
+        self.assertEqual(blockers.orders_awaited(self.spec, self.view([self.msg()], queues={"role": self.q()}), "lead"), [], "already asked")
+        self.roles["role"].parked, self.roles["role"].session = {"at": ago(1)}, ""
+        self.assertEqual(blockers.orders_awaited(self.spec, v, "lead"), [], "a parked role takes no order")
+
+    def test_other_readers(self):
+        import role_time
+        self.assertEqual(role_time.blocker_event("order:lead"), "session-blocked")
+        import ui_board
+        p = ui_board.progress("order:lead:a CI run")
+        self.assertEqual((p["state"], p["why"], p["on"]), ("blocked", "issue", "lead"))
+
+
 class AgentState(unittest.TestCase):
     role = types.SimpleNamespace(fill="assigned")
 

@@ -19,6 +19,9 @@ and is checked by kind:
   the item is in progress and resumes when the run ends. Checked by its provider like `upstream`.
 - `ask:..` / `user:..`: live only while the queue records an ask (`queue --ask`); a maintainer-shaped
   blocker with no raised ask is a hold nobody was asked about.
+- `order:<role>[:<why>]` (kind `order`): the item rests on purpose until that role asks for it. Resolved by a request or an
+  offer from that role to this one after it was recorded, expired when that role is parked or not in the shoal, and past
+  `proven_max_min` for a daily look. The named role's `next` lists it (`ORDER AWAITED`), so the rest is not forgotten.
 - `hold:<why>`: unverifiable, so it expires after `hold_ttl_min` and must be re-verified; one kept
   past `hold_page_min` pages the maintainer.
 
@@ -54,11 +57,11 @@ def cfg(spec) -> dict | None:
 
 
 def kind(blocker: str) -> str:
-    """role | ask | upstream | lease | run | hold (anything unprefixed reads as a hold)."""
+    """role | ask | upstream | lease | order | run | hold (anything unprefixed reads as a hold)."""
     head = (blocker or "").split(":", 1)[0]
     if head in ASK_KINDS:
         return "ask"
-    if head in ("upstream", "lease", "hold"):
+    if head in ("upstream", "lease", "hold", "order"):
         return head
     if head in RUN_KINDS:
         return "run"
@@ -90,6 +93,44 @@ def takeable(spec, view, blocker: str) -> str:
             f"is the maintainer's to give, record an ask for a user offer (`--blocked {k}=ask:..` with "
             f"`--ask`). Block on the item {who} actually holds when that differs (a PR rather than its issue). "
             f"Mail to {who} does neither: a peer msg does not wake it and gives it nothing to claim")
+
+
+def orderer(blocker: str) -> str:
+    """The role an `order:<role>[:<why>]` blocker waits for ('' for any other kind)."""
+    return blocker.split(":", 2)[1].strip() if kind(blocker) == "order" else ""
+
+
+def cannot_order(spec, slug: str, who: str) -> str:
+    """"" when `who` is a role that can order `slug`'s work now, else why not: a rest nobody can end is no blocker."""
+    r = spec.role(who) if who else None
+    if r is None or who == slug:
+        return f"{who or '(none named)'} is not another role of this shoal"
+    if getattr(r, "parked", None) and not getattr(r, "session", ""):
+        return f"{who} is parked and orders nothing"
+    return ""
+
+
+def ordered(view, slug: str, who: str, since: str) -> str:
+    """What `who` has asked of `slug` after `since` ('' for nothing): a request or an open offer. Plain mail is no order."""
+    for m in view.msgs_to(slug, since):
+        if m.get("by") == who and m.get("kind") == "request":
+            return f"{who} sent a request {m['ts']} [{m.get('id', '?')}]"
+    for o in view.queue(slug):
+        if o.get("by") == who and o["ts"] > since:
+            return f"{who} offered {o.get('item', '?')} {o['ts']}"
+    return ""
+
+
+def orders_awaited(spec, view, slug: str) -> list[dict]:
+    """[{role, item, since, why}]: the items other roles rest until `slug` orders them, for its `next`."""
+    out = []
+    for r in spec.roles:
+        q = {} if r.slug == slug or (r.parked and not r.session) else view.current_queue(r.slug) or {}
+        for item, b in sorted((q.get("next_blocked") or {}).items()):
+            since = ((q.get("next_blocked_meta") or {}).get(item) or {}).get("since") or q.get("ts", "")
+            if orderer(str(b)) == slug and not ordered(view, r.slug, slug, since):
+                out.append({"role": r.slug, "item": item, "since": since, "why": (str(b).split(":", 2) + [""])[2].strip()})
+    return out
 
 
 def _now() -> datetime.datetime:
@@ -155,6 +196,15 @@ def check(spec, view, slug: str, q: dict, item_k: str, blocker: str, meta: dict 
             ttl = c["proven_max_min"]
         else:
             ttl = c["peer_ttl_min"]
+    elif k == "order":
+        who = orderer(blocker)
+        got = ordered(view, slug, who, since)
+        if got:
+            return "resolved", got
+        why_o = cannot_order(spec, slug, who)
+        if why_o:
+            return "expired", why_o
+        ttl = c["proven_max_min"]
     elif k in ("upstream", "lease", "run"):
         target = provider_target(blocker)
         ttl = c["peer_ttl_min"]
@@ -190,12 +240,12 @@ def stale(spec, view, slug: str, q: dict | None = None, live: bool = True) -> di
 
 
 def cleared(stale_nb: dict[str, str], q: dict) -> dict[str, str]:
-    """The part of `stale` that is news: {item key: why} for role and provider blockers whose target really cleared.
+    """The part of `stale` that is news: {item key: why} for role, order and provider blockers whose target really cleared.
     An expired blocker only needs re-checking, and an `ask:` with no ask recorded is the maintainer's or the role's own
     doing, so neither says that anything changed."""
     nb = q.get("next_blocked") or {}
     return {k: why for k, why in stale_nb.items()
-            if why.startswith("resolved:") and kind(nb.get(k, "")) in ("role", "upstream", "lease", "run")}
+            if why.startswith("resolved:") and kind(nb.get(k, "")) in ("role", "order", "upstream", "lease", "run")}
 
 
 def long_holds(spec, q: dict | None) -> list[tuple[str, str, str, float, int]]:
