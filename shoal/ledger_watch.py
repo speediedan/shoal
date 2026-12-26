@@ -184,14 +184,16 @@ def mark_alert_wakes(sid: str, ids: list[str]) -> None:
 
 OWN_END_GRACE_S = 300.0      # a session's own waiter, or its running turn, goes first
 OWN_OK_GRACE_S = 600.0       # the same for one that ended well: most of those were within a turn
+OWN_FAIL_NOTE_S = (120.0, 1800.0)  # a failure is shown to a running turn this long after it, from and to
 OWN_END_WINDOW_S = 6 * 3600.0  # older ends are history, whatever the role wrote since
 OWN_REMOTE_START_S = 3 * 86400.0  # a job on another host started longer ago is not asked about
 _REMOTE_OVER: set[str] = set()  # runs (`unit@started`) on another host seen ended: never asked about again
 
 
-def _own_jobs_ended(sid: str, slug: str, waited: str, now: float) -> list[tuple[float, str, str, dict]]:
+def _own_jobs_ended(sid: str, slug: str, waited: str, now: float,
+                    grace_s: float = OWN_END_GRACE_S) -> list[tuple[float, str, str, dict]]:
     """[(end, unit, rc, meta)] of the role's own jobs, here and on the hosts their records here name, that ended between
-    OWN_END_GRACE_S and OWN_END_WINDOW_S ago, oldest first, without the `waited` one. A host is read only while one of
+    `grace_s` and OWN_END_WINDOW_S ago, oldest first, without the `waited` one. A host is read only while one of
     the role's recent jobs there is not known to have ended (one ssh read a minute for all of them)."""
     import json as _json
     import jobs
@@ -206,7 +208,7 @@ def _own_jobs_ended(sid: str, slug: str, waited: str, now: float) -> list[tuple[
         return m if isinstance(m, dict) and m.get("slug") == slug else {}  # `<slug>-` may begin another role's slug
 
     def recent(end: float) -> bool:
-        return OWN_END_GRACE_S <= now - end <= OWN_END_WINDOW_S
+        return grace_s <= now - end <= OWN_END_WINDOW_S
 
     out, away = [], {}
     try:
@@ -294,6 +296,32 @@ def own_job_end_wakes(view: View, slug: str, target: str = "", now: float | None
                                          f"you; hand on what they need from it, then write one `queue`"))
         else:
             out.append((f"jobfail:{key}", f"JOB-FAILED {what}; fix and re-run it, or let it be, then write one `queue`"))
+    return out
+
+
+def own_job_fail_notes(view: View, slug: str, delivered: set[str] = frozenset(),
+                       now: float | None = None) -> list[tuple[str, str, str]]:
+    """[(run, end in UTC, text)] of the role's own jobs that failed in the last OWN_FAIL_NOTE_S, for the note a running
+    turn is shown beside its next tool call (request_nudge.py): `own_job_end_wakes` is for a role that sleeps, and
+    nothing is delivered in the middle of a turn (measured 2026-12-25: a job fell over 2 minutes into a 17 minute turn
+    that did not look at it; its reservation ended with it, and the GPU stood empty until a peer wrote). Left out: a
+    job the role's wait names (its end is the wait's own news) and a failure a wake already told (`delivered`). A job
+    started again under its name leaves no exit code of the failed run, so it goes by itself."""
+    import jobs
+    from state import read_wait
+    sid = view.ledger.sid
+    now = time.time() if now is None else now
+    target = str((read_wait(sid, slug) or {}).get("target") or "")
+    ref = target[len("job:"):].removesuffix(".service") if target.startswith("job:") else ""
+    waited = (ref if ref.startswith("shoal-") else jobs.find_unit(sid, slug, ref)) if ref else ""
+    out = []
+    for end, unit, rc, meta in _own_jobs_ended(sid, slug, waited, now, OWN_FAIL_NOTE_S[0]):
+        run = f"{unit}@{meta.get('started_utc', '')}"
+        if not rc.lstrip("-").isdigit() or int(rc) == 0 or now - end > OWN_FAIL_NOTE_S[1] or f"jobfail:{run}" in delivered:
+            continue
+        host = jobs.job_host(sid, unit)
+        out.append((run, utc_at(end), f"job:{meta.get('name') or unit} (exit {int(rc)}, ended {utc_at(end)[11:16]}Z"
+                                      f"{' on ' + host if host else ''}; log {meta.get('log', '?')})"))
     return out
 
 
@@ -1133,8 +1161,10 @@ def cmd_ledger_watch(a) -> int:
             last_board = time.time()
         view = View(led, spec)
         if persistent:
-            try:  # for a turn that runs now: its next tool call shows the request (request_nudge.py)
-                request_nudge.write(view, sid, slug)
+            try:  # for a turn that runs now: its next tool call shows the request, or its job that failed (request_nudge.py)
+                failed = own_job_fail_notes(view, slug, set(sc.get("delivered", "").split(","))) \
+                    if (getattr(spec, "features", {}) or {}).get("waittargets") else []
+                request_nudge.write(view, sid, slug, failed)
             except Exception as exc:  # noqa: BLE001 - a hint never costs a wake
                 print(f"{now_iso()} request-nudge error: {short(str(exc), 120)}", file=sys.stderr)
         acts = actionable(view, slug, role, spec, board=board_now and not a.no_board)

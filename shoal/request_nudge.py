@@ -1,12 +1,15 @@
-"""A request that waits for an ack is shown to its role in the middle of a turn, once, beside the output of its next tool call.
+"""A request that waits for an ack, and an own job that failed, are shown to a role in the middle of a turn, beside the
+output of its next tool call.
 
 A role between turns is woken for such a request at once, but one in a long turn read it only at its next boundary: of 2,190
 answered requests in one group's eight days 12% waited over 10 minutes, and for the role with the longest turns one in ten
-waited over 39. Warnings against an irreversible step have come too late that way.
+waited over 39. Warnings against an irreversible step have come too late that way. A job that fails while its role is in a turn
+told nobody either (measured 2026-12-25: a GPU empty for 15 minutes; `ledger_watch.own_job_fail_notes`).
 
 Two halves meet in one small file on the role's host, `/tmp/<id>/nudge-<slug>`:
-- the role's own ledger watcher writes it at each tick (`write`): the requests that ask for an ack, are unread and unanswered;
-- a PostToolUse hook in the session's launch settings (`hook`) shows each once, and again every REPEAT_S while it is unread.
+- the role's own ledger watcher writes it at each tick (`write`): the requests that ask for an ack, are unread and unanswered,
+  and the failed jobs it is given;
+- a PostToolUse hook in the session's launch settings (`hook`) shows each once, and a request again every REPEAT_S while it is unread.
 The hook costs one shell test of the file while there is nothing to show, needs no network, and never fails a tool call."""
 from __future__ import annotations
 
@@ -18,7 +21,8 @@ import time
 
 REPEAT_S = 600
 CLIP = 160
-LIMIT = 5  # requests shown in one note
+LIMIT = 5  # requests, and jobs, shown in one note
+JOB = "job:"  # what a failed job's row id begins with; a message id is plain hex
 
 
 def path(sid: str, slug: str) -> str:
@@ -35,11 +39,13 @@ def pending(view, sid: str, slug: str) -> list[dict]:
             and m.get("ts", "") > since and not view.acknowledged(m)]
 
 
-def write(view, sid: str, slug: str) -> int:
-    """The watcher's half: the file as it should read now, gone when nothing waits. Returns how many wait."""
+def write(view, sid: str, slug: str, failed: list[tuple[str, str, str]] = ()) -> int:
+    """The watcher's half: the file as it should read now, gone when nothing waits. Returns how many rows it has. `failed`:
+    (run, end in UTC, text) of the role's own jobs that failed."""
     p = path(sid, slug)
     rows = ["\t".join((m["id"], m["ts"], m["by"], " ".join(str(m.get("text") or "").split())[:CLIP]))
             for m in pending(view, sid, slug)]
+    rows += ["\t".join((JOB + run, end, slug, " ".join(text.split()))) for run, end, text in failed]
     if not rows:
         for f in (p, p + ".shown"):
             if os.path.exists(f):
@@ -84,22 +90,31 @@ def note(sid: str, slug: str, now: float | None = None) -> str:
     p = path(sid, slug)
     since = mail_read_since(sid, slug)  # the role may have read its mail since the watcher's last tick
     with open(p, encoding="utf-8") as fh:
-        rows = [r for r in (line.rstrip("\n").split("\t", 3) for line in fh) if len(r) == 4 and r[1] > since]
+        rows = [r for r in (line.rstrip("\n").split("\t", 3) for line in fh) 
+                if len(r) == 4 and (r[0].startswith(JOB) or r[1] > since)]
     try:
         with open(p + ".shown", encoding="utf-8") as fh:
             shown = {k: float(v) for k, v in json.load(fh).items()}
     except (OSError, ValueError, AttributeError):
         shown = {}
-    due = [r for r in rows if now - shown.get(r[0], 0) >= REPEAT_S][:LIMIT]
+    asks = [r for r in rows if not r[0].startswith(JOB) and now - shown.get(r[0], 0) >= REPEAT_S][:LIMIT]
+    fell = [r for r in rows if r[0].startswith(JOB) and r[0] not in shown][:LIMIT]  # once: nothing marks it as read
+    due = asks + fell
     if not due:
         return ""
     keep = {r[0] for r in rows}
     with open(p + ".shown", "w", encoding="utf-8") as fh:
         json.dump({**{k: v for k, v in shown.items() if k in keep}, **{r[0]: now for r in due}}, fh)
-    return ("SHOAL: unread request(s) that wait for your ack, sent while this turn runs: "
-            + " | ".join(f"[{i}] {ts[11:16]}Z from {by}: {text}" for i, ts, by, text in due)
-            + f" || Read them in full with `shoal next --shoal {sid} --slug {slug}` before any step you cannot take back, "
-              "else at a good point soon.")
+    parts = []
+    if asks:
+        parts.append("SHOAL: unread request(s) that wait for your ack, sent while this turn runs: "
+                     + " | ".join(f"[{i}] {ts[11:16]}Z from {by}: {text}" for i, ts, by, text in asks)
+                     + f" || Read them in full with `shoal next --shoal {sid} --slug {slug}` before any step you cannot take "
+                       "back, else at a good point soon.")
+    if fell:
+        parts.append("SHOAL: your own job failed: " + " | ".join(r[3] for r in fell)
+                     + " || If you did not know: a reservation held until its end is gone with it. Fix and re-run it, or let it be.")
+    return "\n".join(parts)
 
 
 def main(argv: list[str]) -> int:

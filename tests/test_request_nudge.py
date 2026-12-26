@@ -108,6 +108,23 @@ class Nudge(unittest.TestCase):
         Path(self.path + ".shown").write_text("[broken")
         self.assertIn("aaaaaaaaaa", self.run_hook())
 
+    def test_a_failed_job_is_shown_once_beside_a_request_and_reading_mail_does_not_hide_it(self):
+        failed = [("shoal-u-alpha-fit@2026-12-25T11:54:51Z", ts(3), "job:fit (exit 1, ended 11:55Z; log /x.log)")]
+        self.read_mail(ts())
+        self.assertEqual(rn.write(FakeView([]), SID, "alpha", failed), 1)
+        got = self.run_hook()
+        self.assertIn("your own job failed: job:fit (exit 1, ended 11:55Z; log /x.log)", got)
+        self.assertNotIn("unread request", got)
+        rn.write(FakeView([]), SID, "alpha", failed)
+        self.assertEqual(rn.note(SID, "alpha", now=time.time() + 3 * rn.REPEAT_S), "", "a failure is shown once")
+        again = [("shoal-u-alpha-fit@2026-12-25T12:11:10Z", ts(), "job:fit (exit 2, ended 12:12Z; log /x.log)")]
+        rn.write(FakeView([msg("aaaaaaaaaa", ago=-1)]), SID, "alpha", again)
+        got = self.run_hook()
+        self.assertIn("[aaaaaaaaaa]", got)
+        self.assertIn("exit 2", got, "a second run that fails is news")
+        rn.write(FakeView([]), SID, "alpha", [])
+        self.assertEqual(os.listdir(self.dir), ["mail-read-alpha"])
+
     def test_launch_options(self):
         hooks = rn.hook(SID, "alpha")
         self.assertEqual(rn.add_to_flags(["--no-chrome"], None), ["--no-chrome"])
