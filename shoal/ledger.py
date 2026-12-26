@@ -987,6 +987,18 @@ class View:
         return out
 
     CHAIN_CLOCK_MAX_MIN = 120  # a peer that set itself a check this soon is moving; one set for tomorrow is not
+    CHAIN_TIMED_MAX_MIN = 720  # ... unless the waiter timed its own wake to it (at most CHAIN_CLOCK_MAX_MIN after it)
+
+    def _timed_to(self, target: str, due: str) -> bool:
+        """Whether a waiter's `target` is a `time:` that ends with a peer's clock `due`, or at most CHAIN_CLOCK_MAX_MIN after."""
+        kind, _, own = target.partition(":")
+        if kind != "time" or own < due:
+            return False
+        try:
+            a, b = (datetime.datetime.strptime(t[:19], "%Y-%m-%dT%H:%M:%S") for t in (due, own))
+        except ValueError:
+            return False
+        return b - a <= datetime.timedelta(minutes=self.CHAIN_CLOCK_MAX_MIN)
 
     def wait_chain(self, slug: str, busy: frozenset | set = frozenset()) -> dict | None:
         """The first peer `slug` waits on (wait_holders) that is itself not moving: not active, and not waiting on a
@@ -996,6 +1008,8 @@ class View:
         (CHAIN_CLOCK_MAX_MIN), it is moving, and after it `since` counts from the due time. Anything the peer wrote
         since its state counts as movement too. Measured 2026-12-18 and 12-19: the first two pages were both false, one
         a minute before the peer's own check, the other while the peer, woken by it, was sending its result.
+        A later check of the peer (CHAIN_TIMED_MAX_MIN) is no stall either when the waiter's own `time:` ends with it or
+        soon after: the wait was timed to that check, and both wake by themselves (false pages of 2026-12-22 and 12-26).
         `busy`: roles whose turn is known to run now; whatever their last state says, they are moving."""
         mine = self.states.get(slug) or {}
         for p in self.wait_holders(slug):
@@ -1006,6 +1020,9 @@ class View:
             kind, _, due = str(ps.get("target") or "").partition(":")
             if ps.get("state") == "waiting" and kind == "time" and due:
                 if iso() < due <= iso(utcnow() + datetime.timedelta(minutes=self.CHAIN_CLOCK_MAX_MIN)):
+                    continue
+                if iso() < due <= iso(utcnow() + datetime.timedelta(minutes=self.CHAIN_TIMED_MAX_MIN)) \
+                        and self._timed_to(str(mine.get("target") or ""), due):
                     continue
                 if due <= iso():
                     moved.append(due)

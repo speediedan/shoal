@@ -366,6 +366,22 @@ class HolderMail(unittest.TestCase):
         self.assertIsNone(view.wait_chain("r", {"h"}), "its turn runs, whatever its last state says")
         self.assertEqual(view.wait_chain("r", {"x"})["peer"], "h")
 
+    def test_wait_chain_leaves_a_wait_timed_to_the_peers_clock(self):
+        from ledger import View as _View
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def chain(own_min, due_min, own="time:"):
+            for slug, target in (("r", own + ts(now + dt.timedelta(minutes=own_min))), ("h", "time:" + ts(now + dt.timedelta(minutes=due_min)))):
+                self.led.append(slug, "state", _commit=False, state="waiting", sub="research-window",
+                                holder="h's table" if slug == "r" else "its check", target=target)
+            return _View(self.led, self.spec).wait_chain("r")
+        self.assertIsNone(chain(182, 180), "2026-12-26: both wake by themselves, the waiter 2 min after the peer")
+        self.assertIsNone(chain(215, 135), "2026-12-22: the waiter reads the result 80 min later")
+        self.assertEqual(chain(33, 168)["peer"], "h", "2026-12-20: the waiter's time ends long before the peer looks")
+        self.assertEqual(chain(400, 180)["peer"], "h", "not timed to the peer's check")
+        self.assertEqual(chain(1500, 1490)["peer"], "h", "a check set for tomorrow is a stall whatever the waiter says")
+        self.assertEqual(chain(182, 180, "gh-pr:o/r#1?")["peer"], "h", "the waiter has no clock of its own")
+
     def test_a_wait_chain_page_leaves_out_a_running_turn_and_counts_from_the_last_write(self):
         import health
         from ledger import View as _View
