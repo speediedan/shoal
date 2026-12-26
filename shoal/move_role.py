@@ -234,6 +234,9 @@ class Rewriter:
     def blocker(self, b: str) -> str:
         import blockers
         k = blockers.kind(b)
+        if k == "order":  # the role that orders it: by its new name when it moves too, else a hold naming the old shoal
+            new = self.role_ref(b.split(":", 1)[1], "hold:")
+            return new if new.startswith("hold:") else f"order:{new}"
         return self.role_ref(b, "hold:") if k == "role" else self.target(b) if k == "run" else b
 
 

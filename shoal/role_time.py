@@ -71,7 +71,7 @@ WAIT_GROUP = {"local-ci": "system", "remote-ci": "system", "lease": "system", "r
               "mixed": "mixed", "unverified": "unverified"}
 STATUS_WAITS = ("local-ci", "remote-ci", "research-proto", "research-window", "user-auth", "user-design", "session-blocked", "upstream")
 BLOCKER_EVENT = {"role": "session-blocked", "upstream": "upstream", "lease": "lease", "ask": "user-ask",
-                 "hold": "hold", "run": "remote-ci"}
+                 "hold": "hold", "run": "remote-ci", "order": "session-blocked"}
 # a `run` blocker (the item's own run) by its provider: a job is local, a hosted run or gate remote, a time a window
 RUN_EVENT = {"job": "local-ci", "gh-run": "remote-ci", "az-build": "remote-ci", "time": "research-window",
              "resv": "research-window"}

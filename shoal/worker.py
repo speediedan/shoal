@@ -52,7 +52,8 @@ HOLD_ADVICE = ("a hold is free text, so the board shows the item blocked on noth
                "waits on instead: another issue (`<role>:<repo#n>`, or `upstream:gh-issue:<owner/repo>#<n>` outside "
                "the shoal), the maintainer (`ask` with `--ask`), or the item's own run (" + RUN_FORMS + ", "
                "`lease:<key>`), which reads as in progress. Work the item needs that has no issue yet is done "
-               "within the item, or filed as an issue of its own and referenced")
+               "within the item, or filed as an issue of its own and referenced. An item that rests until a role asks "
+               "for it is `order:<role>[:<why>]`")
 
 
 def now_iso() -> str:
@@ -592,6 +593,9 @@ def cmd_next(a) -> int:
                        f"record it again (`--blocked {k}=<blocker>`); a stale blocker does not let you idle")
     if holds:
         out.append(f"HOLD UNREFERENCED {', '.join(holds)}: {HOLD_ADVICE}. Re-record it at this boundary if one fits")
+    for o in _bl.orders_awaited(spec, view, slug):
+        out.append(f"ORDER AWAITED {o['role']} rests {o['item']} since {o['since']} until you ask for it"
+                   + (f" ({o['why']})" if o["why"] else "") + ": a request or an offer from you starts it; nothing to do otherwise")
     for b in view.blocked_by(slug):
         mine = b["item"] and item_key(b["item"]) in {item_key(x) for x in [active] + nxt if x}
         if b.get("own"):
@@ -963,10 +967,16 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
             if err:
                 print(f"ERROR: --blocked {spec_b}: {err}")
                 return 3
+        elif blocker and who == "order":
+            why_o = _bl.cannot_order(spec, slug, _bl.orderer(blocker))
+            if why_o:
+                print(f"ERROR: --blocked {spec_b}: {why_o}: order:<role>[:<why>] names the role whose request or offer "
+                      f"starts the item (nothing written)")
+                return 3
         elif blocker and who not in ("ask", "user", "upstream", "lease", "hold"):
             if spec.role(who) is None or who == slug:
                 print(f"ERROR: --blocked {spec_b}: BLOCKER must be another role (<role>:<repo#n>), ask[:..], "
-                      f"upstream:<target>, lease:<key>, the item's own run ({RUN_FORMS}) or hold:<why>")
+                      f"upstream:<target>, lease:<key>, order:<role>[:<why>], the item's own run ({RUN_FORMS}) or hold:<why>")
                 return 3
         if blocker and _bl.kind(blocker) == "hold":
             holds.append(item_key(item))
@@ -1009,7 +1019,7 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
                             for k in sorted(stale_nb))
         print(f"ERROR: idle with unblocked next items ({', '.join(unblocked)}): idle is only for an empty queue or "
               f"one whose every next item has a recorded blocker{stale_txt}. Pop one (`--active <item>`), or record "
-              f"why each cannot start (`--blocked ITEM=<role>:<repo#n>|ask:..|upstream:<target>|lease:<key>|"
+              f"why each cannot start (`--blocked ITEM=<role>:<repo#n>|ask:..|upstream:<target>|lease:<key>|order:<role>|"
               f"<its own run: {RUN_FORMS}>|hold:<why>`); a busy lease is a wait (`--wait local-ci --target lease:<key>`), never idle "
               f"(nothing written)")
         return 3
@@ -1022,7 +1032,7 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
         stale_txt = "".join(f"; {k} <- {nb[k]} is stale ({stale_nb[k]})" for k in sorted(stale_nb))
         print(f"ERROR: waiting ({a.wait}) with unblocked next items ({', '.join(unblocked)}){stale_txt}: stack "
               f"rather than stall, as parked-work would ask you to. Pop one (`--active <item>`), or record why each "
-              f"cannot start (`--blocked ITEM=<role>:<repo#n>|ask:..|upstream:<target>|lease:<key>|"
+              f"cannot start (`--blocked ITEM=<role>:<repo#n>|ask:..|upstream:<target>|lease:<key>|order:<role>|"
               f"<its own run: {RUN_FORMS}>|hold:<why>`) (nothing written)")
         return 3
     if a.restart_ready and role_status == "active":
@@ -1856,6 +1866,7 @@ def add_parsers(sub) -> None:
     p.add_argument("--blocked", action="append", default=[],
                    help="ITEM=BLOCKER for a next item that cannot start yet. BLOCKER is <role>:<repo#n> (a peer; it "
                         "sees BLOCKING), ask[:<what>] (your raised maintainer ask), upstream:<target>, lease:<key>, "
+                        "order:<role>[:<why>] (it rests until that role sends you a request or an offer), "
                         "the item's own run (job:<name>, gh-run:<owner/repo>:<id>, az-build:<id>, time:<ISO UTC>) or "
                         "hold:<why> (free text: name an issue, an ask or a run instead when there is one); ITEM= "
                         "(empty) clears it. Recorded blockers persist while the item stays in next")

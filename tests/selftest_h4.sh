@@ -1417,6 +1417,22 @@ check "status=waiting" env LEASE_STUB=held $Q --slug tl --wait research-proto --
 check "tl blocker-resolved step1:wake -> skipped (it is your research-proto wait's target, which wakes you itself)" \
   $H health --spec "$SPEC" --instance a --dry-run
 check "status=idle" env LEASE_STUB=held $Q --slug tl --idle --next app#9902 --blocked "app#9902=lease:gpu"
+# an item that rests until a role asks for it (order:<role>): past the hold's age it still holds, the role named sees it,
+# plain mail leaves it, and a request wakes the resting role
+check "is not another role of this shoal" $Q --slug tl --idle --blocked "app#9902=order:nobody"
+check "status=idle" $Q --slug tl --idle --blocked "app#9902=order:up:a new dataset"
+check "ORDER AWAITED tl rests app#9902 .*(a new dataset)" $NX --slug up
+OUT=$(env SHOAL_HEALTH_SHIFT_MIN=61 $NX --slug tl 2>&1)
+! grep -qE "BLOCKER STALE app#9902|HOLD UNREFERENCED" <<<"$OUT" || fail "an order blocker read as a hold :: $OUT"
+OUT=$(env SHOAL_HEALTH_SHIFT_MIN=61 $H health --spec "$SPEC" --instance a --dry-run 2>&1)
+! grep -qE "tl (parked-work|hold-long|blocker-resolved)" <<<"$OUT" || fail "a rest on a role's word was paged :: $OUT"
+sleep 1.1  # an order counts from the second after the blocker was recorded
+check "" $H msg --shoal $SID --spec "$SPEC" --by up --to tl --no-sync --text "for your information"
+OUT=$($NX --slug tl 2>&1); ! grep -q "BLOCKER STALE app#9902" <<<"$OUT" || fail "plain mail read as an order :: $OUT"
+check "" $H msg --shoal $SID --spec "$SPEC" --by up --to tl --kind request --no-sync --text "take 9902 now"
+check "BLOCKER STALE app#9902 <- order:up:a new dataset (resolved: up sent a request" $NX --slug tl
+check "tl blocker-resolved step1:wake" $H health --spec "$SPEC" --instance a --dry-run
+! grep -q "ORDER AWAITED" <<<"$($NX --slug up 2>&1)" || fail "an order given still reads as awaited"
 # the item's own run (job, hosted run, gate, window) is a checkable blocker as well: malformed is refused, one that has
 # already ended is refused, a pending one parks the item and prints as recorded (normalized)
 check "gh-run target 'nope' is not" $Q --slug tl --idle --blocked "app#9902=gh-run:nope"

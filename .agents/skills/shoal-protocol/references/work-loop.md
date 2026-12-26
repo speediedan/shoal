@@ -25,6 +25,7 @@ to be acted on at that boundary.
 | a lease | `lease:<key>` |
 | something outside the shoal | `upstream:gh-issue:<owner/repo>#<n>` or `upstream:gh-pr:..` |
 | a maintainer decision | `ask[:<n>]`, with the ask recorded |
+| another role's word: it rests on purpose until that role asks | `order:<role>[:<why>]`: cleared by a request or an offer from it, looked at once a day; its `next` shows `ORDER AWAITED` |
 | none of these | `hold:<why>`: the last resort. It names nothing, never clears by itself and expires; re-record it only after re-checking what it says |
 
 A checkable blocker clears itself. Work the item needs that has no issue yet is not a blocker: do it within the item, or file
