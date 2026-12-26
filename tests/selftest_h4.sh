@@ -1429,10 +1429,12 @@ OUT=$(env SHOAL_HEALTH_SHIFT_MIN=61 $H health --spec "$SPEC" --instance a --dry-
 sleep 1.1  # an order counts from the second after the blocker was recorded
 check "" $H msg --shoal $SID --spec "$SPEC" --by up --to tl --no-sync --text "for your information"
 OUT=$($NX --slug tl 2>&1); ! grep -q "BLOCKER STALE app#9902" <<<"$OUT" || fail "plain mail read as an order :: $OUT"
-check "" $H msg --shoal $SID --spec "$SPEC" --by up --to tl --kind request --no-sync --text "take 9902 now"
+ORDER=$($H msg --shoal $SID --spec "$SPEC" --by up --to tl --kind request --no-sync --text "take 9902 now" | sed -n 's/.*\[\([0-9a-f]*\)\]$/\1/p')
+[ -n "$ORDER" ] || fail "the order was not sent"
 check "BLOCKER STALE app#9902 <- order:up:a new dataset (resolved: up sent a request" $NX --slug tl
 check "tl blocker-resolved step1:wake" $H health --spec "$SPEC" --instance a --dry-run
 ! grep -q "ORDER AWAITED" <<<"$($NX --slug up 2>&1)" || fail "an order given still reads as awaited"
+$H msg --shoal $SID --spec "$SPEC" --by tl --to up --re "$ORDER" --text "taken" --no-sync >/dev/null  # answered: no open request for later sections
 # the item's own run (job, hosted run, gate, window) is a checkable blocker as well: malformed is refused, one that has
 # already ended is refused, a pending one parks the item and prints as recorded (normalized)
 check "gh-run target 'nope' is not" $Q --slug tl --idle --blocked "app#9902=gh-run:nope"
