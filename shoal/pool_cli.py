@@ -366,21 +366,30 @@ def placed_metas(sid: str = "") -> list[dict]:
     return out
 
 
-def job_state(meta: dict) -> str:
-    """queued (unit active, no grant yet), running, done or unknown, from the unit and its marker."""
+def job_states(metas: list[dict]) -> dict[str, str]:
+    """{unit: queued (its unit is active, no grant yet), running, done or unknown} of placed jobs, from their units and
+    grant markers: one question to each host for all of its jobs. The records of ended jobs stay for weeks, and one ssh
+    call each made `pool status` take 70 s and the resource sampler open a login a second (measured 2026-12-26: 299
+    records, 125 of them on another host). A granted job whose host does not answer counts as running."""
     import jobs
-    unit = meta["unit"]
-    if meta.get("host"):
-        st = jobs.remote_state(meta["host"], unit)
-        if not st:
-            return "unknown"
-        granted = st.get("granted")
-    else:
-        st = jobs.unit_state(unit)
-        granted = jobs._read(jobs.paths(meta.get("shoal") or "", unit)["granted"])
-    if st.get("ActiveState") not in ("active", "activating", "deactivating", "reloading"):
-        return "done"
-    return "running" if (granted or meta.get("lease_granted")) else "queued"
+    by_host: dict[str, list[dict]] = {}
+    for m in metas:
+        by_host.setdefault(m.get("host") or "", []).append(m)
+    out = {}
+    for host, ms in by_host.items():
+        active, marks = jobs.units_active([m["unit"] for m in ms], host)
+        for m in ms:
+            unit = m["unit"]
+            st = active.get(unit)
+            leased = bool(m.get("lease_granted"))
+            if st is None:
+                out[unit] = "running" if leased else "unknown"
+            elif st not in ("active", "activating", "deactivating", "reloading"):
+                out[unit] = "done"
+            else:
+                leased = leased or (unit in marks if host else bool(jobs._read(jobs.paths(m.get("shoal") or "", unit)["granted"])))
+                out[unit] = "running" if leased else "queued"
+    return out
 
 
 def planner_job(meta: dict, state: str) -> dict:
@@ -394,14 +403,9 @@ def planner_job(meta: dict, state: str) -> dict:
 
 def local_jobs(sid: str = "", skip: str = "") -> list[dict]:
     """Planner jobs for this host's placed jobs that are still live (queued or running)."""
-    out = []
-    for m in placed_metas(sid):
-        if m["unit"] == skip:
-            continue
-        st = "running" if m.get("lease_granted") else job_state(m)
-        if st in ("queued", "running"):
-            out.append(planner_job(m, st))
-    return out
+    metas = [m for m in placed_metas(sid) if m["unit"] != skip]
+    states = job_states(metas)
+    return [planner_job(m, states[m["unit"]]) for m in metas if states[m["unit"]] in ("queued", "running")]
 
 
 def record_history(meta: dict, rc, end_ts: float | None) -> None:

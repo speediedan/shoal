@@ -1113,6 +1113,36 @@ def unit_state(unit: str) -> dict[str, str]:
     return d
 
 
+UNITS_PER_CALL = 500  # unit names on one command line
+
+
+def units_active(units: list[str], host: str = "", timeout: float = 30) -> tuple[dict[str, str], set[str]]:
+    """({unit: ActiveState}, the units whose lease-grant marker is there) for many units at once, here or on `host`: one
+    call for all of them, where unit_state and remote_state take one each. A unit systemd no longer knows reads
+    `inactive`; one with no answer (the host is unreachable) is absent."""
+    states: dict[str, str] = {}
+    granted: set[str] = set()
+    for i in range(0, len(units), UNITS_PER_CALL):
+        part = units[i:i + UNITS_PER_CALL]
+        show = ["show", "-p", "Id,ActiveState", *(f"{u}.service" for u in part)]
+        try:
+            if host:
+                names = " ".join(shlex.quote(u) for u in part)
+                r = _ssh(host, f"systemctl --user {shlex.join(show)} 2>/dev/null; echo ---; cd {REMOTE_DIR} 2>/dev/null && "
+                               f'for u in {names}; do [ -s "$u.granted" ] && echo "$u"; done; true', timeout=timeout)
+                out, _, marks = r.stdout.partition("---\n")
+                granted.update(marks.split())
+            else:
+                out = _systemctl(*show).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for block in out.split("\n\n"):
+            d = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            if d.get("Id") and d.get("ActiveState"):
+                states[d["Id"].removesuffix(".service")] = d["ActiveState"]
+    return states, granted
+
+
 # ---- memory pressure ----------------------------------------------------------------------------------
 THROTTLE_FULL_PCT = 50.0  # a job whose cgroup's `full` memory pressure averages this over 60 s or more is throttled
 
