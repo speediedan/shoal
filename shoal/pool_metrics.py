@@ -40,10 +40,10 @@ def waiting_compatible(now=None):
     now = time.time() if now is None else float(now)
     queued = {}
     waiting = []
-    for m in pool_cli.placed_metas():
-        if m.get("lease_granted"):
-            continue
-        if pool_cli.job_state(m) != "queued":
+    metas = [m for m in pool_cli.placed_metas() if not m.get("lease_granted")]
+    states = pool_cli.job_states(metas)
+    for m in metas:
+        if states[m["unit"]] != "queued":
             continue
         pl = m.get("placement") or {}
         here = pl.get("host") or m.get("host") or config.server()

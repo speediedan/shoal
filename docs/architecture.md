@@ -1099,7 +1099,9 @@ config, the host is never a candidate anywhere (its probe answers `pool: false` 
 no reservations). `pool status` names the hosts outside the pool. `job run --place auto|<host>`
 chooses where a job runs by predicted queue wait, stages it there and wraps it in that host's lease
 helper; without `--place` a job runs exactly as above. `shoal/pool.py` is the pure planner
-(unit-tested on synthetic N-host fixtures); `shoal/pool_cli.py` does the I/O.
+(unit-tested on synthetic N-host fixtures); `shoal/pool_cli.py` does the I/O. The states of all placed jobs come from
+one question to each host (`pool_cli.job_states`, `jobs.units_active`): the records of ended jobs stay, and one ssh call
+for each made `pool status` take 70 s (measured 2026-12-26).
 
 - **Probe.** `shoal pool probe --json` describes one host: the lease helper's `--status --json` (the
   provider contract), the newest resource sample's devices (vendor, VRAM, an arch tag such as `sm_89` or
