@@ -465,6 +465,8 @@ def remote_call(host: str, model: str, prompt: str, timeout: float, usage: dict)
         raise matcher.Unavailable(f"{host}: rc={p.returncode} {why}") from exc
     usage.update(d.get("usage") or {})
     if "error" in d:
+        if d.get("limited"):
+            raise matcher.Limited(f"{host}: {d['error']}", float(d.get("until") or 0))
         raise (matcher.Transient if d.get("transient") else matcher.Unavailable)(f"{host}: {d['error']}")
     return str(d.get("text") or "")
 
@@ -478,6 +480,8 @@ def cmd_ask(a) -> int:
                                              usage=usage)}
     except (matcher.Unavailable, matcher.Transient, OSError) as exc:
         out = {"error": str(exc)[:300], "transient": isinstance(exc, matcher.Transient)}
+        if isinstance(exc, matcher.Limited):
+            out.update(limited=True, until=exc.until)
     print(json.dumps(dict(out, usage=usage)))
     return 1 if "error" in out else 0
 
@@ -618,6 +622,35 @@ def free_models(name: str, spec, cfg: dict) -> list[str]:
     return list(dict.fromkeys(([first] if first else []) + rest))
 
 
+FREE_LIMIT_S = 3600.0  # the hold after a free usage limit whose refusal names no end
+LIMIT_ESCALATE_S = 5400.0  # an escalation waits for the model's answer after the limit only when that comes this soon
+
+
+def _free_limit_path() -> str:
+    return os.path.join(state_dir(), "free-limit.json")
+
+
+def free_limit_until(now: float) -> float:
+    """When the account's free usage limit ends, 0.0 when none is known to hold now."""
+    try:
+        with open(_free_limit_path()) as fh:
+            until = float(json.load(fh)["until"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
+    return until if until > now else 0.0
+
+
+def hold_free(until: float, now: float) -> None:
+    """No free model is asked before `until` (at most a day on): the limit is one for the account, so the fallbacks
+    refuse with the first (measured 2026-12-27: four evaluations of four, and both models called by hand)."""
+    until = min(until + 60, now + 86400) if until > now else now + FREE_LIMIT_S
+    os.makedirs(state_dir(), exist_ok=True)
+    tmp = f"{_free_limit_path()}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"until": until, "at": now}, fh)
+    os.replace(tmp, _free_limit_path())
+
+
 def _tokens(t) -> int:
     if isinstance(t, (int, float)):
         return int(t)
@@ -626,12 +659,15 @@ def _tokens(t) -> int:
     return 0
 
 
-def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict) -> tuple[dict | None, str, list]:
+def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict,
+              now: float | None = None) -> tuple[dict | None, str, list]:
     """(verdict, "", calls) or (None, why, calls). Each route tried is one call against the daily cap, and its spend
     (cost and tokens when the reply reports them) is added to today's per-model record. The free tier's model is
     checked to be still free right before its call (free_models). A free model that fails, or answers with no valid
-    verdict, hands on to the next `free_fallbacks` entry in the same evaluation."""
+    verdict, hands on to the next `free_fallbacks` entry in the same evaluation, except at the account's free usage
+    limit: then no free model is asked until it ends (hold_free)."""
     import matcher
+    now = time.time() if now is None else now
     prompt = PROMPT + json.dumps(facts, indent=1, default=str)
     slugs = {r.slug for r in spec.roles}
     errs, calls = [], []
@@ -641,6 +677,10 @@ def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict) -
         if rec["day"]["model_calls"] >= cfg["model_calls_day"]:
             errs.append("daily model-call cap reached")
             break
+        if free is True and free_limit_until(now):
+            errs.append("the account's free usage limit holds until "
+                        + time.strftime("%H:%MZ", time.gmtime(free_limit_until(now))) + ": no free model asked")
+            continue
         if free is True:  # the free tier: its models, each one try ("backup": already checked here)
             names = free_models(name, spec, cfg)
             if not names:
@@ -656,6 +696,9 @@ def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict) -
         except (matcher.Unavailable, matcher.Transient, OSError) as exc:
             errs.append(f"{model}: {str(exc)[:120]}")
             calls.append({"model": model, "error": str(exc)[:120]})
+            if free and isinstance(exc, matcher.Limited):
+                hold_free(exc.until, now)
+                todo = [t for t in todo if not t[1]]
             continue
         finally:
             if isinstance(usage.get("cost"), (int, float)):
@@ -997,6 +1040,7 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
             out(f"{name}: idle since {ep['since']}; daily model-call cap reached: the verdict "
                 f"{prev['verdict']} stands")
         elif not ep["model_ts"] or fp != ep["model_fp"] or now - ep["model_ts"] >= recheck \
+                or 0 < float(prev.get("until") or 0) <= now \
                 or plan_key != ep.get("plan_skip", ""):
             live = [s for s, r in facts["roles"].items() if not r["parked"]]
             calls: list = []
@@ -1010,8 +1054,9 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
             elif dry:
                 v, why = {"verdict": "(dry-run: no model call)", "role": "", "reason": "", "tier": 2}, ""
             else:
-                v, why, calls = ask_model(name, spec, facts, rec.get("notify") or "", rec, cfg)
-                v = dict(v, tier=2) if v else {"verdict": UNJUDGED, "role": "", "reason": why, "tier": "1 (model fallback)"}
+                v, why, calls = ask_model(name, spec, facts, rec.get("notify") or "", rec, cfg, now)
+                v = dict(v, tier=2) if v else {"verdict": UNJUDGED, "role": "", "reason": why, "tier": "1 (model fallback)",
+                                               "until": free_limit_until(now)}  # asked again when the limit ends
             if not dry:
                 ep["model_ts"], ep["model_fp"] = now, fp
             ep["verdict"] = v
@@ -1085,8 +1130,11 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
             base = max(ep["woken"].values())
         elif ep["acted_ts"] and not (w and not w["closed"]):
             base = ep["acted_ts"]
+        v = ep.get("verdict") or {}
+        until = float(v.get("until") or 0)
+        if now < until <= (ep["acted_ts"] or now) + LIMIT_ESCALATE_S and not ep["woken"]:
+            base = None  # the model has its say first: the free limit ends soon
         if base is not None and now - base >= esc_grace:
-            v = ep.get("verdict") or {}
             line = (f"{len(gpus)} GPU(s) on {host} idle since {ep['since']} ({names}) for shoal {rec['sid']}; "
                     f"last verdict {v.get('verdict')} ({v.get('reason', '')})"
                     + (f"; woke {', '.join(ep['woken'])}" if ep["woken"] else "") + ". The steps did not get them used.")

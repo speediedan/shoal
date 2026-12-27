@@ -1514,7 +1514,11 @@ keeps current) runs for the rest of the UTC day; it is also the paid model's fal
 logged (`model-switch`). When the free model's call fails, or its reply is no valid verdict, the same evaluation goes on to
 each `[gpu_watch] free_fallbacks` entry that is known to be free (`gpu_watch.free_models`): a free tier refuses calls for
 hours once its usage limit is reached (measured 2026-12-25 to 27: two gaps of 1.6 and 10.3 h, each after about 100 calls of
-a day, every verdict `unjudged`). A failed call changes nothing for the next evaluation, which starts with `free_model`
+a day, every verdict `unjudged`). The refusal is read from the session's own messages (`matcher.refusal`: `session send`
+reports only `idle`), and the account's free usage limit is a kind of its own (`matcher.Limited`, with the end the provider
+names): it is one limit for all free models, so no other is asked, none is asked again before it ends (`free-limit.json`
+in the watch's state dir; an hour when no end is named, a day at most), the evaluation runs again when it ends, and an
+escalation waits for that verdict when the limit ends within 90 minutes of the last step. Any other failed call changes nothing for the next evaluation, which starts with `free_model`
 again. At most `model_calls_day` (8) calls per set per day, every route tried counting.
 
 A free model does not stay free (`opencode-go/muse-ember-1.1-free` stops being free on 2026-12-15, time of day
@@ -2322,7 +2326,7 @@ operator seat signing for them) is cleared by the recipient's linked reply to `u
 a seat's `ext:` request by one to `user` (`View.acknowledged`). A role's request whose recipient has since written to
 its sender in a message linked to nothing is most likely answered: it stays open and its recipient is still woken, but it
 does not page the maintainer (`View.answered_unlinked`; not for a request of the maintainer's side, nor for a
-`session-blocked` wait's). `msg` names the open requests such a message leaves unlinked. No new timer, health condition or persistent flag is introduced. A role's `job wait` monitor, on any
+`session-blocked` wait's). `msg` names the open requests that a message leaves open, whether it is linked to nothing or to another message. No new timer, health condition or persistent flag is introduced. A role's `job wait` monitor, on any
 job, also yields at the role's declared rescan deadline, with exit 75 and `RESCAN-DUE`; the job unit
 continues. This frees the session to read retained wakes, revalidate the wait and re-arm the monitor,
 instead of keeping a background task in flight indefinitely. Local and SSH job monitors share this

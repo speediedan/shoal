@@ -558,6 +558,47 @@ class Ladder(Base):
         self.assertIn("limit one", v["reason"])
         self.assertIn("limit two", v["reason"])
 
+    def limited(self, until):
+        self.config(f'[gpu_watch]\nmodel = "{FREE}"\nfree_fallbacks = ["opencode/big-pickle"]\nmodel_calls_day = 20\n')
+        self.replies = [matcher.Limited("the account's free usage limit", until)]
+
+    def test_the_account_s_free_limit_asks_no_fallback_and_is_asked_again_when_it_ends(self):
+        end = L2 + 40 * 60
+        self.limited(end)
+        self.tick(L2)
+        self.assertEqual([c[0] for c in self.model_calls], [FREE], "the limit is one for the account")
+        v = self.rec()["last_verdict"]
+        self.assertEqual((v["verdict"], v["until"]), ("unjudged", end + 60))
+        self.tick(L2 + esc_after() + 60)
+        self.assertEqual(len(self.model_calls), 1)
+        self.assertEqual([m for m in self.msgs("user") if m["kind"] == "request"], [], "no escalation before the model's say")
+        self.tick(end + 120)
+        self.assertEqual(([c[0] for c in self.model_calls], self.rec()["last_verdict"]["verdict"]), ([FREE, FREE], "none"))
+
+    def test_new_facts_under_the_free_limit_ask_no_model(self):
+        self.limited(L2 + 40 * 60)
+        self.tick(L2)
+        self.by_role("train", L2 + 60)
+        self.set_rec(episode=dict(self.ep(), model_fp="other"))
+        self.tick(L2 + 600)
+        self.assertEqual(len(self.model_calls), 1)
+        self.assertIn("free usage limit holds until", self.rec()["last_verdict"]["reason"])
+        self.assertEqual(self.rec()["day"]["model_calls"], 1)
+
+    def test_a_long_free_limit_escalates_as_before(self):
+        self.limited(L2 + 6 * 3600)
+        self.tick(L2)
+        self.tick(L2 + esc_after() + 60)
+        self.assertEqual(len([m for m in self.msgs("user") if m["kind"] == "request"]), 1)
+
+    def test_a_free_limit_with_no_end_holds_an_hour(self):
+        os.makedirs(gw.state_dir(), exist_ok=True)
+        gw.hold_free(0.0, NOW)
+        self.assertEqual(gw.free_limit_until(NOW), NOW + 3600)
+        self.assertEqual(gw.free_limit_until(NOW + 3601), 0.0)
+        gw.hold_free(NOW + 90 * 86400, NOW)
+        self.assertEqual(gw.free_limit_until(NOW), NOW + 86400)
+
     def test_the_fallbacks_stop_at_the_daily_cap(self):
         self.config(f'[gpu_watch]\nmodel = "{FREE}"\nfree_fallbacks = ["opencode/big-pickle"]\nmodel_calls_day = 1\n')
         self.replies = [matcher.Unavailable("limit")]
@@ -921,12 +962,70 @@ class ModelHost(Base):
         self.assertIsInstance(self.call('{"error": "busy", "transient": true}', rc=1)[0], matcher.Transient)
         self.assertIsInstance(self.call("", route=None)[0], matcher.Unavailable)
 
+    def test_a_free_limit_keeps_its_end_across_hosts(self):
+        got = self.call('{"error": "m: HTTP 429", "transient": false, "limited": true, "until": 123.0}', rc=1)[0]
+        self.assertIsInstance(got, matcher.Limited)
+        self.assertEqual(got.until, 123.0)
+
+        def refuse(m, p, w, t, usage=None):
+            raise matcher.Limited("m: HTTP 429", 123.0)
+        out = io.StringIO()
+        with mock.patch.object(matcher, "call_opencode", refuse), mock.patch.object(sys, "stdin", io.StringIO("Q")), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(gw.cmd_ask(gw_args("ask", "--model", "m")), 1)
+        d = json.loads(out.getvalue())
+        self.assertEqual((d["limited"], d["until"], d["transient"]), (True, 123.0, False))
+
     def test_ask_prints_one_json_line(self):
         out = io.StringIO()
         with mock.patch.object(matcher, "call_opencode", lambda m, p, w, t, usage=None: usage.update(cost=0) or f"{m}:{p}"), \
                 mock.patch.object(sys, "stdin", io.StringIO("Q")), contextlib.redirect_stdout(out):
             self.assertEqual(gw.cmd_ask(gw_args("ask", "--model", "m")), 0)
         self.assertEqual(json.loads(out.getvalue()), {"text": "m:Q", "usage": {"cost": 0}})
+
+
+class Refusal(unittest.TestCase):
+    """matcher.call_opencode when the server took the prompt and the provider refused it: `session send` says only `idle`."""
+    ERR = {"type": "provider.go-active", "message": "OpenCode Go is active. Switch to an OpenCode Go model.", "status": 429,
+           "response": {"body": '{"error":{"type":"FreeLimitGoActiveError","message":"Free usage limit reached."}}'},
+           "retryAfterMs": 3911000}
+
+    def call(self, messages, sent='{"status": "ok", "sessionStatus": {"type": "idle"}, "lastAssistantMessage": null}'):
+        import backends
+        self.order = []
+
+        def run(argv, **k):
+            return subprocess.CompletedProcess(argv, 0, '{"sessionId": "ses_1"}' if argv[2] == "create" else sent, "")
+
+        def api(method, path, body=None, directory="", timeout=30):
+            self.order.append((method, path))
+            return (200, {"data": messages}) if method == "GET" else (204, None)
+        with mock.patch.object(matcher.subprocess, "run", run), mock.patch.object(backends, "openchamber_api", api):
+            try:
+                return matcher.call_opencode("opencode/x-free", "{}", str(T / "work"), 30)
+            except RuntimeError as exc:
+                return exc
+
+    def test_the_free_limit_is_named_with_its_end(self):
+        t = time.time()
+        got = self.call([{"type": "assistant", "time": {"created": 5}, "error": self.ERR}, {"type": "user"}])
+        self.assertIsInstance(got, matcher.Limited)
+        self.assertAlmostEqual(got.until, t + 3911, delta=30)
+        self.assertIn("HTTP 429 the account's free usage limit, until ", str(got))
+        self.assertEqual([m for m, _ in self.order], ["GET", "DELETE"], "read before the session is deleted")
+
+    def test_another_refusal_is_said_in_its_words_and_the_newest_counts(self):
+        old = {"type": "assistant", "time": {"created": 1}, "error": self.ERR}
+        got = self.call([old, {"type": "assistant", "time": {"created": 9}, "error": {"status": 401, "message": "no key"}}])
+        self.assertNotIsInstance(got, matcher.Limited)
+        self.assertIn("HTTP 401 no key", str(got))
+
+    def test_with_no_error_to_read_it_stays_no_reply(self):
+        self.assertIn("no reply", str(self.call([{"type": "user"}])))
+
+    def test_a_reply_asks_the_server_for_nothing_more(self):
+        self.assertEqual(self.call([], '{"status": "ok", "lastAssistantMessage": {"text": "hi"}}'), "hi")
+        self.assertEqual([m for m, _ in self.order], ["DELETE"])
 
 
 class NoWake(Base):

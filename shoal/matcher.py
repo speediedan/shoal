@@ -86,6 +86,14 @@ class Unavailable(RuntimeError):
     """The model cannot serve this route (rotated out, free tier refused, no funds, auth)."""
 
 
+class Limited(Unavailable):
+    """The account's free usage limit: every free model refuses until `until` (epoch; 0: the refusal gave no time)."""
+
+    def __init__(self, text: str, until: float = 0.0):
+        super().__init__(text)
+        self.until = until
+
+
 class Transient(RuntimeError):
     """A timeout or an unclassified failure: skip this run, keep the model."""
 
@@ -159,6 +167,35 @@ def _classify(text: str) -> type[RuntimeError]:
     return Unavailable
 
 
+def refusal(sid: str, workdir: str) -> dict:
+    """The error of a session's newest failed assistant message, {} when there is none or the server does not answer.
+    `session send --last-assistant` leaves such a message out: a refused call read `no reply ({"type": "idle"})`
+    (measured 2026-12-27: that was the free tier's usage limit, HTTP 429, with the time it ends)."""
+    try:
+        from backends import openchamber_api
+        code, body = openchamber_api("GET", f"/api/session/{sid}/message", directory=workdir)
+        msgs = body.get("data") if isinstance(body, dict) else body
+        if code != 200 or not isinstance(msgs, list):
+            return {}
+        failed = [m for m in msgs if isinstance(m, dict) and m.get("type") == "assistant" and isinstance(m.get("error"), dict)]
+        return max(failed, key=lambda m: (m.get("time") or {}).get("created") or 0)["error"] if failed else {}
+    except Exception:  # noqa: BLE001 - the reason of a failed call never fails another way
+        return {}
+
+
+def refused(model: str, err: dict, now: float | None = None) -> RuntimeError:
+    """The exception for a refusal(): Limited for the account's free usage limit, else as _classify reads it."""
+    body = json.dumps(err.get("response") or "")
+    text = f"{model}: HTTP {err.get('status') or '?'} {str(err.get('message') or err.get('type') or '')[:120]}"
+    if re.search(r"Free(Usage)?Limit|free usage limit", body + str(err.get("message")), re.I):
+        wait = err.get("retryAfterMs")
+        now = time.time() if now is None else now
+        until = now + wait / 1000 if isinstance(wait, (int, float)) and wait > 0 else 0.0
+        return Limited(f"{model}: HTTP {err.get('status') or 429} the account's free usage limit"
+                       + (time.strftime(", until %H:%MZ", time.gmtime(until)) if until else ""), until)
+    return _classify(text)(text)
+
+
 def openchamber_bin() -> str:
     # systemd timer units carry a bare PATH: search the configured tool PATH too
     import config
@@ -210,6 +247,11 @@ def call_opencode(model: str, prompt: str, workdir: str, timeout: float, usage: 
         r = run([oc, "session", "send", "--session", sid, "--dir", workdir, "--model", model, "--wait",
                  "--timeout", str(max(30, int(timeout))), "--last-assistant", "--json", "--prompt", message],
                 timeout + 30)
+        try:
+            replied = bool((json.loads(r.stdout).get("lastAssistantMessage") or {}).get("text"))
+        except (ValueError, AttributeError):
+            replied = False
+        err = {} if replied else refusal(sid, workdir)  # read before the session goes
     finally:
         delete_session(sid, workdir)
     try:
@@ -223,6 +265,8 @@ def call_opencode(model: str, prompt: str, workdir: str, timeout: float, usage: 
             if last.get(k) is not None:
                 usage[k] = last[k]
     text = last.get("text") or ""
+    if not text and err:
+        raise refused(model, err)
     if d.get("status") != "ok" or not text:
         why = json.dumps(last.get("error") or d.get("error") or d.get("sessionStatus") or d)[:200]
         raise _classify(why)(f"{model}: no reply ({why})")
