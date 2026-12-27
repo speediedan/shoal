@@ -1104,6 +1104,93 @@ def cmd_state(a) -> int:
     return 0
 
 
+def own_ended(sid: str, window_s: float, now: float | None = None) -> list[dict]:
+    """[{unit, slug, name, log, started_utc, end, rc}] of the shoal's jobs this host started and ran itself that left an exit
+    code in the last `window_s`: what `job ended` prints for another host. A job placed on another host is in that
+    host's ~/shoal-jobs and is read from its record here (remote_ends)."""
+    now = time.time() if now is None else now
+    sdir, prefix, out = paths(sid, "x")["sdir"], unit_name(sid, "", "").rstrip("-") + "-", []
+    try:
+        with os.scandir(sdir) as entries:
+            ended = [(e.name[:-len(".rc")], e.stat().st_mtime) for e in entries
+                     if e.name.startswith(prefix) and e.name.endswith(".rc")]
+    except OSError:
+        return []
+    for unit, end in ended:
+        if now - end > window_s or job_host(sid, unit):
+            continue
+        try:
+            with open(os.path.join(sdir, f"{unit}.json")) as fh:
+                m = json.load(fh)
+            with open(os.path.join(sdir, f"{unit}.rc")) as fh:
+                rc = fh.read(16).strip()
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict) and m.get("slug"):
+            out.append({"unit": unit, "end": end, "rc": rc,
+                        **{k: str(m.get(k) or "") for k in ("slug", "name", "log", "started_utc")}})
+    return sorted(out, key=lambda x: x["end"])
+
+
+def cmd_ended(a) -> int:
+    print(json.dumps(own_ended(a.sid, a.hours * 3600)))
+    return 0
+
+
+FAR_ENDED_FAIL_S = 600.0  # a host that did not answer is not asked again for this long
+
+
+def far_ended(sid: str, window_s: float, ttl_s: float = REMOTE_STATE_TTL_S, timeout: float = 20) -> list[dict]:
+    """own_ended of every other pool host, each with its `host`: the jobs a role started there by ssh to that host's own
+    `shoal job run`, which leave no record here. The answer is kept in the shoal's state dir for `ttl_s`, for all
+    readers on this host (every role has a watcher), and one of them asks while the others read the last answer. A host
+    that does not answer, or whose shoal does not know `job ended`, keeps its last answer."""
+    import fcntl
+    import pool_cli
+    import routes
+    out = []
+    for host in pool_cli.pool_names():
+        r = routes.route(host)
+        if host == config.server() or r is None:
+            continue
+        path = os.path.join(paths(sid, "x")["sdir"], f"far-ended-{host}")
+
+        def kept() -> dict:
+            try:
+                with open(path) as fh:
+                    d = json.load(fh)
+                return d if isinstance(d, dict) else {}
+            except (OSError, ValueError):
+                return {}
+
+        def fresh(d: dict) -> bool:
+            return 0 <= time.time() - float(d.get("asked") or 0) < (ttl_s if d.get("ok") else FAR_ENDED_FAIL_S)
+
+        d = kept()
+        if not fresh(d):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(f"{path}.lock", "w") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    lock = None  # another reader asks now
+                if lock is not None and not fresh(d := kept()):
+                    try:
+                        p = subprocess.run(routes.ssh_argv(r) + [routes.remote_cmd(
+                            r, "job", "ended", "--shoal", sid, "--hours", f"{window_s / 3600:g}")],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+                        rows = json.loads(p.stdout) if p.returncode == 0 else None
+                    except (OSError, subprocess.TimeoutExpired, ValueError):
+                        rows = None
+                    ok = isinstance(rows, list)
+                    d = {"asked": time.time(), "ok": ok, "rows": rows if ok else d.get("rows") or []}
+                    with open(f"{path}.tmp", "w") as fh:
+                        json.dump(d, fh)
+                    os.replace(f"{path}.tmp", path)
+        out += [dict(x, host=host) for x in d.get("rows") or [] if isinstance(x, dict) and x.get("unit")]
+    return out
+
+
 def unit_state(unit: str) -> dict[str, str]:
     r = _systemctl("show", f"{unit}.service", "-p", "LoadState,ActiveState,SubState,Result,ExecMainStatus,ControlGroup")
     d = {}
@@ -2540,6 +2627,12 @@ def add_parsers(sub) -> None:
     config.add_id_arg(q, required=True)
     q.add_argument("--unit", required=True)
     q.set_defaults(func=cmd_state)
+
+    q = jsub.add_parser("ended", help="the shoal's jobs of this host that left an exit code lately, as JSON (read by the "
+                                      "watchers of another host's roles)")
+    config.add_id_arg(q, required=True)
+    q.add_argument("--hours", type=float, default=6.0)
+    q.set_defaults(func=cmd_ended)
 
     q = jsub.add_parser("stop", help="stop a job unit")
     config.add_id_arg(q, required=True)

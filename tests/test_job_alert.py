@@ -486,6 +486,10 @@ class OwnJobEndWakes(Base):
         p = mock.patch.object(jobs, "remote_ends", side_effect=ends)
         p.start()
         self.addCleanup(p.stop)
+        self.far = []
+        p = mock.patch.object(jobs, "far_ended", side_effect=lambda sid, window_s, **kw: [dict(x) for x in self.far])
+        p.start()
+        self.addCleanup(p.stop)
 
     def wakes(self, target="job:other", **kw):
         return ledger_watch.own_job_end_wakes(self.View(**kw), SLUG, target, now=self.now)
@@ -584,6 +588,88 @@ class OwnJobEndWakes(Base):
         self.away[UNIT] = (1766000000.0 - 86400 * 365, "1")
         self.assertEqual(self.wakes(), [])
         self.assertEqual(ledger_watch._REMOTE_OVER, set())
+
+
+    def test_a_job_the_role_started_on_another_host_by_its_own_job_run_counts_without_a_record_here(self):
+        self.now = time.time()
+        row = {"unit": UNIT, "slug": SLUG, "name": NAME, "log": "/far.log", "started_utc": "2026-12-17T11:04:48Z",
+               "end": self.now - 600, "rc": "1", "host": "farhost"}
+        self.far = [row, dict(row, unit=f"{UNIT}-x", slug=f"{SLUG}-data"), dict(row, unit=f"{UNIT}-ok", rc="0", end=self.now - 550),
+                    dict(row, unit=f"{UNIT}-new", end=self.now - 60), dict(row, unit=f"{UNIT}-old", end=self.now - 7 * 3600)]
+        (key, text), = self.wakes()
+        self.assertEqual(key, f"jobfail:{UNIT}@2026-12-17T11:04:48Z")
+        self.assertIn("JOB-FAILED job:chain (exit 1", text)
+        self.assertIn(" on farhost; log /far.log", text)
+        self.assertEqual(self.wakes(target=f"job:{NAME}"), [], "the wait's own job is the wait's news")
+        self.assertEqual(self.wakes(events=self.wrote(self.now - 300)), [])
+        self.assertEqual([k[:7] for k, _ in self.wakes(peers=("wsl",))], ["jobfail"], "a good end waits its longer grace")
+        self.far = [dict(row, end=self.now - 150)]
+        self.assertIn(" on farhost; log", self.notes()[0][2])
+
+
+class FarEnded(Base):
+    """jobs.own_ended (`job ended`, on the host that ran the jobs) and jobs.far_ended, its reader on the others."""
+
+    def record(self, name, rc="1", ago=60, slug=SLUG, sid=SID, **meta):
+        unit = jobs.unit_name(sid, slug, name)
+        p = jobs.paths(sid, unit)
+        os.makedirs(p["sdir"], exist_ok=True)
+        Path(p["meta"]).write_text(json.dumps({"unit": unit, "slug": slug, "name": name, "log": "/x.log",
+                                               "started_utc": "2026-12-17T11:04:48Z", **meta}))
+        if rc is not None:
+            Path(p["rc"]).write_text(f"{rc}\n")
+            os.utime(p["rc"], (time.time() - ago, time.time() - ago))
+        return unit
+
+    def test_own_ended_lists_what_ended_here_lately(self):
+        a, b = self.record("a", ago=90), self.record("b", rc="0", slug="other")
+        self.record("running", rc=None)
+        self.record("old", ago=7200)
+        self.record("away", host="farhost")
+        got = jobs.own_ended(SID, 3600)
+        self.assertEqual([(x["unit"], x["slug"], x["rc"]) for x in got], [(a, SLUG, "1"), (b, "other", "0")])
+        self.assertEqual(got[0]["log"], "/x.log")
+        self.assertEqual(jobs.own_ended("nosuch", 3600), [])
+
+    def far(self, answers):
+        """far_ended with each ssh call answered by the next of `answers` (a list: rows; else that exit code)."""
+        def run(argv, **kw):
+            self.calls.append(argv[-1])
+            x = answers.pop(0)
+            return subprocess.CompletedProcess(argv, x if isinstance(x, int) else 0, "" if isinstance(x, int) else json.dumps(x), "")
+        with mock.patch("pool_cli.pool_names", return_value=["farhost", jobs.config.server(), "noroute"]), \
+                mock.patch("routes.route", side_effect=lambda h: {"ssh": h} if h != "noroute" else None), \
+                mock.patch("routes.ssh_argv", side_effect=lambda r: ["ssh", r["ssh"]]), \
+                mock.patch.object(jobs.subprocess, "run", side_effect=run):
+            return jobs.far_ended(SID, 3600)
+
+    def later(self, s):
+        path = os.path.join(jobs.paths(SID, "x")["sdir"], "far-ended-farhost")
+        d = json.loads(Path(path).read_text())
+        Path(path).write_text(json.dumps(dict(d, asked=d["asked"] - s)))
+
+    def test_one_question_a_minute_for_all_readers_and_a_silent_host_is_left_alone(self):
+        self.calls = []
+        row = {"unit": "u", "slug": SLUG, "end": 1.0, "rc": "1"}
+        self.assertEqual(self.far([[row]]), [dict(row, host="farhost")])
+        self.assertIn("job ended", self.calls[0])
+        self.assertEqual(self.far([]), [dict(row, host="farhost")])
+        self.later(61)
+        self.assertEqual(self.far([2]), [dict(row, host="farhost")], "no answer: the last one stands")
+        self.later(300)
+        self.far([])
+        self.assertEqual(len(self.calls), 2)
+        self.later(301)
+        self.assertEqual(self.far([[]]), [])
+
+    def test_while_another_reader_asks_the_last_answer_is_used(self):
+        import fcntl
+        self.calls = []
+        self.far([[{"unit": "u"}]])
+        self.later(61)
+        with open(os.path.join(jobs.paths(SID, "x")["sdir"], "far-ended-farhost.lock"), "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self.assertEqual([x["unit"] for x in self.far([])], ["u"])
 
 
 class RemoteEnds(unittest.TestCase):

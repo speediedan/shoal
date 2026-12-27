@@ -192,9 +192,10 @@ _REMOTE_OVER: set[str] = set()  # runs (`unit@started`) on another host seen end
 
 def _own_jobs_ended(sid: str, slug: str, waited: str, now: float,
                     grace_s: float = OWN_END_GRACE_S) -> list[tuple[float, str, str, dict]]:
-    """[(end, unit, rc, meta)] of the role's own jobs, here and on the hosts their records here name, that ended between
-    `grace_s` and OWN_END_WINDOW_S ago, oldest first, without the `waited` one. A host is read only while one of
-    the role's recent jobs there is not known to have ended (one ssh read a minute for all of them)."""
+    """[(end, unit, rc, meta)] of the role's own jobs that ended between `grace_s` and OWN_END_WINDOW_S ago, oldest first,
+    without the `waited` one: here, on the hosts their records here name (one ssh read a minute for all of them, only
+    while one is not known to have ended), and those the role started on another pool host by ssh to that host's own `job
+    run`, which have no record here (jobs.far_ended: one read a minute for all roles; their meta has a `far` host)."""
     import json as _json
     import jobs
     prefix = jobs.unit_name(sid, slug, "")
@@ -246,6 +247,10 @@ def _own_jobs_ended(sid: str, slug: str, waited: str, now: float,
                 out.append((end, unit, rc, meta))
             elif now - end > OWN_END_WINDOW_S:
                 _REMOTE_OVER.add(f"{unit}@{started}")
+    for x in jobs.far_ended(sid, OWN_END_WINDOW_S):
+        end = float(x.get("end") or 0)
+        if x.get("slug") == slug and x["unit"] != waited and recent(end) and utc_at(end) >= str(x.get("started_utc") or ""):
+            out.append((end, x["unit"], str(x.get("rc") or ""), dict(x, far=x["host"])))
     return sorted(out, key=lambda x: x[:2])
 
 
@@ -264,8 +269,7 @@ def own_job_end_wakes(view: View, slug: str, target: str = "", now: float | None
     17: 94 of 155 failed jobs ended while their role slept on something else; 17 of those roles wrote nothing for over
     10 minutes, two for nearly an hour). Measured 2026-12-19: a role ran seven captures on another host and waited on the
     longest; the one a peer was blocked on had ended well, and both slept 30 minutes. The waited job itself is the wait's
-    own matter. A job that was stopped, or killed by the memory guard, leaves no exit code and has its own path; one
-    started on another host by that host's own `shoal job run` has no record here and is not looked at."""
+    own matter. A job that was stopped, or killed by the memory guard, leaves no exit code and has its own path."""
     import jobs
     st = view.role_state(slug) or {}
     if st.get("state") != "waiting" and not view.is_idle(slug):
@@ -287,7 +291,7 @@ def own_job_end_wakes(view: View, slug: str, target: str = "", now: float | None
         ok = int(rc) == 0
         if ok and (not peers or now - end < OWN_OK_GRACE_S):
             continue
-        host = jobs.job_host(sid, unit)
+        host = meta.get("far") or jobs.job_host(sid, unit)
         what = (f"job:{meta.get('name') or unit} (exit {int(rc)}, ended {at}{' on ' + host if host else ''}; "
                 f"log {meta.get('log', '?')}): your {'wait on ' + target if target else 'sleep status'} does not cover it")
         key = f"{unit}@{meta.get('started_utc', '')}"
@@ -319,7 +323,7 @@ def own_job_fail_notes(view: View, slug: str, delivered: set[str] = frozenset(),
         run = f"{unit}@{meta.get('started_utc', '')}"
         if not rc.lstrip("-").isdigit() or int(rc) == 0 or now - end > OWN_FAIL_NOTE_S[1] or f"jobfail:{run}" in delivered:
             continue
-        host = jobs.job_host(sid, unit)
+        host = meta.get("far") or jobs.job_host(sid, unit)
         out.append((run, utc_at(end), f"job:{meta.get('name') or unit} (exit {int(rc)}, ended {utc_at(end)[11:16]}Z"
                                       f"{' on ' + host if host else ''}; log {meta.get('log', '?')})"))
     return out
