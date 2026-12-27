@@ -526,6 +526,44 @@ class Ladder(Base):
         self.assertIn("no route", self.rec()["last_verdict"]["reason"])
         self.assertEqual(self.rec()["day"]["model_calls"], 2)
 
+    def test_a_failed_free_call_goes_to_the_fallbacks_in_order(self):
+        zen, pickle = "opencode/muse-ember-1.1-free", "opencode/big-pickle"
+        self.config(f'[gpu_watch]\nmodel = "{FREE}"\nfree_fallbacks = ["{zen}", "{pickle}"]\nmodel_calls_day = 20\n')
+        self.replies = [matcher.Unavailable("free usage limit"), "no verdict here", NONE]
+        self.tick(L2)
+        self.assertEqual([c[0] for c in self.model_calls], [FREE, zen, pickle])
+        self.assertEqual((self.rec()["last_verdict"]["verdict"], self.rec()["last_verdict"]["model"]), ("none", pickle))
+        self.assertEqual(self.rec()["day"]["model_calls"], 3, "each try counts against the cap")
+        self.assertEqual([m for m in self.msgs("user") if "no longer free" in m["text"]], [], "a failed call replaces nothing")
+
+    def test_a_good_free_call_asks_no_fallback(self):
+        self.config(f'[gpu_watch]\nmodel = "{FREE}"\nfree_fallbacks = ["opencode/big-pickle"]\n')
+        self.tick(L2)
+        self.assertEqual([c[0] for c in self.model_calls], [FREE])
+
+    def test_a_fallback_that_costs_or_is_gone_is_not_called(self):
+        self.pricing["big-pickle"] = False
+        self.config(f'[gpu_watch]\nmodel = "{FREE}"\nfree_fallbacks = ["opencode/big-pickle", "opencode/gone-free", "{FREE}"]\n')
+        self.replies = [matcher.Unavailable("free usage limit")]
+        self.tick(L2)
+        self.assertEqual([c[0] for c in self.model_calls], [FREE])
+        self.assertEqual(self.rec()["last_verdict"]["verdict"], "unjudged")
+
+    def test_all_free_models_failing_is_unjudged_and_names_each(self):
+        self.config(f'[gpu_watch]\nmodel = "{FREE}"\nfree_fallbacks = ["opencode/big-pickle"]\n')
+        self.replies = [matcher.Unavailable("limit one"), matcher.Transient("limit two")]
+        self.tick(L2)
+        v = self.rec()["last_verdict"]
+        self.assertEqual(v["verdict"], "unjudged")
+        self.assertIn("limit one", v["reason"])
+        self.assertIn("limit two", v["reason"])
+
+    def test_the_fallbacks_stop_at_the_daily_cap(self):
+        self.config(f'[gpu_watch]\nmodel = "{FREE}"\nfree_fallbacks = ["opencode/big-pickle"]\nmodel_calls_day = 1\n')
+        self.replies = [matcher.Unavailable("limit")]
+        self.tick(L2)
+        self.assertEqual(len(self.model_calls), 1)
+
     def test_paid_budget_by_cost_switches_to_the_free_model(self):
         self.set_rec(recheck_min=10)
         self.config("[gpu_watch]\npaid_budget_usd_day = 0.5\nrecheck_min = 10\nmodel_calls_day = 20\n")

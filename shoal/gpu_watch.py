@@ -608,6 +608,16 @@ def routes(name: str, rec: dict, cfg: dict) -> list[tuple[str, bool]]:
     return [(cfg["model"], False), ("", True)]
 
 
+def free_models(name: str, spec, cfg: dict) -> list[str]:
+    """The free tier's models in the order to try: the one in use (ensure_free), then each `free_fallbacks` entry that is
+    known to be free now. A free tier refuses a model for hours once its usage limit is reached (measured 2026-12-25 to
+    27: two gaps of 1.6 and 10.3 h, each after about 100 calls of a day, every verdict `unjudged`)."""
+    first = ensure_free(name, spec, cfg)
+    until = dict(cfg.get("free_until") or {})
+    rest = [m for m in cfg.get("free_fallbacks") or [] if m != first and free_check(m, [], until).get("free") is True]
+    return list(dict.fromkeys(([first] if first else []) + rest))
+
+
 def _tokens(t) -> int:
     if isinstance(t, (int, float)):
         return int(t)
@@ -619,20 +629,24 @@ def _tokens(t) -> int:
 def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict) -> tuple[dict | None, str, list]:
     """(verdict, "", calls) or (None, why, calls). Each route tried is one call against the daily cap, and its spend
     (cost and tokens when the reply reports them) is added to today's per-model record. The free tier's model is
-    checked to be still free right before its call (ensure_free)."""
+    checked to be still free right before its call (free_models). A free model that fails, or answers with no valid
+    verdict, hands on to the next `free_fallbacks` entry in the same evaluation."""
     import matcher
     prompt = PROMPT + json.dumps(facts, indent=1, default=str)
     slugs = {r.slug for r in spec.roles}
     errs, calls = [], []
-    for model, free in routes(name, rec, cfg):
+    todo = routes(name, rec, cfg)
+    while todo:
+        model, free = todo.pop(0)
         if rec["day"]["model_calls"] >= cfg["model_calls_day"]:
             errs.append("daily model-call cap reached")
             break
-        if free:
-            model = ensure_free(name, spec, cfg)
-            if not model:
+        if free is True:  # the free tier: its models, each one try ("backup": already checked here)
+            names = free_models(name, spec, cfg)
+            if not names:
                 errs.append("no free model available: the free tier was skipped")
                 continue
+            model, todo = names[0], [(m, "backup") for m in names[1:]] + todo
         rec["day"]["model_calls"] += 1
         usage: dict = {}
         s = _spend(rec, model)
@@ -652,7 +666,11 @@ def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict) -
         try:
             return dict(parse_verdict(text, slugs, notify), model=model), "", calls
         except ValueError as exc:
-            return None, f"{model}: invalid reply ({str(exc)[:120]})", calls
+            bad = f"{model}: invalid reply ({str(exc)[:120]})"
+            if not free or not todo:
+                return None, "; ".join(errs + [bad]), calls
+            errs.append(bad)
+            calls[-1]["error"] = "invalid reply"
     return None, "no route: " + "; ".join(errs), calls
 
 

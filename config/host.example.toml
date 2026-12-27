@@ -181,7 +181,8 @@
 # model = "opencode-go/muse-spark-1.3-contributor"
 # free_model = "opencode-go/muse-ember-1.1-free"
 # Checked before each free call; a model no longer free is replaced by the first free one in this order (else a
-# listed -free id, else a free row of the Zen pricing table), and the operator is told once. Default: []
+# listed -free id, else a free row of the Zen pricing table), and the operator is told once. Also tried in this order,
+# in the same evaluation, when the free model's call fails (a free tier has a usage limit). Default: []
 # free_fallbacks = ["opencode/<free model>"]
 # The date (YYYY-MM-DD) a free model stops being free: from 00:00Z that day it is replaced as above. Also checked:
 # the id must still be listed by `opencode models`, and an `opencode/` id must be free in the Zen pricing table. This

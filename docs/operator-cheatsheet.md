@@ -511,7 +511,7 @@ shoal standby tick --dry-run                     # what the next check would do:
 
 - `gpu-watch` climbs a ladder while this host's GPUs stay idle, held by a lease or not: at `--idle-min` (10) the
   facts and a factual mail to the role holding an idle GPU or owning a reservation waiting elsewhere that these fit;
-  at `--model-min` (20) one model evaluation (paid model within `[gpu_watch] paid_budget_*`, then `free_model`) that
+  at `--model-min` (20) one model evaluation (paid model within `[gpu_watch] paid_budget_*`, then `free_model`, then each `free_fallbacks` entry if that call fails) that
   may mail one role or the `--notify` lead, skipped when a request waiting here will take the idle GPUs soon, and
   repeated only when a lane state or a GPU holder changes (or after `--recheck-min`); a wake only when that evaluation found runnable work and the mailed role
   did nothing for `--wake-grace-min` (30); then one `GPU-WATCH ESCALATE:` request to you (also when no model
