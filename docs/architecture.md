@@ -1069,7 +1069,12 @@ the role since then ends the matter, and an end older than 6 hours is history). 
 `JOB-ENDED` wake after 10 minutes, and only while a peer's wait names the role (`View.wait_holders`): the peer may be
 waiting for that result, and with nobody waiting the role may sleep until its last job on purpose. A job on another host
 counts when its record is here (`job run --on`, or `--place`): `jobs.remote_ends` reads the ends of all the role's jobs on
-a host in one ssh call a minute, only while one of them, started in the last 3 days, is not known to have ended. A
+a host in one ssh call a minute, only while one of them, started in the last 3 days, is not known to have ended. A job
+the role started there by ssh to that host's own `shoal job run` has no record here: `jobs.far_ended` asks each other
+pool host for the shoal's ended jobs (`shoal job ended --shoal <id>`), once a minute for all the watchers of a host, which
+share the answer in `<state dir>/jobs/far-ended-<host>`; a host that does not answer is asked again after 10 minutes.
+Measured 2026-12-25 to 27: 200 such jobs of roles that live on the other host, 19 of them failed; in 5 cases the role
+slept on for 7 to 20 minutes, and 8 more ended in a running turn over 5 minutes before its next write. A
 stopped or guard-killed job leaves no exit code and keeps its own path. Measured 2026-12-13 to 17: 94 of 155 failed jobs
 ended while their role slept on something else; 17 of those roles wrote nothing for over 10 minutes, two for nearly an
 hour. Measured 2026-12-19: a capture on another host that a peer was blocked on had ended well, and both roles slept 30
