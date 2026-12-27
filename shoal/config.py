@@ -835,8 +835,8 @@ def gpu_watch() -> dict:
     """`[gpu_watch]` in the host config (`shoal gpu-watch`, gpu_watch.py). `model`: the paid model its L2 evaluation
     uses until today's paid budget is spent (`paid_budget_usd_day` when the route reports cost, else
     `paid_budget_calls_day` calls), then `free_model` for the rest of the UTC day (and as the paid model's fallback). Before each free call the model
-    is checked to be still free (matcher.free_replacement); `free_fallbacks` is the order a replacement is picked in,
-    and `free_until` maps a model id to the date (YYYY-MM-DD) its free period ends (not free from 00:00Z that day).
+    is checked to be still free (matcher.free_replacement); `free_fallbacks` is the order a replacement is picked in
+    and the models tried next, in the same evaluation, when the free model's call fails; `free_until` maps a model id to the date (YYYY-MM-DD) its free period ends (not free from 00:00Z that day).
     Caps per armed set per UTC day: `model_calls_day`, `role_msgs_day`, `wakes_day`. Ladder defaults (an armed set
     may override them): `model_min`, `wake_grace_min`, `escalate_grace_min`, `recheck_min`. `plan_soon_min`: a
     request waiting on this host for the idle GPUs that starts (or has waited) within this long makes them spoken for,

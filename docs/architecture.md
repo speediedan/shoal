@@ -1506,7 +1506,11 @@ route reports them. `[gpu_watch] model` (default `opencode-go/muse-spark-1.3-con
 today's paid budget for the set is spent: `paid_budget_usd_day` (0.50) when the route reports cost, else
 `paid_budget_calls_day` (10) calls. Then `free_model` (default `opencode-go/muse-ember-1.1-free`, which the operator
 keeps current) runs for the rest of the UTC day; it is also the paid model's fallback on a failed call. Each switch is
-logged (`model-switch`). At most `model_calls_day` (8) calls per set per day, every route tried counting.
+logged (`model-switch`). When the free model's call fails, or its reply is no valid verdict, the same evaluation goes on to
+each `[gpu_watch] free_fallbacks` entry that is known to be free (`gpu_watch.free_models`): a free tier refuses calls for
+hours once its usage limit is reached (measured 2026-12-25 to 27: two gaps of 1.6 and 10.3 h, each after about 100 calls of
+a day, every verdict `unjudged`). A failed call changes nothing for the next evaluation, which starts with `free_model`
+again. At most `model_calls_day` (8) calls per set per day, every route tried counting.
 
 A free model does not stay free (`opencode-go/muse-ember-1.1-free` stops being free on 2026-12-15, time of day
 unknown, and may stay listed). So before each call on the free tier the model is checked by `matcher.free_replacement`
