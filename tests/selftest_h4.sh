@@ -79,6 +79,7 @@ python3 "$TESTD/test_pool_metrics.py" || fail "pool imbalance over compatible de
 python3 "$TESTD/test_resume_missing_cwd.py" || fail "resume restores a missing session directory"
 python3 "$TESTD/test_claude_daemon.py" || fail "the durable Claude daemon service (tests/test_claude_daemon.py)"
 python3 "$TESTD/test_ask_answers.py" || fail "answers name their asks by id and reach a role at an open question (tests/test_ask_answers.py)"
+python3 "$TESTD/test_done_part.py" || fail "a done of one role's share leaves the item open for the others (tests/test_done_part.py)"
 python3 "$TESTD/test_held_asks.py" || fail "an ask the maintainer deferred is held, never raised, and still shown (tests/test_held_asks.py)"
 python3 "$TESTD/test_question_attached.py" || fail "a client left at an open question while offline: shoal detach, the seats paged (tests/test_question_attached.py)"
 python3 "$TESTD/test_question_held.py" || fail "a question only the agents row shows: the answer goes through it, a long hold offline is paged (tests/test_question_held.py)"
@@ -303,21 +304,24 @@ import providers; print(providers.resolve('lease:gpu', 'tl', 'x')[0])")
 [ "$PV_GPU" = True ] || fail "GPU_LEASE_CMD fallback not honoured :: $PV_GPU"
 
 echo "== 6c pool placement: job run --place over two fake hosts (probe over an ssh stub, dry-run, live, transfer)"
-python3 "$TESTD/test_pool.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_pool.py"; fail "pool planner unit tests (tests/test_pool.py)"; }
-python3 "$TESTD/test_job_memory.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_memory.py"; fail "job memory ceilings (tests/test_job_memory.py)"; }
+# unit <file> <what>: one run, its output shown only when it fails. A second run to show the output could pass and hide the
+# cause (2026-12-28), and a line printed after the last OK (a warning at exit) is no failure
+unit() { python3 "$TESTD/$1" > "$S/$1.log" 2>&1 && grep -qx OK "$S/$1.log" || { cat "$S/$1.log"; fail "$2"; }; }
+unit test_pool.py "pool planner unit tests (tests/test_pool.py)"
+unit test_job_memory.py "job memory ceilings (tests/test_job_memory.py)"
 python3 "$TESTD/test_host_memory.py" || fail "the host out of memory: the job that fills it is stopped, no other, and health says the rest (tests/test_host_memory.py)"
-python3 "$TESTD/test_psi_guard.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_psi_guard.py"; fail "the jobs-slice memory guard stops the thrashing job (tests/test_psi_guard.py)"; }
-python3 "$TESTD/test_gpu_watch.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_gpu_watch.py"; fail "the opt-in idle-GPU watch: tiers, backoff, caps, no wakes by default (tests/test_gpu_watch.py)"; }
-python3 "$TESTD/test_standby.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_standby.py"; fail "the standby operator seat: one takeover for a real outage, none for a short, flapping or own one (tests/test_standby.py)"; }
-python3 "$TESTD/test_job_host_paths.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_host_paths.py"; fail "a job's status files on its own host (tests/test_job_host_paths.py)"; }
-python3 "$TESTD/test_job_account.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_account.py"; fail "a job runs on its role's account (tests/test_job_account.py)"; }
-python3 "$TESTD/test_job_status.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_status.py"; fail "job status lists running and recent jobs (tests/test_job_status.py)"; }
-python3 "$TESTD/test_job_alert.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_job_alert.py"; fail "job alerts: scanner, wrapper, JOB-ALERT wait and the watcher's wake (tests/test_job_alert.py)"; }
-python3 "$TESTD/test_job_result_hook.py" 2>&1 | tail -1 | grep -qx OK ||{ python3 "$TESTD/test_job_result_hook.py"; fail "a job unit's result hook survives a reload on every launch path (tests/test_job_result_hook.py)"; }
-python3 "$TESTD/test_priority.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_priority.py"; fail "a priority window refuses GPU and cpu-heavy work outside its program (tests/test_priority.py)"; }
-python3 "$TESTD/test_watch_scope.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_watch_scope.py"; fail "a persistent ledger-watch moves into a scope of its own (tests/test_watch_scope.py)"; }
-python3 "$TESTD/test_agent_rotation.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_agent_rotation.py"; fail "azure agent rotation for research reservations (tests/test_agent_rotation.py)"; }
-python3 "$TESTD/test_pool_reserve.py" 2>&1 | tail -1 | grep -qx OK || { python3 "$TESTD/test_pool_reserve.py"; fail "all-or-nothing research reservations and job memory pressure (tests/test_pool_reserve.py)"; }
+unit test_psi_guard.py "the jobs-slice memory guard stops the thrashing job (tests/test_psi_guard.py)"
+unit test_gpu_watch.py "the opt-in idle-GPU watch: tiers, backoff, caps, no wakes by default (tests/test_gpu_watch.py)"
+unit test_standby.py "the standby operator seat: one takeover for a real outage, none for a short, flapping or own one (tests/test_standby.py)"
+unit test_job_host_paths.py "a job's status files on its own host (tests/test_job_host_paths.py)"
+unit test_job_account.py "a job runs on its role's account (tests/test_job_account.py)"
+unit test_job_status.py "job status lists running and recent jobs (tests/test_job_status.py)"
+unit test_job_alert.py "job alerts: scanner, wrapper, JOB-ALERT wait and the watcher's wake (tests/test_job_alert.py)"
+unit test_job_result_hook.py "a job unit's result hook survives a reload on every launch path (tests/test_job_result_hook.py)"
+unit test_priority.py "a priority window refuses GPU and cpu-heavy work outside its program (tests/test_priority.py)"
+unit test_watch_scope.py "a persistent ledger-watch moves into a scope of its own (tests/test_watch_scope.py)"
+unit test_agent_rotation.py "azure agent rotation for research reservations (tests/test_agent_rotation.py)"
+unit test_pool_reserve.py "all-or-nothing research reservations and job memory pressure (tests/test_pool_reserve.py)"
 pool_clean() { have_systemd && systemctl --user stop 'shoal-pooltest-*' 2>/dev/null; rm -rf /tmp/pooltest; }
 pool_clean
 PL="$S/pool"; mkdir -p "$PL/home-data" "$PL/far-data" "$PL/far-home" "$PL/bin" "$PL/rc"

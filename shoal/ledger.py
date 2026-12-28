@@ -117,6 +117,16 @@ def _ts(s: str) -> float | None:
 DECLINE_LAPSE_H = {"blocked": 24, "out-of-lane": 72, "*": 168}
 
 
+PART_VERBS = ("review",)  # a done of one of these is the writer's own share: the issue stays open for the others
+
+
+def done_is_part(verb: str, part: bool = False, close: bool = False) -> bool:
+    """Whether a done ends only its writer's share of the item. Measured 2026-12-28: twice in a day a role's done of its
+    `:review` closed the issue for every role, and the lead whose fix it was could not claim it until the maintainer
+    offered it again."""
+    return part or (verb in PART_VERBS and not close)
+
+
 def split_item(item: str) -> tuple[str, str]:
     """'app#600:fix' -> ('app#600', 'fix'); no verb -> ''."""
     item = (item or "").strip()
@@ -712,6 +722,18 @@ class View:
                         o["declined_by"] = sorted(set(o.get("declined_by", []) + [by]))
             elif typ == "done":
                 key = self.key(e.get("item", ""))
+                if e.get("part"):  # the writer's own share: its claim and its offers end, the item stays open for the others
+                    for c in self.claims.get(key, []):
+                        if c.get("_live") and c["by"] == by:
+                            c["_live"] = False
+                            c["done"] = e
+                    for o in self.by_item.get(key, []):
+                        if (o["status"] == "claimed" and o.get("claimed_by") == by) or (o["status"] == "open" and o["to"] == by):
+                            o["status"] = "done"
+                    for t in self._transfers:  # the holder's claim ended: a transfer away from it has nothing to move
+                        if t["status"] == "pending" and t["item"] == key and t["from"] == by:
+                            t.update(status="superseded", by_event=e["id"])
+                    continue
                 self.done[key] = e
                 for t in self._transfers:
                     if t["status"] == "pending" and t["item"] == key:

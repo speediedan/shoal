@@ -34,7 +34,7 @@ from ledger import OFFER_WRITERS, SYSTEM_WRITERS  # noqa: E402
 import config  # noqa: E402
 import msg_text  # noqa: E402
 
-from ledger import (DEFAULT_PRIO, Ledger, LedgerError, View, ensure_clone, ensure_gitattributes, ensure_gitignore, fmt_item,  # noqa: E402
+from ledger import (DEFAULT_PRIO, Ledger, LedgerError, View, done_is_part, ensure_clone, ensure_gitattributes, ensure_gitignore, fmt_item,  # noqa: E402
                     item_key, lint, render_all, render_role, split_item,
                     sync_pull, sync_push, unpushed)
 from roles import DEFAULT_LEDGER, ShoalSpec, find_spec, state_dir  # noqa: E402
@@ -323,17 +323,23 @@ def cmd_done(a) -> int:
     by = _writer(a, spec, "slug", "")
     led.pull()
     key, verb = split_item(a.item)
+    part = done_is_part(verb, a.part, a.close)
     if a.dry_run:
-        print(f"[dry-run] done {key}:{verb} by {by}")
+        print(f"[dry-run] done {key}:{verb} by {by}{' (own share only)' if part else ''}")
         return 0
-    ev = led.append(by, "done", item=key, verb=verb, kind=a.kind or verb, url=a.url, sha=a.sha, note=a.note)
+    ev = led.append(by, "done", item=key, verb=verb, kind=a.kind or verb, url=a.url, sha=a.sha, note=a.note,
+                    part=part or None)
+    if part:
+        print(f"done {fmt_item(ev)} by {by} [{ev['id']}]: your share only, {key} stays open for the others "
+              f"(--close ends it for every role)")
+        return 0
     print(f"done {fmt_item(ev)} by {by} [{ev['id']}] (reconcile verifies against GitHub)")
     still = open_in_digest(spec, key)
     if still:
         # measured 2026-11-17: a done for one slice of an issue that stayed open refused every later slice to every lane
         print(f"NOTE: the board digest ({still}) shows {key} still OPEN. A done closes the item for every lane: if your "
               f"PR only advanced it (one slice of several), the next slice cannot be claimed until the maintainer "
-              f"offers it again; record a slice as progress on your queue instead")
+              f"offers it again; record a slice with --part instead")
     return 0
 
 
@@ -927,6 +933,10 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--url", default="")
     p.add_argument("--sha", default="")
     p.add_argument("--note", default="")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--part", action="store_true", help="your share only: the item stays open for the others (the default "
+                                                       "for `:review`)")
+    g.add_argument("--close", action="store_true", help="a `:review` that ends the item for every role")
     p.set_defaults(func=cmd_done)
 
     p = sub.add_parser("msg", help="message a role, everyone (*), or the user")

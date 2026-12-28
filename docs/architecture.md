@@ -163,6 +163,11 @@ generation holds it.
   `transfer` (`item from to prio req note`) records it. `View.transfers()` reads each one as
   `pending`, `done` (the handoff to the target landed), `failed` (released another way) or
   `superseded` (a later transfer, or `done`).
+- **A `:review` done ends the writer's share only** (`part` in the event; `ledger.done_is_part`): its claim and the offers to
+  it end, the item stays open for the others. `--done-part` (`shoal done --part`) does the same for one slice of any verb,
+  `--done-close` (`done --close`) ends the item with a review. Every other done ends the item for every role, and only an
+  offer from the maintainer opens it again. Measured 2026-12-28: twice in a day a role's finished review closed an issue
+  that another role was to fix, and that role's claim was refused.
 - **Completion is verified against GitHub** by reconcile, never taken from `done` events.
 
 ## 4. The work loop and wakes

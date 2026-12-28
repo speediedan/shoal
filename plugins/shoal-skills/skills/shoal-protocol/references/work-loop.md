@@ -7,7 +7,9 @@ to be acted on at that boundary.
 
 - `--active <item> --next <a,b,c>`: claims the active item and declares your queue version. Fill `next` up to the group's limit
   (`next` prints it), or say why it is shorter with `--reason`.
-- `--done <item> --url <evidence>`: records completion; drop the item from `--next` in the same write.
+- `--done <item> --url <evidence>`: records completion; drop the item from `--next` in the same write. It ends the item for
+  every role, except a `:review`, which ends your share only. `--done-part <item>` ends your share of any item (one slice of
+  several); `--done-close <item>` ends the item with your review.
 - `--pass <item>:<class>[:suggest=<role>]`: declines an item (classes: `ledger.md`).
 - `--wait <sub> --holder <who> --target <kind:ref> [--rescan-min N] [--blocked-on <role>:<item>]`
 - `--idle`: an empty queue, or every next item blocked and, if you fill your own queue, no offer or workable `BOARD` candidate.
