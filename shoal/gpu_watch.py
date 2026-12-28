@@ -23,6 +23,9 @@ The ladder, by how long the set has been idle (each threshold configurable, `[gp
   L3  a WAKE only after a model evaluation: the role the model said has runnable GPU work was mailed, has had
       `wake_grace_min` and written nothing to the ledger since, the GPUs are still idle and it is not mid-turn. At
       most one wake per role per episode and `wakes_day` per set per day; `--no-wake` turns L3 off.
+  LL  `lead_min` (0: off) set and idle that long, with GPUs nobody holds and no queued plan that will take them: the
+      `--notify` lead is woken whatever the model said, again every `recheck_min` while it lasts (LEAD_WAKES_DAY). A role
+      the model named keeps its `wake_grace_min` first.
   L4  still idle `escalate_grace_min` after the wake (or after an L2 verdict other than none, when no wake applies):
       one `GPU-WATCH ESCALATE:` request to the operator, the only message meant to wake them. Once per episode.
 
@@ -58,6 +61,7 @@ FACTS_EVERY_S = 600.0  # after L1, the pool probes and role table are re-read at
 UNIT = "shoal-gpu-watch"
 ON_CALENDAR = "*:0/2"
 VERDICTS = ("none", "nudge", "wake", "ask_lead")
+LEAD_WAKES_DAY = 6  # LL wakes per armed set per UTC day
 UNJUDGED = "unjudged"  # no model answered (no route, an invalid reply, the daily cap): unknown, never a `none`
 PREFIX = "GPU-IDLE:"
 NOTE = "GPU-WATCH:"
@@ -82,6 +86,11 @@ Reply with one JSON object only, no prose:
  "reason": "<one line>", "message": "<the message to send, at most 300 characters, empty for none>"}
 
 Facts:
+"""
+# Measured 2026-12-28: a lead's list said that an empty card is no fault, and some fifty evaluations of a day answered `none`
+# while four GPUs stood idle.
+LIST_RULE = """A remark in `ready_work` that idle GPUs are fine or belong to someone else is no reason for `none`: when no
+entry there fits an idle GPU that nobody holds and no plan will take, choose `ask_lead` and ask for one.
 """
 
 
@@ -668,7 +677,8 @@ def ask_model(name: str, spec, facts: dict, notify: str, rec: dict, cfg: dict,
     limit: then no free model is asked until it ends (hold_free)."""
     import matcher
     now = time.time() if now is None else now
-    prompt = PROMPT + json.dumps(facts, indent=1, default=str)
+    rules = PROMPT.replace("Reply with one JSON", LIST_RULE + "Reply with one JSON") if notify and facts.get("ready_work") else PROMPT
+    prompt = rules + json.dumps(facts, indent=1, default=str)
     slugs = {r.slug for r in spec.roles}
     errs, calls = [], []
     todo = routes(name, rec, cfg)
@@ -1087,6 +1097,30 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
             out(f"{name}: idle since {ep['since']}; facts unchanged since the last verdict "
                 f"({(ep.get('verdict') or {}).get('verdict')}): no model call")
 
+        # LL: nobody holds them and nothing is queued: the lead hears of it, whatever the model said
+        lead_min = float(rec.get("lead_min", cfg["lead_min"])) * 60
+        free = [g["name"] or g["uuid"] for g in gpus.values() if not g["holder"]]
+        v = ep.get("verdict") or {}
+        named = v.get("verdict") in ("nudge", "wake") and ep["acted_ts"] \
+            and now - ep["acted_ts"] < float(rec.get("wake_grace_min", cfg["wake_grace_min"])) * 60
+        if rec.get("notify") and lead_min > 0 and idle_for >= lead_min and free and not cover and not named \
+                and now - ep.get("lead_ts", 0) >= recheck:
+            lead = rec["notify"]
+            if rec.get("no_wake") or rec["day"].get("lead_wakes", 0) >= LEAD_WAKES_DAY:
+                out(f"{name}: LL {lead} is not woken ({'--no-wake' if rec.get('no_wake') else 'daily cap reached'})")
+            elif role_mid_turn(spec, lead):
+                out(f"{name}: LL {lead} is mid-turn: the wake waits")
+            elif dry:
+                out(f"{name}: [dry-run] LL would wake {lead}")
+            else:
+                how = wake_role(spec, lead, f"{PREFIX} {len(free)} GPU(s) on {host} idle since {ep['since']} ({', '.join(free)}); "
+                                            "nobody holds them and nothing is queued for them. Order or start a load that fits"
+                                            + (f", and put it on {rec['work_list']}" if rec.get("work_list") else ""))
+                ep["lead_ts"] = now
+                rec["day"]["lead_wakes"] = rec["day"].get("lead_wakes", 0) + 1
+                record("LL-lead", target=lead, how=how, verdict=v.get("verdict", ""))
+                out(f"{name}: LL woke {lead} ({how})")
+
     # L3: a wake, only after a model evaluation named a role with runnable GPU work
     w = ep.get("wake")
     grace = float(rec.get("wake_grace_min", cfg["wake_grace_min"])) * 60
@@ -1124,12 +1158,14 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
             record("L3-skip", target=slug, why=w["closed"])
 
     # L4: one escalation to the operator when the model-driven intervention did not get the GPUs busy
-    if not ep["escalated"] and (ep.get("verdict") or {}).get("verdict") != "none":
+    if not ep["escalated"] and ((ep.get("verdict") or {}).get("verdict") != "none" or ep.get("lead_ts")):
         base = None
         if ep["woken"]:
             base = max(ep["woken"].values())
         elif ep["acted_ts"] and not (w and not w["closed"]):
             base = ep["acted_ts"]
+        if ep.get("lead_ts") and not (w and not w["closed"]):
+            base = max(base or 0, ep["lead_ts"])
         v = ep.get("verdict") or {}
         until = float(v.get("until") or 0)
         if now < until <= (ep["acted_ts"] or now) + LIMIT_ESCALATE_S and not ep["woken"]:
@@ -1137,7 +1173,8 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
         if base is not None and now - base >= esc_grace:
             line = (f"{len(gpus)} GPU(s) on {host} idle since {ep['since']} ({names}) for shoal {rec['sid']}; "
                     f"last verdict {v.get('verdict')} ({v.get('reason', '')})"
-                    + (f"; woke {', '.join(ep['woken'])}" if ep["woken"] else "") + ". The steps did not get them used.")
+                    + (f"; woke {', '.join(ep['woken'])}" if ep["woken"] else "")
+                    + (f"; woke the lead ({rec['notify']})" if ep.get("lead_ts") else "") + ". The steps did not get them used.")
             if dry:
                 out(f"{name}: [dry-run] L4 would escalate: {line}")
             else:
@@ -1245,7 +1282,7 @@ def cmd_on(a) -> int:
         rec["work_list"] = os.path.abspath(os.path.expanduser(a.work_list))
         if not os.path.isfile(rec["work_list"]):
             print(f"note: {rec['work_list']} does not exist yet: the model is told so until it does")
-    for k in ("model_min", "wake_grace_min", "escalate_grace_min", "recheck_min"):
+    for k in ("model_min", "wake_grace_min", "escalate_grace_min", "recheck_min", "lead_min"):
         rec[k] = getattr(a, k) if getattr(a, k) is not None else cfg[k]
     with Locked():
         sets = load_sets()
@@ -1355,6 +1392,8 @@ def add_parser(sub) -> None:
     q.add_argument("--wake-grace-min", type=float, default=None, help="L3: minutes a mailed role has to act")
     q.add_argument("--escalate-grace-min", type=float, default=None, help="L4: minutes after the wake or verdict")
     q.add_argument("--recheck-min", type=float, default=None, help="re-ask the model on unchanged facts after this")
+    q.add_argument("--lead-min", type=float, default=None, help="LL: with --notify, wake the lead when GPUs nobody holds have been "
+                                                                "idle this long with nothing queued, whatever the model said (0: never)")
     g = q.add_mutually_exclusive_group()
     g.add_argument("--for", dest="for_", default="12h", help="how long it stays armed: <n>m, <n>h, <n>d or always (12h)")
     g.add_argument("--until", default="", help="an ISO UTC time it disarms at")
