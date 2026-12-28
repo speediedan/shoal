@@ -24,8 +24,8 @@ The ladder, by how long the set has been idle (each threshold configurable, `[gp
       `wake_grace_min` and written nothing to the ledger since, the GPUs are still idle and it is not mid-turn. At
       most one wake per role per episode and `wakes_day` per set per day; `--no-wake` turns L3 off.
   LL  `lead_min` (0: off) set and idle that long, with GPUs nobody holds and no queued plan that will take them: the
-      `--notify` lead is woken whatever the model said, again every `recheck_min` while it lasts (LEAD_WAKES_DAY). A role
-      the model named keeps its `wake_grace_min` first.
+      `--notify` lead is woken whatever the model said, again every `recheck_min` while it lasts (LEAD_WAKES_DAY). The
+      first role the model names in an episode gets its `wake_grace_min` before that, once.
   L4  still idle `escalate_grace_min` after the wake (or after an L2 verdict other than none, when no wake applies):
       one `GPU-WATCH ESCALATE:` request to the operator, the only message meant to wake them. Once per episode.
 
@@ -1080,7 +1080,12 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
                 sent = mail(target, f"model:{fp}", v["message"])
             if sent:
                 ep["acted_ts"] = now
-                if v["verdict"] == "wake":
+                if v["verdict"] in ("nudge", "wake"):
+                    # one grace per episode: a verdict on new facts every 12 min restarted it for the same role, and the lead
+                    # of an idle card heard nothing (2026-12-28)
+                    ep.setdefault("named_ts", now)
+                w = ep.get("wake")
+                if v["verdict"] == "wake" and not (w and not w["closed"] and w["role"] == target):
                     ep["wake"] = {"role": target, "t": now, "closed": ""}
             elif v["verdict"] not in ("none",) and not dry:
                 # told nobody (unjudged, no workwake, cap): the operator is the backstop, a whole grace after a verdict
@@ -1101,8 +1106,8 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
         lead_min = float(rec.get("lead_min", cfg["lead_min"])) * 60
         free = [g["name"] or g["uuid"] for g in gpus.values() if not g["holder"]]
         v = ep.get("verdict") or {}
-        named = v.get("verdict") in ("nudge", "wake") and ep["acted_ts"] \
-            and now - ep["acted_ts"] < float(rec.get("wake_grace_min", cfg["wake_grace_min"])) * 60
+        named = v.get("verdict") in ("nudge", "wake") and ep.get("named_ts") \
+            and now - ep["named_ts"] < float(rec.get("wake_grace_min", cfg["wake_grace_min"])) * 60
         if rec.get("notify") and lead_min > 0 and idle_for >= lead_min and free and not cover and not named \
                 and now - ep.get("lead_ts", 0) >= recheck:
             lead = rec["notify"]
@@ -1164,8 +1169,8 @@ def ladder(name, rec, ep, obs, host, now, cfg, dry, out) -> None:
             base = max(ep["woken"].values())
         elif ep["acted_ts"] and not (w and not w["closed"]):
             base = ep["acted_ts"]
-        if ep.get("lead_ts") and not (w and not w["closed"]):
-            base = max(base or 0, ep["lead_ts"])
+        if ep.get("lead_ts") and not (w and not w["closed"]):  # from the lead's wake, not from a later verdict
+            base = max([ep["lead_ts"], *ep["woken"].values()])
         v = ep.get("verdict") or {}
         until = float(v.get("until") or 0)
         if now < until <= (ep["acted_ts"] or now) + LIMIT_ESCALATE_S and not ep["woken"]:
