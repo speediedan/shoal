@@ -237,6 +237,23 @@ class Lead(Base):
             self.tick(NOW + m * 60, samples=False)
         self.assertEqual(self.wakes, [])
 
+    def test_new_verdicts_do_not_restart_the_named_roles_grace(self):
+        # facts that change at every read bring a new verdict each time (2026-12-28: every 12 min, a grace of 10): the role
+        # it names again is woken once, the lead at the first read of the facts after the grace
+        self.replies = [WAKE] * 20
+        reads = iter(range(1000))
+        self.arm("--notify", "lead", "--lead-min", "20", "--wake-grace-min", "15")
+        first = {}
+        with mock.patch.object(gw, "fingerprint", side_effect=lambda facts: f"fp{next(reads)}"):
+            for m in range(0, 61, 5):
+                self.tick(NOW + m * 60)
+                for slug in self.wakes + (["verdict"] if self.model_calls else []):
+                    first.setdefault(slug, m)
+        self.assertGreater(len(self.model_calls), 3)
+        self.assertEqual(self.wakes, ["train", "lead"])
+        self.assertEqual(first["train"], first["verdict"] + 15)
+        self.assertLessEqual(first["lead"], first["verdict"] + 15 + gw.FACTS_EVERY_S / 60)
+
     def test_mid_turn_waits(self):
         self.mid_turn.add("lead")
         self.arm("--notify", "lead", "--lead-min", "20")
