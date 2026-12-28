@@ -828,7 +828,7 @@ GPU_WATCH_DEFAULTS = {"model_host": "",
                       "paid_budget_usd_day": 0.5, "paid_budget_calls_day": 10, "model_calls_day": 8,
                       "role_msgs_day": 3, "wakes_day": 2, "model_min": 20.0, "wake_grace_min": 30.0,
                       "escalate_grace_min": 30.0, "recheck_min": 120.0, "plan_soon_min": 60.0,
-                      "timeout_s": 300.0}
+                      "lead_min": 0.0, "timeout_s": 300.0}
 
 
 def gpu_watch() -> dict:
@@ -838,7 +838,8 @@ def gpu_watch() -> dict:
     is checked to be still free (matcher.free_replacement); `free_fallbacks` is the order a replacement is picked in
     and the models tried next, in the same evaluation, when the free model's call fails; `free_until` maps a model id to the date (YYYY-MM-DD) its free period ends (not free from 00:00Z that day).
     Caps per armed set per UTC day: `model_calls_day`, `role_msgs_day`, `wakes_day`. Ladder defaults (an armed set
-    may override them): `model_min`, `wake_grace_min`, `escalate_grace_min`, `recheck_min`. `plan_soon_min`: a
+    may override them): `model_min`, `wake_grace_min`, `escalate_grace_min`, `recheck_min`, `lead_min`
+    (0: off; else the `--notify` lead is woken after that many idle minutes whatever the model said). `plan_soon_min`: a
     request waiting on this host for the idle GPUs that starts (or has waited) within this long makes them spoken for,
     a `none` with no model call. `model_host`: the pool host that makes the calls for a host without the model CLI.
     `timeout_s`: one model call. A value of the wrong type keeps its default."""

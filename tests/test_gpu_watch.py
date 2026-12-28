@@ -192,6 +192,72 @@ class Base(unittest.TestCase):
         gw.save_sets(sets)
 
 
+class Lead(Base):
+    """LL: idle GPUs that nobody holds, with nothing queued, wake the lead whatever the model says."""
+
+    def run_until(self, minutes, step=5):
+        for m in range(0, minutes + 1, step):
+            self.tick(NOW + m * 60)
+
+    def test_a_none_no_longer_ends_the_matter(self):
+        self.arm("--notify", "lead", "--lead-min", "20")
+        self.run_until(15)
+        self.assertEqual(self.wakes, ["lead"])
+        self.assertEqual(self.ep()["verdict"]["verdict"], "none")
+        self.assertEqual(self.logged("step")[-1]["type"], "LL-lead")
+        self.run_until(40)
+        self.assertEqual(self.wakes, ["lead"])  # once, not at every evaluation
+
+    def test_off_by_default_and_without_a_lead(self):
+        self.arm("--notify", "lead")
+        self.run_until(40)
+        self.arm("--lead-min", "20")
+        self.run_until(40)
+        self.assertEqual(self.wakes, [])
+
+    def test_again_after_recheck_and_the_operator_hears_of_it(self):
+        self.arm("--notify", "lead", "--lead-min", "20", "--recheck-min", "60")
+        self.run_until(90)
+        self.assertEqual(self.wakes, ["lead", "lead"])
+        esc = [m for m in self.msgs("user") if "ESCALATE" in m["text"]]
+        self.assertEqual(len(esc), 1)
+        self.assertIn("woke the lead (lead)", esc[0]["text"])
+
+    def test_no_model_answer_wakes_the_lead_too(self):
+        self.replies = [matcher.Unavailable("no route")] * 20
+        self.arm("--notify", "lead", "--lead-min", "20")
+        self.run_until(15)
+        self.assertEqual(self.wakes, ["lead"])
+
+    def test_a_held_or_spoken_for_gpu_does_not(self):
+        self.arm("--notify", "lead", "--lead-min", "20")
+        held = lambda ts: [lease(G0, "x"), lease(G1, "x")]  # noqa: E731
+        for m in range(0, 41, 5):
+            write_samples(NOW - 12 * 60, NOW + m * 60, leases=held)
+            self.tick(NOW + m * 60, samples=False)
+        self.assertEqual(self.wakes, [])
+
+    def test_mid_turn_waits(self):
+        self.mid_turn.add("lead")
+        self.arm("--notify", "lead", "--lead-min", "20")
+        self.run_until(20)
+        self.assertEqual(self.wakes, [])
+        self.mid_turn.clear()
+        self.run_until(40)
+        self.assertEqual(self.wakes, ["lead"])
+
+    def test_the_model_is_told_that_a_remark_is_no_reason(self):
+        lst = T / "list.txt"
+        lst.write_text("no fillers: an empty card is no fault\n")
+        self.arm("--notify", "lead", "--work-list", str(lst))
+        self.run_until(15)
+        self.assertIn("is no reason for `none`", self.model_calls[0][1])
+        self.arm("--work-list", str(lst))
+        self.model_calls.clear()
+        self.run_until(15)
+        self.assertNotIn("is no reason for `none`", self.model_calls[0][1])
+
+
 class Detection(Base):
     def test_l1_detects_and_notes_the_operator_without_a_model(self):
         self.arm()
@@ -832,6 +898,16 @@ class QueuedPlans(Base):
         self.pool[0 if host == HOST else 1]["reservations"].append(
             {"id": rid, "for": f"{SID}/{role}", "state": "waiting", "want": want, "position": 1,
              "waiting": "behind the request ahead of it", "waiting_since": gw.now_utc(since)})
+
+    def test_a_plan_that_takes_them_soon_keeps_the_lead_asleep(self):
+        self.arm("--notify", "lead", "--lead-min", "20")
+        self.plan("gpus:2", FIX - 600)
+        self.at(FIX)
+        self.at(FL2)
+        self.assertEqual((self.wakes, self.model_calls), ([], []))
+        self.pool = []
+        self.at(FL2 + 11 * 60)
+        self.assertEqual(self.wakes, ["lead"])
 
     def test_queued_plans_are_in_the_facts(self):
         self.plan(f"gpu@{G1}", FIX - 5 * 3600)  # waited hours: not soon, so the model reads it
