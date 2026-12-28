@@ -38,7 +38,7 @@ import ask_answers  # noqa: E402
 import config  # noqa: E402
 import offline_return  # noqa: E402
 
-from ledger import (DEFAULT_PRIO, QUEUE_NEXT_MAX, queue_next_max, Ledger, LedgerError, View, fmt_item,  # noqa: E402
+from ledger import (DEFAULT_PRIO, QUEUE_NEXT_MAX, queue_next_max, Ledger, LedgerError, View, done_is_part, fmt_item,  # noqa: E402
                     item_key, short, split_item, sync_push, SYSTEM_WRITER)
 from roles import ShoalSpec, find_spec, mail_read_since, not_a_role_text, state_dir  # noqa: E402
 
@@ -787,9 +787,13 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
         print(f"ERROR: --next lists finished items: {', '.join(done_next)}. Drop them from --next "
               f"(nothing written)")
         return 3
-    # claims: explicit ones plus the active item when the role does not hold it yet
+    # finished here: (item, own share only, closes a review too)
+    dones = ([(d, False, False) for d in a.done or []] + [(d, True, False) for d in getattr(a, "done_part", None) or []]
+             + [(d, False, True) for d in getattr(a, "done_close", None) or []])
+    parted = {item_key(d) for d, part, close in dones if done_is_part(split_item(d)[1], part, close)}
+    # claims: explicit ones plus the active item when the role does not hold it yet (or its share of it ends here)
     claims = list(a.claim or [])
-    if active and not any(item_key(c["item"]) == item_key(active) for c in view.active(slug)) \
+    if active and (item_key(active) in parted or not any(item_key(c["item"]) == item_key(active) for c in view.active(slug))) \
             and item_key(active) not in {item_key(c) for c in claims}:
         claims.append(active)
     for c in claims:
@@ -1103,7 +1107,7 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
                   if cands else "no further eligible items")
     version = int(prev.get("version", 0)) + 1
     plan = (f"{slug} queue v{version}: active={active or '-'} next={','.join(nxt) or '-'} status={role_status}"
-            + (f"/{a.wait}" if a.wait else "") + f" claims={claims or '-'} done={a.done or '-'} "
+            + (f"/{a.wait}" if a.wait else "") + f" claims={claims or '-'} done={[d for d, _, _ in dones] or '-'} "
             f"passes={[p['item'] + ':' + p['cls'] for p in passes] or '-'} asks={len(asks)}")
     if a.dry_run:
         print("[dry-run] " + plan)
@@ -1121,9 +1125,12 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
         return rc
     # 2. one ledger commit: done, claims, passes, state, queue
     sess = role.session
-    for d in a.done or []:
+    for d, part, close in dones:
         key, verb = split_item(d)
-        led.append(slug, "done", _commit=False, item=key, verb=verb, kind=verb, url=a.url, sha=a.sha)
+        part = done_is_part(verb, part, close)
+        led.append(slug, "done", _commit=False, item=key, verb=verb, kind=verb, url=a.url, sha=a.sha, part=part or None)
+        if part:
+            print(f"done {d}: your share only, {key} stays open for the others (--done-close ends it for every role)")
     for c in claims:
         key, verb = split_item(c)
         led.append(slug, "claim", _commit=False, item=key, verb=verb, src="queue", session=sess)
@@ -1871,6 +1878,9 @@ def add_parsers(sub) -> None:
                         "hold:<why> (free text: name an issue, an ask or a run instead when there is one); ITEM= "
                         "(empty) clears it. Recorded blockers persist while the item stays in next")
     p.add_argument("--done", action="append", help="repo#n:verb completed at this boundary (repeatable)")
+    p.add_argument("--done-part", action="append", metavar="ITEM", help="as --done, for your share only: the item stays open for "
+                   "the others (the default for `:review`)")
+    p.add_argument("--done-close", action="append", metavar="ITEM", help="as --done, also for a `:review`: ends the item for every role")
     p.add_argument("--url", default="", help="evidence URL for --done")
     p.add_argument("--sha", default="")
     p.add_argument("--claim", action="append", help="extra claims (repeatable)")

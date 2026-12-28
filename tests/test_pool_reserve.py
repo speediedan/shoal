@@ -113,6 +113,8 @@ if "--hold" in args:
 sys.exit(2)
 '''
 
+SID = f"resvtest{os.getpid()}"  # its job files lie under the host's real /tmp: two runs at once must not share them
+PSID = f"psitest{os.getpid()}"
 DEVS = {"GPU-small": 8192, "GPU-big": 24576}
 
 
@@ -170,7 +172,7 @@ class Host:
     def drop(self, pf):
         subprocess.run([str(self.helper), "--release", "--pidfile", pf], env=os.environ)
 
-    def reserve_cli(self, resources, until="job:study", timeout_min="1", owner="resvtest/r"):
+    def reserve_cli(self, resources, until="job:study", timeout_min="1", owner=f"{SID}/r"):
         p = subprocess.Popen([sys.executable, str(SHOAL / "cli.py"), "pool", "reserve", "--resources", resources,
                               "--for", owner, "--until", until, "--timeout-min", timeout_min, "--json", "--no-event"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ)
@@ -223,7 +225,7 @@ class AllOrNothing(unittest.TestCase):
         loser = [r for r in h.records().values() if r["id"] != winner["id"]][0]
         self.assertEqual((loser["state"], loser["holds"], loser["devices"]), ("waiting", [], []))
         self.assertIn("by reservation " + winner["id"], loser["waiting"])
-        self.assertEqual(set(h.held_by().values()), {"research:resvtest/r"})
+        self.assertEqual(set(h.held_by().values()), {f"research:{SID}/r"})
         self.assertEqual(len(list((h.data / "_pool" / "holds").glob(f"{loser['id']}-*.pid"))), 0)  # it holds nothing
         # the first ends: the second takes both
         self.assertEqual(self.h.pr.release(winner["id"])["released"], "released")
@@ -283,8 +285,8 @@ class AllOrNothing(unittest.TestCase):
         (hdir / "r0101-old1.pending").write_text(str(waiter.pid))
         took = str(hdir / "r0101-old1-0.pid")
         subprocess.run([str(h.helper), "--gpus", "1", "--timeout", "0", "--hold", "--pidfile", took],
-                       env=dict(os.environ, GPU_LEASE_DEVICES="GPU-small:0", GPU_LEASE_PROJECT="research:resvtest/r"))
-        self.assertEqual(h.held_by(), {"GPU-small": "research:resvtest/r"})
+                       env=dict(os.environ, GPU_LEASE_DEVICES="GPU-small:0", GPU_LEASE_PROJECT=f"research:{SID}/r"))
+        self.assertEqual(h.held_by(), {"GPU-small": f"research:{SID}/r"})
         rec = h.pr.release("r0101-old1")
         self.assertTrue(rec["released"].startswith("cancelled"))
         waiter.wait(timeout=10)
@@ -295,12 +297,12 @@ class AllOrNothing(unittest.TestCase):
     def test_a_held_device_is_never_granted_twice(self):
         # defect 2: a second request for a device a live reservation holds waits (here: times out), same role or not
         h = self.h
-        a = h.pr.reserve("gpu@GPU-small", "resvtest/r", "job:one")
+        a = h.pr.reserve("gpu@GPU-small", f"{SID}/r", "job:one")
         with self.assertRaises(ValueError) as cm:
-            h.pr.reserve("gpu@GPU-small", "resvtest/r", "job:two", timeout_min=0.01)
+            h.pr.reserve("gpu@GPU-small", f"{SID}/r", "job:two", timeout_min=0.01)
         self.assertIn(f"gpu@GPU-small is held by reservation {a['id']}", str(cm.exception))
         self.assertEqual(list(h.records()), [a["id"]])
-        b = h.pr.reserve("gpus:1", "resvtest/r", "job:two")  # gpus:N picks around it
+        b = h.pr.reserve("gpus:1", f"{SID}/r", "job:two")  # gpus:N picks around it
         self.assertEqual([d["uuid"] for d in b["devices"]], ["GPU-big"])
         # its holder dies (a launcher unit that ended took it along) while its job still runs: the reservation is kept
         # and its hold taken again; the device stays out of every other request
@@ -313,14 +315,14 @@ class AllOrNothing(unittest.TestCase):
             kept = h.records()[a["id"]]
             self.assertEqual(kept["kept"]["why"], "lost (holder gone)")
             self.assertEqual(kept["kept"]["rehold"], "held again")
-            self.assertEqual(h.held_by().get("GPU-small"), "research:resvtest/r")
+            self.assertEqual(h.held_by().get("GPU-small"), f"research:{SID}/r")
             self.assertTrue(h.pr.alive(kept))
             with self.assertRaises(ValueError):
-                h.pr.reserve("gpu@GPU-small", "resvtest/other", "job:three", timeout_min=0.01)
+                h.pr.reserve("gpu@GPU-small", f"{SID}/other", "job:three", timeout_min=0.01)
         # held again, it stands as any other until its job ends; then it goes
         self.assertEqual(h.pr.expire(emit=False), [])
         self.assertNotIn("kept", h.records()[a["id"]])
-        rc = Path(jobs.paths("resvtest", jobs.unit_name("resvtest", "r", "one"))["rc"])
+        rc = Path(jobs.paths(SID, jobs.unit_name(SID, "r", "one"))["rc"])
         rc.parent.mkdir(parents=True, exist_ok=True)
         rc.write_text("0\n")
         self.addCleanup(shutil.rmtree, rc.parent.parent, True)
@@ -337,7 +339,7 @@ class AllOrNothing(unittest.TestCase):
         one = pr.parse_resources("gpus:1")
         self.assertEqual(pr.pick(one, gpus, free, {})[0], [{"kind": "device", "uuid": "GPU-small"}])  # best fit
         # a live reservation lists a device the helper reports free (its hold was lost under a running job)
-        rec = {"id": "r1", "for": "resvtest/a", "state": "held", "devices": [{"uuid": "GPU-small"}], "holds": [],
+        rec = {"id": "r1", "for": f"{SID}/a", "state": "held", "devices": [{"uuid": "GPU-small"}], "holds": [],
                "holder_lost": "not held again"}
         picks, why = pr.pick(pr.parse_resources("gpu@GPU-small"), gpus, free, {"r1": rec})
         self.assertIsNone(picks)
@@ -358,7 +360,7 @@ class AllOrNothing(unittest.TestCase):
             pr.parse_resources("gpu@GPU-big,gpu@GPU-big")
         # fair order: an earlier waiting request that overlaps goes first; a disjoint one does not hold this one back
         me = os.getpid()
-        early = {"id": "r0", "for": "resvtest/a", "state": "waiting", "pid": me, "queued_ts": 1.0, "want": "gpus:2"}
+        early = {"id": "r0", "for": f"{SID}/a", "state": "waiting", "pid": me, "queued_ts": 1.0, "want": "gpus:2"}
         late = {"id": "r9", "state": "waiting", "pid": me, "queued_ts": 2.0, "want": "gpu@GPU-small"}
         self.assertIn("behind the request r0 ahead of it", pr.ahead_of(late, {"r0": early, "r9": late}))
         self.assertEqual(pr.ahead_of(early, {"r0": early, "r9": late}), "")
@@ -376,7 +378,7 @@ class AllOrNothing(unittest.TestCase):
         config._CACHE.clear()
         t0 = time.time()
         with self.assertRaises(ValueError) as cm:
-            h.pr.reserve("gpus:1", "resvtest/r", "job:x", timeout_min=5)
+            h.pr.reserve("gpus:1", f"{SID}/r", "job:x", timeout_min=5)
         self.assertLess(time.time() - t0, 30)
         self.assertIn("refused the hold", str(cm.exception))
         self.assertEqual(h.records(), {})
@@ -384,12 +386,12 @@ class AllOrNothing(unittest.TestCase):
     def test_job_until_ignores_an_exit_file_from_an_earlier_run(self):
         h = self.h
         import jobs
-        unit = jobs.unit_name("resvtest", "r", "again")
-        rc = Path(jobs.paths("resvtest", unit)["rc"])
+        unit = jobs.unit_name(SID, "r", "again")
+        rc = Path(jobs.paths(SID, unit)["rc"])
         rc.parent.mkdir(parents=True, exist_ok=True)
         rc.write_text("0\n")
         os.utime(rc, (time.time() - 600, time.time() - 600))
-        rec = h.pr.reserve("gpu@GPU-big", "resvtest/r", "job:again")
+        rec = h.pr.reserve("gpu@GPU-big", f"{SID}/r", "job:again")
         with patch.object(jobs, "unit_state", return_value={}):
             self.assertEqual(h.pr.expire(emit=False), [])  # the old exit file is not this run ending
             rc.write_text("0\n")  # the job ran and exited
@@ -405,14 +407,14 @@ class AllOrNothing(unittest.TestCase):
         hp = patch.dict(os.environ, {"HOME": str(home)})
         hp.start()
         self.addCleanup(hp.stop)
-        unit = jobs.unit_name("resvtest", "r", name)
-        st = Path(jobs.paths("resvtest", unit)["rc"]).parent
+        unit = jobs.unit_name(SID, "r", name)
+        st = Path(jobs.paths(SID, unit)["rc"]).parent
         self.addCleanup(shutil.rmtree, st.parent, True)
         state = {"ActiveState": "inactive"}
         us = patch.object(jobs, "unit_state", side_effect=lambda u: dict(state) if u == unit else {})
         us.start()
         self.addCleanup(us.stop)
-        return state, jobs.paths("resvtest", unit), jobs.remote_paths(unit, str(home))
+        return state, jobs.paths(SID, unit), jobs.remote_paths(unit, str(home))
 
     @staticmethod
     def write(p, text, age=0.0):
@@ -430,7 +432,7 @@ class AllOrNothing(unittest.TestCase):
                 state, p, hp = self.job_files(name)
                 files = p if where == "state" else hp
                 self.write(files["result"], "exit-code exited 1\n", age=600)  # an earlier run's result
-                rec = self.h.pr.reserve(f"gpu@{dev}", "resvtest/r", f"job:{name}", timeout_min=0.1)
+                rec = self.h.pr.reserve(f"gpu@{dev}", f"{SID}/r", f"job:{name}", timeout_min=0.1)
                 self.assertEqual(self.h.pr.expire(emit=False), [])  # not started: the old result is not its end
                 os.remove(files["result"])  # `job run` clears the status files as it starts the unit
                 state["ActiveState"] = "active"
@@ -448,7 +450,7 @@ class AllOrNothing(unittest.TestCase):
     def test_a_record_granted_before_result_marks_ignores_an_older_result(self):
         state, p, _hp = self.job_files("legacy")
         self.write(p["result"], "success exited 0\n", age=600)
-        rec = self.h.pr.reserve("gpu@GPU-big", "resvtest/r", "job:legacy")
+        rec = self.h.pr.reserve("gpu@GPU-big", f"{SID}/r", "job:legacy")
         d = self.h.pr.load()
         d[rec["id"]]["rc_marks"] = {k: v for k, v in d[rec["id"]]["rc_marks"].items() if k.endswith(".rc")}
         self.h.pr._save(d)  # as an older copy of this code granted it: only exit files marked
@@ -459,7 +461,7 @@ class AllOrNothing(unittest.TestCase):
     def test_a_job_gone_with_no_status_ends_after_the_grace(self):
         pr = self.h.pr
         state, _p, _hp = self.job_files("vanished")
-        rec = pr.reserve("gpu@GPU-big", "resvtest/r", "job:vanished")
+        rec = pr.reserve("gpu@GPU-big", f"{SID}/r", "job:vanished")
         t0 = time.time()
         for dt in (0, pr.GONE_GRACE_S * 10):  # granted, job not started yet: never gone, however long
             self.assertEqual(pr.expire(t0 + dt, emit=False), [])
@@ -501,11 +503,11 @@ class AllOrNothing(unittest.TestCase):
         killed its hold under the job running on the card, and the card went to two more requests."""
         pr = self.h.pr
         self.job_files("study")
-        a = pr.reserve("gpu@GPU-big", "resvtest/r", "job:study")
+        a = pr.reserve("gpu@GPU-big", f"{SID}/r", "job:study")
         self._lose_holder(a)  # A: held, holder gone, its job still runs: the sweep re-holds it
         with pr._locked():
             d = pr.load()
-            d["rB"] = {"id": "rB", "for": "resvtest/r", "until": "job:other", "state": "waiting", "want": "gpu@GPU-small",
+            d["rB"] = {"id": "rB", "for": f"{SID}/r", "until": "job:other", "state": "waiting", "want": "gpu@GPU-small",
                        "pid": self._dead_pid(), "pid_start": "", "host": "testhost"}
             pr._save(d)
         outside = self.h.outside_hold("GPU-small", "b-grant")  # B's hold, as its grant takes it
@@ -528,7 +530,7 @@ class AllOrNothing(unittest.TestCase):
     def test_an_abandoned_waiting_request_is_still_dropped(self):
         pr = self.h.pr
         with pr._locked():
-            pr._save({"rW": {"id": "rW", "for": "resvtest/r", "until": "job:x", "state": "waiting", "want": "gpus:1",
+            pr._save({"rW": {"id": "rW", "for": f"{SID}/r", "until": "job:x", "state": "waiting", "want": "gpus:1",
                              "pid": self._dead_pid(), "pid_start": "", "host": "testhost"}})
         gone = pr.expire(emit=False)
         self.assertEqual([g["id"] for g in gone], ["rW"])
@@ -540,28 +542,28 @@ class AllOrNothing(unittest.TestCase):
         request filed again takes the old place, once; another owner's or another size's does not."""
         pr, t = self.h.pr, time.time()
         with pr._locked():
-            pr._save({"rW": {"id": "rW", "for": "resvtest/r", "until": "job:x", "state": "waiting", "want": "gpus:1",
+            pr._save({"rW": {"id": "rW", "for": f"{SID}/r", "until": "job:x", "state": "waiting", "want": "gpus:1",
                              "pid": self._dead_pid(), "pid_start": "", "host": "testhost", "queued_ts": t - 900}})
         import pool_cli
         with patch.object(pool_cli, "_tell_role") as told, patch.object(pr, "_emit") as ev:
             pr.expire()
-        self.assertEqual([c.args[:2] for c in told.call_args_list], [("resvtest", "r")])
+        self.assertEqual([c.args[:2] for c in told.call_args_list], [(SID, "r")])
         self.assertIn("rW", told.call_args.args[2])
         self.assertEqual(ev.call_args.args[1], "reservation-lost")
 
         def place(owner, want, now=t):
             rec = {"for": owner, "want": want, "queued_ts": t}
             return pr._take_place(rec, now), rec["queued_ts"]
-        self.assertEqual(place("resvtest/other", "gpus:1"), ("", t))
-        self.assertEqual(place("resvtest/r", "gpus:2"), ("", t))
-        self.assertEqual(place("resvtest/r", "gpus:1", t + pr.LOST_KEEP_MIN * 60 + 60), ("", t))
-        self.assertEqual(place("resvtest/r", "gpus:1"), ("rW", t - 900))
-        self.assertEqual(place("resvtest/r", "gpus:1"), ("", t), "once")
+        self.assertEqual(place(f"{SID}/other", "gpus:1"), ("", t))
+        self.assertEqual(place(f"{SID}/r", "gpus:2"), ("", t))
+        self.assertEqual(place(f"{SID}/r", "gpus:1", t + pr.LOST_KEEP_MIN * 60 + 60), ("", t))
+        self.assertEqual(place(f"{SID}/r", "gpus:1"), ("rW", t - 900))
+        self.assertEqual(place(f"{SID}/r", "gpus:1"), ("", t), "once")
 
     def test_a_cancelled_request_keeps_no_place(self):
         pr = self.h.pr
         with pr._locked():
-            pr._save({"rC": {"id": "rC", "for": "resvtest/r", "until": "job:x", "state": "cancelling", "want": "gpus:1",
+            pr._save({"rC": {"id": "rC", "for": f"{SID}/r", "until": "job:x", "state": "cancelling", "want": "gpus:1",
                              "pid": self._dead_pid(), "pid_start": "", "host": "testhost", "queued_ts": 1.0}})
         import pool_cli
         with patch.object(pool_cli, "_tell_role") as told:
@@ -578,9 +580,9 @@ class AllOrNothing(unittest.TestCase):
             raise BrokenPipeError
         import pool_cli
         with patch.object(pool_cli, "_tell_role") as told, self.assertRaises(BrokenPipeError):
-            pr.reserve("gpus:1", "resvtest/r", "job:x", progress=gone)
+            pr.reserve("gpus:1", f"{SID}/r", "job:x", progress=gone)
         self.assertEqual(self.h.records(), {})
-        self.assertEqual([r["for"] for r in pr._lost(time.time())], ["resvtest/r"])
+        self.assertEqual([r["for"] for r in pr._lost(time.time())], [f"{SID}/r"])
         told.assert_called_once()
 
     def test_a_request_under_nohup_outlives_a_hangup(self):
@@ -603,7 +605,7 @@ class AllOrNothing(unittest.TestCase):
         """A role released its reservation while a sweep re-held it: the re-hold's new holder stayed on the card
         with no record for about 7 minutes, blocking the next request."""
         pr = self.h.pr
-        a = pr.reserve("gpu@GPU-big", "resvtest/r", "job:study")
+        a = pr.reserve("gpu@GPU-big", f"{SID}/r", "job:study")
         self._lose_holder(a)
         rec = self.h.records()[a["id"]]
         with patch.object(pr, "_same_grant", side_effect=[True, False]):  # released between the take and its check
@@ -614,7 +616,7 @@ class AllOrNothing(unittest.TestCase):
 
     def test_a_rehold_never_starts_for_a_reservation_already_gone(self):
         pr = self.h.pr
-        a = pr.reserve("gpu@GPU-big", "resvtest/r", "job:study")
+        a = pr.reserve("gpu@GPU-big", f"{SID}/r", "job:study")
         self._lose_holder(a)
         rec = self.h.records()[a["id"]]
         pr.release(a["id"])
@@ -623,7 +625,7 @@ class AllOrNothing(unittest.TestCase):
 
     def test_a_rehold_that_times_out_releases_a_late_holder(self):
         pr = self.h.pr
-        a = pr.reserve("gpu@GPU-big", "resvtest/r", "job:study")
+        a = pr.reserve("gpu@GPU-big", f"{SID}/r", "job:study")
         self._lose_holder(a)
         rec = self.h.records()[a["id"]]
         real = subprocess.run
@@ -642,7 +644,7 @@ class AllOrNothing(unittest.TestCase):
     def test_job_stop_names_the_reservation(self):
         import jobs
         meta = {"name": "study", "host": "<pool-host>", "placement": {"reservation": "r12020639-0000"}}
-        a = argparse.Namespace(unit="shoal-resvtest-r-study", sid="resvtest", slug="r", name="study", dry_run=False)
+        a = argparse.Namespace(unit=f"shoal-{SID}-r-study", sid=SID, slug="r", name="study", dry_run=False)
         out = io.StringIO()
         with patch.object(jobs, "_meta_for", return_value=meta), \
                 patch.object(jobs, "_ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
@@ -655,7 +657,7 @@ class AllOrNothing(unittest.TestCase):
         pr = self.h.pr
         self.assertEqual(pr.scope_argv("r1", 0), [])  # SHOAL_HOLD_SCOPE=0
         with patch.dict(os.environ, {"SHOAL_HOLD_SCOPE": "auto"}), patch.dict(pr._SCOPE, {"ok": True}):
-            argv, _env = pr.hold_argv("/opt/lease", {"kind": "cpu"}, "/p.pid", "resvtest/r", {}, 0, pr.scope_argv("r1", 0))
+            argv, _env = pr.hold_argv("/opt/lease", {"kind": "cpu"}, "/p.pid", f"{SID}/r", {}, 0, pr.scope_argv("r1", 0))
         self.assertEqual(argv[:5], ["systemd-run", "--user", "--scope", "--quiet", "--collect"])
         self.assertTrue(argv[5].startswith("--unit=shoal-hold-r1-0-"))
         self.assertEqual(argv[-7:], ["--lease", "cpu-heavy", "--timeout", "0", "--hold", "--pidfile", "/p.pid"])
@@ -753,8 +755,8 @@ class Extend(unittest.TestCase):
     def test_a_new_job_end_ignores_the_file_of_its_earlier_run(self):
         import jobs
         pr = self.pr
-        rec = pr.reserve("gpu@GPU-big", "resvtest/r", self.at(3600))
-        rc = Path(jobs.paths("resvtest", jobs.unit_name("resvtest", "r", "more"))["rc"])
+        rec = pr.reserve("gpu@GPU-big", f"{SID}/r", self.at(3600))
+        rc = Path(jobs.paths(SID, jobs.unit_name(SID, "r", "more"))["rc"])
         rc.parent.mkdir(parents=True, exist_ok=True)
         self.addCleanup(shutil.rmtree, rc.parent.parent, True)
         rc.write_text("0\n")  # it ran once already under this reservation
@@ -919,9 +921,9 @@ class QueueMove(unittest.TestCase):
     def test_a_waiting_reserve_grants_in_the_new_order_without_a_restart(self):
         h, pr = self.h, self.pr
         busy = h.outside_hold("GPU-small", "ci")
-        p1 = h.reserve_cli("gpu@GPU-small", owner="resvtest/one")
+        p1 = h.reserve_cli("gpu@GPU-small", owner=f"{SID}/one")
         r1 = wait_for(lambda: list(h.records()))[0]
-        p2 = h.reserve_cli("gpu@GPU-small", owner="resvtest/two")
+        p2 = h.reserve_cli("gpu@GPU-small", owner=f"{SID}/two")
         r2 = wait_for(lambda: [r for r in h.records() if r != r1])[0]
         wait_for(lambda: "behind the request " + r1 in (h.records()[r2].get("waiting") or ""))
         out = pr.move(r2, first=True, by="operator", emit=False)
@@ -932,7 +934,7 @@ class QueueMove(unittest.TestCase):
         self.assertTrue(won)
         time.sleep(0.5)
         self.assertEqual(h.records()[r1]["state"], "waiting")
-        self.assertEqual(h.held_by(), {"GPU-small": "research:resvtest/two"})
+        self.assertEqual(h.held_by(), {"GPU-small": f"research:{SID}/two"})
         so, se = p2.communicate(timeout=30)
         self.assertEqual((p2.returncode, json.loads(so)["id"]), (0, r2), se)
         with self.assertRaises(pr.MoveRefused):
@@ -941,7 +943,7 @@ class QueueMove(unittest.TestCase):
         wait_for(lambda: (h.records().get(r1) or {}).get("state") == "held")
         so, se = p1.communicate(timeout=30)
         self.assertEqual((p1.returncode, json.loads(so)["id"]), (0, r1), se)
-        self.assertEqual(h.held_by(), {"GPU-small": "research:resvtest/one"})
+        self.assertEqual(h.held_by(), {"GPU-small": f"research:{SID}/one"})
         pr.release(r1)
 
     # ---- a move racing a grant (the #291 pattern: the other party acts at the worst moment) ----
@@ -1011,7 +1013,7 @@ class QueueMove(unittest.TestCase):
         busy = h.outside_hold("GPU-small", "ci")
         procs, rids = [], []
         for n in range(3):
-            procs.append(h.reserve_cli("gpu@GPU-small", owner=f"resvtest/r{n}"))
+            procs.append(h.reserve_cli("gpu@GPU-small", owner=f"{SID}/r{n}"))
             rids.append(wait_for(lambda: [r for r in h.records() if r not in rids])[0])
         stop = threading.Event()
         bad = []
@@ -1077,7 +1079,7 @@ class FewerSweeps(unittest.TestCase):
     def _abandoned(self):
         with self.h.pr._locked():
             d = self.h.pr.load()
-            d["rW"] = {"id": "rW", "for": "resvtest/r", "until": "job:x", "state": "waiting", "want": "cpu-heavy",
+            d["rW"] = {"id": "rW", "for": f"{SID}/r", "until": "job:x", "state": "waiting", "want": "cpu-heavy",
                        "pid": self._dead_pid(), "pid_start": "", "host": "testhost"}
             self.h.pr._save(d)
 
@@ -1105,14 +1107,14 @@ class FewerSweeps(unittest.TestCase):
 
     def test_a_waiting_request_sweeps_only_the_reservation_that_blocks_it(self):
         pr = self.h.pr
-        a = pr.reserve("gpu@GPU-small", "resvtest/r", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2)))
-        other = pr.reserve("gpu@GPU-big", "resvtest/r", "job:keep")
+        a = pr.reserve("gpu@GPU-small", f"{SID}/r", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2)))
+        other = pr.reserve("gpu@GPU-big", f"{SID}/r", "job:keep")
         self._abandoned()  # a record the sampler's sweep drops; the request's narrow sweep never touches it
         time.sleep(2.2)  # A is past its --until; no sampler runs here
         self.assertTrue(pr.past_until(pr.load()[a["id"]], time.time()))
         self.assertEqual(pr.blocking(pr.parse_resources("gpu@GPU-small"), pr.load()), [a["id"]])
         with patch.object(self.pc, "probe", wraps=self.pc.probe) as probe:
-            b = pr.reserve("gpu@GPU-small", "resvtest/r", "job:next", timeout_min=0.5)
+            b = pr.reserve("gpu@GPU-small", f"{SID}/r", "job:next", timeout_min=0.5)
         self.assertTrue(all(not c.kwargs.get("expire") for c in probe.call_args_list), "reserve's probe reads")
         self.assertEqual([d["uuid"] for d in b["devices"]], ["GPU-small"])
         recs = self.h.records()
@@ -1222,7 +1224,7 @@ class MemoryPressure(unittest.TestCase):
     def test_status_wait_and_health(self):
         j = self.jobs
         self.write(PSI_BAD, PSI_BAD)
-        p = j.paths("psitest", "shoal-s-r-train")
+        p = j.paths(PSID, "shoal-s-r-train")
         os.makedirs(p["sdir"], exist_ok=True)
         self.addCleanup(shutil.rmtree, os.path.dirname(p["sdir"]), True)
         meta = {"unit": "shoal-s-r-train", "shoal": "s", "slug": "r", "name": "train", "cmd": ["python", "train.py"],
@@ -1232,7 +1234,7 @@ class MemoryPressure(unittest.TestCase):
         out = io.StringIO()
         with patch.object(j, "unit_state", return_value=st), \
                 patch.object(j, "live_units", return_value={"shoal-s-r-train"}), contextlib.redirect_stdout(out):
-            j.cmd_status(argparse.Namespace(sid="psitest", slug=""))
+            j.cmd_status(argparse.Namespace(sid=PSID, slug=""))
         self.assertIn("shoal-s-r-train: active/running THROTTLED", out.getvalue())
         self.assertIn("memory pressure (avg10/avg60): job some 82/74% full 71/66%; shoal-jobs.slice", out.getvalue())
         # job wait: one JOB-THROTTLED line (and event) however many polls see it, a note beside the verdict
@@ -1247,20 +1249,20 @@ class MemoryPressure(unittest.TestCase):
         self.assertIn("full avg60 peak 66%", w.verdict_note())
         # health: a WARN at first sight, a page only if it lasts 30 min
         with patch.object(j, "unit_state", return_value=st):
-            found = j.throttled_jobs("psitest")
+            found = j.throttled_jobs(PSID)
         self.assertEqual([m["unit"] for m, _ in found], ["shoal-s-r-train"])
         import health
-        conds = health.throttled_jobs(type("S", (), {"sid": "psitest"})(), found)
+        conds = health.throttled_jobs(type("S", (), {"sid": PSID})(), found)
         self.assertEqual((conds[0]["slug"], conds[0]["condition"], conds[0]["first_seen"]), ("r", "job-throttled", True))
         self.assertIn("THROTTLED", conds[0]["detail"])
         self.assertEqual(health.LADDERS["job-throttled"], [(30, "page")])
         self.assertIn("job-throttled", health.HOLD_EXEMPT)
         # a job that is not running, or not stalled, is not raised
         with patch.object(j, "unit_state", return_value=dict(st, ActiveState="inactive")):
-            self.assertEqual(j.throttled_jobs("psitest"), [])
+            self.assertEqual(j.throttled_jobs(PSID), [])
         self.write(PSI_OK, PSI_BAD)
         with patch.object(j, "unit_state", return_value=st):
-            self.assertEqual(j.throttled_jobs("psitest"), [])
+            self.assertEqual(j.throttled_jobs(PSID), [])
 
     def test_remote_state_reads_pressure(self):
         j = self.jobs
