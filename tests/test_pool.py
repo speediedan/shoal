@@ -545,8 +545,8 @@ class Budget(unittest.TestCase):
     """The CI budget of a lease-holding job: told past it while progressing, stopped when stalled or at the cap, a page
     only when a stop fails; a job holding no lease has none."""
 
-    def run_check(self, meta, probes, lease_rows=(), granted="", feature=None, times=(NOW,)):
-        """budget_check once per `times` entry, the unit read from `probes` (one dict per unit_probe call, the last
+    def run_check(self, meta, probes, lease_rows=(), granted="", feature=None, times=(NOW,), home=""):
+        """budget_check once per `times` entry, the role living on `home` ("": this host), the unit read from `probes` (one dict per unit_probe call, the last
         repeated). Returns (emit, led, page, stop, wake, stdout)."""
         import argparse
         import contextlib
@@ -558,6 +558,7 @@ class Budget(unittest.TestCase):
         a._pool_feature = feature or pool.feature(None)
         spec = MagicMock()
         spec.role.return_value = object()
+        spec.home = home
         seq = list(probes)
         lease = {"ok": True, "leases": [dict(r, held=True) for r in lease_rows], "queue": []}
         clock = iter(times)
@@ -625,6 +626,12 @@ class Budget(unittest.TestCase):
         # once per run: a later poll of the same run does nothing
         emit2, *_ = self.run_check(m, [self.unit(510)], lease_rows=rows)
         emit2.assert_not_called()
+        self.assertIsNone(led.return_value.append.call_args.kwargs["wake"], "woken directly: its msg wakes it no second time")
+        # a role on another host: no direct wake from here, its own watcher delivers the msg that carries `wake`
+        _e, led, _p, stop, wake, _o = self.run_check(self.meta(), units, lease_rows=rows, times=times, home="far-host.example")
+        stop.assert_called_once()
+        wake.assert_not_called()
+        self.assertIs(led.return_value.append.call_args.kwargs["wake"], True)
 
     def test_cap_and_failed_stop(self):
         # progressing but at 2x the budget: stopped; it would not stop, so the maintainer is paged
