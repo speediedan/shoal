@@ -841,7 +841,7 @@ class View:
     def others_on(self, key: str, by: str) -> list[str]:
         """The other roles a done of `key` by `by` would end the item for: 'lead (holds it)', 'lead (offered it)'. The
         maintainer ends an item for everyone on purpose, and an offer to `*` or to its decliner waits for nobody. Measured over
-        two live ledgers on 2026-12-29: 7 of 637 whole-item dones met one, five of them reviews (a share by now) and two
+        two live ledgers on 2026-12-29: 5 of 637 whole-item dones met one, three of them reviews (a share by now) and two
         fixes, and the maintainer had to offer both of those again."""
         if by in OFFER_WRITERS:
             return []
