@@ -1021,13 +1021,15 @@ def _tell_role(sid: str, slug: str, text: str, wake: bool = False) -> None:
     """A ledger `health` msg to the job's role and, with `wake`, a health wake."""
     try:
         from ledger import Ledger, SYSTEM_WRITER
-        from roles import ShoalSpec, find_spec
+        from roles import ShoalSpec, find_spec, is_local
         import health
         spec = ShoalSpec.load(find_spec(sid, ""))
         if spec.role(slug) is None:
             return
-        Ledger(spec.sid, root=spec.ledger_dir).append(SYSTEM_WRITER, "msg", to=slug, kind="health", text=text[:900])
-        if wake:
+        far = not is_local(spec.role(slug), spec)  # its own host's watcher wakes it, on the message's word
+        Ledger(spec.sid, root=spec.ledger_dir).append(SYSTEM_WRITER, "msg", to=slug, kind="health", text=text[:900],
+                                                      wake=(True if wake and far else None))
+        if wake and not far:
             health.request_wake(spec, slug, text[:400], "job-stopped")
     except Exception as exc:  # noqa: BLE001 - a message that cannot be delivered never stops the waiter
         print(f"(job message not delivered: {str(exc)[:160]})")

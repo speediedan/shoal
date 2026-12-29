@@ -669,6 +669,19 @@ def request_wake(spec: ShoalSpec, slug: str, reason: str, condition: str = "", d
     return backend.wake(spec, role, text, condition=condition, dry_run=dry_run)
 
 
+def request_wake_anywhere(spec: ShoalSpec, slug: str, reason: str, condition: str = "") -> str:
+    """`request_wake`, also for a role on another host: there a msg with `wake` goes on the ledger and the role's own
+    watcher delivers it (ledger_watch.system_wakes). Measured 2026-12-29: the idle-GPU watch of one host "woke" a lead that
+    runs on another, which came to `remote (skipped ...)` and nothing else; the lead heard of the card half an hour later,
+    from another watch."""
+    role = spec.role(slug)
+    if role is None or is_local(role, spec):
+        return request_wake(spec, slug, reason, condition)
+    from ledger import SYSTEM_WRITER, Ledger
+    ev = Ledger(spec.sid, root=spec.ledger_dir).append(SYSTEM_WRITER, "msg", to=slug, kind="health", wake=True, text=reason[:900])
+    return f"ledger [{ev['id']}] (the watcher on {role.server or spec.home} delivers it)"
+
+
 def page_channels(spec: ShoalSpec) -> list[str]:
     """The spec's page channels (`features.health.page`): one channel string, or a list of them.
     Known forms: `gh-issue:<owner/repo>#<n>` and `ntfy:<target>`, where the ntfy target is a full

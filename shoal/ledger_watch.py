@@ -342,6 +342,12 @@ def peer_request_wakes(view: View, slug: str, m: dict) -> bool:
     return view.is_idle(slug) or st.get("state") == "waiting"
 
 
+def system_wakes(slug: str, m: dict) -> bool:
+    """The system's own msg to this role with `wake`: another host's wake of it (health.request_wake_anywhere), which only
+    the role's own watcher can deliver. Its other mail carries no `wake` and wakes nobody."""
+    return m.get("by") == "shoal" and m.get("to") == slug and bool(m.get("wake"))
+
+
 def holder_mail_wakes(view: View, slug: str, m: dict) -> bool:
     """A direct msg from a role this one waits on wakes it (measured 2026-12-10: jlens-research sat in a
     session-blocked wait on looped-lens while looped-lens's mail handing it the next item never woke it, and
@@ -398,8 +404,8 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
     # mid-turn, or deferred for background work, is older than the turn-end queue write that should release it,
     # and a role that wrote that queue without `next` never saw it (measured 2026-10-26: two held wakes lost)
     for m in view.msgs_to(slug, since_ts=mail_read_since(view.ledger.sid, slug)):
-        if workwake and not (m.get("by") == "user" and m.get("wake")) and not peer_request_wakes(view, slug, m) \
-                and not holder_mail_wakes(view, slug, m):
+        if workwake and not (m.get("by") == "user" and m.get("wake")) and not system_wakes(slug, m) \
+                and not peer_request_wakes(view, slug, m) and not holder_mail_wakes(view, slug, m):
             continue  # mail, not a wake
         out.append((m["id"], f"MSG {m['by']}->{m['to']} [{m.get('kind', 'info')}] {short(m.get('text', ''), 120)}"
                     + (" (ack requested)" if m.get("ack") else "")))
