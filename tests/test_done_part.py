@@ -93,6 +93,31 @@ class Share(Fixture):
         self.cli("done", "--slug", "r", "--item", "app#3:review", "--close")
         self.assertIn("app#3", self.view().done)
 
+    def test_a_done_that_ends_another_roles_work_is_refused(self):
+        self.put("lead", "claim", item="app#5", verb="fix")
+        self.put("user", "offer", to="lead", item="app#6", verb="fix")
+        for item, why in (("app#5:fix", "lead (holds it)"), ("app#6:fix", "lead (offered it)")):
+            for rc, out in (self.queue("--idle", "--done", item), self.cli("done", "--slug", "r", "--item", item)):
+                self.assertEqual(rc, 3, out)
+                self.assertIn(why, out)
+        self.assertEqual(self.view().done, {}, "nothing written")
+        rc, out = self.queue("--idle", "--done-part", "app#5:fix", "--done-close", "app#6:fix")
+        self.assertEqual(rc, 0, out)
+        v = self.view()
+        self.assertEqual((v.winner("app#5")["by"], set(v.done)), ("lead", {"app#6"}))
+        rc, out = self.cli("done", "--slug", "r", "--item", "app#5:fix", "--close")
+        self.assertEqual((rc, "app#5" in self.view().done), (0, True), out)
+
+    def test_who_does_not_stand_in_the_way(self):
+        self.put("user", "offer", to="*", item="app#10", verb="fix")  # an offer to all is anyone's to finish
+        self.put("r", "claim", item="app#11", verb="fix")
+        self.put("user", "offer", to="gone", item="app#12", verb="fix")  # no role of this group (it left)
+        self.put("lead", "claim", item="app#13", verb="fix")
+        rc, out = self.queue("--idle", "--done", "app#10:fix", "--done", "app#11:fix", "--done", "app#12:fix")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.view().others_on("app#13", "user"), [], "the maintainer ends an item for everyone")
+        self.assertEqual(self.view().others_on("app#13", "r"), ["lead (holds it)"])
+
     def test_an_older_review_done_still_closes(self):
         self.put("r", "done", item="app#2", verb="review")  # written before the rule: no `part`
         self.assertIn("app#2", self.view().done)
