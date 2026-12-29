@@ -270,7 +270,9 @@ boundary may be hours away; measured 2026-12-08, a role slept 2.5 h on three off
 claim on, or withdrawal of, its active item; a health wake request. **Msgs are mail**: `next`
 prints them, and they wake nobody unless `user` sends one with `--wake`, or a peer role sends a `request` with
 `--ack` to a role between turns (idle, or waiting): that one wakes it at once rather than at the health ladder's
-10-minute unacked-work wake (`ledger_watch.peer_request_wakes`). A working role reads it at its boundary, and a Claude
+10-minute unacked-work wake (`ledger_watch.peer_request_wakes`). A system msg that carries `wake` wakes its role too
+(`ledger_watch.system_wakes`): it is how one host wakes a role that lives on another (`health.request_wake_anywhere`: the
+idle-GPU watch, a stopped job), since a direct wake works only on the role's own host. A working role reads it at its boundary, and a Claude
 role sees it before that: its watcher writes each unread request that asks for an ack to `/tmp/<id>/nudge-<slug>` at every
 tick, and a PostToolUse hook in its launch settings shows it beside the next tool call's output, once, then every 10 minutes
 while it is unread (`request_nudge.py`; never in a subagent's call, and one shell test when nothing waits). The hook comes

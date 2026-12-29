@@ -791,7 +791,7 @@ def role_context_tokens(spec, slug: str) -> int | None:
 
 def wake_role(spec, slug: str, reason: str) -> str:
     import health
-    return health.request_wake(spec, slug, reason, condition="gpu-idle")
+    return health.request_wake_anywhere(spec, slug, reason, condition="gpu-idle")
 
 
 # ---- the timer -----------------------------------------------------------------------------------------

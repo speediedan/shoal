@@ -304,6 +304,45 @@ class HolderMail(unittest.TestCase):
                                               {"to": "r", "by": "h", "kind": "info"}))
 
 
+    def test_a_wake_for_a_role_on_another_host_goes_through_the_ledger(self):
+        # 2026-12-29: the idle-GPU watch of one host "woke" a lead living on another, and nothing reached it
+        import gpu_watch
+        import health
+        import ledger
+        import pool_cli
+        import roles
+        import subprocess
+        for cmd in (["init", "-q"], ["config", "user.email", "t@example.invalid"], ["config", "user.name", "t"]):
+            subprocess.run(["git", "-C", self.root, *cmd], check=True)
+        role = self.spec.role("r")
+        self.led.append("r", "state", _commit=False, state="waiting", sub="research-window", holder="a window",
+                        target="time:2099-01-01T00:00:00Z")
+        plain = self.led.append("shoal", "msg", _commit=False, to="r", text="fyi", kind="health")
+        real = Ledger
+        with patch.object(ledger, "Ledger", lambda sid, root="", **kw: real(self.sid, root=self.root, sync=False)), \
+                patch.object(roles.ShoalSpec, "load", return_value=self.spec), patch.object(roles, "find_spec", return_value=""), \
+                patch.object(health, "request_wake", return_value="direct") as near:
+            role.server = "far-host.example"
+            how = gpu_watch.wake_role(self.spec, "r", "2 GPUs idle")
+            pool_cli._tell_role(self.sid, "r", "your job was stopped", wake=True)
+            pool_cli._tell_role(self.sid, "r", "your request is gone")
+            self.assertEqual(near.call_count, 0, "this host does not wake it")
+            self.assertIn("far-host.example", how)
+            self.led = real(self.sid, root=self.root, sync=False)
+            from ledger import View
+            view = View(self.led, self.spec)
+            woken = [t for i, t in lw.actionable(view, "r", role, self.spec, board=False) if "MSG shoal" in t]
+            self.assertEqual(["GPUs idle" in woken[0], "was stopped" in woken[1], len(woken)], [True, True, 2], woken)
+            self.assertNotIn(plain["id"], self.actionable_ids())
+            # on its own host: the direct wake, and no msg that would wake it a second time
+            role.server = ""
+            n = len(view.msgs)
+            self.assertEqual(gpu_watch.wake_role(self.spec, "r", "2 GPUs idle"), "direct")
+            pool_cli._tell_role(self.sid, "r", "stopped again", wake=True)
+            self.assertEqual(near.call_count, 2)
+            after = View(real(self.sid, root=self.root, sync=False), self.spec).msgs
+            self.assertEqual([bool(m.get("wake")) for m in after[n:]], [False])
+
     def test_mail_from_a_role_the_wait_names_wakes(self):
         # a research wait whose holder text names its sender: that sender's info mail wakes it (measured 2026-12-18)
         self.led.append("r", "state", _commit=False, state="waiting", sub="research-window",
