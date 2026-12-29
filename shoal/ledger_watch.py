@@ -269,7 +269,8 @@ def own_job_end_wakes(view: View, slug: str, target: str = "", now: float | None
     17: 94 of 155 failed jobs ended while their role slept on something else; 17 of those roles wrote nothing for over
     10 minutes, two for nearly an hour). Measured 2026-12-19: a role ran seven captures on another host and waited on the
     longest; the one a peer was blocked on had ended well, and both slept 30 minutes. The waited job itself is the wait's
-    own matter. A job that was stopped, or killed by the memory guard, leaves no exit code and has its own path."""
+    own matter. A job that was stopped, or killed by the memory guard, leaves no exit code: the
+    guard's notice wakes the role (slice_guard.notify_owner)."""
     import jobs
     st = view.role_state(slug) or {}
     if st.get("state") != "waiting" and not view.is_idle(slug):
@@ -344,7 +345,8 @@ def peer_request_wakes(view: View, slug: str, m: dict) -> bool:
 
 def system_wakes(slug: str, m: dict) -> bool:
     """The system's own msg to this role with `wake`: another host's wake of it (health.request_wake_anywhere), which only
-    the role's own watcher can deliver. Its other mail carries no `wake` and wakes nobody."""
+    the role's own watcher can deliver, or a job of its own that a memory guard stopped (slice_guard.notify_owner). Its other
+    mail carries no `wake` and wakes nobody."""
     return m.get("by") == "shoal" and m.get("to") == slug and bool(m.get("wake"))
 
 

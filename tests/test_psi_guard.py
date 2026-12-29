@@ -768,7 +768,7 @@ class Guard(GuardCase):
                 pass
 
             def append(self, by, typ, **f):
-                appended.append((by, typ, f["to"], f["kind"], f["text"]))
+                appended.append((by, typ, f["to"], f["kind"], f["text"], bool(f.get("wake"))))
         import health
         import ledger
         import roles
@@ -781,6 +781,7 @@ class Guard(GuardCase):
             told = slice_guard.notify_owner(rec)
         self.assertEqual([(a[0], a[2], a[3]) for a in appended], [("shoal", "up", "health")])
         self.assertTrue(appended[0][4].startswith(f"GUARD-STOP {TRAIN} on <host>: "))
+        self.assertTrue(appended[0][5], "the stop wakes the role: no exit code, so no JOB-FAILED does")
         self.assertIn("123456 pages scanned", appended[0][4])
         self.assertIn("30.0 GiB", appended[0][4])
         self.assertEqual(pages, [appended[0][4]])
@@ -798,6 +799,7 @@ class Guard(GuardCase):
             told = slice_guard.notify_owner(dict(rec, own_cap=True, raised={
                 "from_bytes": 14 * GIB, "high_bytes": 21 * GIB, "max_bytes": None}))
         self.assertEqual(([a[2] for a in appended], pages, told), (["up"], [], "told up"))
+        self.assertFalse(appended[0][5], "the job runs on: mail, no wake")
         appended.clear()
         # the operator offline: the page is deferred, so it goes to the ledger as a msg to user
         appended.clear()
@@ -806,7 +808,7 @@ class Guard(GuardCase):
                 mock.patch.object(health, "page_operator",
                                   side_effect=lambda spec, text, state: state.setdefault("deferred_pages", [1]) and "d"):
             slice_guard.notify_owner(rec)
-        self.assertEqual([a[2] for a in appended], ["up", "user"])
+        self.assertEqual([(a[2], a[5]) for a in appended], [("up", True), ("user", False)])
         self.assertEqual(slice_guard.notify_owner(dict(rec, sid="")), "nobody told (no shoal owns the unit here)")
 
 

@@ -273,7 +273,8 @@ prints them, and they wake nobody unless `user` sends one with `--wake`, or a pe
 `--ack` to a role between turns (idle, or waiting): that one wakes it at once rather than at the health ladder's
 10-minute unacked-work wake (`ledger_watch.peer_request_wakes`). A system msg that carries `wake` wakes its role too
 (`ledger_watch.system_wakes`): it is how one host wakes a role that lives on another (`health.request_wake_anywhere`: the
-idle-GPU watch, a stopped job), since a direct wake works only on the role's own host. A working role reads it at its boundary, and a Claude
+idle-GPU watch), since a direct wake works only on the role's own host, and how a role hears that a memory guard stopped
+its job (`slice_guard.notify_owner`; a job that is only throttled, or whose cap was raised, is mail). A working role reads it at its boundary, and a Claude
 role sees it before that: its watcher writes each unread request that asks for an ack to `/tmp/<id>/nudge-<slug>` at every
 tick, and a PostToolUse hook in its launch settings shows it beside the next tool call's output, once, then every 10 minutes
 while it is unread (`request_nudge.py`; never in a subagent's call, and one shell test when nothing waits). The hook comes
@@ -963,7 +964,7 @@ the three are ANDed; a role running a long silent phase should print a progress 
 few minutes. Anything that cannot be read (no samples, no GPU tied to the job, no log) stops nothing. The stop shares
 `psi_guard_cooldown_s` with the rule above and goes through the same path: the `<unit>.guard` record (with `stall`:
 true, the GPUs, their peak utilization, the log's silence, the unit cap and the host's avg300), `job wait`'s
-`JOB-VERDICT ... result=guard-stop (... as STALLED: ...)` and `GUARD-STOP` to the role and the operator, saying it
+`JOB-VERDICT ... result=guard-stop (... as STALLED: ...)` and `GUARD-STOP` to the role (which it wakes) and the operator, saying it
 was the guard, why, and to relaunch from the last resume-safe checkpoint with less CPU offload (sized from the jobs
 slice's MemoryHigh, not the host's RAM), a smaller model or batch, or on a host whose slice holds it.
 
