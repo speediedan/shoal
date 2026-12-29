@@ -148,12 +148,14 @@ untouched, printed, and causes a non-zero exit so a caller can report it. A swee
 
 ## Recording and escalating refusals (`--refusals`)
 
-With `--refusals <file>`, a refused mark is recorded in that JSON array as `{path, reason, first_refused, notified}`
-(creating the file if absent; `referrers` is stored when the refusal names referring files). Repeated refusals keep
-`first_refused` and `notified`. On every non-dry-run call, entries whose mark is gone or archived are dropped.
+With `--refusals <file>`, a refused mark is recorded in that JSON array as `{path, reason, first_refused, last_refused,
+notified}` (creating the file if absent; `referrers` is stored when the refusal names referring files). `path` is always
+the mark: a document that only refers to it and cannot be rewritten now (uncommitted changes, untracked, not plain text) is
+a referrer. Repeated refusals keep `first_refused` and `notified`. On every non-dry-run call, entries whose mark is gone or
+archived are dropped, and so are those not refused again for 72 h.
 
-When an entry has stayed refused for at least 24 h and is not yet notified, one notification naming the mark, the
-reason, and (for a partial-path or live-reference refusal) the referring files is sent through `health.page_operator`
+When a mark is refused, was first refused at least 24 h before and is not yet notified, one notification naming the mark, the
+reason, and (when the refusal names them) the referring files is sent through `health.page_operator`
 to the host's operator seat (`[offline] operator_seats`), using the group whose spec lists a referring file's folder
 as a role's start-doc folder if one does, else the first group on this host. When a referring file lies in a role's
 start-doc folder, the same text is also sent to that role as plain mail (`kind: "note"`, no wake). The entry is then

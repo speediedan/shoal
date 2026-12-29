@@ -804,6 +804,47 @@ rc, out = archive_ref(f"{L11}/plain_arc.md", "--cross-owner", "rewrite", "--no-s
 assert rc == 0 and out["ok"], out
 remaining = [e["path"] for e in json.load(open(REF_STATE))]
 assert f"{L11}/plain_arc.md" not in remaining and f"{L11}/other_arc.md" in remaining, remaining
+# a referrer with uncommitted changes blocks the mark: the record names the mark, never the referrer (a live document's
+# path never goes away, so its record would outlive the refusal and report it days later), and goes with the mark
+write(f"{L11}/busy_arc.md", "busy\n")
+write("proj/role2/ref3.md", "Mention proj/design/lane11/busy_arc.md here.\n")
+git("add", "-A")
+git("commit", "-q", "-m", "busy mark")
+write("proj/role2/ref3.md", "Mention proj/design/lane11/busy_arc.md here.\nmid-edit\n")
+BUSY = (f"{L11}/busy_arc.md", "--cross-owner", "rewrite", "--by", "sweep", "--refusals", REF_STATE)
+rc, out = archive_ref(*BUSY)
+assert rc == 1 and "proj/role2/ref3.md has uncommitted changes" in out["refused"], out
+entries = {e["path"]: e for e in json.load(open(REF_STATE))}
+assert "proj/role2/ref3.md" not in entries, entries
+assert entries[f"{L11}/busy_arc.md"]["referrers"] == ["proj/role2/ref3.md"], entries
+git("commit", "-q", "-m", "edit done", "--", "proj/role2/ref3.md")
+rc, out = archive_ref(*BUSY)
+assert rc == 0 and out["ok"], out
+assert f"{L11}/busy_arc.md" not in [e["path"] for e in json.load(open(REF_STATE))]
+# an old record is told only by a refusal of this call, and one not refused again for 72 h is over: the next starts anew
+_repo, _now, _p = archive_mod.refs.Repo(REPO), _dt.datetime(2030, 1, 10, tzinfo=_dt.timezone.utc), f"{L11}/other_arc.md"
+
+
+def _refusal_run(last_h: int, refused: list[str]) -> tuple[list[str], list[dict]]:
+    stamp = (_now - _dt.timedelta(hours=last_h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    json.dump([{"path": _p, "reason": "r", "first_refused": "2030-01-01T00:00:00Z", "last_refused": stamp,
+                "notified": False}], open(REF_STATE, "w"))
+    said: list[str] = []
+    real, archive_mod._notify_refusal = archive_mod._notify_refusal, lambda e, root: said.append(e["path"]) or []
+    try:
+        archive_mod.process_refusals(REF_STATE, _repo, refused, "r", now=_now)
+    finally:
+        archive_mod._notify_refusal = real
+    return said, json.load(open(REF_STATE))
+
+
+said, kept = _refusal_run(1, [])
+assert said == [] and [e["notified"] for e in kept] == [False], (said, kept)
+said, kept = _refusal_run(1, [_p])
+assert said == [_p] and kept[0]["notified"] and kept[0]["last_refused"] == "2030-01-10T00:00:00Z", (said, kept)
+assert _refusal_run(73, []) == ([], [])
+said, kept = _refusal_run(73, [_p])
+assert said == [] and kept[0]["first_refused"] == "2030-01-10T00:00:00Z", (said, kept)
 open(HOST, "w").write("")
 print("refusals ok")
 
