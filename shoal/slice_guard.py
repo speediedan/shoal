@@ -1002,7 +1002,10 @@ def notify_owner(rec: dict) -> str:
     """Mail the job's role and page the operator through the owning shoal's ledger (health.page_operator: the operator
     seat, else the maintainer; a maintainer page while they are offline is a plain ledger msg to `user`, read on return).
     The role re-runs its own job, so one notice is a note to the seat, which wakes nobody; a second one for that role
-    within NOTICE_REPEAT_MIN is a page. Returns what was done."""
+    within NOTICE_REPEAT_MIN is a page. A stop wakes the role (`wake`, ledger_watch.system_wakes): the job leaves no exit code,
+    so no `JOB-FAILED` does. Measured to 2026-12-29: 9 of 32 stops were followed by 12 to 24 minutes of the role's silence, the
+    last by a role that waited on a clock while a decision hung on the stopped job. A raised or throttled job runs on: mail.
+    Returns what was done."""
     sid, slug = rec.get("sid"), rec.get("slug")
     if not sid:
         return "nobody told (no shoal owns the unit here)"
@@ -1015,7 +1018,8 @@ def notify_owner(rec: dict) -> str:
     told = []
     first = bool(slug) and spec.role(slug) is not None and not noticed_before(led, spec, slug, text.split(" ", 1)[0])
     if slug and spec.role(slug) is not None:
-        led.append(SYSTEM_WRITER, "msg", to=slug, kind="health", text=text[:500])
+        stopped = text.startswith(("GUARD-STOP", "HOST-OOM"))
+        led.append(SYSTEM_WRITER, "msg", to=slug, kind="health", text=text[:500], **({"wake": True} if stopped else {}))
         told.append(slug)
     if rec.get("raised") and told:  # done and reported to its role: no page
         return "told " + ", ".join(told)
