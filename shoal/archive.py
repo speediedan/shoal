@@ -184,13 +184,15 @@ def read_manifest(path: str) -> list[dict]:
     return out
 
 
-def _clean(plan: Plan, rel: str) -> None:
-    """Refuse a path that is not tracked or carries uncommitted changes: an archive would sweep or strand them."""
+def _clean(plan: Plan, rel: str, marks: list[str] | None = None) -> None:
+    """Refuse a path that is not tracked or carries uncommitted changes: an archive would sweep or strand them.
+    `marks` are the paths to archive that `rel` only refers to: they are what is refused, and `rel` is the referrer."""
+    who = {"paths": marks, "referrers": [rel]} if marks else {"paths": [rel]}
     if rel not in plan.repo.mode:
-        raise Refused(f"{rel} is not tracked (an untracked file is its owner's to commit or delete first)", paths=[rel])
+        raise Refused(f"{rel} is not tracked (an untracked file is its owner's to commit or delete first)", **who)
     st = _git(plan.repo.root, "status", "--porcelain", "--", rel).stdout.strip()
     if st:
-        raise Refused(f"{rel} has uncommitted changes ({st.split()[0]}): commit or discard them first", paths=[rel])
+        raise Refused(f"{rel} has uncommitted changes ({st.split()[0]}): commit or discard them first", **who)
 
 
 def _spans(plan: Plan, targets: list[str], repo: refs.Repo | None = None, skip: set[str] = frozenset()) -> list[dict]:
@@ -270,18 +272,21 @@ def _plan_rewrites(plan: Plan, live: list[dict], roots: dict) -> None:
     by_file: dict[str, list[dict]] = {}
     for s in live:
         if s["ambiguous"]:
-            raise Refused(f"{s['file']}:{s['line']}: `{s['written']}` names more than one archived path")
+            raise Refused(f"{s['file']}:{s['line']}: `{s['written']}` names more than one archived path",
+                          paths=[s["target"]], referrers=[s["file"]])
         new = plan.old_new[s["target"]]
         if s["form"] == "symlink":
             if s["file"] in roots:
                 raise Refused(f"{s['file']} is a start doc ({'; '.join(refs.who_text(w) for w in roots[s['file']])}) "
-                              f"and a symlink to {s['target']}: move that role first")
-            _clean(plan, s["file"])
+                              f"and a symlink to {s['target']}: move that role first",
+                              paths=[s["target"]], referrers=[s["file"]])
+            _clean(plan, s["file"], [s["target"]])
             plan.relinks.append((s["file"], s["written"], _relinked(s, new, plan.repo.root)))
             continue
         by_file.setdefault(s["file"], []).append(dict(s, to=_rewritten(s, new)))
     for f, subs in sorted(by_file.items()):
-        _clean(plan, f)
+        marks = sorted({s["target"] for s in subs})
+        _clean(plan, f, marks)
         with open(os.path.join(plan.repo.root, f), "rb") as fh:
             raw = fh.read()
         try:
@@ -289,7 +294,8 @@ def _plan_rewrites(plan: Plan, live: list[dict], roots: dict) -> None:
         except UnicodeDecodeError:
             text = None
         if text is None or text != plan.repo.read(f):
-            raise Refused(f"{f} names an archived path but is not UTF-8 text with \\n line endings: rewrite it by hand")
+            raise Refused(f"{f} names an archived path but is not UTF-8 text with \\n line endings: rewrite it by hand",
+                          paths=marks, referrers=[f])
         subs.sort(key=lambda x: x["start"])
         plan.rewrites[f] = {"before": text, "subs": subs}
 
@@ -1064,6 +1070,7 @@ def finish_staged(any_path: str, dry_run: bool = False) -> dict:
 
 
 REFUSAL_NOTIFY_HOURS = 24
+REFUSAL_FORGET_HOURS = 72  # a record not refused again for this long is over: a later refusal starts a new one
 
 
 def _parse_utc(ts: str) -> datetime.datetime | None:
@@ -1185,22 +1192,29 @@ def _notify_refusal(entry: dict, repo_root: str) -> list[str]:
 def process_refusals(state_path: str, repo: refs.Repo, refused_paths: list[str] | tuple[str, ...] = (),
                      reason: str = "", referrers: list[str] | tuple[str, ...] = (),
                      now: datetime.datetime | None = None) -> list[str]:
-    """Update the refusals state JSON: record refused marks, drop marks that are gone or archived, and notify once
-    for any mark that has stayed refused for at least 24 h."""
+    """Update the refusals state JSON: record refused marks, drop marks that are gone, archived or no longer refused
+    (`REFUSAL_FORGET_HOURS`), and notify once for a mark refused in this call that was first refused 24 h ago or more."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=datetime.timezone.utc)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     entries: dict[str, dict] = {e["path"]: dict(e) for e in _load_refusals(state_path)}
+
+    def over(e: dict) -> bool:
+        last = _parse_utc(e.get("last_refused") or e.get("first_refused", ""))
+        return last is None or now - last >= datetime.timedelta(hours=REFUSAL_FORGET_HOURS)
+
+    entries = {p: e for p, e in entries.items() if not over(e)}
     clean_refs = sorted(set(referrers))
     for p in refused_paths:
         if p in entries:
+            entries[p]["last_refused"] = stamp
             if reason:
                 entries[p]["reason"] = reason
             if clean_refs:
                 entries[p]["referrers"] = clean_refs
         else:
-            ev: dict = {"path": p, "reason": reason, "first_refused": stamp, "notified": False}
+            ev: dict = {"path": p, "reason": reason, "first_refused": stamp, "last_refused": stamp, "notified": False}
             if clean_refs:
                 ev["referrers"] = clean_refs
             entries[p] = ev
@@ -1209,7 +1223,7 @@ def process_refusals(state_path: str, repo: refs.Repo, refused_paths: list[str] 
     for p, e in entries.items():
         if p not in repo.mode and not os.path.lexists(os.path.join(repo.root, p)):
             continue
-        if not e.get("notified"):
+        if p in refused_paths and not e.get("notified"):
             first_dt = _parse_utc(e.get("first_refused", ""))
             if first_dt is not None and (now - first_dt) >= datetime.timedelta(hours=REFUSAL_NOTIFY_HOURS):
                 notes.extend(_notify_refusal(e, repo.root))
