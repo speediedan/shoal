@@ -838,6 +838,20 @@ class View:
         order = self.ledger.landed_order([c["id"] for c in live])
         return sorted(live, key=lambda c: (order.get(c["id"], 10**9), c["ts"], c["by"]))[0]
 
+    def others_on(self, key: str, by: str) -> list[str]:
+        """The other roles a done of `key` by `by` would end the item for: 'lead (holds it)', 'lead (offered it)'. The
+        maintainer ends an item for everyone on purpose, and an offer to `*` or to its decliner waits for nobody. Measured over
+        two live ledgers on 2026-12-29: 5 of 637 whole-item dones met one, three of them reviews (a share by now) and two
+        fixes, and the maintainer had to offer both of those again."""
+        if by in OFFER_WRITERS:
+            return []
+        key = self.key(key)
+        here = lambda slug: slug != by and (self.spec is None or self.perms.is_role(slug))  # noqa: E731 - a role that left waits no more
+        out = {o["to"]: "offered it" for o in self.by_item.get(key, []) if o["status"] == "open" and o["to"] != "*"
+               and o["to"] not in o.get("declined_by", []) and here(o["to"])}
+        out.update({c["by"]: "holds it" for c in self.claims.get(key, []) if c.get("_live") and here(c["by"])})
+        return [f"{slug} ({why})" for slug, why in sorted(out.items())]
+
     def active(self, slug: str) -> list[dict]:
         out = []
         for key, cs in self.claims.items():

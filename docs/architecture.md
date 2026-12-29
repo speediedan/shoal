@@ -166,7 +166,8 @@ generation holds it.
 - **A `:review` done ends the writer's share only** (`part` in the event; `ledger.done_is_part`): its claim and the offers to
   it end, the item stays open for the others. `--done-part` (`shoal done --part`) does the same for one slice of any verb,
   `--done-close` (`done --close`) ends the item with a review. Every other done ends the item for every role, and only an
-  offer from the maintainer opens it again. Measured 2026-12-28: twice in a day a role's finished review closed an issue
+  offer from the maintainer opens it again. So a plain done of an item that another role holds or was offered
+  (`View.others_on`) is refused and asks for one of the two. Measured 2026-12-28: twice in a day a role's finished review closed an issue
   that another role was to fix, and that role's claim was refused.
 - **Completion is verified against GitHub** by reconcile, never taken from `done` events.
 

@@ -790,6 +790,12 @@ def cmd_queue(a) -> int:  # noqa: C901 - one verb, one commit, deliberately line
     # finished here: (item, own share only, closes a review too)
     dones = ([(d, False, False) for d in a.done or []] + [(d, True, False) for d in getattr(a, "done_part", None) or []]
              + [(d, False, True) for d in getattr(a, "done_close", None) or []])
+    shared = [f"{d}: {', '.join(o)}" for d, part, close in dones if not close and not done_is_part(split_item(d)[1], part)
+              and (o := view.others_on(item_key(d), slug))]
+    if shared:
+        print(f"ERROR: --done would end an item for another role: {'; '.join(shared)}. If only your share is finished: "
+              f"--done-part <item>. If the whole item is: --done-close <item> (nothing written)")
+        return 3
     parted = {item_key(d) for d, part, close in dones if done_is_part(split_item(d)[1], part, close)}
     # claims: explicit ones plus the active item when the role does not hold it yet (or its share of it ends here)
     claims = list(a.claim or [])
@@ -1880,7 +1886,8 @@ def add_parsers(sub) -> None:
     p.add_argument("--done", action="append", help="repo#n:verb completed at this boundary (repeatable)")
     p.add_argument("--done-part", action="append", metavar="ITEM", help="as --done, for your share only: the item stays open for "
                    "the others (the default for `:review`)")
-    p.add_argument("--done-close", action="append", metavar="ITEM", help="as --done, also for a `:review`: ends the item for every role")
+    p.add_argument("--done-close", action="append", metavar="ITEM", help="as --done, also for a `:review` or an item "
+                   "another role holds or was offered: ends the item for every role")
     p.add_argument("--url", default="", help="evidence URL for --done")
     p.add_argument("--sha", default="")
     p.add_argument("--claim", action="append", help="extra claims (repeatable)")

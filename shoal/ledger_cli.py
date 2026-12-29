@@ -324,6 +324,11 @@ def cmd_done(a) -> int:
     led.pull()
     key, verb = split_item(a.item)
     part = done_is_part(verb, a.part, a.close)
+    others = [] if part or a.close else View(led, spec).others_on(key, by)
+    if others:
+        print(f"ERROR: this done would end {key} for another role: {', '.join(others)}. If only your share is finished: --part. "
+              f"If the whole item is: --close (nothing written)")
+        return 3
     if a.dry_run:
         print(f"[dry-run] done {key}:{verb} by {by}{' (own share only)' if part else ''}")
         return 0
@@ -936,7 +941,7 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--part", action="store_true", help="your share only: the item stays open for the others (the default "
                                                        "for `:review`)")
-    g.add_argument("--close", action="store_true", help="a `:review` that ends the item for every role")
+    g.add_argument("--close", action="store_true", help="ends the item for every role: a `:review`, or an item another role holds or was offered")
     p.set_defaults(func=cmd_done)
 
     p = sub.add_parser("msg", help="message a role, everyone (*), or the user")
