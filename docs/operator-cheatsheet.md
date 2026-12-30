@@ -166,6 +166,20 @@ export S=<id> SPEC=<path to the group's spec>
     shoal offline status --all      # the mode, and how the wakes of your last return went
     ```
 
+- Away, but the shoal should decide without you: **autonomous**, a level of the same mode. Sign what it may decide once;
+  the grant rests whenever the mode is off, so it serves every absence:
+
+    ```bash
+    shoal grant --shoal $S --role <role> --while autonomous --scope "<what it may decide>"
+    shoal grant --shoal $S --role ext:<seat label> --kind proxy --while autonomous --scope "<...>"  # decides for you; the banner names it
+    shoal offline on --all --autonomous   # from offline too: nobody is woken, back time and note stay
+    shoal offline on --all                # back to plain offline: those grants rest, asks are kept for you
+    shoal offline off --all               # you are back: ends either level
+    ```
+
+  You may write and answer while it is on; only `offline off` ends it. The mode is signed with your grant key: run it
+  where the key is, or it is set unsigned and those grants rest (the command says so).
+
   `--all` takes the otherwise-default arguments; standing defaults live in the viewer config
   (`~/.config/shoal/ui.json`, key `offline_defaults`: `{"until": ..., "note": ...}`) and
   `--until`/`--note` on the command line override them. Hidden and retired shoals are left out.

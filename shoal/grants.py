@@ -2,7 +2,7 @@
 """Signed standing grants: maintainer authorizations that travel with a role (design:
 docs/decisions.md).
 
-    shoal grant  --shoal H [--role R] --scope TEXT [--kind TAG] [--until ISO] [--dry-run]
+    shoal grant  --shoal H [--role R] --scope TEXT [--kind TAG] [--until ISO] [--while autonomous] [--dry-run]
     shoal revoke --shoal H --id GRANT_ID [--dry-run]
     shoal grants --shoal H [--role R] [--json] [inspect GRANT_ID]
 
@@ -11,6 +11,10 @@ A grant is a ledger event (type `grant`, writer `user` only) carrying an ssh sig
 `allowed_signers` and ignore anything unverified, so a grant holds on every host and in every
 harness, and forging one is noisy (ledger-lint) rather than useful. Everything here runs only
 behind spec feature `grants`; with it off, no grant is verified, shown, or written.
+
+A grant signed `--while autonomous` holds only while the maintainer has the shoal in autonomous mode (`offline on
+--autonomous`), and rests between: signed once, it need not be written again for each night. The mode's own record must
+carry the maintainer's signature too, so nobody can wake such a grant by setting the mode.
 """
 from __future__ import annotations
 
@@ -111,8 +115,19 @@ def ended_before(view) -> str:
     return max((e["ts"] for e in getattr(view, "retirements", [])), default="")
 
 
+def in_force(view, ev: dict) -> bool:
+    """Whether a grant's condition holds now: none, or `while: autonomous` under a signed autonomous mode. A condition
+    this version does not know never holds."""
+    cond = ev.get("while")
+    if not cond:
+        return True
+    m = view.autonomous() if cond == "autonomous" and hasattr(view, "autonomous") else None
+    return m is not None and verify(m)
+
+
 def live_grants(view, spec, now: str = "") -> list[dict]:
-    """Verified, unexpired, unrevoked grants from a folded View (feature off, or a retired shoal: none)."""
+    """Verified, unexpired, unrevoked grants from a folded View whose condition holds (feature off, or a retired shoal:
+    none)."""
     if spec is None or not enabled(spec) or getattr(spec, "retired_utc", ""):
         return []
     ended = ended_before(view)
@@ -126,7 +141,7 @@ def live_grants(view, spec, now: str = "") -> list[dict]:
             continue
         if e.get("until") and str(e["until"]) <= now:
             continue
-        if verify(e):
+        if verify(e) and in_force(view, e):
             out.append(e)
     return sorted(out, key=lambda e: (e.get("role") != "*", e["ts"]))
 
@@ -135,8 +150,16 @@ def grants_for(view, spec, slug: str) -> list[dict]:
     return [g for g in live_grants(view, spec) if g.get("role") in ("*", slug)]
 
 
+PROXY = "proxy"  # the kind of a grant that hands a role or a seat the maintainer's own authority, within its scope
+
+
+def proxies(view, spec) -> list[str]:
+    """Who holds the maintainer's authority by a live grant of kind `proxy`: role slugs and `ext:<label>` seats."""
+    return sorted({str(g.get("role")) for g in live_grants(view, spec) if g.get("kind") == PROXY and g.get("role") != "*"})
+
+
 def state_of(view, spec, ev: dict, now: str = "") -> str:
-    """active | expired | revoked | ended (the shoal retired) | unverified, for listings (verification runs regardless of the flag)."""
+    """active | resting (its `--while` does not hold) | expired | revoked | ended (the shoal retired) | unverified, for listings (verification runs regardless of the flag)."""
     from ledger import iso
     if not verify(ev):
         return "unverified"
@@ -149,7 +172,7 @@ def state_of(view, spec, ev: dict, now: str = "") -> str:
         return "ended"
     if ev.get("until") and str(ev["until"]) <= (now or iso()):
         return "expired"
-    return "active"
+    return "active" if in_force(view, ev) else "resting"
 
 
 def grants_lines(view, spec, slug: str) -> list[str]:
@@ -162,7 +185,8 @@ def grants_lines(view, spec, slug: str) -> list[str]:
         level = "shoal" if g.get("role") == "*" else f"role {g.get('role')}"
         until = f" until {g['until']}" if g.get("until") else ""
         kind = f" [{g['kind']}]" if g.get("kind") else ""
-        out.append(f"  {g['id']} ({level}{kind}) {g.get('scope', '')}{until}")
+        cond = f" while {g['while']}" if g.get("while") else ""
+        out.append(f"  {g['id']} ({level}{kind}) {g.get('scope', '')}{until}{cond}")
     return out
 
 
@@ -213,18 +237,22 @@ def cmd_grant(a) -> int:
     if not _require_enabled(spec):
         return 1
     role = a.role or "*"
-    if role != "*" and spec.role(role) is None:
-        print(f"ERROR: {role} is not a role in {spec.sid}")
+    import worker
+    seat = worker.parse_seat(role, "") if role.startswith("ext:") else None
+    if role != "*" and spec.role(role) is None and seat is None:
+        print(f"ERROR: {role} is not a role in {spec.sid} (nor `ext:<label>`, a saved seat)")
         return 1
     key = key_path()
     if not a.dry_run and key_loaded(key):
         print(f"ERROR: the grant key {key} is loaded in ssh-agent, so any same-user session could sign "
               f"with it; unload it (ssh-add -d) or use a touch key")
         return 1
-    fields = dict(state="granted", role=role, scope=a.scope, kind=a.kind or None, until=a.until or None)
+    cond = getattr(a, "while_", "") or ""
+    fields = {"state": "granted", "role": role, "scope": a.scope, "kind": a.kind or None, "until": a.until or None,
+              "while": cond or None}
     if a.dry_run:
         print(f"[dry-run] would sign and append grant: role={role} scope={a.scope!r} "
-              f"kind={a.kind or '-'} until={a.until or 'revoked'} (key {key or 'unset'})")
+              f"kind={a.kind or '-'} until={a.until or 'revoked'}{' while ' + cond if cond else ''} (key {key or 'unset'})")
         return 0
     try:
         ev = led.append("user", "grant", _finalize=_sign_into, **fields)
@@ -235,7 +263,8 @@ def cmd_grant(a) -> int:
         print(f"ERROR: grant {ev['id']} was written but does not verify against "
               f"{signers_path()}; roles will ignore it (check grant_allowed_signers)")
         return 1
-    print(f"grant {ev['id']} [{role}] {a.scope} (signed, verified)")
+    print(f"grant {ev['id']} [{role}] {a.scope} (signed, verified)"
+          + (f"; it holds only while {cond}" + ("" if in_force(view, ev) else ", so it rests now") if cond else ""))
     return 0
 
 
@@ -288,7 +317,7 @@ def cmd_grants(a) -> int:
         return 0
     rows = [{"id": e["id"], "level": "shoal" if e.get("role") == "*" else "role",
              "role": e.get("role", "*"), "scope": e.get("scope", ""), "kind": e.get("kind"),
-             "issued": e["ts"], "until": e.get("until"), "state": state_of(view, spec, e)} for e in evs]
+             "issued": e["ts"], "until": e.get("until"), "while": e.get("while"), "state": state_of(view, spec, e)} for e in evs]
     if a.json:
         print(json.dumps({"shoal": spec.sid, "grants_enabled": enabled(spec), "grants": rows}, indent=2))
         return 0
@@ -297,7 +326,8 @@ def cmd_grants(a) -> int:
         return 0
     for r in rows:
         print(f"{r['id']}  {r['level']:<5} {r['role']:<24} {r['state']:<10} "
-              f"{('until ' + r['until']) if r['until'] else 'standing':<24} {r['scope']}")
+              f"{('until ' + r['until']) if r['until'] else 'standing':<24} "
+              + (f"[while {r['while']}] " if r["while"] else "") + r["scope"])
     return 0
 
 
@@ -306,9 +336,12 @@ def add_parsers(sub) -> None:
     config.add_id_arg(p, required=True)
     p.add_argument("--spec", default="")
     p.add_argument("--ledger-dir", default="")
-    p.add_argument("--role", default="", help="role slug; omitted: a shoal-level grant")
+    p.add_argument("--role", default="", help="role slug, or ext:<label> for a saved seat; omitted: a shoal-level grant")
     p.add_argument("--scope", required=True, help="what the grant authorizes (maintainer prose)")
-    p.add_argument("--kind", default="", help="optional short tag (gpu-block, review-comment, ...)")
+    p.add_argument("--kind", default="", help="optional short tag (gpu-block, review-comment, ...); `proxy`: the holder "
+                   "decides for you within the scope, and the autonomous banner names it")
+    p.add_argument("--while", dest="while_", default="", choices=["autonomous"],
+                   help="the grant holds only while you have the shoal in this mode (`offline on --autonomous`)")
     p.add_argument("--until", default="", help="ISO UTC expiry; omitted: until revoked")
     p.add_argument("--no-sync", action="store_true")
     p.add_argument("--dry-run", action="store_true")

@@ -45,5 +45,11 @@ The maintainer runs `shoal offline on` before stepping away and `shoal offline o
 work depends on an unmerged one, and take the next unblocked item. An operator seat may act for them (the banner names it): what
 is meant for it goes `shoal msg --to ext:<label> --by <you>`, since only the maintainer reads `--to user`.
 
+**`USER OFFLINE, AUTONOMOUS`** (`offline on --autonomous`) is the same mode with authority handed over. Decide now what your
+STANDING GRANTS cover, and log it for the maintainer's return. For what they do not cover, ask a holder the banner names, with
+the item and your recommendation (`msg --kind request --ack --wake`); its answer counts as the maintainer's within its grant's
+scope. Record as an ask only what nobody's grant covers. A word from the maintainer does not end the mode, and a grant marked
+`while autonomous` ends with it: do not act on one from memory after `next` stops listing it.
+
 On return, a role that holds asks or waits on the maintainer is woken to raise them; every other role reads of it in its mail and
 looks again at what it deferred. The LIKELY-STALE hints in `next` are a start, not a verdict.

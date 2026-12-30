@@ -44,7 +44,7 @@ reader ignores fields it does not know.
 {"v": 1, "host": "<host>", "ts": "<utc>",
  "shoals": [{
    "id": "<id>", "spec": "<path>", "incarnation": 2, "gen": "r3", "retired": false, "dir": "<path>",
-   "mode": {"offline": false, "offline_until": null, "offline_proxy": ["<seat label>[@<host>]"], "freeze": false},
+   "mode": {"offline": false, "autonomous": false, "offline_until": null, "offline_proxy": ["<seat label>[@<host>]"], "freeze": false},
    "pages_24h": 0, "last_page": null,
    "asks_open": 0, "needs_you": 1, "stalled": 1, "violations": 0, "contested": 0,
    "tooling": {"sha": "<12>", "head": "<12>", "current": true}, "features": ["..."],
@@ -198,7 +198,7 @@ The contract is versioned like the status document: `v: 1`, additive only, unkno
  "hosts": [{"id": "host:<host>", "name": "<host>", "home": true,
             "roles": 6, "working": 1, "waiting": 4, "needs_you": 2, "msgs_1h": 14}],
  "shoals": [{"id": "<id>", "gen": "r12", "retired": false, "home": "<host>", "ledger_age_s": 120,
-             "mode": {"offline": false, "freeze": false},
+             "mode": {"offline": false, "autonomous": false, "freeze": false},
              "metrics": {"roles": 6, "working": 1, "waiting": 4, "needs_you": 2, "stalled": 1,
                          "asks_open": 1, "pages_24h": 2, "done_24h": 6, "done_7d": 31, "claims_24h": 8,
                          "offers_24h": 5, "msgs_1h": 14, "msgs_24h": 120, "work_ratio_24h": null,
@@ -732,7 +732,7 @@ shoal ui app-plan [--shoal ID] [--json]            # this host's wanted spaces (
 shoal ui app-install [--check] [--dry-run]         # the graph feed unit here; the mods installed into the app
 shoal ui launch --list [--json] [--summary]        # the hosts the chooser offers, as data
 shoal ui act-plan VERB --shoal ID [...] [--json]   # an action's preview and one-time token, or a view
-shoal ui act-plan offline|freeze --scope all|host:NAME --state on|off [...]  # the same across shoals
+shoal ui act-plan offline|freeze --scope all|host:NAME --state on|off [--autonomous] [...]  # the same across shoals
 shoal ui app-sync [--json]                         # copied mods and clones refreshed here, roles tabs follow the roles everywhere
 shoal ui app-lattice                               # show this space's lattice, or the global one
 shoal ui app-home                                  # show the SHOAL-home space on this machine

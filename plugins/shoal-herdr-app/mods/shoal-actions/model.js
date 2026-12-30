@@ -48,7 +48,7 @@ export const VERBS = [
   { verb: "next", label: "Next", kind: "view", role: "one", about: "a role's queue, offers and mail (marks nothing read)" },
   { verb: "queue", label: "Queue", kind: "queue", role: "one", about: "lay out this role's queue: reorder, add candidates (another role's items move by transfer), drop, mark blocked" },
   { verb: "asks", label: "Asks", kind: "view", role: "opt", about: "open asks and roles waiting on a question (one role's, when one is picked)" },
-  { verb: "offline", label: "Offline", kind: "write", role: "none", scoped: true, fields: ["state", "until", "note"], about: "user-offline mode on or off" },
+  { verb: "offline", label: "Offline", kind: "write", role: "none", scoped: true, fields: ["state", "autonomous", "until", "note"], about: "user-offline mode on or off; autonomous: grants you signed for it hold while you are away" },
   { verb: "freeze", label: "Freeze", kind: "write", role: "none", scoped: true, fields: ["state", "note", "noWake"], about: "freeze mode on or off" },
   { verb: "handoff", label: "Handoff", kind: "write", role: "one", sessionAlso: true, fields: ["ecosystem", "account", "model", "effort", "handoffDoc", "handoffNote", "prepare", "throughQuestion", "force"], about: "request a restart-ready checkpoint, then hand off from its start doc; progress continues if this dialog closes" },
   { verb: "fill", label: "Fill", kind: "write", role: "one", fields: ["fillTo", "note"], about: "where this role's work comes from: the board (self) or your offers (assigned)" },
@@ -105,6 +105,7 @@ export const FIELDS = {
   item: { key: "item", kind: "text", label: "Item", placeholder: "repo#n:fix or repo#n:review", required: true },
   note: { key: "note", kind: "text", label: "Note", placeholder: "optional" },
   state: { key: "state", kind: "choice", label: "Mode", options: ["on", "off"], required: true },
+  autonomous: { key: "autonomous", kind: "toggle", label: "Autonomous", hint: "you look in now and then; the shoal decides what your grants signed for this mode cover. Off: it keeps those decisions for you" },
   until: { key: "until", kind: "text", label: "Back at", placeholder: "ISO time with offset; empty for no time" },
   noWake: { key: "noWake", kind: "toggle", label: "Record without waking every role (--no-wake)", hint: "off: every role wakes once to see the change (tokens)" },
   ecosystem: { key: "ecosystem", kind: "choice", label: "Provider (leave unpicked to keep the current one)", options: ["claude", "codex", "opencode", "muse", "google"] },
@@ -183,7 +184,7 @@ export function lastLines(text, n = 18) {
 export function newForm(verb, now = new Date(), prefill = {}) {
   const info = verbInfo(verb);
   if (!info || info.kind !== "write") return null;
-  const values = { text: "", wake: false, item: "", note: "", state: null, until: "", noWake: true, ecosystem: null, account: null, model: "", effort: "", force: false, pick: null, label: "", slug: "", title: "", doc: "", host: "", fill: null, starter: false, guidance: "", nextSteps: "", grants: "" };
+  const values = { text: "", wake: false, item: "", note: "", state: null, autonomous: false, until: "", noWake: true, ecosystem: null, account: null, model: "", effort: "", force: false, pick: null, label: "", slug: "", title: "", doc: "", host: "", fill: null, starter: false, guidance: "", nextSteps: "", grants: "" };
   values.dryRun = PREVIEW_FIRST.has(verb);
   if (verb === "handoff") {
     values.prepare = true;
@@ -218,12 +219,12 @@ export function handoffLatencyNote(form) {
   return `Expect about a minute: the restart records the new session in about 40 s and proves its watcher within a minute, and ${card}.${form.values.prepare ? " A checkpoint first waits for the role's current turn and its checkpoint before that, up to the deadline." : ""} Closing this does not cancel it.`;
 }
 
-/** The fields a form shows now: `until` only while offline is being turned on. */
+/** The fields a form shows now: `until` and `autonomous` only while offline is being turned on. */
 export function visibleFields(form) {
   if (!form) return [];
   const info = verbInfo(form.verb);
   const starterOnly = new Set(["guidance", "nextSteps", "grants"]);
-  return [...arr(info?.fields).filter((k) => (k !== "until" || form.values.state === "on") && (!starterOnly.has(k) || form.values.starter)
+  return [...arr(info?.fields).filter((k) => ((k !== "until" && k !== "autonomous") || form.values.state === "on") && (!starterOnly.has(k) || form.values.starter)
     && (k !== "handoffDoc" || form.values.standalone)
     && (k !== "throughQuestion" || (form.values.standalone && form.values.prepare))
     && (k !== "force" || (!form.values.prepare && !form.values.standalone))), "dryRun"]
@@ -324,6 +325,7 @@ export function planArgv(verb, target, form = null) {
       argv.push(`--item=${text("item")}`);
     } else if (verb === "offline") {
       argv.push("--state", v.state);
+      if (v.state === "on" && v.autonomous) argv.push("--autonomous");
       if (v.state === "on" && text("until")) argv.push(`--until=${text("until")}`);
       if (text("note")) argv.push(`--note=${text("note")}`);
     } else if (verb === "freeze") {

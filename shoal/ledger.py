@@ -1170,6 +1170,12 @@ class View:
         m = self.modes.get("user-offline")
         return m if m is not None and m.get("state") == "on" else None
 
+    def autonomous(self) -> dict | None:
+        """The live user-offline event when it is at the level `autonomous`, else None. It says how the shoal runs, not
+        what anybody may do: a grant signed `--while autonomous` reads it through its signature (grants.in_force)."""
+        m = self.user_offline()
+        return m if m is not None and m.get("level") == "autonomous" else None
+
 
 # ---- rendering ---------------------------------------------------------------
 

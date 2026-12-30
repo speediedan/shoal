@@ -727,6 +727,7 @@ PY
 [ ! -e /tmp/$SID/relay-queue ] || fail "a wake was queued for a relay"
 
 python3 "$TESTD/test_offline_return.py" || fail "a return's wakes run detached and reach a role between its watcher's ticks (tests/test_offline_return.py)"
+python3 "$TESTD/test_autonomous.py" || fail "offline mode's autonomous level: signed, opens only grants signed for it (tests/test_autonomous.py)"
 echo "== 11 user-offline mode: banner, asks, deferred pages, back-online summary"
 $H queue --shoal $SID --spec "$SPEC" --slug tl --ask "merge app#9201 (PR green)" --ask "ruling on #9202 scope" --no-sync >/dev/null
 export SHOAL_FAKE_REF_STATE='{"acme/app#9201": "MERGED", "acme/app#9202": "OPEN"}'

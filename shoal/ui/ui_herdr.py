@@ -924,7 +924,7 @@ def shoal_tokens(s: dict) -> dict[str, str]:
     m = s["mode"]
     c = s.get("conditions") or {}
     return {
-        "shoal_mode": "OFFLINE" if m["offline"] else ("FREEZE" if m["freeze"] else "ok"),
+        "shoal_mode": ui_status.offline_word(m) if m["offline"] else ("FREEZE" if m["freeze"] else "ok"),
         "shoal_needs": str(s["needs_you"]), "shoal_stalled": str(s["stalled"]),
         "shoal_asks": str(s["asks_open"]), "shoal_pages": str(s["pages_24h"]),
         "shoal_conditions": str(len(c.get("open", []))) if c else "",
@@ -1736,6 +1736,8 @@ def act(verb: str, sid: str = "", slug: str = "") -> int:
             return 1
         args = [verb, state, "--shoal", sid]
         if verb == "offline" and state == "on":
+            if _ask("autonomous: you look in now and then, and grants signed for it hold? [y/N] ").lower() == "y":
+                args.append("--autonomous")
             until = ui_term.read_line("back at (edit, or clear it for no time): ", next_morning())
             if until is None:
                 return _cancelled()
@@ -2005,7 +2007,7 @@ rows = [
 row_gap = 0
 rows = [
   ["state_icon", "workspace"],
-  [{ token = "$shoal_mode", rules = [{ equals = "ok", hide = true }, { equals = "OFFLINE", fg = "#89b4fa", bold = true }, { equals = "FREEZE", fg = "#f38ba8", bold = true }] }, { token = "$shoal_needs", rules = [{ equals = "0", hide = true }, { gt = 0, fg = "#fab387", bold = true }] }, { token = "$shoal_tooling", dim = true }],
+  [{ token = "$shoal_mode", rules = [{ equals = "ok", hide = true }, { equals = "OFFLINE", fg = "#89b4fa", bold = true }, { equals = "AUTONOMOUS", fg = "#94e2d5", bold = true }, { equals = "FREEZE", fg = "#f38ba8", bold = true }] }, { token = "$shoal_needs", rules = [{ equals = "0", hide = true }, { gt = 0, fg = "#fab387", bold = true }] }, { token = "$shoal_tooling", dim = true }],
   ["branch", "git_status"],
 ]
 """

@@ -1186,7 +1186,7 @@ export default class Lattice extends View {
           .child(this.pulseDot(s.urgentColor, 8, s.needsYou > 0))
           .child(div().font_semibold().text_color(s.tint).child(s.short))
           .child(div().flex_1())
-          .when(s.offline, (el) => el.child(div().text_color(P.steel2).child("offline")))
+          .when(s.offline, (el) => el.child(div().text_color(P.steel2).child(s.autonomous ? "autonomous" : "offline")))
           .when(s.needsYou > 0, (el) => el.child(div().px(5).rounded(7).bg(P.magenta).text_color("#0b0b10").font_bold().text_size(9.5).child(String(s.needsYou)))))
         .child(h_flex().gap(10).text_color(P.dim)
           .child(div().child(`done ${s.done24}/24h ${s.done7}/7d`))

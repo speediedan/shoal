@@ -399,6 +399,24 @@ return.
 - **Idling until the maintainer returns:** the absence buys no progress.
 - **Pages delivered while offline:** a pile of stale pages instead of one summary.
 
+## Autonomous is a level of offline mode
+
+**Decision.** `offline on --autonomous` says the maintainer stays away, looks in now and then, and wants the shoal to
+decide what they signed for that state (`shoal grant ... --while autonomous`). It is a level of offline mode, not a mode
+beside it, and it gives no authority itself: its record carries the maintainer's signature, and only then do grants signed
+for it hold.
+
+**Why.** Being away and having handed over authority are two facts. Plain offline answers "who can be asked now"; the
+authority stood in free text (a note, a mail, a start doc), written again for every absence, where neither a role nor a
+reader could tell what still held. Two of its habits failed: one-night grants had to be signed again each evening, and a
+maintainer who wrote while away left roles unsure whether they were back.
+
+**Rejected alternatives.**
+- **Renaming offline to autonomous:** an evening with no handover is real, and roles must then keep their asks.
+- **A second, independent mode:** four combinations, one of them (autonomous but online) without a meaning, and every
+  reader of offline mode would have to learn both.
+- **Letting the mode grant:** any session on the host can write the mode's event; a signature cannot be written.
+
 ## A residual aux lane takes what no lane covers
 
 **Decision.** An optional self-filling role with `aux: true` and no brief takes free `workable`

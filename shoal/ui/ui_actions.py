@@ -213,6 +213,8 @@ def build(verb: str, a) -> tuple[list[str], str, bool]:
         if a.state not in ("on", "off"):
             raise ActError(f"{verb} needs --state on|off")
         args = [verb, a.state, "--shoal", sid]
+        if verb == "offline" and a.state == "on" and getattr(a, "autonomous", False):
+            args.append("--autonomous")
         if verb == "offline" and a.state == "on" and a.until:
             args += [f"--until={a.until}"]
         if a.note:
@@ -785,6 +787,7 @@ def add_parsers(u) -> None:
     q.add_argument("--wake", action="store_true")
     q.add_argument("--state", default="", help="offline, freeze: on|off")
     q.add_argument("--until", default="", help="offline on: expected return")
+    q.add_argument("--autonomous", action="store_true", help="offline on: at the level autonomous (grants signed for it hold)")
     q.add_argument("--no-wake", action="store_true", help="freeze: record it without waking every role")
     q.add_argument("--session", default="", help="remove-session: a saved standalone session's label")
     q.add_argument("--harness", default="", help="add-session: the session's harness")
