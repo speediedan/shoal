@@ -1628,6 +1628,7 @@ and a failure of it is retried as below.
 | `job-throttled` | a job of the group on this host whose own cgroup's `full` memory pressure averages 50% or more over 60 s (`jobs.throttled_jobs`), one per job run; a WARN line when first seen | page 30 |
 | `claude-daemon` | a Claude account the group's roles use on this host whose daemon, or a session of it, carries a Herdr terminal's `HC_SCOPE` (`claude_daemon.exposure`), one per account and daemon | page 10 |
 | `spend-check` | once yesterday's UTC snapshot exists, compare local roles with the previous seven calendar days. A metric needs three measured days. Cost per call, first context or a SHOAL coordination share (by 5 points of the role's cost at least) must exceed its median by `features.health.spend_creep_pct` (25%), or cost per active session-hour must exceed its median by 50%. `features.health.spend_check` defaults on | one note per host and day to the first operator seat, with all crossing roles, current and median values, and the driver. A note wakes no session |
+| `usage-news` | a provider's usage answer changed its shape on this host, or the worth of a Claude point moved (`health.usage_news`, "What a point is worth" below) | one note to each operator seat, not repeated when another host said the same within three days. A note wakes no session |
 
 **A failed restart stays due.** Every restart the quorum or `shoal handoff` runs (`context_restart`) first resolves
 each harness CLI it needs (the old provider's for a Claude stop, the new provider's for the launch) and waits for one
@@ -3552,6 +3553,28 @@ path: `SHOAL_USAGE_ENV_FILE`), parsed as data without shell execution. Cached
 files contain normalized meter fields and safe diagnostics only. Direct account
 reads require no browser, terminal scraping, always-running CLI session, model
 request, or role wake.
+
+Claude's answer is read from its older fields (`five_hour`, `seven_day`) and its newer list `limits`: the finer percent
+of either is taken when it agrees with the rounded one within a point, and a limit with a scope of its own (one model's
+week, such as Fable's) becomes a row with a `scope`. Such a row binds only a session whose model name carries the scope
+(`accounts.in_scope`: placement, `near_limit`, `room`), so one model's spent limit never moves the other roles; it is
+not sampled as burn, and a fallback between providers does not watch it. The meters show it once it is used, the status
+line and the app's bar from 70%; `ui usage --json` always has it.
+
+**A changed answer is told.** The meter reads only the fields it knows, so a limit under a new field made no sound.
+`usage_shape.py` keeps the paths and types of each provider's direct answers (`<data root>/_usage/shape.json`; no value,
+except the enumerated label that tells a list's entries apart) and notes a path never seen, a section that was null
+until now, a changed type, and a path gone from an account's answers for 6 h. The first answer is the baseline. The
+health run mails each piece of news once to the operator seat as a note (`health.usage_news`).
+
+**What a point is worth is measured.** `quota_worth.py` divides the cost-equivalent tokens of every Claude call
+(`context_cost.WEIGHTS`, each message id once, from the transcripts of this host and of each host with a route:
+`ui usage --tokens FROM TO` there) by the rise of the account's week between two kept readings of one week.
+`shoal ui usage --worth` measures now, with the range that rounding leaves, and lists the recorded weeks. The health run
+beside the operator seat records one measurement per account every 12 h once the week rose 3 points
+(`<data root>/_usage/worth.jsonl`, token classes and models kept apart) and tells the seat when one leaves the median
+of up to six earlier ones by 25% and its rounding. Only measurements over the same hosts are compared; a host that did
+not answer is named, and use outside these hosts is not counted, which makes a point look cheaper than it is.
 
 An account this host cannot read is read from another host's meter. The account is the same everywhere, but a
 host can be signed out of it (its Codex `auth.json` gone: the app-server answers "authentication required", named

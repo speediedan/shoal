@@ -84,6 +84,10 @@ def add_parsers(sub) -> None:
     q.add_argument("--no-peers", action="store_true",
                    help="with --refresh: an account this host cannot read is not read from another host instead")
     q.add_argument("--json", action="store_true")
+    q.add_argument("--worth", action="store_true",
+                   help="what one point of a Claude week is worth in cost-equivalent tokens: now, and each week recorded")
+    q.add_argument("--tokens", nargs=2, type=float, metavar=("FROM", "TO"),
+                   help="this host's Claude tokens by account between two epoch times (what --worth asks another host)")
     q.set_defaults(func=subscription_usage.cmd_usage)
 
     def session_arg(q):

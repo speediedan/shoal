@@ -152,7 +152,7 @@ def outlook(provider: str, now: float | None = None, snap: list | None = None, s
         lo, hi, h = burn(samples(keys[a]), now, since, bucket=bucket)
         low, high = low + lo * units, high + hi * units
         hours = h if hours is None else min(hours, h)
-        ws = [w for w in accounts._windows(rows.get(keys[a]) or {}, now, bucket=bucket)
+        ws = [w for w in accounts._windows(rows.get(keys[a]) or {}, now, bucket=bucket, model=model)
               if w[1] >= accounts.LONG_WINDOW_MIN and w[4] is not None]
         if ws:
             _n, _m, used, _free, s = max(ws, key=lambda w: w[2])

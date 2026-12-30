@@ -102,6 +102,47 @@ def period(minutes):
     return {300: "5h", 10080: "week", 43200: "month"}.get(minutes, f"{minutes}m" if minutes else "window")
 
 
+def _finer(precise, whole):
+    """A provider's finer reading of a percent it also gives rounded: only when the two agree within a point."""
+    p, w = number(precise), number(whole)
+    return p if p is not None and (w is None or abs(p - w) <= 1) else whole
+
+
+def claude_rows(data):
+    """Claude's answer: the account's own windows, then one row per scoped limit (`scope`: a model family such as
+    `fable`, or another surface), which binds only sessions of that model (accounts._bucket_rows). `limits` is the newer
+    list; the older `five_hour`, `seven_day` and `seven_day_<scope>` fields are read when it is not there."""
+    limits = [x for x in data.get("limits") or [] if isinstance(x, dict)] if isinstance(data.get("limits"), list) else []
+    windows, scoped = [], {}
+    for key, kind, name, minutes in (("five_hour", "session", "5h", 300), ("seven_day", "weekly_all", "week", 10080)):
+        w, new = data.get(key), next((x for x in limits if x.get("kind") == kind), None)
+        if isinstance(w, dict):
+            fine = w.get("utilization_precise", (new or {}).get("percent_precise"))
+            windows.append(window(name, _finer(fine, w.get("utilization")), w.get("resets_at"), minutes))
+        elif new:
+            windows.append(window(name, _finer(new.get("percent_precise"), new.get("percent")), new.get("resets_at"), minutes))
+    extra = data.get("extra_usage") or {}
+    if extra.get("is_enabled") is True and extra.get("utilization") is not None:
+        windows.append(window("extra month", extra["utilization"], extra.get("resets_at")))
+    for x in limits:
+        sc = x.get("scope")
+        if not isinstance(sc, dict):
+            continue
+        model = sc.get("model") if isinstance(sc.get("model"), dict) else {}
+        surface = sc.get("surface")
+        label = text(x.get("scope_key") or model.get("display_name") or model.get("id")
+                     or (surface if isinstance(surface, str) else ""), 40).lower()
+        name, minutes = {"weekly": ("week", 10080), "session": ("5h", 300)}.get(x.get("group"), (text(x.get("group"), 20) or "window", None))
+        if label:
+            scoped.setdefault(label, []).append(
+                window(name, _finer(x.get("percent_precise"), x.get("percent")), x.get("resets_at"), minutes))
+    for key, w in data.items():
+        if key.startswith("seven_day_") and isinstance(w, dict) and "utilization" in w and text(key[10:]) not in scoped:
+            scoped[text(key[10:])] = [window("week", _finer(w.get("utilization_precise"), w["utilization"]), w.get("resets_at"), 10080)]
+    return [{"bucket": "claude", "plan": "subscription", "windows": windows},
+            *({"bucket": k, "plan": "limit of its own", "scope": k, "windows": ws} for k, ws in scoped.items())]
+
+
 def normalize(provider, data):
     """Whitelist provider payloads into one shape. Missing data never becomes zero."""
     rows = []
@@ -119,19 +160,7 @@ def normalize(provider, data):
             rows.append({"bucket": text(key), "plan": text(bucket.get("planType")),
                          "windows": windows, "blocked": denied})
     elif provider == "claude":
-        windows = []
-        for key, name, minutes in (("five_hour", "5h", 300), ("seven_day", "week", 10080)):
-            w = data.get(key)
-            if isinstance(w, dict):
-                windows.append(window(name, w.get("utilization"), w.get("resets_at"), minutes))
-        extra = data.get("extra_usage") or {}
-        if extra.get("is_enabled") is True and extra.get("utilization") is not None:
-            windows.append(window("extra month", extra["utilization"], extra.get("resets_at")))
-        rows.append({"bucket": "claude", "plan": "subscription", "windows": windows})
-        for key, w in data.items():
-            if key.startswith("seven_day_") and isinstance(w, dict) and "utilization" in w:
-                rows.append({"bucket": text(key[10:]), "plan": "weekly model limit",
-                             "windows": [window("week", w["utilization"], w.get("resets_at"), 10080)]})
+        rows = claude_rows(data)
     elif provider == "muse":
         if data.get("is_subs_active") is not True:
             raise UsageError("no active subscription on this login")
@@ -478,7 +507,8 @@ def peer_rows(rows):
               for w in r.get("windows") or [] if isinstance(w, dict)]
         out.append({"bucket": text(r.get("bucket")), "plan": text(r.get("plan")), "windows": ws,
                     **({"blocked": True} if r.get("blocked") is True else {}),
-                    **({"idle": True} if r.get("idle") is True else {})})
+                    **({"idle": True} if r.get("idle") is True else {}),
+                    **({"scope": text(r["scope"], 40)} if r.get("scope") else {})})
     return out
 
 
@@ -531,6 +561,7 @@ def collect(providers, *, force=False, fetcher=None, now=None, bridge=None, peer
         except BlockingIOError:
             return load_cache()
         doc = load_cache()
+        direct = fetcher is None or fetcher is fetch  # an injected reader leaves no record of a provider's answer
         fetcher = fetcher or fetch
         fallback = []
         for provider in dict.fromkeys(providers):
@@ -541,7 +572,10 @@ def collect(providers, *, force=False, fetcher=None, now=None, bridge=None, peer
                 continue
             row = dict(prev, provider=provider, attempted_at=now)
             try:
-                rows = normalize_key(provider, fetcher(provider))
+                raw = fetcher(provider)
+                if direct:
+                    note_shape(provider, raw, now)
+                rows = normalize_key(provider, raw)
                 row.update(rows=rows, known_resets=known_resets(prev, rows), observed_at=now,
                            source="account API",
                            error="", local_error="", failures=0, next_poll_at=now + POLL_S)
@@ -581,6 +615,17 @@ def collect(providers, *, force=False, fetcher=None, now=None, bridge=None, peer
         return doc
 
 
+def note_shape(key, raw, now):
+    """Keep the shape of a provider's answer (usage_shape: paths and types, no values). Never stops a reading."""
+    try:
+        import usage_shape
+        usage_shape.observe(account_key(key)[0], key, raw, now)
+    except config.TestGuardError:
+        raise
+    except Exception:  # noqa: BLE001 - the meter comes first
+        pass
+
+
 FIXED_WINDOWS = {"week": 10080}  # windows on a schedule of their own; a 5h one starts at the first use after it ends
 
 
@@ -603,14 +648,15 @@ SAMPLE_KEEP_S = 26 * 3600
 
 def keep_sample(row):
     """Append the row's reading to its `samples` ([{t, w: {"<bucket>/<window>": [used percent, resets at]}}]), at most
-    one per SAMPLE_EVERY_S over the last SAMPLE_KEEP_S: how fast an account is being spent (quota_fallback.burn)."""
+    one per SAMPLE_EVERY_S over the last SAMPLE_KEEP_S: how fast an account is being spent (quota_fallback.burn). A
+    scoped limit is left out: it is part of the same spending, and rises at its own rate."""
     t = number(row.get("observed_at"))
     if t is None or row.get("error"):
         return
     kept = [s for s in row.get("samples") or [] if isinstance(s, dict) and s.get("t", 0) > t - SAMPLE_KEEP_S]
     if kept and t - kept[-1]["t"] < SAMPLE_EVERY_S:
         return
-    w = {f"{r.get('bucket')}/{x.get('name')}": [x["used_percent"], x.get("resets_at")] for r in row.get("rows") or []
+    w = {f"{r.get('bucket')}/{x.get('name')}": [x["used_percent"], x.get("resets_at")] for r in row.get("rows") or [] if not r.get("scope")
          for x in r.get("windows") or [] if (x.get("minutes") or 0) >= SAMPLE_MIN_MINUTES and x.get("used_percent") is not None}
     if w:
         row["samples"] = kept + [{"t": t, "w": w}]
@@ -689,6 +735,11 @@ def snapshot(providers, *, now=None):
     return {"accounts": out}
 
 
+def shown(row):
+    """A row the meters show: every one but a scoped limit nobody has used (it stays in `--json`)."""
+    return not row.get("scope") or bool(row.get("blocked")) or any(w["used_percent"] > 0 for w in row.get("windows", []))
+
+
 def severity(account, row):
     if row.get("blocked") or any(w["used_percent"] >= 90 for w in row.get("windows", [])):
         return "critical"
@@ -723,7 +774,7 @@ def render_lines(doc, *, color=False):
     lines = [f"Subscription usage (used %, resets in {zone}; -- = not reported; ~ = stale)"]
     for a in accounts:
         rows = a.get("rows") or [{"bucket": a["provider"], "windows": []}]
-        for r in rows:
+        for r in filter(shown, rows):
             cells = []
             for w in r["windows"]:
                 due = w.get("resets_at") is not None and w["resets_at"] <= time.time()
@@ -823,7 +874,7 @@ def render_table(doc, *, color=False, width=0, glyphs=None):
     for cells in BAR_STEPS:
         body = []
         for a in accounts:
-            for r in a.get("rows") or [{"bucket": a["provider"], "windows": []}]:
+            for r in filter(shown, a.get("rows") or [{"bucket": a["provider"], "windows": []}]):
                 by = {w["name"]: w for w in r["windows"]}
                 row = [[(a["provider"] + ("/" + r["bucket"] if r["bucket"] != a["provider"] else ""),
                          SEVERITY_CODES[severity(a, r)])]]
@@ -895,25 +946,32 @@ def summary(doc, compact=False):
     the narrow form for a crowded bar: two-letter names and no `%` (`cx 4/23/- cl 10/87/-`)."""
     parts = []
     for a in doc.get("accounts") or []:
-        best, due = {}, False
+        best, due, own = {}, False, []
         for r in a.get("rows", []):
+            if r.get("scope"):  # one model's limit is not the account's: named only from its warning on
+                top = max((w["used_percent"] for w in r.get("windows", [])), default=0)
+                own += [f" {r['scope']} {round(top)}{'' if compact else '%'}"] if top >= 70 else []
+                continue
             for w in r.get("windows", []):
                 best[w["name"]] = max(best.get(w["name"], 0), w["used_percent"])
                 due = due or (w.get("resets_at") is not None and w["resets_at"] <= time.time())
         name = (COMPACT_NAMES if compact else SHORT_NAMES).get(a["provider"]) or compact_account(a["provider"], compact)
         sep, unit = (" ", "") if compact else (": ", "%")
-        limit = any(r.get("blocked") for r in a.get("rows", []))
+        limit = any(r.get("blocked") for r in a.get("rows", []) if not r.get("scope"))
         idle = any(r.get("idle") for r in a.get("rows", []))
         if not any(n in best for n in WINDOWS):
             parts.append(f"{name}{sep}" + ("LIMIT" if limit else "idle" if idle else "?"))
         else:
             parts.append(f"{name}{'~' if a.get('stale') or due else ''}{sep}"
                          + "/".join(f"{round(best[n])}{unit}" if n in best else "-" for n in WINDOWS)
-                         + (" LIMIT" if limit else ""))
+                         + "".join(own) + (" LIMIT" if limit else ""))
     return (" " if compact else " | ").join(parts)
 
 
 def cmd_usage(a):
+    if getattr(a, "worth", False) or getattr(a, "tokens", None):
+        import quota_worth
+        return quota_worth.cmd(a)
     import ui_status
     providers = a.providers.split(",") if a.providers else ui_status.usage_providers()
     if any(not known(p) for p in providers):
