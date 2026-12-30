@@ -2094,8 +2094,10 @@ assert not backends.work_in_flight({}) and not backends.work_in_flight({"inFligh
 wait_fan = [{"kind": "shell", "label": f"python3 shoal/cli.py job wait --shoal {spec.sid} --slug up --name t1"}]
 rows(pid=9, tempo="idle", inFlight={"tasks": 1, "queued": 0, "kinds": ["local_bash"]}, fan=wait_fan)
 assert be.deliver(spec, r, "bbbb2222-0000", "w").startswith("stop+resume"), be.deliver(spec, r, "bbbb2222-0000", "w")
+theirs = [{"kind": "shell", "label": f"shoal job wait --shoal {spec.sid} --slug other --name t1"}]  # a wait on another role's job
+rows(pid=9, tempo="idle", inFlight={"tasks": 1, "queued": 0, "kinds": ["local_bash"]}, fan=theirs)
+assert be.deliver(spec, r, "bbbb2222-0000", "w").startswith("stop+resume"), "its job runs on too"
 for fan in ([{"kind": "shell", "label": f"shoal job wait --shoal {spec.sid} --slug up --name t1 && bash suite.sh"}],
-            [{"kind": "shell", "label": f"shoal job wait --shoal {spec.sid} --slug other --name t1"}],
             [{"kind": "shell", "label": "bash run_gpu_suite.sh"}], [{"kind": "agent", "label": "a subagent"}]):
     rows(pid=9, tempo="idle", inFlight={"tasks": 1, "queued": 0, "kinds": ["local_bash"]}, fan=fan)
     assert be.deliver(spec, r, "bbbb2222-0000", "w") == "deferred (background work in flight)", fan
@@ -2104,9 +2106,9 @@ assert be.deliver(spec, r, "bbbb2222-0000", "w") == "deferred (background work i
 assert "waiters were stopped" in backends.WAITERS_STOPPED_NOTE and "re-arm a waiter only if" in backends.WAITERS_STOPPED_NOTE
 # output filters in a waiter's pipeline are not work (a role's `job wait | sed | grep | tail` loop held its wake for hours)
 filt = [{"kind": "shell", "label": f"for j in a b; do shoal job wait --shoal {spec.sid} --slug up --name $j 2>&1 | sed -n 's/x/y/p' | grep -E V | tail -1; done"}]
-assert backends._labels_only_waiters({"inFlight": {"tasks": 1, "queued": 0}, "fan": filt}, "up"), filt
+assert backends._labels_only_waiters({"inFlight": {"tasks": 1, "queued": 0}, "fan": filt}), filt
 work = [{"kind": "shell", "label": f"shoal job wait --shoal {spec.sid} --slug up --name a | python3 analyze.py"}]
-assert not backends._labels_only_waiters({"inFlight": {"tasks": 1, "queued": 0}, "fan": work}, "up"), "a pipeline into a program is work"
+assert not backends._labels_only_waiters({"inFlight": {"tasks": 1, "queued": 0}, "fan": work}), "a pipeline into a program is work"
 # a `job:` wait that resolved while the role's sibling jobs still run names them, to re-point the wait
 import jobs as _jobs
 sd = _jobs.paths(spec.sid, "x")["sdir"]
@@ -2127,12 +2129,11 @@ import subprocess as _sp, time as _t
 waiter = _sp.Popen(["bash", "-c", f"exec -a 'shoal job wait --shoal {spec.sid} --slug up --name t2' sleep 30 & wait"])
 _t.sleep(0.5)
 mixed = {"inFlight": {"tasks": 1, "queued": 0}, "fan": [{"kind": "shell", "label": "di-sync.sh commit && shoal job wait --slug up"}]}
-assert not backends._labels_only_waiters(mixed, "up"), "the label alone reads as work"
+assert not backends._labels_only_waiters(mixed), "the label alone reads as work"
 live = backends.live_task_commands(os.getpid())
 assert live and any("job wait" in c for c in live), live
-assert backends.only_waiters(mixed, "up", os.getpid()), (live, "what runs now is a waiter of this role")
-assert not backends.only_waiters(mixed, "other", os.getpid()), "another role's waiter is not this role's"
-assert not backends.only_waiters(dict(mixed, fan=mixed["fan"] + [{"kind": "agent", "label": "x"}]), "up", os.getpid()), \
+assert backends.only_waiters(mixed, os.getpid()), (live, "what runs now is a waiter")
+assert not backends.only_waiters(dict(mixed, fan=mixed["fan"] + [{"kind": "agent", "label": "x"}]), os.getpid()), \
     "a subagent has no shell to look at: work"
 waiter.kill(); waiter.wait()
 assert backends.live_task_commands(999999999) is None, "no such process: nothing to say"

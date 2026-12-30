@@ -921,7 +921,7 @@ def question_stays(spec, role, session: str) -> str:
         if not qid:
             return ("neither its transcript nor its agents row shows an open question: the prompt is another kind"
                     + (f" (waiting for {row.get('waitingFor')!r})" if row.get("waitingFor") else "") + ", or just closed")
-        if work_holds(row, claude_job_state(row), role.slug):
+        if work_holds(row, claude_job_state(row)):
             return "it has background work in flight"
         pids = park.claude_attach_pids(role, row)
     except Exception as exc:  # noqa: BLE001 - unknown is not "nobody there"
