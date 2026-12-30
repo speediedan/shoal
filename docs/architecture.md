@@ -1486,8 +1486,10 @@ beside it (an `all` set on a host whose second card runs a job still sees the id
 **The work list.** The facts say what each role waits on, not what GPU work is left, so a model that reads them alone finds
 every waiting role legitimately blocked: 204 evaluations in a week of real use led to no mail and no wake while cards sat
 idle. `--work-list PATH` names a text file the lead keeps, ranked, one entry a line: owner, GPUs it needs, size, ready or
-what it waits on. It is read anew for each evaluation (its first 12,000 characters), a change to it is a new fact, and the
-model then wakes the owner of the highest ready entry that fits the idle GPUs. A list that does not read is said to the
+what it waits on. It is read anew for each evaluation, a change to it is a new fact, and the
+model is given a compact form: links reduced to their words, a table cell shortened to 200 characters and any other line to
+400, then its first 24,000 characters in whole lines, with the number of lines left out. `on` and `status` say so when lines
+are left out, so keep open entries at the top and finished ones below. The model then wakes the owner of the highest ready entry that fits the idle GPUs. A list that does not read is said to the
 model, never taken as empty. Arm GPUs that some work needs together as one set: the model sees only its own set's idle cards.
 
 **The ladder.** No assumed backoff: each step is driven by how long the set has been idle and by whether the facts

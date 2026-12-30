@@ -1018,7 +1018,28 @@ class WorkList(Base):
         self.assertIn("does not exist yet", self.arm("--work-list", str(self.list)))
         self.assertIn("did not read", gw.work_list(self.rec()))
         self.list.write_text("x" * (gw.WORK_LIST_MAX + 5))
-        self.assertTrue(gw.work_list(self.rec()).endswith("(cut here)"))
+        self.assertLess(len(gw.work_list(self.rec())), 500)  # one endless line
+        self.list.write_text("".join(f"{i}. train: capture set {i}, one GPU, READY, " + "n" * 60 + "\n" for i in range(400)))
+        self.assertIn("does not see the last", self.arm("--work-list", str(self.list)))
+        text = gw.work_list(self.rec())
+        self.assertLessEqual(len(text), gw.WORK_LIST_MAX + 60)
+        shown, last = text.count("capture set"), text.splitlines()[-2]
+        self.assertTrue(last.endswith("n" * 60), last)  # whole lines
+        self.assertTrue(text.endswith(f"(cut here: {400 - shown} more line(s) not shown)"), text[-80:])
+        self.list.write_text("1. train: capture set 7, one GPU, READY\n")
+        self.assertEqual(gw.list_cut(self.rec()), "")
+
+    def test_notes_and_finished_entries_do_not_hide_a_ready_one(self):
+        done = "| 8 GB card | **C{0}. " + "a finished test, " * 30 + "** | evalr | **read:** [no](https://example.org/" + "x" * 90 + ") | done |\n"
+        ready = "| 8 GB card | **C99, the next one** ([rule](https://example.org/9)) | train | **READY** | 20 min |"
+        self.list.write_text("Last updated: today. " + "Before: an older note. " * 300 + "\n\n| Card | Load | Owner | State | Size |\n"
+                             + "".join(done.format(i) for i in range(15)) + ready + "\n" + "| a \\| b | c |\n")
+        self.assertGreater(self.list.read_text().index("C99"), 12000)
+        text = gw.work_list({"work_list": str(self.list)})
+        self.assertIn("| 8 GB card | **C99, the next one** (rule) | train | **READY** | 20 min |\n", text)
+        self.assertEqual(text.count("| evalr | **read:** no | done |"), 15)  # the owner and the state of every entry stay
+        self.assertNotIn("cut here", text)
+        self.assertIn("| a \\| b | c |", text)
 
     def test_no_list_changes_nothing(self):
         self.arm()
