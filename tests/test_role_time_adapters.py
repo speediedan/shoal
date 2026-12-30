@@ -507,7 +507,8 @@ class PolicyChange(unittest.TestCase):
                            + json.dumps({"type": "snapshot", "role": "worker", "t": NOW - 20}) + "\n")
             ob = ad.Observer(sp, obs_path=str(obs), checkpoint_path=str(Path(td) / "acc.json"), probe=False)
             ob.tick(NOW)
-            self.assertTrue((Path(td) / f"obs-{ad._utc_day(NOW)}.jsonl.gz").is_file())
+            # named for its first line's day: the day before, in the first 20 s after midnight
+            self.assertTrue((Path(td) / f"obs-{ad._utc_day(NOW - 20)}.jsonl.gz").is_file())
             got, _m = rt.load_observations(str(obs))
             self.assertEqual([x["policy"] for x in got["worker"]], [rt.LEGACY_POLICY, rt.POLICY_VERSION])
             ob.tick(NOW + 30)  # the same policy keeps appending to the same segment
