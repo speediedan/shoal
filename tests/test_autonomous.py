@@ -8,6 +8,7 @@ import selftest_env  # noqa: F401
 import contextlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -110,9 +111,14 @@ class Autonomous(Fixture):
         self.shoal("offline", "on", "--autonomous")
         auto = worker.offline_banner(self.view())
         self.assertTrue(auto.startswith("USER OFFLINE, AUTONOMOUS since "), auto)
-        for part in ("asker, ext:ops (`msg --to <holder>", "until later (flights)", "only `offline off` does", "ext:ops; mail meant"):
+        for part in ("until later (flights)", "only `offline off` does", "ext:ops; mail meant"):
             self.assertIn(part, auto)
         self.assertIn("USER OFFLINE, AUTONOMOUS since", self.shoal("offline", "status"))
+        ways = re.findall(r"`(msg --to (?!ext:<)[^`]+)`", auto)
+        self.assertEqual([w.split()[2] for w in ways], ["asker", "ext:ops"])
+        for way in ways:  # a role can run what the banner tells it to, as written
+            verb, *rest = way.split()
+            self.assertIn(f"->{rest[1]}", self.shoal(verb, "--by", "lead", *rest, "--text", "may I?", "--dry-run"))
 
     def test_a_change_of_level_wakes_nobody_keeps_the_rest_and_is_mailed(self):
         self.led.append("lead", "state", _commit=False, state="waiting", sub="user-auth", reason="x")
