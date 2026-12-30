@@ -82,6 +82,8 @@ export S=<id> SPEC=<path to the group's spec>
     ```bash
     shoal ui status [--shoal $S] [--conditions] [--json]
     shoal ui line
+    shoal ui usage [--refresh] [--json]   # the account meters
+    shoal ui usage --worth            # what one point of a Claude week is worth in tokens: now, and each recorded week
     ```
 
 - Watch or answer one role in its own harness client (never a resume, never a wake; detach to

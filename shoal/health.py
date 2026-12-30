@@ -3127,6 +3127,27 @@ def beat_spend(spec: ShoalSpec) -> dict:
     return {"spend": got} if got else {}
 
 
+def usage_news(led, view, now: float | None = None) -> int:
+    """Tell the operator seat what this host noticed about the providers' usage answers (usage_shape) and about the worth
+    of a point (quota_worth, measured on the host that holds the seat): a note each, which wakes nobody. Another host or
+    shoal that said the same within three days has told it."""
+    import quota_worth
+    import usage_shape
+    seats = page_seat_list(view)
+    if not seats:
+        return 0
+    if any(seat_activity(s["label"]) is not None for s in seats):
+        quota_worth.check(now)
+
+    def send(text: str) -> bool:
+        if any(m.get("by") == SYSTEM_WRITER and m.get("text") == text and (age_min(m.get("ts")) or 0) < 3 * 1440 for m in view.msgs):
+            return True
+        for s in seats:
+            led.append(SYSTEM_WRITER, "msg", to=f"ext:{s['label']}", kind="note", text=text)
+        return True
+    return usage_shape.tell(send)
+
+
 def spend_check(spec, led, view, day: datetime.date) -> str:
     """One host/day note to an operator seat, after a completed daily snapshot. Notes do not wake the seat."""
     import context_cost
@@ -3360,6 +3381,11 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 acts.append(("health", "spend-check", note))
         except Exception as exc:  # noqa: BLE001 - spend analysis never breaks a health run
             acts.append(("health", "spend-check", f"skipped ({str(exc)[:80]})"))
+        try:
+            if n := usage_news(led, view):
+                acts.append(("health", "usage-news", f"{n} note(s) to the operator seat"))
+        except Exception as exc:  # noqa: BLE001 - news of a meter never breaks a health run
+            acts.append(("health", "usage-news", f"skipped ({str(exc)[:80]})"))
     try:
         stale_worker_upkeep(spec, acts, dry_run, state)
     except Exception as exc:  # noqa: BLE001 - upkeep never breaks a health run

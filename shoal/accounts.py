@@ -1015,9 +1015,22 @@ def quota_bucket(provider: str, model: str = "") -> str:
     return str(fn(m) or "")
 
 
+def in_scope(row: dict, model: str = "") -> bool:
+    """Does a usage row bind a session running `model`? One with a `scope` only when the model's name carries it."""
+    scope = str(row.get("scope") or "").lower()
+    return not scope or scope in str(model or "").lower().split("-")
+
+
 def _bucket_rows(usage_row: dict, bucket: str = "", model: str = "") -> list[dict]:
+    """The rows of a usage reading that bind a session running `model`: its bucket's, less a limit of another model's
+    own (`scope`, such as Claude's weekly Fable limit), which binds only a session of that model (with no `model`, the
+    provider's default one)."""
+    prov = str((usage_row or {}).get("provider") or "")
     rows = [r for r in (usage_row or {}).get("rows") or [] if isinstance(r, dict)]
-    want = bucket or quota_bucket(str((usage_row or {}).get("provider") or ""), model)
+    if any(r.get("scope") for r in rows):
+        runs = model or config.provider_default(provider_of(prov) or prov)[0]
+        rows = [r for r in rows if in_scope(r, runs)]
+    want = bucket or quota_bucket(prov, model)
     if not want:
         return rows
     return [r for r in rows if r.get("bucket") == want]
@@ -1106,13 +1119,13 @@ def rank(provider: str, now: float | None = None, snap: list | None = None, *, m
     out = []
     for a in of(provider):
         row = rows.get(usage_key(provider, a)) or {}
-        score, why = headroom(row, now, bucket=b)
-        held = headroom(row, now, held=True, bucket=b)[0]
+        score, why = headroom(row, now, bucket=b, model=model)
+        held = headroom(row, now, held=True, bucket=b, model=model)[0]
         units, plan = capacity(provider, a)
         out.append({"account": a, "name": name(provider, a), "score": score, "binding": why, "units": units,
                     "plan": plan, "weighted": None if score is None else score * units / BASE_UNITS,
-                    "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now, bucket=b),
-                    "room": room(row, now, bucket=b),
+                    "held": None if held is None else held * units / BASE_UNITS, "near": near_limit(row, now, bucket=b, model=model),
+                    "room": room(row, now, bucket=b, model=model),
                     "signout": signed_out(provider, a)})
     # ties (two fresh 5 h windows bind alike) go to the account whose longer windows lose the most quota unused
     return sorted(out, key=lambda r: (r["weighted"] is None, -(r["weighted"] or 0), -(r["held"] or 0)))
