@@ -56,7 +56,8 @@ IDLE_UTIL_PCT = 5.0
 IDLE_VRAM_MIB = 1024.0
 STALE_S = 180.0        # the sampler writes every 15 s: no sample for 3 minutes is a dead or stopped sampler
 COVER_S = 90.0         # the oldest sample in the window must be this close to its start (no gap hides a busy spell)
-WORK_LIST_MAX = 12000  # characters of the lead's work list given to the model: its top, so the list is ranked
+WORK_LIST_MAX = 24000  # characters of the lead's work list given to the model: its top, so the list is ranked
+WORK_LIST_CELL, WORK_LIST_LINE = 200, 400  # of a table cell, of any other line: one entry's notes must not hide the next
 FACTS_EVERY_S = 600.0  # after L1, the pool probes and role table are re-read at most this often per episode
 UNIT = "shoal-gpu-watch"
 ON_CALENDAR = "*:0/2"
@@ -503,10 +504,32 @@ def work_list(rec: dict) -> str:
         return ""
     try:
         with open(os.path.expanduser(path), errors="replace") as fh:
-            text = fh.read(WORK_LIST_MAX + 1)
+            text = compact_list(fh.read())
     except OSError as exc:
         return f"(the work list did not read: {exc.strerror or exc})"
-    return text if len(text) <= WORK_LIST_MAX else text[:WORK_LIST_MAX] + "\n(cut here)"
+    if len(text) <= WORK_LIST_MAX:
+        return text
+    kept = text[:WORK_LIST_MAX].rpartition("\n")[0] or text[:WORK_LIST_MAX]  # whole lines: half an entry names no owner
+    return kept + f"\n(cut here: {text[len(kept):].strip().count(chr(10)) + 1} more line(s) not shown)"
+
+
+def compact_list(text: str) -> str:
+    """The list with long cells and lines shortened and links reduced to their words, every line kept. Measured
+    2026-12-30: a lead's list of 98,684 characters began with 6,604 of change notes on one line and with finished
+    entries, so its first 12,000 characters ended before the ready one, whose owner the model then guessed."""
+    def short(s: str, n: int) -> str:
+        return s if len(s) <= n else s[:n].rstrip() + " (..) "
+    out = []
+    for line in re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", text).splitlines():
+        out.append("|".join(short(c, WORK_LIST_CELL) for c in re.split(r"(?<!\\)\|", line))
+                   if line.lstrip().startswith("|") else short(line, WORK_LIST_LINE).rstrip())
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
+def list_cut(rec: dict) -> str:
+    """What the model does not see of the work list, for the operator; "" when it sees every line."""
+    m = re.search(r"\(cut here: (\d+) more line", work_list(rec)[-80:])
+    return f"the model does not see the last {m[1]} line(s) of the work list: keep open entries at its top" if m else ""
 
 
 def parse_verdict(text: str, slugs: set[str], notify: str) -> dict:
@@ -1287,6 +1310,8 @@ def cmd_on(a) -> int:
         rec["work_list"] = os.path.abspath(os.path.expanduser(a.work_list))
         if not os.path.isfile(rec["work_list"]):
             print(f"note: {rec['work_list']} does not exist yet: the model is told so until it does")
+        elif list_cut(rec):
+            print(f"note: {list_cut(rec)}")
     for k in ("model_min", "wake_grace_min", "escalate_grace_min", "recheck_min", "lead_min"):
         rec[k] = getattr(a, k) if getattr(a, k) is not None else cfg[k]
     with Locked():
@@ -1338,7 +1363,7 @@ def cmd_status(a) -> int:
                    "until": r.get("until"), "idle_min": r.get("idle_min"), "model_min": r.get("model_min"),
                    "notify": r.get("notify"), "no_wake": r.get("no_wake"), "skip": r.get("skip") or "",
                    "idle_since": ep.get("since"), "episode_step": steps[-1]["type"] if steps else ("detected" if ep else None),
-                   "work_list": r.get("work_list") or "",
+                   "work_list": r.get("work_list") or "", "work_list_cut": list_cut(r),
                    "held": {u: h for u, h in (ep.get("holders") or {}).items() if h},
                    "last_verdict": r.get("last_verdict"), "escalated": ep.get("escalated"),
                    "today": r.get("day") or {}}
@@ -1357,6 +1382,8 @@ def cmd_status(a) -> int:
               + ("  ESCALATED" if v["escalated"] else ""))
         print(f"  last verdict {lv.get('verdict', '-')} {lv.get('at', '')}  today: {d.get('model_calls', 0)} model "
               f"call(s), {d.get('role_msgs', 0)} role message(s), {d.get('wakes', 0)} wake(s)")
+        if v["work_list_cut"]:
+            print(f"  note: {v['work_list_cut']}")
         for m, s in sorted((d.get("spend") or {}).items()):
             print(f"  spend {m}: {s['calls']} call(s), "
                   + (f"${s['usd']:.4f}" if s.get("costed") else "cost not reported") + f", {s['tokens']} tokens")

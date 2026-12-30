@@ -3206,14 +3206,19 @@ def fake_card(sid, slug, force=False, rows=None):
     rows.append({"state": state["v"], "ecosystem": state.get("eco", "claude")})
     return ""
 ui_view.card = fake_card
+def until(text, limit=10.0):  # the reporter's thread may start late on a busy host: wait for the report, not for a time
+    end = time.monotonic() + limit
+    while text not in out.getvalue() and time.monotonic() < end:
+        time.sleep(0.01)
 app = types.SimpleNamespace(report_text=lambda r, tag: f"<{r['state']}>")
 out = io.StringIO()
 real, sys.stdout = sys.stdout, out
 try:
     with ui_view._report_during("s", "r", app):
-        time.sleep(0.2)
+        until("<blocked>")
         state["v"] = "working"
-        time.sleep(0.2)
+        until("<working>")
+        time.sleep(0.2)  # several refreshes more: a repeat would show
     n = out.getvalue()
     state["v"] = "idle"
     time.sleep(0.15)
