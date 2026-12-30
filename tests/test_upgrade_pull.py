@@ -99,3 +99,37 @@ with patch.object(upgrade.subprocess, "run", fake_run), patch.dict(os.environ, {
 
 print("upgrade --pull: current, behind, dirty, detached and not a clone ok; UI feeds and the resource sampler restart "
       "and skills sync where pulled")
+
+# the selftests: each one's time, a failure with its last lines, and one that does not finish is ended with what it started
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import time  # noqa: E402
+
+with tempfile.TemporaryDirectory(prefix="shoal-suites-") as tmp:
+    Path(tmp, "good.sh").write_text("echo fine\n")
+    Path(tmp, "bad.sh").write_text("echo out; echo why >&2; exit 3\n")
+    Path(tmp, "slow.sh").write_text(f"echo section 7\nsleep 60 & echo $! > {tmp}/pid\nwait\n")
+    said = io.StringIO()
+    with patch.object(upgrade, "TESTS_DIR", tmp), contextlib.redirect_stdout(said):
+        with patch.object(upgrade, "SELFTESTS", ("good.sh",)):
+            assert upgrade.run_selftests() == (True, "selftests passed: good.sh")
+        with patch.object(upgrade, "SELFTESTS", ("good.sh", "bad.sh")):
+            ok, what = upgrade.run_selftests()
+            assert not ok and what.startswith("bad.sh FAILED: out") and what.endswith("why"), what
+        with patch.object(upgrade, "SELFTESTS", ("slow.sh", "good.sh")):
+            t0 = time.monotonic()
+            ok, what = upgrade.run_selftests(limit_s=1.5)
+            assert not ok and what.startswith("slow.sh NOT FINISHED") and what.endswith("section 7"), what
+            assert time.monotonic() - t0 < 10, "waited for what the suite left running"
+    assert said.getvalue().count("good.sh: passed in ") == 2, said.getvalue()
+    pid = int(Path(tmp, "pid").read_text())
+    for _ in range(50):
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+        except OSError:
+            break
+        if state == "Z":
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("the suite's own process outlived it")

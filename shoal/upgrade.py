@@ -39,8 +39,10 @@ import copy
 import datetime
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTS_DIR = os.path.join(os.path.dirname(HERE), "tests")
@@ -54,6 +56,7 @@ REARM_LEDGER = {"ledger_watch.py", "ledger.py", "roles.py", "digest.py", "source
 BRIEF = {"briefs.py"}
 SELFTESTS = ("selftest_ledger.sh", "selftest_h4.sh", "selftest_h8.sh", "selftest_ui.sh", "selftest_muse.sh",
              "selftest_codex.sh", "selftest_agy.sh", "selftest_usage.sh", "selftest_providers.sh")
+SELFTEST_LIMIT_S = 3600  # for one suite: the longest needs 6 to 19 minutes on a quiet host and over 30 on a busy one
 
 
 def now_iso() -> str:
@@ -224,11 +227,32 @@ def restart_ui_feed(unit: str) -> str:
     return "restarted" if r.returncode == 0 else f"restart FAILED: {(r.stderr or r.stdout).strip()[-120:]}"
 
 
-def run_selftests() -> tuple[bool, str]:
+def run_selftests(limit_s: float = SELFTEST_LIMIT_S) -> tuple[bool, str]:
+    """Every suite in turn, each one's time printed as it ends: (all passed, what to say). A suite over `limit_s` is a failure
+    like any other, with its last lines, and is ended with everything it started (2026-12-29: one that needed over 30 minutes on
+    a busy host ended an upgrade in a traceback, after the checkouts had moved, and its output was lost)."""
     for t in SELFTESTS:
-        r = subprocess.run(["bash", os.path.join(TESTS_DIR, t)], capture_output=True, text=True, timeout=1800)
-        if r.returncode != 0:
-            return False, f"{t} FAILED: {(r.stdout + r.stderr).strip()[-600:]}"
+        t0 = time.monotonic()
+        p = subprocess.Popen(["bash", os.path.join(TESTS_DIR, t)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             errors="replace", start_new_session=True)
+        try:
+            out, _ = p.communicate(timeout=limit_s)
+        except BaseException as exc:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)  # its own group: the suite and what it started
+            except OSError:
+                pass
+            if not isinstance(exc, subprocess.TimeoutExpired):
+                raise
+            try:
+                out, _ = p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:  # something left the group and holds the pipe
+                out = ""
+            return False, (f"{t} NOT FINISHED after {limit_s / 60:.0f} min (the host may be busy): stopped. Its last lines: "
+                           f"{(out or '').strip()[-600:] or '(none)'}")
+        if p.returncode != 0:
+            return False, f"{t} FAILED: {(out or '').strip()[-600:]}"
+        print(f"  {t}: passed in {time.monotonic() - t0:.0f} s", flush=True)
     return True, "selftests passed: " + ", ".join(SELFTESTS)
 
 
@@ -383,6 +407,9 @@ def cmd_upgrade(a) -> int:
         ok, msg = run_selftests()
         print(msg)
         if not ok:
+            print(f"nothing recorded, no unit restarted. The checkout here is at {sha} already, and what starts from now on runs "
+                  f"it; a `--pull` moved the other hosts too. Look at the suite, then upgrade again"
+                  + ("" if a.dry_run else " (`--skip-selftests` where it has passed on the same commit elsewhere)"))
             return 2
     import skills as _skills
     stale_skills = _skills.stale()

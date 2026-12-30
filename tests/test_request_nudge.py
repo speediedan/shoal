@@ -125,6 +125,26 @@ class Nudge(unittest.TestCase):
         rn.write(FakeView([]), SID, "alpha", [])
         self.assertEqual(os.listdir(self.dir), ["mail-read-alpha"])
 
+    def test_a_stopped_job_is_shown_once_and_not_when_read_or_delivered(self):
+        text = "GUARD-STOP shoal-u-alpha-fit on hosta: stopped by the memory guard " + "x" * 600
+        stop = msg("aaaaaaaaaa", by="shoal", kind="health", ack=None, wake=True, text=text)
+        others = [msg("bbbbbbbbbb", by="shoal", kind="health", ack=None, text="UNIT-CAP shoal-u-alpha-fit: raised"),
+                  msg("cccccccccc", by="peer", kind="info", ack=None, text="GUARD-STOP told by a peer"),
+                  msg("dddddddddd", by="shoal", to="beta", kind="health", ack=None, text="HOST-OOM shoal-u-beta-fit")]
+        self.assertEqual(rn.write(FakeView([stop, *others]), SID, "alpha"), 1)
+        got = self.run_hook()
+        self.assertIn("a job of yours was STOPPED while this turn runs: GUARD-STOP shoal-u-alpha-fit on hosta", got)
+        self.assertNotIn("unread request", got)
+        self.assertLess(len(got), 700)
+        rn.write(FakeView([stop]), SID, "alpha")
+        self.assertEqual(rn.note(SID, "alpha", now=time.time() + 3 * rn.REPEAT_S), "", "a stop is shown once")
+        self.assertEqual(rn.write(FakeView([stop]), SID, "alpha", (), {"aaaaaaaaaa"}), 0, "its wake was delivered")
+        killed = msg("eeeeeeeeee", by="shoal", kind="health", ack=None, wake=True, text="HOST-OOM shoal-u-alpha-b on hosta: x")
+        rn.write(FakeView([stop, killed]), SID, "alpha")
+        self.assertIn("HOST-OOM shoal-u-alpha-b", self.run_hook())
+        self.read_mail(ts())
+        self.assertEqual(rn.write(FakeView([stop, killed]), SID, "alpha"), 0, "read")
+
     def test_launch_options(self):
         hooks = rn.hook(SID, "alpha")
         self.assertEqual(rn.add_to_flags(["--no-chrome"], None), ["--no-chrome"])

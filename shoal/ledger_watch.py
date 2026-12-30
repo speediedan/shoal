@@ -1173,10 +1173,11 @@ def cmd_ledger_watch(a) -> int:
             last_board = time.time()
         view = View(led, spec)
         if persistent:
-            try:  # for a turn that runs now: its next tool call shows the request, or its job that failed (request_nudge.py)
-                failed = own_job_fail_notes(view, slug, set(sc.get("delivered", "").split(","))) \
+            try:  # for a turn that runs now: its next tool call shows the request, or its job that failed or was stopped (request_nudge.py)
+                told = set(sc.get("delivered", "").split(","))
+                failed = own_job_fail_notes(view, slug, told) \
                     if (getattr(spec, "features", {}) or {}).get("waittargets") else []
-                request_nudge.write(view, sid, slug, failed)
+                request_nudge.write(view, sid, slug, failed, told)
             except Exception as exc:  # noqa: BLE001 - a hint never costs a wake
                 print(f"{now_iso()} request-nudge error: {short(str(exc), 120)}", file=sys.stderr)
         acts = actionable(view, slug, role, spec, board=board_now and not a.no_board)
