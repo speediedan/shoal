@@ -802,7 +802,7 @@ class GraphBuilder:
                 "id": sid, "gen": f"r{spec.incarnation + 1}", "retired": bool(spec.retired_utc), "home": home,
                 # how long ago this host's clone last fetched: the feed never pulls, so a renderer warns when it is old
                 "ledger_age_s": int(max(0.0, now - fetched)) if fetched else None,
-                "mode": {"offline": bool(off), "freeze": bool(frz)},
+                "mode": {"offline": bool(off), "autonomous": view.autonomous() is not None, "freeze": bool(frz)},
                 "metrics": {"roles": len(rows), "working": counts["work"], "waiting": counts["wait"],
                             "needs_you": sum(1 for r in rows if r.get("needs_you")),
                             "stalled": sum(1 for r in rows if not (r.get("can_progress") or {}).get("ok", True)
@@ -1017,7 +1017,7 @@ def render_text(doc: dict, top: int = 5) -> str:
         roles = [n for n in doc["nodes"] if n["kind"] == "role" and n["shoal"] == s["id"]]
         by = collections.Counter(n["state"]["class"] + (f"/{n['state']['group']}" if n["state"]["group"] else "")
                                  for n in roles)
-        flags = [x for x, on in (("OFFLINE", s["mode"]["offline"]), ("FREEZE", s["mode"]["freeze"])) if on]
+        flags = [x for x, on in (("AUTONOMOUS" if s["mode"].get("autonomous") else "OFFLINE", s["mode"]["offline"]), ("FREEZE", s["mode"]["freeze"])) if on]
         out.append("  ".join([s["id"], f"gen {s['gen']}", f"home {s['home']}"] + flags))
         out.append("  roles: " + (", ".join(f"{k} {v}" for k, v in sorted(by.items())) or "none"))
         out.append(f"  done 24h {m['done_24h']}  7d {m['done_7d']}  claims 24h {m['claims_24h']}  offers 24h "

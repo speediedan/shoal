@@ -58,7 +58,7 @@ test("verbs: the seventeen buttons in order, each with a kind and a role rule", 
 
 test("forms: defaults, visible fields, Tab order", () => {
   const msg = M.newForm("msg", NOW);
-  assert.deepEqual(msg.values, { text: "", wake: false, item: "", note: "", state: null, until: "", noWake: true, ecosystem: null, account: null, model: "", effort: "", force: false, pick: null, label: "", slug: "", title: "", doc: "", host: "", fill: null, starter: false, guidance: "", nextSteps: "", grants: "", dryRun: false, undo: false });
+  assert.deepEqual(msg.values, { text: "", wake: false, item: "", note: "", state: null, until: "", noWake: true, ecosystem: null, account: null, autonomous: false, model: "", effort: "", force: false, pick: null, label: "", slug: "", title: "", doc: "", host: "", fill: null, starter: false, guidance: "", nextSteps: "", grants: "", dryRun: false, undo: false });
   assert.deepEqual(M.visibleFields(msg).map((f) => f.key), ["text", "wake", "dryRun"]);
   assert.equal(M.newForm("next", NOW), null, "a view has no form");
   assert.equal(M.newForm("msg", NOW, { wake: true, bogus: 1 }).values.wake, true);
@@ -69,7 +69,7 @@ test("forms: defaults, visible fields, Tab order", () => {
   assert.match(off.values.until, /^2026-11-04T09:00[+-]\d\d:\d\d$/);
   assert.deepEqual(M.visibleFields(off).map((f) => f.key), ["state", "note", "dryRun"]);
   off = M.setValue(off, "state", "on");
-  assert.deepEqual(M.visibleFields(off).map((f) => f.key), ["state", "until", "note", "dryRun"]);
+  assert.deepEqual(M.visibleFields(off).map((f) => f.key), ["state", "autonomous", "until", "note", "dryRun"]);
   assert.match(off.values.note, /^Back \w{3} Nov 4 09:00$/, "turning it on fills the note from the back time");
   assert.equal(M.setValue(off, "note", "my own").values.note, "my own");
   assert.equal(M.setValue(M.setValue(off, "note", "my own"), "until", "2026-11-09T10:00-08:00").values.note, "my own", "a written note stays");
@@ -140,6 +140,10 @@ test("validation and argv for every verb", () => {
     ["ui", "act-plan", "withdraw", "--shoal", A, "--item=repo-one#104", "--json"], "withdraw is shoal-wide: no role");
   assert.deepEqual(M.planArgv("offline", t, f("offline", { state: "on", until: "2026-11-04T09:00+00:00", note: "away" })),
     ["ui", "act-plan", "offline", "--shoal", A, "--state", "on", "--until=2026-11-04T09:00+00:00", "--note=away", "--json"]);
+  assert.deepEqual(M.planArgv("offline", t, f("offline", { state: "on", until: "", autonomous: true })),
+    ["ui", "act-plan", "offline", "--shoal", A, "--state", "on", "--autonomous", "--json"]);
+  assert.ok(!M.planArgv("offline", t, f("offline", { state: "off", autonomous: true })).includes("--autonomous"), "a level only with on");
+  assert.ok(M.visibleFields(f("offline", { state: "on" })).some((x) => x.key === "autonomous") && !M.visibleFields(f("offline", { state: "off" })).some((x) => x.key === "autonomous"));
   assert.deepEqual(M.planArgv("offline", t, f("offline", { state: "on", until: "" })),
     ["ui", "act-plan", "offline", "--shoal", A, "--state", "on", "--json"], "a cleared until is no time");
   assert.deepEqual(M.planArgv("offline", t, f("offline", { state: "off", until: "2026-11-04T09:00+00:00" })),

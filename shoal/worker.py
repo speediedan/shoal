@@ -13,6 +13,9 @@ latest version IS the role's queue and status; others influence it only through 
 (`--now` to interrupt a busy role) and withdrawals. Idle = no active item: only then does new
 work wake the role.
 
+`offline on --autonomous` is the same mode one level up: grants the maintainer signed `--while autonomous` hold while it
+is on, so their holders decide what `offline` alone would keep as an ask (autonomy_clause, grants.in_force).
+
 User-offline mode (`offline on`) tells every role the maintainer is away: record blocking asks
 with `queue --ask` instead of waiting on them, stack PRs, and proceed with unblocked work.
 Roles waiting on the user are woken once so they pivot. `offline off` is the RETURN protocol:
@@ -90,16 +93,37 @@ def freeze_banner(view: View) -> str:
 
 
 def offline_banner(view: View) -> str:
+    """The mode as every role reads it. At the level `autonomous` (`offline on --autonomous`) it differs in one thing: what
+    a live grant covers is decided now, by its holder, instead of kept for the maintainer. It opens the same way, so
+    whatever looks for USER OFFLINE finds both."""
     m = view.user_offline()
     if m is None:
         return ""
+    auto = view.autonomous() is not None
     until = f" until {m['until']}" if m.get("until") else ""
     note = f" ({m['note']})" if m.get("note") else ""
-    return (f"USER OFFLINE since {m['ts']}{until}{note}: do not wait on the maintainer and raise NO prompted "
-            f"question now (merge asks included). Record each blocking auth/design ask with `queue --ask`, stack "
-            f"PRs where the work depends on an unmerged one, and proceed with unblocked items. A role holding asks "
-            f"(or waiting on the maintainer) is woken when they return; every other role reads the return in its "
-            f"mail." + proxy_clause(m))
+    return (f"USER OFFLINE{', AUTONOMOUS' if auto else ''} since {m.get('since') or m['ts']}{until}{note}: do not wait on "
+            f"the maintainer and raise NO prompted question now (merge asks included). "
+            + (autonomy_clause(view) if auto else "Record each blocking auth/design ask with `queue --ask`, stack ")
+            + "PRs where the work depends on an unmerged one, and proceed with unblocked items. A role holding asks "
+            "(or waiting on the maintainer) is woken when they return; every other role reads the return in its "
+            "mail." + proxy_clause(m))
+
+
+def autonomy_clause(view: View) -> str:
+    """The autonomous banner's rule: who decides what. Authority comes from live signed grants alone, never from the
+    mode, so a shoal with no such grant reads exactly what `offline` says, and is told so."""
+    try:
+        import grants
+        who = grants.proxies(view, view.spec)
+    except Exception:  # noqa: BLE001 - a wake never fails on its banner
+        who = []
+    return ("They look in now and then: a word from them does not end this mode, only `offline off` does. Decide now what "
+            "your STANDING GRANTS cover. "
+            + (f"What they do not cover, ask a holder of the maintainer's authority, with the item and your recommendation: "
+               f"{', '.join(who)} (`msg --to <holder> --kind request --ack --wake`). " if who else
+               "No role or seat holds the maintainer's own authority (no live grant of kind `proxy`). ")
+            + "Record with `queue --ask` only what nobody's grant covers, stack ")
 
 
 def proxy_clause(m: dict) -> str:
@@ -112,6 +136,10 @@ def proxy_clause(m: dict) -> str:
             f"`msg --to ext:<label>`, never `--to user`.")
 
 
+LEVEL_MAIL = {"autonomous": "USER OFFLINE is now AUTONOMOUS: the maintainer looks in now and then and stays away. Run `next` "
+                            "at your next boundary: its first line says who decides what. No wake, nothing else changes.",
+              "offline": "USER OFFLINE is no longer AUTONOMOUS: grants signed for the autonomous mode rest from now on. "
+                         "Record what needs the maintainer as `queue --ask`, as `next` says. No wake."}
 RETURN_MAIL = ("USER-ONLINE: the maintainer is back. Roles holding asks or waiting on them were woken to raise them; "
                "this is mail for the rest, no wake: at your next boundary, re-verify what you deferred while they were "
                "away (stacked PRs, merge or design questions you did not record as asks) and record any as `queue "
@@ -1559,7 +1587,7 @@ def seats_to_tell(view, cur: dict, here: str) -> list[dict]:
     saved seats here that wrote to the shoal as `ext:<label>` while the maintainer was away (proxy_seats). A seat
     acting for the maintainer signs `--by user`, so only its registration finds it (2026-12-03)."""
     found: dict[tuple[str, str], dict] = {}
-    texts = list(cur.get("proxy") or []) + config.operator_seats() + proxy_seats(view, str(cur.get("ts") or ""))
+    texts = list(cur.get("proxy") or []) + config.operator_seats() + proxy_seats(view, str(cur.get("since") or cur.get("ts") or ""))
     for text in texts:
         s = parse_seat(text, here)
         if s is not None:
@@ -1671,18 +1699,26 @@ def _offline_plan(a, on: bool, me: str, proxies: list[dict], pulled: set) -> dic
     the shoal cannot be read."""
     spec, led, view = _load(a, pulled=pulled)
     cur = view.user_offline()
-    if on and cur is not None and not a.force:
-        print(f"already offline since {cur['ts']} (pass --force to restate)")
+    level = "autonomous" if on and getattr(a, "autonomous", False) else "offline"
+    was = "" if cur is None else str(cur.get("level") or "offline")
+    if on and cur is not None and level == was and not a.force:
+        print(f"already {'offline' if was == 'offline' else 'offline, autonomous,'} since {cur.get('since') or cur['ts']} (pass --force to restate)")
         return None
     if not on and cur is None:
         print("maintainer already online; nothing to do")
         return None
-    here, remote, parked = split_targets(spec, offline_targets(spec, view, on))
+    # one level to the other is no departure: the roles that waited on the maintainer have pivoted, so nobody is woken
+    switch = bool(on and was and level != was)
+    here, remote, parked = ([], {}, []) if switch else split_targets(spec, offline_targets(spec, view, on))
+    if switch:  # what this command does not say again stays as it was
+        a.until, a.note = a.until or str(cur.get("until") or ""), a.note or str(cur.get("note") or "")
+        if not getattr(a, "proxy", None):
+            proxies = list(cur.get("proxy") or []) or proxies
     asks = [] if on else [(r.slug, i, ask) for r in spec.roles
                           for i, ask in enumerate((view.current_queue(r.slug) or {}).get("asks") or [], 1)]
     seats = [] if on or cur is None else seats_to_tell(view, cur, me)
     if a.dry_run:
-        print(f"[dry-run] user-offline {a.state}; would wake {here or 'nobody'}"
+        print(f"[dry-run] user-offline {a.state}{f' (from {was} to {level})' if switch else ' (autonomous)' if level == 'autonomous' else ''}; would wake {here or 'nobody'}"
               + "".join(f"; would ask {h} to wake {', '.join(ss)}" for h, ss in sorted(remote.items()))
               + (f"; would list {len(asks)} recorded ask(s)" if asks else "")
               + (f"; would record operator seat(s) {', '.join(seat_name(s, me) for s in proxies)}" if proxies else "")
@@ -1691,18 +1727,66 @@ def _offline_plan(a, on: bool, me: str, proxies: list[dict], pulled: set) -> dic
             print(f"  {slug}: {parked_note(spec, view, slug, on)}")
         if on:
             print_question_holds(spec)
+        for line in rest_lines(view, spec, level if on else "", signed=can_sign(spec)[0] if level == "autonomous" else False):
+            print(line)
         return None
     default, known = (spec.effective_repos or [""])[0], known_repos(spec)
     return {"spec": spec, "led": led, "view": view, "here": here, "remote": remote, "parked": parked, "asks": asks,
             "deferred": [] if on else deferred_reminders(spec, view), "seats": seats, "known": known,
+            "level": level, "switch": switch, "proxies": proxies, "since": (cur.get("since") or cur["ts"]) if switch else None,
             "refs_of": [ask_refs(ask, default, known) for _, _, ask in asks]}
 
 
+def can_sign(spec) -> tuple[bool, str]:
+    """(whether this host can sign the autonomous mode for `spec`, why not): grants on, the maintainer's key here, and
+    not held by an agent any session could sign with (grants.cmd_grant refuses that too)."""
+    import grants
+    key = grants.key_path()
+    if not grants.enabled(spec):
+        return False, "signed grants are off for this shoal"
+    if not key or not os.path.exists(key):
+        return False, "the grant key is not on this host"
+    if grants.key_loaded(key):
+        return False, "the grant key is loaded in ssh-agent (`ssh-add -d` it)"
+    return True, ""
+
+
+def rest_lines(view, spec, level: str, signed: bool) -> list[str]:
+    """What the mode does to the grants signed `--while autonomous`, one line each way; nothing when there is none."""
+    import grants
+    if not grants.enabled(spec):
+        return []
+    mine = [e for e in view.grant_events if e.get("while") == "autonomous" and grants.state_of(view, spec, e) in ("active", "resting")]
+    if not mine:
+        return ["  no grant is signed for this mode (`shoal grant ... --while autonomous`): it gives nobody more authority"] \
+            if level == "autonomous" else []
+    names = ", ".join(f"{e['id']} [{e.get('role')}{' ' + e['kind'] if e.get('kind') else ''}]" for e in mine)
+    return [f"  grants signed for the autonomous mode {'hold now' if level == 'autonomous' and signed else 'rest'}: {names}"]
+
+
 def _offline_record(a, p: dict, proxies: list[dict]) -> dict:
-    """The mode's record, committed here and not yet pushed (_offline_push pushes every shoal's at once)."""
-    spec, led = p["spec"], p["led"]
-    ev = led.append("user", "system", _push=False, mode="user-offline", state=a.state, until=a.until or None,
-                    note=a.note or None, proxy=proxies or None)
+    """The mode's record, committed here and not yet pushed (_offline_push pushes every shoal's at once). The autonomous
+    level is signed, since grants depend on it; where it cannot be, the mode is still set and those grants rest."""
+    import grants
+    spec, led, auto = p["spec"], p["led"], p["level"] == "autonomous"
+    ok, why = can_sign(spec) if auto else (False, "")
+    fields = dict(mode="user-offline", state=a.state, until=a.until or None, note=a.note or None, proxy=proxies or None,
+                  level="autonomous" if auto else None, since=p["since"])
+    try:
+        ev = led.append("user", "system", _push=False, _finalize=grants._sign_into if ok else None, **fields)
+    except ValueError as exc:
+        ok, why = False, str(exc)
+        ev = led.append("user", "system", _push=False, **fields)
+    if auto and ok and not grants.verify(ev):
+        ok, why = False, "the signature does not verify against this host's allowed signers"
+    if auto and not ok:
+        print(f"  the autonomous mode is set but not signed ({why}): grants signed for it rest, and roles record asks as offline")
+    p["signed"] = ok
+    if p["switch"] and (getattr(spec, "features", None) or {}).get("workwake"):
+        try:
+            led.append(SYSTEM_WRITER, "msg", _push=False, to="*", kind="info", text=LEVEL_MAIL[p["level"]])
+        except Exception as exc:  # noqa: BLE001 - the mode is recorded, and `next` says it
+            print(f"  the mail about it was not written ({short(str(exc), 120)})", flush=True)
     if a.state == "off" and (getattr(spec, "features", None) or {}).get("workwake"):
         # mail, never a wake (features.workwake): the roles not woken re-verify what they deferred at their next
         # boundary. Without workwake every msg wakes its role, so none is sent
@@ -1774,6 +1858,9 @@ def _offline_toggle(a, shoals: list[tuple[str, str]]) -> int:
     import time
     from concurrent.futures import ThreadPoolExecutor
     on, me, many = a.state == "on", config.server(), len(shoals) > 1
+    if getattr(a, "autonomous", False) and not on:
+        print("ERROR: --autonomous goes with `offline on`; `offline off` ends either level")
+        return 1
     if getattr(a, "proxy", None) and not on:
         print("ERROR: --proxy registers operator seats with `offline on`; `offline off` tells every registered seat")
         return 1
@@ -1801,14 +1888,17 @@ def _offline_toggle(a, shoals: list[tuple[str, str]]) -> int:
                     pending.update({ref: reads.submit(ref_state, ref) for ref in refs})
                 # the record first: every wake below reads, and a role woken by it finds, the new mode in the ledger
                 with clock.stage("record"):
-                    p["ev"] = _offline_record(one, p, proxies)
+                    p["ev"] = _offline_record(one, p, p["proxies"])
             except Exception as exc:  # noqa: BLE001 - one bad shoal never stops the rest
                 print(f"ERROR: {exc}", flush=True)
                 rc = 1
                 continue
             p["took"] = time.monotonic() - t
             plans.append(p)
-            print(f"user-offline {a.state} [{p['ev']['id']}] recorded: you are {'away' if on else 'online'}", flush=True)
+            print(f"user-offline {a.state} [{p['ev']['id']}] recorded: you are "
+                  + (("away, autonomous" if p["level"] == "autonomous" else "away") if on else "online"), flush=True)
+            for line in rest_lines(p["view"], p["spec"], p["level"] if on else "", p.get("signed", False)):
+                print(line, flush=True)
             for slug in p["parked"]:
                 print(f"  {slug}: {parked_note(p['spec'], p['view'], slug, on)}", flush=True)
             note_seats(seat_plan, p["seats"], p["spec"].sid, p["ev"].get("ts") or "now")
@@ -1822,7 +1912,7 @@ def _offline_toggle(a, shoals: list[tuple[str, str]]) -> int:
                "shoals": [{"sid": p["spec"].sid, "spec": getattr(p["spec"], "path", "") or "",
                            "ledger_dir": getattr(a, "ledger_dir", "") or "", "id": p["ev"]["id"],
                            "at": p["ev"].get("ts") or "", "here": p["here"], "remote": p["remote"],
-                           "parked": p["parked"], "proxies": [seat_name(s, me) for s in proxies]} for p in plans]}
+                           "parked": p["parked"], "proxies": [seat_name(s, me) for s in p["proxies"]]} for p in plans]}
         with clock.stage("wakes"):
             _offline_wakes(a, job, plans, wait=on or bool(getattr(a, "wait", False)))
         with clock.stage("list"):
@@ -1959,6 +2049,10 @@ def add_parsers(sub) -> None:
                    help="every live shoal in this host's Herdr view (hidden and retired excluded)")
     p.add_argument("--ledger-dir", default="")
     p.add_argument("--spec", default="")
+    p.add_argument("--autonomous", action="store_true",
+                   help="with `on`: you look in now and then, and the shoal decides what grants signed `--while "
+                        "autonomous` cover instead of keeping it for you. From plain offline (or back, with `on` alone) "
+                        "it changes the level and wakes nobody")
     p.add_argument("--until", default="", help="expected return (free text or ISO time)")
     p.add_argument("--note", default="")
     p.add_argument("--force", action="store_true")

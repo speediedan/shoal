@@ -723,7 +723,7 @@ def shoal_doc(spec_path: str, rows: list[dict], with_conditions: bool = False, p
     doc = {
         "id": spec.sid, "spec": spec_path, "incarnation": spec.incarnation,
         "gen": f"r{spec.incarnation + 1}", "retired": bool(spec.retired_utc), "dir": spec.dir,
-        "mode": {"offline": bool(off), "offline_until": (off or {}).get("until"),
+        "mode": {"offline": bool(off), "autonomous": view.autonomous() is not None, "offline_until": (off or {}).get("until"),
                  # the operator seats recorded with the mode (`offline on --proxy`), as <label> or <label>@<host>
                  "offline_proxy": proxy_names(off),
                  "freeze": bool(frz), "limit_until": limit_until(spec.sid)},
@@ -1229,7 +1229,7 @@ def render_text(doc: dict, width: int = 0, usage: bool = True) -> str:
             out.append(f"{s['id']}: ERROR {s['error']}")
             continue
         m = s["mode"]
-        head = [s["id"], f"gen {s['gen']}"] + [x for x, on in (("OFFLINE", m["offline"]), ("FREEZE", m["freeze"])) if on]
+        head = [s["id"], f"gen {s['gen']}"] + [x for x, on in ((offline_word(m), m["offline"]), ("FREEZE", m["freeze"])) if on]
         if m.get("offline_proxy"):
             head.append("proxy " + ", ".join(m["offline_proxy"]))
         if s.get("multi_host") or s.get("home"):
@@ -1303,6 +1303,11 @@ def render_text(doc: dict, width: int = 0, usage: bool = True) -> str:
 LINE_WIDTH = 80  # columns the tab bar showed for the command segment (measured 2026-10-19: it clipped near 80)
 
 
+def offline_word(mode: dict) -> str:
+    """The offline mode's name on a screen, by its level."""
+    return "AUTONOMOUS" if mode.get("autonomous") else "OFFLINE"
+
+
 def _shoal_bits(s: dict) -> list[str]:
     m = s["mode"]
     bits = [f"{s['needs_you']}!" if s["needs_you"] else "ok"]
@@ -1311,7 +1316,7 @@ def _shoal_bits(s: dict) -> list[str]:
     if s["asks_open"]:
         bits.append(f"{s['asks_open']} asks")
     if m["offline"]:
-        bits.append("OFF")
+        bits.append("AUTO" if m.get("autonomous") else "OFF")
     if m["freeze"]:
         bits.append("FRZ")
     if m.get("limit_until"):

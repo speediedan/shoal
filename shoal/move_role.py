@@ -534,9 +534,11 @@ def _plan_grants(src: Shoal, tgt: Shoal, slug: str, new: str, p: Plan) -> None:
         if (g.get("scope"), g.get("kind") or "") in there:
             p.say("grant", f"{g['id']} ({level}) {g.get('scope', '')}: {tgt.sid} has the same one")
             continue
-        p.grants.append(f"{g.get('kind') + ': ' if g.get('kind') else ''}{g.get('scope', '')}")
+        p.grants.append(f"{g.get('kind') + ': ' if g.get('kind') else ''}{g.get('scope', '')}"
+                        + (f" (while {g['while']})" if g.get("while") else ""))
         sign = ["shoal", "grant", "--shoal", tgt.sid, "--role", new, "--scope", str(g.get("scope") or "")]
-        sign += (["--kind", g["kind"]] if g.get("kind") else []) + (["--until", g["until"]] if g.get("until") else [])
+        sign += (["--kind", g["kind"]] if g.get("kind") else []) + (["--until", g["until"]] if g.get("until") else []) \
+            + (["--while", g["while"]] if g.get("while") else [])
         p.say("GRANT", f"{g['id']} ({level}" + (f", until {g['until']}" if g.get("until") else ", no end") + ") does not move. To give it there, "
               f"you sign, after the move: {shlex.join(sign)}")
     if p.grants and not grants.enabled(tgt.spec):

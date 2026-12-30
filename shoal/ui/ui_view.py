@@ -641,7 +641,7 @@ def card(sid: str, slug: str, force: bool = False, rows_out: list | None = None)
     # the shoal tag in blue, the role bold in green (maintainer, 2026-10-12)
     head = [f"\x1b[38;2;137;180;250m{tag}\x1b[0m / \x1b[1;38;2;166;227;161m{slug}\x1b[0m"
             f"  \x1b[2m({r['tag']}, {r['harness']} {r['model'] or ''}, fill={r['fill']})\x1b[0m",
-            f"shoal {sid} {s['gen']}" + ("  OFFLINE" if s["mode"]["offline"] else "")
+            f"shoal {sid} {s['gen']}" + (f"  {ui_status.offline_word(s['mode'])}" if s["mode"]["offline"] else "")
             + ("  FREEZE" if s["mode"]["freeze"] else "")]
     rows = [["status", f"{ui_status.status_label(r)}  ({ui_status._age(r['status_age_s'])})"],
             ["session", r["session"]], ["watcher", r["watcher"]],

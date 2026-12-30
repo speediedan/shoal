@@ -320,6 +320,20 @@ per set), and delivers the deferred pages as one summary. Nobody else is woken: 
 to `*` from `shoal` (`worker.RETURN_MAIL`, mail, no wake) to re-verify what they deferred at their next boundary;
 without it every msg wakes, so none is sent.
 
+**Autonomous is a level of the same mode** (`offline on --autonomous`): the maintainer looks in now and then, and the
+shoal decides what they signed for that state instead of keeping it for them. The event carries `level: autonomous`, and
+everything that reads `view.user_offline()` (banner, held pages, `asks`, fallback, the question holds) works as before;
+`view.autonomous()` is read in two places. (1) A grant signed `--while autonomous` is live only under it
+(`grants.in_force`; `resting` otherwise in `shoal grants`), so it is signed once and serves every absence. Because
+authority depends on it, the event is signed with the grant key too: without a signature that verifies (another writer,
+no key on the host, the key in an agent, grants off) the level is shown, the command says why, and such grants rest.
+(2) The banner, still opening `USER OFFLINE` for whatever looks for that, says to decide what a role's own grants cover,
+names the holders of a live grant of kind `proxy` (a role, or a seat as `ext:<label>`) for what they do not, and leaves
+`queue --ask` for the rest. The mode itself gives nobody anything: with no grant signed for it, it says so. `on` at the
+other level changes it in place: the start (`since`), back time, note and seats stay, nobody is woken, and with
+`workwake` one mail to `*` says so (`worker.LEVEL_MAIL`). `offline off` ends either level. Screens say `AUTONOMOUS`
+(`mode.autonomous` in `ui status` and the graph; the app's Offline form has the toggle).
+
 **A return is quick** (`worker._offline_toggle`, `offline_return.py`). One command takes several shoals (`--all`, or
 `--shoal <id>,<id>`, which is what the app's scoped Offline runs): each is loaded (a clone holding several is pulled
 once) and its mode recorded, one shoal that fails being said and never stopping the rest; the clone is pushed once; and
@@ -449,7 +463,8 @@ readers verify against the host's `allowed_signers` and ignore anything unverifi
 (`ledger-lint` E4). Grants are keyed by role (or `"*"` for the shoal), never by session, so they
 survive restarts and ecosystem changes; briefs and `next` print the verified set, and a
 grants-needed item marked `[grant: <kind-or-id>]` is dropped from the restart ask when a live
-grant matches. Revocation is a signed event naming the grant; expiry needs none.
+grant matches. Revocation is a signed event naming the grant; expiry needs none. A grant may name a saved seat
+(`--role ext:<label>`), and one signed `--while autonomous` holds only in that mode (above).
 
 **Freeze mode.** `freeze on|off` is the same kind of `system` event, for a restart or maintenance
 window. While it is on, `next` prints `FREEZE ACTIVE` (checkpoint, persist the plan_state, push,

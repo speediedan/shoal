@@ -503,6 +503,7 @@ export function shoalSummaries(doc) {
       workShare: typeof m.work_ratio_24h === "number" ? m.work_ratio_24h : null,
       starved: keys.filter((k) => k === "starved").length,
       offline: obj(s.mode).offline === true,
+      autonomous: obj(s.mode).autonomous === true,
       freeze: obj(s.mode).freeze === true,
       ledgerAge: typeof s.ledger_age_s === "number" ? s.ledger_age_s : null,
       boards: boardsOf(s, doc?.host),
@@ -1042,7 +1043,7 @@ export const SHOAL_CARD = "shoal-card:";
 export function shoalCardLines(vm, sid) {
   const s = vm.shoals.find((x) => x.id === sid);
   if (!s) return null;
-  const mode = [s.offline ? "offline" : "", s.freeze ? "freeze" : ""].filter(Boolean).join(", ") || "on";
+  const mode = [s.offline ? (s.autonomous ? "autonomous" : "offline") : "", s.freeze ? "freeze" : ""].filter(Boolean).join(", ") || "on";
   const rows = [["mode", mode], ["roles", `${s.roles}: ${s.working} working, ${s.waiting} waiting`], ["needs you", String(s.needsYou)], ...(s.starved ? [["no work assigned", String(s.starved)]] : []),
     ["asks / grants", `${s.asks} / ${s.grants}`], ["pages 24h", String(s.pages24)], ["done 24h / 7d", `${s.done24} / ${s.done7}`], ["msgs 1h / 24h", `${s.msgsPerH} / ${s.msgs24}`]];
   if (s.home) rows.push(["home", s.home]);
@@ -1156,7 +1157,7 @@ export function visualSignature(vm, cardId = null) {
   for (const e of vm.edges) parts.push(e.id, e.tier, rateBand(e.rate), e.cross ? 1 : 0, e.stale ? 1 : 0);
   for (const b of vm.broadcasts) parts.push(b.src, b.tier);
   for (const r of vm.needsYou) parts.push(r.id, r.text, fmtAge(r.since_s));
-  for (const s of vm.shoals) parts.push(s.id, s.starved, s.offline ? 1 : 0, ledgerStale(s) ? 1 : 0, s.needsYou, s.msgsPerH, s.done24, s.done7, s.asks, s.grants, s.pages24, s.workShare ?? "n");
+  for (const s of vm.shoals) parts.push(s.id, s.starved, s.offline ? (s.autonomous ? 2 : 1) : 0, ledgerStale(s) ? 1 : 0, s.needsYou, s.msgsPerH, s.done24, s.done7, s.asks, s.grants, s.pages24, s.workShare ?? "n");
   for (const s of vm.shoals) {
     const B = s.boards;
     parts.push(fmtAge(B.age), B.stale ? 1 : 0, B.offBoard.inFlight, B.offBoard.assigned);

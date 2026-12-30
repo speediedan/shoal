@@ -101,6 +101,12 @@ minutes, so do not toggle again for one. A script that needs the wakes done when
 passes `--wait`. If a return was slow, read its `offline-timing` events and the `wait_s`, `slot_s` and
 `deliver_s` of the `ledger-wake` events after it in the shoal's telemetry before guessing at a cause.
 
+**Autonomous** (`shoal offline on --autonomous`) is offline mode one level up, for an absence in which the shoal should decide
+without the maintainer. Its authority is in grants they signed for it (`shoal grant --while autonomous`; `--kind proxy` for a role
+or `ext:<seat>` that decides in their place), which rest whenever the mode is off. Never set the level, or sign such a grant,
+without their first-person word. `shoal grants --shoal <id>` shows what holds and what rests. `offline on` alone goes back to
+plain offline, `offline off` ends both; a change of level wakes nobody.
+
 **An operator seat acting as proxy.** A saved standalone seat that keeps the group for the
 maintainer while they are away is told of their return only if `offline off` can find it, so
 register it when they leave: `shoal offline on ... --proxy <your label>` (`<label>@<host>` for a
