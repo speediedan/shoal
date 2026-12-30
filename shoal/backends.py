@@ -510,9 +510,11 @@ RESTORED_DIR_NOTE = ("Your session's directory {path} was gone, and Claude resum
                      "directory, so shoal restored it as a detached worktree of {anchor} at {sha}. It is a placeholder: "
                      "work in your real worktree by absolute path, never commit here, and never remove the directory "
                      "your session started in. ")
-WAITERS_STOPPED_NOTE = ("Your in-session job or CI waiters were stopped to deliver this wake (they held every wake "
+WAITERS_STOPPED_NOTE = ("Your in-session waiters were stopped to deliver this wake: a job or CI wait, or a loop that "
+                        "only polled a file or a unit (they held every wake "
                         "back for as long as they ran). The jobs run on, and your watcher wakes you on each `job:` or "
-                        "CI wait you recorded, so re-arm a waiter only if no recorded wait covers it. Act on this wake: ")
+                        "CI wait you recorded, so re-arm a waiter only if no recorded wait covers it, another "
+                        "role's job included. Act on this wake: ")
 SEAT_WAITERS_NOTE = ("Your declared waiters ({waiters}) were stopped to deliver this wake (they held every wake back "
                      "for as long as they ran). Act on this wake, then arm them again as your start doc says: ")
 WORK_OVER_NOTE = ("Your session was stopped and resumed to deliver this wake: Claude Code still listed background tasks in "
@@ -532,6 +534,14 @@ WAITER_HELPERS = ("tail", "sleep", "cat", "head", "sed", "grep", "ugrep", "egrep
                   "sort", "uniq", "wc")
 WAITER_SHELL = ("for ", "done", "fi", "if ", "while ", "until ", "echo ", "printf ", "true") + tuple(f"{h} " for h in WAITER_HELPERS)
 WAITER_RE = re.compile(r"(?:\bshoal|cli\.py) (?:job wait|ci-wait) |\bgh (?:run watch|pr checks [^|;&]*--watch)\b")
+# what a script given to `ssh <host>` may run beside its wait and still be a waiter (`remote_waits`): commands that write
+# nothing, whatever their arguments (so no sed, awk, sort, tee or find), and the shell's own words
+REMOTE_READS = frozenset(("tail", "head", "cat", "grep", "egrep", "fgrep", "cut", "tr", "wc", "ls", "stat", "date", "echo",
+                          "printf", "seq", "sleep", "test", "[", "true", "false", ":", "cd", "export", "break", "continue",
+                          "exit", "wait"))
+REMOTE_WORDS = frozenset(("if", "then", "else", "elif", "fi", "while", "until", "do", "done", "!", "{", "}"))
+SYSTEMCTL_READS = frozenset(("is-active", "is-failed", "show", "status", "list-units"))
+SSH_VALUE_OPTS = frozenset("-" + c for c in "bcDEeFIiJLlmOopQRSWw")  # ssh options whose value is the next word
 
 
 
@@ -614,6 +624,81 @@ def _is_waiter(text: str, extra: tuple = ()) -> bool:
     return bool(WAITER_RE.search(text + " ")) or any(x and x in text for x in extra)
 
 
+def _script_commands(script: str) -> list[list[str]] | None:
+    """The simple commands of a shell script, each as its words, those inside `$(..)` too. None when it writes a file
+    (any redirection but to /dev/null or another descriptor), or holds what is not read here: a here-document, a process
+    substitution, a substitution inside quotes, backticks, quotes that do not close."""
+    import shlex
+    lex = shlex.shlex(script, posix=True, punctuation_chars=";|&()<>\n")
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    try:
+        toks = list(lex)
+    except ValueError:
+        return None
+    out: list[list[str]] = []
+    outer: list[list[str]] = []
+    cur: list[str] = []
+    i = 0
+    while i < len(toks):
+        t, nxt = toks[i], toks[i + 1] if i + 1 < len(toks) else ""
+        i += 1
+        if "`" in t or "$(" in t:
+            return None
+        if not t or set(t) - set(";|&()<>\n"):
+            cur.append(t)
+        elif "<" in t or ">" in t:
+            if not (t == "<" and nxt or t == ">&" and nxt.isdigit() or t in (">", ">>", "&>", ">&") and nxt == "/dev/null"):
+                return None
+            i += 1  # its target
+        else:
+            for ch in t:
+                if ch == "(":
+                    outer.append(cur if cur and cur[-1].endswith("$") else [])
+                    cur = [] if outer[-1] else cur
+                    if cur:
+                        return None  # `f()` or an array: not read here
+                    continue
+                if ch == ")" and not outer:
+                    return None  # a `case` pattern
+                if cur:
+                    out.append(cur)
+                cur = outer.pop() if ch == ")" else []
+    return None if outer else out + ([cur] if cur else [])
+
+
+def remote_waits(cmd: str) -> bool:
+    """`cmd` is an `ssh <host> <script>` whose script only waits and reads: it sleeps, follows a file or runs a waiter
+    (`WAITER_RE`), and every other command in it is one of REMOTE_READS or a `systemctl` query. Stopping it loses nothing
+    that is not read again in a second, while it holds every wake for as long as it polls: the leaf process here is `ssh`,
+    so nothing below it says what it does (2026-12-30: two notices that a guard had stopped a role's jobs waited behind
+    such loops for 10 min). Anything else, or a script that `_script_commands` cannot read, is work."""
+    words = cmd.split()
+    if not words or os.path.basename(words[0]) != "ssh":
+        return False
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in SSH_VALUE_OPTS else 1
+    script = re.sub(r"^\s*" + r"\s+".join(re.escape(w) for w in words[:i + 1]), "", cmd, count=1).strip()
+    cmds = _script_commands(script) if script else None
+    waits = False
+    for c in cmds or []:
+        while c and (c[0] in REMOTE_WORDS or re.match(r"[A-Za-z_]\w*=", c[0])):
+            c = c[1:]
+        if not c or c[0] == "for" and len(c) > 1:
+            continue
+        name = os.path.basename(c[0])
+        if name == "systemctl":
+            if next((w for w in c[1:] if not w.startswith("-")), "") not in SYSTEMCTL_READS:
+                return False
+        elif WAITER_RE.match(" ".join([name] + c[1:]) + " ") or \
+                name in ("python3", "python") and re.match(r"\S*cli\.py (?:job wait|ci-wait) ", " ".join(c[1:]) + " "):
+            waits = True
+        elif name not in REMOTE_READS:
+            return False
+        waits = waits or name == "sleep" or name == "tail" and any(re.match(r"-[a-zA-Z]*[fF]|--follow", w) for w in c[1:])
+    return waits
+
+
 def orphan_task_commands(dirs: list[str]) -> dict[str, list[str]]:
     """{task id: the commands it runs now}, for each background shell that holds its output file under one of `dirs` open:
     the leaf processes of what it started. Found by the file, so whatever its parent is. A shell can outlive the worker
@@ -663,17 +748,19 @@ def _orphans_run(state: dict, dirs: list[str]) -> list[str]:
     return [c for cmds in found.values() for c in cmds]
 
 
-def only_waiters(state: dict, slug: str = "", pid=None, extra: tuple = (), dirs: list[str] | None = None) -> bool:
-    """True when every background task a Claude job has in flight is one of its waiters (`WAITER_RE`; a `job wait` names
-    this role's `--slug`), so a wake may stop and resume it (2026-11-18: four roles' in-session `job wait`s held every
+def only_waiters(state: dict, pid=None, extra: tuple = (), dirs: list[str] | None = None) -> bool:
+    """True when every background task a Claude job has in flight is one of its waiters (`WAITER_RE`, whatever role's job a
+    `job wait` names: the job is a unit of its own and runs on; one on another role's job held a wake for 55 min,
+    2026-12-25), so a wake may stop and resume it (2026-11-18: four roles' in-session `job wait`s held every
     wake, an operator's urgent message included, for hours). Failing that, what the worker's shells run now (`pid`,
-    `live_task_commands`): every command a waiter or a waiter's helper. With no shell under the worker, what the shells
+    `live_task_commands`): every command a waiter, a waiter's helper, or a loop that
+    only polls another host (`remote_waits`). With no shell under the worker, what the shells
     that outlived an earlier one run (`dirs`, the job's task directories: `_orphans_run`). False when anything else runs,
     or nothing says what runs. `extra` adds a standalone seat's declared waiters (`_is_waiter`): an operator seat's mail watcher is a
     shell script of its own, and it held the seat's every wake and its context handover for as long as it ran (measured
     2026-12-08 and 12-09: check-ins deferred 16 min, and no handover at 634k against a 500k limit)."""
     extra = tuple(x for x in extra or () if x)
-    if _labels_only_waiters(state, slug, extra):
+    if _labels_only_waiters(state, extra):
         return True
     fan = state.get("fan") if isinstance(state, dict) else None
     fl = in_flight(state)
@@ -690,12 +777,12 @@ def only_waiters(state: dict, slug: str = "", pid=None, extra: tuple = (), dirs:
         name = os.path.basename(cmd.split(" ", 1)[0])
         if name in WAITER_HELPERS:
             continue
-        if not _is_waiter(cmd, extra) or ("job wait" in cmd and slug and f"--slug {slug}" not in cmd):
+        if not _is_waiter(cmd, extra) and not remote_waits(cmd):
             return False
     return True
 
 
-def _labels_only_waiters(state: dict, slug: str = "", extra: tuple = ()) -> bool:
+def _labels_only_waiters(state: dict, extra: tuple = ()) -> bool:
     """The task labels' half of `only_waiters`: every in-flight task is a shell whose every command is a waiter."""
     fan = state.get("fan") if isinstance(state, dict) else None
     fl = in_flight(state)
@@ -704,8 +791,6 @@ def _labels_only_waiters(state: dict, slug: str = "", extra: tuple = ()) -> bool
     for t in fan:
         label = str((t or {}).get("label") or "")
         if (t or {}).get("kind") != "shell" or not _is_waiter(label, extra):
-            return False
-        if "job wait" in label and slug and f"--slug {slug}" not in label:
             return False
         # every command in it is a waiter, a loop keyword or a harmless helper: `job wait .. && <a test suite>` is work
         for seg in re.split(r"&&|\|\||[;|\n]", label):
@@ -845,11 +930,11 @@ def work_is_over(row: dict, state: dict) -> bool:
     return all(task_evidence(t, dirs, writers) is False for t in listed)
 
 
-def work_holds(row: dict, state: dict, slug: str = "", extra: tuple = ()) -> bool:
+def work_holds(row: dict, state: dict, extra: tuple = ()) -> bool:
     """True when background work keeps a wake from a live Claude session: something in flight (`work_in_flight`) that is
     not only the role's own waiters (`only_waiters`, with a seat's declared ones in `extra`) and is not proven over
     (`work_is_over`)."""
-    return work_in_flight(state) and not only_waiters(state, slug, row.get("pid"), extra, row_task_dirs(row, state)) \
+    return work_in_flight(state) and not only_waiters(state, row.get("pid"), extra, row_task_dirs(row, state)) \
         and not work_is_over(row, state)
 
 
@@ -1438,7 +1523,7 @@ class ClaudeBackend(Backend):
             return self._resume(row, full, text, dry_run, anchor=getattr(spec, "dir", ""))
         else:
             live = claude_liveness(row)
-            state, slug = claude_job_state(row), getattr(role, "slug", "")
+            state = claude_job_state(row)
             extra = tuple(getattr(role, "waiters", ()) or ())  # a standalone seat's declared waiters (handover._pseudo)
             busy_fl = work_in_flight(state)
             open_q = live != "busy" and claude_prompt_open(row, full)
@@ -1446,7 +1531,7 @@ class ClaudeBackend(Backend):
                 why = "mid-turn"
             elif open_q and not through_question:
                 why = "at a question"
-            elif work_holds(row, state, slug, extra):
+            elif work_holds(row, state, extra):
                 why = WORK_HOLD
             elif mode != "idle" and not through_question:
                 why = "live worker (direct_wake dead)"
@@ -1458,8 +1543,8 @@ class ClaudeBackend(Backend):
                 if busy_fl:  # its own job or CI waiters (they stop with the worker, the jobs and the watcher go on), or tasks
                     # proven over
                     pid, dirs = row.get("pid"), row_task_dirs(row, state)
-                    own = only_waiters(state, slug, pid, dirs=dirs)
-                    if extra and not own and only_waiters(state, slug, pid, extra, dirs):
+                    own = only_waiters(state, pid, dirs=dirs)
+                    if extra and not own and only_waiters(state, pid, extra, dirs):
                         text = SEAT_WAITERS_NOTE.format(waiters=", ".join(extra)) + text
                     else:
                         text = (WAITERS_STOPPED_NOTE if own else WORK_OVER_NOTE) + text

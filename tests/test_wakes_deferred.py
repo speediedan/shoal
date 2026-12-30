@@ -211,10 +211,53 @@ class OutlivedItsWorker(Fixture):
         self.start("b1", "exec -a 'python3 train.py' sleep 30", "python3 train.py 30")
         self.assertEqual(self.deliver(self.ONE, [shell("b1")]), HELD)
 
-    def test_another_roles_job_wait_still_holds_it(self):
+    def test_another_roles_job_wait_holds_no_wake(self):
         wait = f"shoal job wait --shoal {self.sid} --slug other --name t1"
         self.start("b1", f"exec -a '{wait}' sleep 30", f"{wait} 30")
-        self.assertEqual(self.deliver(self.ONE, [shell("b1")]), HELD)
+        self.assertEqual(self.deliver(self.ONE, [shell("b1")]), "stop+resume (fake)")
+
+    def test_a_loop_that_polls_another_host_holds_no_wake(self):
+        poll = "ssh far until grep -q DONE /x/a.log; do sleep 5; done; tail -3 /x/a.log"
+        self.start("b1", f"exec -a '{poll}' sleep 30", f"{poll} 30")
+        self.assertEqual(self.deliver(self.ONE, [shell("b1", "ssh far '..'")]), "stop+resume (fake)")
+
+    def test_a_remote_command_that_works_still_holds_it(self):
+        run = "ssh far until grep -q DONE /x/a.log; do sleep 5; done; bash /x/next.sh"
+        self.start("b1", f"exec -a '{run}' sleep 30", f"{run} 30")
+        self.assertEqual(self.deliver(self.ONE, [shell("b1", "ssh far '..'")]), HELD)
+
+
+class RemoteWaits(unittest.TestCase):
+    def check(self, want, scripts):
+        for s in scripts:
+            self.assertEqual(backends.remote_waits(f"ssh far {s}"), want, s)
+
+    def test_a_script_that_waits_and_reads(self):
+        self.check(True, (
+            "until grep -qE \"DONE|rror:\" $J; do sleep 5; done; grep -v null $J | tail -n 8; date -u +%T",
+            "J=/x/a.log; while systemctl --user is-active --quiet u.service; do sleep 15; done; tail -30 $J",
+            "for i in $(seq 1 60); do [ $(grep -c \"^A\\|B\" $L) -ge 2 ] && break; sleep 4; done; cat $L 2>/dev/null",
+            "L=$(ls -t /x/*.log | head -1); until [ -s $L ]; do sleep 1; done\ncut -c1-9 $L 2>&1",
+            "if ! grep -q A f; then sleep 3; fi; n=$(wc -l < f); echo $n",
+            "tail -n 3 -f /x/a.log", "tail --follow /x/a.log | grep -m1 DONE",
+            "export PATH=$PATH:$HOME/bin; shoal job wait --shoal s --slug r --name a & shoal job wait --shoal s --slug o --name b & wait",
+            "cd /tmp && python3 /r/shoal/cli.py job wait --shoal s --slug r --name a 2>&1 | tail -3"))
+        for opts in ("-o BatchMode=yes -o ServerAliveInterval=30", "-q -p 22", "-oBatchMode=yes"):
+            self.assertTrue(backends.remote_waits(f"/usr/bin/ssh {opts} far sleep 5"), opts)
+
+    def test_anything_else_is_work(self):
+        self.check(False, (
+            "", "tail -5 /x/a.log", "grep -r x /big",  # it reads, and waits for nothing
+            "sleep 5; bash run.sh", "sleep 5; python3 -c \"print(1)\"", "sleep 5 && ./go", "sleep 5; $CMD",
+            "sleep 5; python3 x.py 'shoal job wait '", "timeout 9 sleep 5",
+            "sleep 5; echo x > /x/f", "sleep 5; echo x >> f", "sleep 5; date &> f", "sleep 5; cat f | tee g",
+            "sleep 5; sed -i s/a/b/ f", "sleep 5; sort -o f f", "sleep 5; find /x -delete", "sleep 5; awk 1 f",
+            "sleep 5; systemctl --user stop u.service", "sleep 5; systemctl restart u", "sleep 5; systemctl",
+            "sleep $(rm f)", "for i in $(rm f); do sleep 1; done", "sleep 5; echo \"$(rm f)\"", "sleep 5; echo `rm f`",
+            "sleep 5; cat <(rm f)", "sleep 5; cat << E\nrm f\nE", "sleep 5\nrm f", "sleep 5; (rm f)", "sleep 5; X=1 rm f",
+            "case x in y) sleep 5;; esac", "f() { sleep 5; }; f", "sleep 5; echo 'open", "sleep $(date"))
+        for cmd in ("ssh", "ssh far", "ssh -q", "sleep 5", "bash -c 'sleep 5'", "ssh -o"):
+            self.assertFalse(backends.remote_waits(cmd), cmd)
 
 
 class WatcherEpisode(Fixture):

@@ -4204,7 +4204,7 @@ direct wake (`ClaudeBackend.deliver`, `shoal/backends.py`) was deferred `backgro
 reported any in-flight background work, and a role that follows a long job with `job wait` has that work in flight
 for the whole run, so an operator's `msg --wake` waited hours (2026-11-18: four roles' waiters held every wake, an
 urgent message included). Now, when every task the job's state lists (`fan`) is one of its own waiters
-(`backends.only_waiters`: each command a `shoal job wait` naming its `--slug`, `shoal ci-wait`, `gh run watch` or
+(`backends.only_waiters`: each command a `shoal job wait`, `shoal ci-wait`, `gh run watch` or
 `gh pr checks --watch`, beside loop keywords, `echo`, `sleep`, and output filters such as `tail`, `sed`, `grep`, `awk`), the wake stops and resumes the
 session as for an idle one, and its prompt says the waiters were stopped and that the recorded waits cover the
 jobs. The job units run on and the detached watcher wakes the role on each recorded `job:` or CI wait. Anything
@@ -4213,7 +4213,14 @@ an artifact watch or proven over, and a long deferral is paged (`wakes-deferred`
 worker that started it: Claude Code takes it over when the session is resumed, and nothing of it runs under the new
 worker. So when no shell runs there, the shells are found by the output file each holds open
 (`backends.orphan_task_commands`), and they must account for every task Claude Code counts (2026-12-17: a polling script
-survived the stop for one wake and held the next ones for 28 min). A saved standalone seat adds its declared waiters (registry
+survived the stop for one wake and held the next ones for 28 min). Two more waiters were counted as work until 2026-12-30:
+a `job wait` on another role's job (its job runs on just the same; one held a wake for 55 min), and an `ssh <host>
+'<loop>'` that only polls a log or a unit there, whose one process here is `ssh` (two guard notices waited 10 min behind
+such loops). `backends.remote_waits` reads the script given to `ssh`: it must sleep, follow a file or run a waiter, and
+otherwise hold only commands that write nothing (`REMOTE_READS`, `systemctl` queries); a script with a redirection to a
+file, a program, or anything it cannot read is work. Measured on the watcher logs of 14 days in one group: 12 such holds, 168 min in all, about
+90 of them behind these two kinds; of the roles' 337 background `ssh` commands it accepts 25 that were work before, each
+a poll when read. A saved standalone seat adds its declared waiters (registry
 `waiters`, `shoal ui handover <label> --waiter <command>`, such as an operator seat's own mail watch script): they count
 as waiters for its wakes (`handover._pseudo` passes them to `deliver`, whose note then names them) and for its context
 handover's idle check (`handover.idle_row`, through `work_holds`), so the reset stops them with the old job and asks the

@@ -183,7 +183,7 @@ def not_at_rest(shoal: Shoal, role) -> list[str]:
                 out.append("it is not known to be between turns")
             from backends import claude_find, work_holds
             row = claude_find(health._CLAUDE_ROWS, role.session) or {}
-            if row and work_holds(row, health.claude_job_state(row), role.slug):
+            if row and work_holds(row, health.claude_job_state(row)):
                 out.append("its session has background work in flight, which a stop would end")
     elif health.session_between_turns(role, busy, shoal.spec.dir) is not True:
         out.append("it is not known to be between turns")

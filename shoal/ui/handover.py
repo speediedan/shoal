@@ -138,7 +138,7 @@ def idle_row(e: dict) -> dict | None:
     r = ui_status.claude_session(ui_status.claude_rows(), e["session"], e.get("job", ""))
     if r is None:
         return None
-    busy = work_holds(r, _h.claude_job_state(r), e.get("label") or "", waiters(e))
+    busy = work_holds(r, _h.claude_job_state(r), waiters(e))
     if _h.claude_liveness(r) != "idle" or busy or _h.claude_prompt_open(r, str(r.get("sessionId") or e["session"])):
         return None
     return r
