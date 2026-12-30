@@ -281,7 +281,9 @@ while it is unread (`request_nudge.py`; never in a subagent's call, and one shel
 with a role's next start. The same note shows, once, a job of the role's own that failed 2 to 30 minutes ago
 (`ledger_watch.own_job_fail_notes`, with `waittargets`), unless its wait names the job or a `JOB-FAILED` wake told it: that
 wake is for a role that sleeps, and nothing is delivered in the middle of a turn (measured 2026-12-25: a job fell over early
-in a 17 minute turn, its reservation ended with it, and the GPU stood empty until a peer wrote).
+in a 17 minute turn, its reservation ended with it, and the GPU stood empty until a peer wrote). A job that a memory guard or
+the host's killer stopped leaves no exit code; its unread notice (`GUARD-STOP`, `HOST-OOM`) is shown the same way, once,
+unless its wake was delivered (`request_nudge.stops`).
 A direct msg from a role the waiter's wait names also wakes it, whatever its kind (`ledger_watch.holder_mail_wakes`):
 the `blocked_on` role, and the roles its `holder` text names as whole slugs (`View.wait_holders`, `View.roles_named`),
 unless it waits on a run of its own (a job, a reservation, a lease, CI). The blocker speaks for the wait itself (measured
@@ -3037,7 +3039,8 @@ predates `--pull-only` is pulled by hand once.
 A selftest's `upgrade` (its unit dir redirected by `SHOAL_SYSTEMD_USER_DIR`) restarts no unit: the user manager's
 feeds and sampler are the live install's.
 
-The command refuses a dirty package tree, runs the four selftests, diffs the package against the
+The command refuses a dirty package tree, runs the selftests (`upgrade.SELFTESTS`, each one's time printed; one that is not
+finished within an hour is stopped and reported like a failure, with its last lines), diffs the package against the
 spec's recorded `tooling.sha`, applies `--enable`, `--disable` and `--set` feature edits, records
 the new sha with a ledger `system` event, and re-arms per `--rearm`. It also syncs the user-scope
 copies of the package's skills into every `skill_homes` entry: sessions load `shoal-protocol` from

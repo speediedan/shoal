@@ -1,14 +1,16 @@
-"""A request that waits for an ack, and an own job that failed, are shown to a role in the middle of a turn, beside the
-output of its next tool call.
+"""A request that waits for an ack, an own job that failed and one that a memory guard stopped are shown to a role in the
+middle of a turn, beside the output of its next tool call.
 
 A role between turns is woken for such a request at once, but one in a long turn read it only at its next boundary: of 2,190
 answered requests in one group's eight days 12% waited over 10 minutes, and for the role with the longest turns one in ten
 waited over 39. Warnings against an irreversible step have come too late that way. A job that fails while its role is in a turn
-told nobody either (measured 2026-12-25: a GPU empty for 15 minutes; `ledger_watch.own_job_fail_notes`).
+told nobody either (measured 2026-12-25: a GPU empty for 15 minutes; `ledger_watch.own_job_fail_notes`). A job that a guard
+stopped leaves no exit code, so that rule never sees it, and its notice wakes only between turns (2026-12-30: three notices
+waited behind a long turn or the role's own background shells while the role went on loading a full host).
 
 Two halves meet in one small file on the role's host, `/tmp/<id>/nudge-<slug>`:
 - the role's own ledger watcher writes it at each tick (`write`): the requests that ask for an ack, are unread and unanswered,
-  and the failed jobs it is given;
+  the unread notices of a stopped job (`stops`), and the failed jobs it is given;
 - a PostToolUse hook in the session's launch settings (`hook`) shows each once, and a request again every REPEAT_S while it is unread.
 The hook costs one shell test of the file while there is nothing to show, needs no network, and never fails a tool call."""
 from __future__ import annotations
@@ -23,6 +25,9 @@ REPEAT_S = 600
 CLIP = 160
 LIMIT = 5  # requests, and jobs, shown in one note
 JOB = "job:"  # what a failed job's row id begins with; a message id is plain hex
+STOP = "stop:"  # ... and a stopped job's, before the id of its notice
+STOP_WORDS = ("GUARD-STOP", "HOST-OOM")  # how the notice of a job that was ended begins (slice_guard.notice_text)
+STOP_CLIP = 320
 
 
 def path(sid: str, slug: str) -> str:
@@ -39,12 +44,24 @@ def pending(view, sid: str, slug: str) -> list[dict]:
             and m.get("ts", "") > since and not view.acknowledged(m)]
 
 
-def write(view, sid: str, slug: str, failed: list[tuple[str, str, str]] = ()) -> int:
+def stops(view, sid: str, slug: str, told=()) -> list[dict]:
+    """The system's notices that a job of this role was stopped by a memory guard or the host's killer, neither read (the
+    mail cursor) nor delivered as a wake (`told`: the ids the watcher has delivered)."""
+    from roles import mail_read_since
+    since = mail_read_since(sid, slug)
+    return [m for m in view.msgs_to(slug, since_ts=since)
+            if m.get("by") == "shoal" and m.get("to") == slug and m.get("ts", "") > since and m["id"] not in told
+            and str(m.get("text") or "").startswith(STOP_WORDS)]
+
+
+def write(view, sid: str, slug: str, failed: list[tuple[str, str, str]] = (), told=()) -> int:
     """The watcher's half: the file as it should read now, gone when nothing waits. Returns how many rows it has. `failed`:
-    (run, end in UTC, text) of the role's own jobs that failed."""
+    (run, end in UTC, text) of the role's own jobs that failed; `told`: see `stops`."""
     p = path(sid, slug)
     rows = ["\t".join((m["id"], m["ts"], m["by"], " ".join(str(m.get("text") or "").split())[:CLIP]))
             for m in pending(view, sid, slug)]
+    rows += ["\t".join((STOP + m["id"], m["ts"], m["by"], " ".join(str(m["text"]).split())[:STOP_CLIP]))
+             for m in stops(view, sid, slug, told)]
     rows += ["\t".join((JOB + run, end, slug, " ".join(text.split()))) for run, end, text in failed]
     if not rows:
         for f in (p, p + ".shown"):
@@ -97,15 +114,20 @@ def note(sid: str, slug: str, now: float | None = None) -> str:
             shown = {k: float(v) for k, v in json.load(fh).items()}
     except (OSError, ValueError, AttributeError):
         shown = {}
-    asks = [r for r in rows if not r[0].startswith(JOB) and now - shown.get(r[0], 0) >= REPEAT_S][:LIMIT]
+    asks = [r for r in rows if not r[0].startswith((JOB, STOP)) and now - shown.get(r[0], 0) >= REPEAT_S][:LIMIT]
     fell = [r for r in rows if r[0].startswith(JOB) and r[0] not in shown][:LIMIT]  # once: nothing marks it as read
-    due = asks + fell
+    ended = [r for r in rows if r[0].startswith(STOP) and r[0] not in shown][:LIMIT]  # once as well
+    due = ended + asks + fell
     if not due:
         return ""
     keep = {r[0] for r in rows}
     with open(p + ".shown", "w", encoding="utf-8") as fh:
         json.dump({**{k: v for k, v in shown.items() if k in keep}, **{r[0]: now for r in due}}, fh)
     parts = []
+    if ended:
+        parts.append("SHOAL: a job of yours was STOPPED while this turn runs: " + " | ".join(r[3] for r in ended)
+                     + " || Start nothing large on that host before you have looked (`shoal job status`); then re-run it "
+                       "smaller, later or on another host.")
     if asks:
         parts.append("SHOAL: unread request(s) that wait for your ack, sent while this turn runs: "
                      + " | ".join(f"[{i}] {ts[11:16]}Z from {by}: {text}" for i, ts, by, text in asks)
