@@ -25,6 +25,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shoal"))
 import cli  # noqa: E402
+import roles  # noqa: E402
 from roles import Role, ShoalSpec  # noqa: E402
 
 OLD, OPER, FAILED = "aaaa1111-0000-4000-8000-000000000001", "bbbb2222-0000-4000-8000-000000000002", "cccc3333"
@@ -198,6 +199,41 @@ class PersistSpecSequenceTest(unittest.TestCase):
         self.assertEqual(by_slug(final)["lens"]["session"], OPER)
         self.assertEqual([g["gen"] for g in final["generations"]], ["r322", "r323", "r324", "r325"])
         self.assertEqual(by_gen(final)["r324"]["sessions"]["lens"], OPER)
+
+
+class ReadWhileSyncing(unittest.TestCase):
+    """2026-12-29: three handoffs ran at once; a sync rewrote the spec in place, one of them read it empty and ended with
+    a traceback after its role had been replaced."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "shoal.json")
+        self.whole = json.dumps(spec_dict(self.tmp.name))
+
+    def load(self, states: list) -> tuple:
+        """Load while the file goes through `states`, one more at each wait."""
+        waits, rest = [], list(states)
+
+        def step(s=0.0):
+            waits.append(s)
+            if rest:
+                Path(self.path).write_text(rest.pop(0))
+        step()
+        with mock.patch.object(roles.time, "sleep", side_effect=step):
+            return ShoalSpec.load(self.path), len(waits) - 1
+
+    def test_an_empty_or_half_written_spec_is_read_again(self):
+        spec, waits = self.load(["", self.whole[:200], self.whole])
+        self.assertEqual((spec.sid, spec.incarnation, waits), ("mergetest", 321, 2))
+        self.assertEqual(self.load([self.whole])[1], 0, "a whole spec is read once")
+
+    def test_a_broken_spec_still_fails_and_a_missing_one_at_once(self):
+        with self.assertRaises(ValueError):
+            self.load([self.whole[:200]])
+        with mock.patch.object(roles.time, "sleep", side_effect=AssertionError("no wait for a missing file")):
+            with self.assertRaises(FileNotFoundError):
+                ShoalSpec.load(self.path + ".none")
 
 
 if __name__ == "__main__":
