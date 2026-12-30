@@ -34,6 +34,7 @@ import json
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config  # noqa: E402
@@ -45,6 +46,7 @@ FILL_MODES = ("self", "assigned", "none")
 # list it; it is dropped at load, so nothing launches, watches or shows it.
 RETIRED_RELAY_SLUG = "wake-relay"
 # resolved once per process: environment, then the host config file, then a generic default
+SPEC_READ_TRIES, SPEC_READ_WAIT_S = 11, 0.1  # ShoalSpec.load: a spec that a sync is rewriting reads whole within a second
 DEFAULT_LEDGER = {"repo": config.ledger_repo(), "dir": config.ledger_dir()}
 
 SHOAL_DATA_ROOT = config.data_root()
@@ -378,8 +380,18 @@ class ShoalSpec:
 
     @staticmethod
     def load(path: str) -> "ShoalSpec":
-        with open(path) as fh:
-            raw = json.load(fh)
+        # `save` replaces the file in one step, but a sync of the ledger clone (git) writes it in place, so a reader can
+        # meet it empty or half written: read it again for a second before calling it broken
+        for left in range(SPEC_READ_TRIES - 1, -1, -1):
+            with open(path) as fh:
+                text = fh.read()
+            try:
+                raw = json.loads(text)
+                break
+            except ValueError:
+                if not left:
+                    raise
+                time.sleep(SPEC_READ_WAIT_S)
         spec = ShoalSpec.from_dict(raw)
         # what this process loaded, so a save can apply only ITS changes onto a copy another host
         # pushed meanwhile (cli.persist_spec): a whole-file save lost the other host's edits

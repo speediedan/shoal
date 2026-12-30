@@ -293,6 +293,31 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("has no running session until a restart takes", msg)
         self.assertIn("shoal restart --spec /example/spec.json --only core", msg)
 
+    def test_a_spec_unreadable_while_the_restart_runs_is_looked_at_again(self):
+        # 2026-12-29: another handoff's sync was rewriting the spec: this one ended with a traceback, its role replaced
+        role = types.SimpleNamespace(slug="core", session="old-session", ecosystem="claude", doc=str(self.doc), parked={})
+        spec = types.SimpleNamespace(sid="example", ledger_dir="", dir=str(self.root), role=lambda _: role)
+        broken = [json.JSONDecodeError("Expecting value", "", 0), FileNotFoundError("shoal.json")]
+        handed = []
+
+        def load(_path):
+            if handed and broken:
+                raise broken.pop(0)
+            if handed:
+                role.session = "new-session"
+            return spec
+        self.args.session, self.args.spec, self.args.only, self.args.expected_session = "", "/example/spec.json", "core", "old-session"
+        import health
+        with patch("roles.ShoalSpec.load", side_effect=load), patch("roles.is_local", return_value=True), \
+             patch("roles.state_dir", return_value=str(self.root)), patch.object(flow, "preflight"), \
+             patch.object(flow, "POLL_S", 0.001), patch.object(flow, "role_ready", return_value=True), \
+             patch("ledger.Ledger"), patch("ledger.View"), \
+             patch.object(park, "handoff", side_effect=lambda *a, **k: handed.append(1) or 0), \
+             patch.object(health, "restart_lock_held", return_value=True), \
+             patch.object(backends, "claude_untrusted", return_value=""):
+            self.assertEqual(flow.run(self.args), 0)
+        self.assertEqual((handed, broken), ([1], []))
+
     def test_role_parked_while_its_handoff_runs_is_reported_as_parked(self):
         # 2026-12-25: the restart leaves such a role alone; its handoff says so instead of promising a relaunch
         role = types.SimpleNamespace(slug="core", session="old-session", ecosystem="claude", doc=str(self.doc), parked={})

@@ -454,7 +454,10 @@ def run(a) -> int:
                     offset = log.tell()
                 if chunk:
                     print(chunk, end="", flush=True)
-            fresh = ShoalSpec.load(a.spec).role(label)
+            try:
+                fresh = ShoalSpec.load(a.spec).role(label)
+            except (OSError, ValueError):
+                return False  # a sync is rewriting the spec: the restart goes on without this process, so look again
             if fresh is not None and bool(fresh.session) and fresh.session != old:
                 return True
             if not health.restart_lock_held(spec.sid, label):
