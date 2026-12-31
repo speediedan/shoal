@@ -3581,8 +3581,9 @@ Claude's answer is read from its older fields (`five_hour`, `seven_day`) and its
 of either is taken when it agrees with the rounded one within a point, and a limit with a scope of its own (one model's
 week, such as Fable's) becomes a row with a `scope`. Such a row binds only a session whose model name carries the scope
 (`accounts.in_scope`: placement, `near_limit`, `room`), so one model's spent limit never moves the other roles; it is
-not sampled as burn, and a fallback between providers does not watch it. The meters show it once it is used, the status
-line and the app's bar from 70%; `ui usage --json` always has it.
+not sampled as burn, and a fallback between providers does not watch it. The meters show it once it is used. The status
+line and the app's bar leave it out unless the UI setting `usage_scoped` is on: `ui usage --json` then hands such rows over
+beside the others, under `scoped` (`subscription_usage.apart`), which the Usage page and another host's meter read.
 
 **A changed answer is told.** The meter reads only the fields it knows, so a limit under a new field made no sound.
 `usage_shape.py` keeps the paths and types of each provider's direct answers (`<data root>/_usage/shape.json`; no value,

@@ -22,6 +22,10 @@ assert.deepEqual(rows[1].windows.map((w) => w.pct), [95], "only windows with a r
 assert.equal(rows[2].error, "no key");
 assert.deepEqual(M.usageRows({ accounts: [{ provider: "x", rows: [{ windows: [{ name: "5h", used_percent: 240 }] }] }] })[0].windows[0].pct, 100, "clamped");
 assert.deepEqual(M.usageRows(null), []);
+const scoped = { bucket: "fable", scope: "fable", windows: [{ name: "week", used_percent: 3 }] };
+const plain = { bucket: "claude", windows: [{ name: "week", used_percent: 40 }] };
+assert.deepEqual(M.usageRows({ accounts: [{ provider: "claude", rows: [plain], scoped: [scoped] }] }).map((r) => r.name), ["claude"]);
+assert.deepEqual(M.usageRows({ accounts: [{ provider: "claude", rows: [plain, scoped] }] }).map((r) => r.name), ["claude", "claude/fable"], "`usage_scoped` on");
 // the hover gives each window's time to reset, not the percentages the bars already show
 const tipRow = M.usageRows({ accounts: [{ provider: "claude", rows: [{ windows: [
   { name: "5h", used_percent: 4, resets_at: 1000 + 2 * 3600 + 14 * 60 },

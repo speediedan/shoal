@@ -78,8 +78,39 @@ class Meter(Base):
         for render in (u.render_lines, u.render_table):
             self.assertNotIn("fable", render(doc(0.0)))
             self.assertIn("claude/fable", render(doc(12.0)))
-        self.assertEqual(u.summary(doc(50.0)), "claude: 10%/38%/-")
-        self.assertEqual(u.summary(doc(92.0)), "claude: 10%/38%/- fable 92%")
+
+    def test_the_status_bars_show_a_scoped_limit_only_when_asked(self):
+        doc = {"accounts": [{"provider": "claude", "age_s": 1, "rows": u.normalize("claude", answer(fable=92.0))}, {"provider": "x", "rows": []}]}
+        bar = u.apart(doc, False)
+        self.assertEqual([[r["bucket"] for r in a["rows"]] for a in bar["accounts"]], [["claude"], []])
+        self.assertEqual(([r["scope"] for r in bar["accounts"][0]["scoped"]], bar["accounts"][1]), (["fable"], doc["accounts"][1]))
+        self.assertEqual(u.summary(bar).split(" | ")[0], "claude: 10%/38%/-")
+        self.assertIs(u.apart(doc, True), doc)
+        self.assertEqual(u.summary(doc).split(" | ")[0], "claude: 10%/38%/- fable 92%")
+        self.assertEqual(u.with_scoped(bar["accounts"][0])["rows"], doc["accounts"][0]["rows"])  # another host's meter loses nothing
+        self.assertEqual(u.with_scoped({"rows": [1], "scoped": "junk"})["rows"], [1])
+
+    def test_the_setting_is_read_by_the_command_and_a_peer_reads_past_it(self):
+        import contextlib
+        import io
+        import json
+        import types
+        import routes
+        import ui_status
+        rows = u.normalize("claude", answer(fable=92.0))
+        a = types.SimpleNamespace(providers="claude", refresh=False, json=True)
+        got = {}
+        for value in (None, "off", "on", True):
+            out = io.StringIO()
+            with patch.object(u, "snapshot", lambda keys: {"accounts": [{"provider": "claude", "rows": rows}]}), \
+                    patch.object(ui_status, "ui_config", lambda: {"usage_scoped": value}), contextlib.redirect_stdout(out):
+                self.assertEqual(u.cmd_usage(a), 0)
+            got[value] = out.getvalue()
+        self.assertEqual({v: len(json.loads(o)["accounts"][0]["rows"]) for v, o in got.items()}, {None: 1, "off": 1, "on": 2, True: 2})
+        with patch.object(routes, "routes", lambda: {"far": {}}), patch.object(routes, "ssh_argv", lambda r: []), \
+                patch.object(routes, "remote_cmd", lambda *x: ""), \
+                patch.object(u.subprocess, "run", lambda *x, **k: types.SimpleNamespace(returncode=0, stdout=got["off"])):
+            self.assertEqual([len(r["rows"]) for _, r in u.read_peers("claude")], [2])
 
     def test_scoped_limits_are_not_sampled_as_burn(self):
         row = {"observed_at": NOW, "rows": u.normalize("claude", answer(fable=50))}

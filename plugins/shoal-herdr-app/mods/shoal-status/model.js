@@ -15,7 +15,6 @@ export function usageColor(pct) {
  * the app's own computer held a claude reading 6 days old and a claude-2 one 8 days old).
  */
 export const USAGE_MAX_AGE_S = 3600;
-const SCOPED_FROM = 70; // one model's own limit takes a meter only from its warning on (the Usage page always shows it)
 
 /**
  * `shoal ui usage --json` as one entry per provider and bucket: {name, stale, error, windows: [{name, pct, color,
@@ -41,7 +40,6 @@ export function usageRows(doc, maxAge = USAGE_MAX_AGE_S) {
         windows.push({ name: SHORT[w.name] ?? String(w.name ?? "?"), pct, color: usageColor(pct), resetsAt });
       }
       if (!windows.length) continue;
-      if (r?.scope && !windows.some((w) => w.pct >= SCOPED_FROM)) continue;
       const bucket = r?.bucket && r.bucket !== a.provider ? `/${r.bucket}` : "";
       const name = `${a.provider}${bucket}`;
       if (old) {
