@@ -23,7 +23,7 @@ Test mode (`--test`) fires the adapter once with LEDGER-WAKE-TEST and
 exits: arming counts only after the test wake is seen in-transcript.
 
 Sidecar: /tmp/<id>/ledger-watch-<slug>.state (session_id=, pid=,
-armed_utc=, delivered=<comma ids, capped 400>, fetch_fail=, last_tick=,
+armed_utc=, delivered=<comma ids, oldest first, the newest 400 and any still actionable>, fetch_fail=, last_tick=,
 last_wake=). While a detached watcher holds new events for a person at the
 session (an interactive client attached to an exec session, or a Claude
 session at an open question) it also records held_since=, held_reason=
@@ -373,6 +373,15 @@ def time_wait_idle(view: View, slug: str) -> bool:
     return not park._running_jobs(view.ledger.sid, slug)
 
 
+def told_list(old: str, ids: list[str], live: set[str]) -> str:
+    """The sidecar's `delivered=` after a wake with `ids`: oldest first, cut to the newest DELIVERED_CAP, but never an id
+    that is still actionable (`live`), since the next tick would wake the role for it again. It was cut as a set until
+    2026-12-31: at 400 ids each wake dropped any of them, and a withdrawal of 12 days before cost a role a whole turn."""
+    order = list(dict.fromkeys(x for x in [*old.split(","), *ids] if x))
+    keep = set(order[-DELIVERED_CAP:]) | live
+    return ",".join(x for x in order if x in keep)
+
+
 def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str, str]]:
     """[(event id, one-line description)] for everything that needs slug now.
 
@@ -419,8 +428,8 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
         if w is not None and w["by"] != slug:
             out.append((w["id"], f"CLAIM-LOST {key}: {w['by']} landed first — release kind=lost-race"))
     for e in view.ledger.events():
-        if e.get("type") == "withdraw" and item_key(e.get("item", "")) in mine:
-            out.append((e["id"], f"WITHDRAWN {e.get('item')} by {e['by']}: {short(e.get('reason', ''), 80)}"))
+        if e.get("type") == "withdraw" and item_key(e.get("item", "")) in mine and e.get("to") in (None, "", "*", slug):
+            out.append((e["id"], f"WITHDRAWN {e.get('item')} by {e['by']} at {e['ts']}: {short(e.get('reason', ''), 80)}"))
     # features.waittargets: a role waiting on a target of its own (a `job run` unit, a lease, a time or a reservation) is
     # woken when it resolves, whoever armed the waiter. A `time:` left to health's `wait-resolved` came 15 min late
     # (measured 2026-12-17: three roles slept on past a window with two GPUs idle), and so did a `resv:` (measured
@@ -1217,8 +1226,7 @@ def cmd_ledger_watch(a) -> int:
             save_sidecar(sc_path, sc)
             continue
         ids = [i for i, _ in new]
-        delivered |= set(ids)
-        sc["delivered"] = ",".join(list(delivered)[-DELIVERED_CAP:])
+        sc["delivered"] = told_list(sc.get("delivered", ""), ids, {i for i, _ in acts})
         last_wake, sc["last_wake"] = sc.get("last_wake", ""), now_iso()
         note_hold(sc, "", 0)
         save_sidecar(sc_path, sc)

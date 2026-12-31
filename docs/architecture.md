@@ -156,7 +156,8 @@ generation holds it.
 - **Handoffs.** `release --kind handoff --to <role> [--prio N]` turns the holder's claim into an
   implicit offer to that role. It is the only way a role gives another role work.
 - **Withdrawals never end a claim.** `withdraw` takes back an open or claimed offer; a claim on it
-  stays live until its holder releases it, and the holder's watcher wakes it with `WITHDRAWN`.
+  stays live until its holder releases it, and the holder's watcher wakes it with `WITHDRAWN`, once, if the offer was
+  made to it (or to all). What a watcher has told is kept oldest first, the newest 400 ids and any that still counts.
 - **Transfers.** `shoal transfer --item X --to <role>` moves an item between roles. An item that is
   only offered moves at once (its offers withdrawn, a new offer to the target). A held item moves
   through its holder: a woken `request` asks it to hand the item off, and a `system` event

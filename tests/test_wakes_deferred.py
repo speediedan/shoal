@@ -304,6 +304,34 @@ class WatcherEpisode(Fixture):
     def record(self, **kw):
         lw.save_sidecar(self.sc, dict(lw.load_sidecar(self.sc), **kw))
 
+    def test_a_full_list_drops_the_oldest_and_never_what_still_counts(self):
+        cap = lw.DELIVERED_CAP
+        old = ",".join(f"e{i}" for i in range(cap))
+        self.assertEqual(lw.told_list(old, ["n1", "n2"], set()).split(","), [f"e{i}" for i in range(2, cap)] + ["n1", "n2"])
+        got = lw.told_list(old, ["n1", "n2"], {"e0", "n1", "never told"}).split(",")
+        self.assertEqual((got[:2], len(got)), (["e0", "e2"], cap + 1), "e0 is still actionable; what was not told is not added")
+        self.assertEqual(lw.told_list("", ["a", "a"], set()), "a")
+
+    def test_an_old_event_does_not_wake_again_when_the_list_is_full(self):
+        ev = self.say()
+        self.record(delivered=",".join([ev["id"]] + [f"e{i}" for i in range(lw.DELIVERED_CAP - 1)]))
+        for n in range(3):  # each wake pushes one id out: the oldest is the one that still counts
+            self.say(f"next {n}")
+            out, sc = self.ticks(["stop+resume"])
+            self.assertIn("delivered via stop+resume", out)
+            self.assertIn(ev["id"], sc["delivered"].split(","))
+        acts = lw.actionable(View(self.led, self.spec), "r", self.spec.role("r"), self.spec, board=False)
+        self.assertEqual({i for i, _ in acts} - set(sc["delivered"].split(",")), set(), "nothing is new to the next tick")
+
+    def test_a_withdrawal_wakes_the_role_it_was_made_to(self):
+        self.spec.features["workwake"] = True  # its active item is then the queue's
+        self.led.append("r", "queue", _commit=False, version=1, active="repo#1:fix", next=[], status="busy", reason="x")
+        made = {to: self.led.append("user", "withdraw", _commit=False, item="repo#1", to=to, reason="role removed")
+                for to in ("other", "r", "*")}
+        got = dict(lw.actionable(View(self.led, self.spec), "r", self.spec.role("r"), self.spec, board=False))
+        self.assertEqual({to for to, e in made.items() if e["id"] in got}, {"r", "*"})
+        self.assertIn(f"by user at {made['r']['ts']}: role removed", got[made["r"]["id"]])
+
     def test_logged_once_as_held_then_summarised(self):
         self.say()
         out, sc = self.ticks([HELD] * 5)
