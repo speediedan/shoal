@@ -317,6 +317,50 @@ class NoSwap(RunCase):
         self.assertNotIn("MemorySwapMax", out.getvalue())
 
 
+class LargePages(RunCase):
+    """NUMPY_MADVISE_HUGEPAGE=0 for a job on a host with hardly any free 2 MB pages (PAGES_SH)."""
+
+    def test_who_gets_it(self):
+        def script_of(**kw):
+            rc, calls, out = self.start(run_args(**kw))
+            self.assertEqual(rc, 0, out)
+            return calls[-1][calls[-1].index("-c") + 1]
+        script = script_of()
+        self.assertIn("export NUMPY_MADVISE_HUGEPAGE=0", script)
+        self.assertNotIn("${", script)  # systemd would expand it (wrapper_script)
+        self.assertNotIn("$$", script)
+        self.assertNotIn("%", script)
+        self.assertIn("NUMPY_MADVISE_HUGEPAGE", script_of(name="n0", threads=0))
+        self.assertNotIn("NUMPY_MADVISE_HUGEPAGE", script_of(name="nci", ci_env="x"))
+
+    def test_by_the_hosts_free_blocks(self):
+        t = Path(self.tmp.name)
+        buddy = t / "buddyinfo"
+        env = {k: v for k, v in os.environ.items() if k != "NUMPY_MADVISE_HUGEPAGE"}
+
+        def got(*zones, **extra):
+            buddy.write_text("".join(f"Node {i}, zone {z:>8} {' '.join(map(str, n))}\n" for i, (z, n) in enumerate(zones)))
+            with mock.patch.object(jobs, "buddyinfo_path", return_value=str(buddy)):
+                script = jobs.wrapper_script(str(t / "rc"), pages=True)
+            r = subprocess.run(["/bin/bash", "-c", script, "shoal-job", "sh", "-c", 'echo "got [$NUMPY_MADVISE_HUGEPAGE]"; exit 3'],
+                               capture_output=True, text=True, env=dict(env, **extra))
+            self.assertEqual((r.returncode, (t / "rc").read_text().strip()), (3, "3"), r.stderr)
+            return r.stdout.splitlines()
+        none = [17626, 71489, 66627, 49532, 26149, 11905, 4369, 1205, 271]
+        out = got(("DMA32", none + [900, 900]), ("Normal", none + [0, 0]))
+        self.assertEqual(out[-1], "got [0]")
+        self.assertIn("(0 free blocks of 2 MB", out[0])
+        self.assertEqual(got(("Normal", none + [1, 255]))[-1], "got [0]")  # 511
+        self.assertEqual(got(("Normal", none + [0, 256])), ["got []"])  # 512
+        self.assertEqual(got(("Normal", none + [100, 100]), ("Normal", none + [12, 100])), ["got []"])  # both nodes count
+        self.assertEqual(got(("Normal", none + [0, 0]), NUMPY_MADVISE_HUGEPAGE="1"), ["got [1]"])
+        self.assertEqual(got(("DMA32", none + [0, 0])), ["got []"])  # no such zone: not judged
+        with mock.patch.object(jobs, "buddyinfo_path", return_value=str(t / "none")):
+            r = subprocess.run(["/bin/bash", "-c", jobs.wrapper_script(str(t / "rc"), threads=True, pages=True), "shoal-job", "true"],
+                               capture_output=True, text=True, env=env)
+        self.assertEqual((r.returncode, "HUGEPAGE" in r.stdout), (0, False), r.stderr)
+
+
 class Threads(RunCase):
     """OMP_NUM_THREADS for a job nothing sets it for (THREADS_SH), and `--threads`."""
 
