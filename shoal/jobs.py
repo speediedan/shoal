@@ -329,6 +329,15 @@ THREADS_SH = ('if [ -z "$OMP_NUM_THREADS" ]; then c=$(cut -d: -f3 /proc/self/cgr
               'k=$(lscpu -p=CORE,SOCKET 2>/dev/null | grep -v "^#" | sort -u | wc -l); [ "$k" -gt 0 ] || k=$(nproc); '
               't=$((k/n)); [ "$t" -ge 4 ] || t=4; [ "$t" -le "$k" ] || t=$k; export OMP_NUM_THREADS=$t; '
               'echo "### job run set OMP_NUM_THREADS=$t ($k cores, $n job(s) at work; --threads N to choose)"; fi; ')
+# Run there too: numpy asks for 2 MB pages for every array over 4 MB. On a host whose memory has no free block of that size
+# left, the kernel tries to make one at each fault and fails: a file read at 1,500 MB/s came at 12 to 36 (2026-12-31, some
+# 40 vain tries a second, seen as memory pressure of a job far under its limit). Where such pages are at hand they make some
+# steps up to twice as fast, so they are declined only under PAGES_MIN blocks (1 GiB), counted when the job starts.
+PAGES_MIN = 512
+PAGES_SH = ('if [ -z "$NUMPY_MADVISE_HUGEPAGE" ]; then b=$(awk \'$4=="Normal"{f=1; for(i=14;i<=NF;i++) n+=$i*2^(i-14)} '
+            'END{if(f) print n+0}\' {buddy} 2>/dev/null); if [ -n "$b" ] && [ "$b" -lt {min} ]; then '
+            'export NUMPY_MADVISE_HUGEPAGE=0; echo "### job run set NUMPY_MADVISE_HUGEPAGE=0 ($b free blocks of 2 MB on this '
+            'host; --env NUMPY_MADVISE_HUGEPAGE=1 to keep large pages)"; fi; fi; ')
 CRITICAL_CPU_WEIGHT = 1000  # a unit without one has 100; no effect where the user manager has no cpu controller
 CRITICAL_OOM_ADJ = 0        # a job unit has 200 under systemd 255, where this ends at the user manager's own 100; under 249
                             # both are 0, so asking for 100 would put the critical job first
@@ -840,13 +849,20 @@ def alert_spec(a) -> tuple[dict, str]:
     return {"re": rx, "stall_min": float(stall or 0), "stall_paths": raw_paths}, ""
 
 
-def wrapper_script(rc_path: str, alert: dict | None = None, threads: bool = False) -> str:
+def buddyinfo_path() -> str:
+    return "/proc/buddyinfo"
+
+
+def wrapper_script(rc_path: str, alert: dict | None = None, threads: bool = False, pages: bool = False) -> str:
     """The unit's bash -c script: the command, then its exit code to `rc_path`. With `alert` ({"py", "log", "file",
     "spec"} paths), the scanner runs beside the command; when the command ends it is stopped and waited for (it reads
     the log's last lines first, about a second), so the exit code is written after its last alert. Its failure never
-    touches the command or its exit code. `threads` puts THREADS_SH first. Only `$@`, `$?`, `$!`
+    touches the command or its exit code. `threads` puts THREADS_SH first, `pages` PAGES_SH. Only `$@`, `$?`, `$!`
     and `$x` inside the one script word: systemd expands `${NAME}` and `$$` in a transient unit's command (result_hook), never these."""
     q = shlex.quote
+    if pages:
+        return PAGES_SH.replace("{buddy}", q(buddyinfo_path())).replace("{min}", str(PAGES_MIN)) \
+            + wrapper_script(rc_path, alert, threads)
     if threads:
         return THREADS_SH.replace("{root}", q(cgroup_root())) + wrapper_script(rc_path, alert)
     if not alert:
@@ -1585,7 +1601,7 @@ def _run_remote(a, cmd: list[str], unit: str, p: dict) -> int:
         spec["gate"] = rp["granted"]  # a placed job's stall clock starts at its lease grant, not while it queues
     inner = wrapper_script(rp["rc"], {"py": rp["alert_py"], "log": rp["log"], "file": rp["alert"],
                                       "spec": rp["alert_spec"]} if spec else None,
-                           threads=getattr(a, "thread_mode", "") == "auto")
+                           threads=getattr(a, "thread_mode", "") == "auto", pages=not getattr(a, "ci_env", ""))
     stage_alert = ""
     if spec:  # the scanner and its spec travel with the job: the other host needs no shoal checkout for them
         import base64
@@ -2020,7 +2036,8 @@ def _run_local(a, cmd: list[str], unit: str, p: dict) -> int:
         spec["gate"] = p["granted"]  # a placed job's stall clock starts at its lease grant, not while it queues
     wrapper = ["/bin/bash", "-c", wrapper_script(p["rc"], {"py": SCANNER, "log": p["log"], "file": p["alert"],
                                                             "spec": p["alert_spec"]} if spec else None,
-                                                     threads=getattr(a, "thread_mode", "") == "auto"), "shoal-job"]
+                                                     threads=getattr(a, "thread_mode", "") == "auto",
+                                                     pages=not getattr(a, "ci_env", "")), "shoal-job"]
     high, mx = _slice_limits(a)
     swap = _slice_swap(a)
     slice_name = JOBS_SLICE if slice_unit_text(high, mx, swap) else ""

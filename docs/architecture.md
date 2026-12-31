@@ -1019,6 +1019,13 @@ others in the slice that hold 1 GiB or more, at least 4. A job alone gets every 
 set. `--threads N` chooses it and `--threads 0` leaves it alone, as do `--cpu-heavy` (it has the host to itself) and
 `--ci-env` (its image decides). It is fixed at the start: a job does not give threads back when the next one comes.
 
+**Large pages for numpy.** numpy asks for 2 MB pages for every array over 4 MB. On a host whose memory is too fragmented to
+hold one, the kernel searches at every fault and fails, and a job far under its limit reads some 40 times slower, shown as
+memory pressure with an idle card and disk (2026-12-31). So a job's wrapper counts the free blocks at its start
+(`/proc/buddyinfo`, zone Normal; `jobs.PAGES_SH`) and under 1 GiB of them sets `NUMPY_MADVISE_HUGEPAGE=0`, with a line in the
+log. Elsewhere large pages stay on: they make some steps up to twice as fast. A value the job sets itself stands, and a
+`--ci-env` job is left alone.
+
 `job run --critical "<why>" --memory-gib N` is for the one job others must not slow or end. Its unit gets `CPUWeight=1000`
 (others 100; no effect where the user manager is not given the cpu controller), `OOMScoreAdjust=0` (measured: it
 then has 100 and other jobs 200 under systemd 255, about a tenth of RAM and swap to any out-of-memory killer; under
