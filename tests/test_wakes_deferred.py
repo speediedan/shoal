@@ -239,6 +239,8 @@ class RemoteWaits(unittest.TestCase):
             "for i in $(seq 1 60); do [ $(grep -c \"^A\\|B\" $L) -ge 2 ] && break; sleep 4; done; cat $L 2>/dev/null",
             "L=$(ls -t /x/*.log | head -1); until [ -s $L ]; do sleep 1; done\ncut -c1-9 $L 2>&1",
             "if ! grep -q A f; then sleep 3; fi; n=$(wc -l < f); echo $n",
+            "sleep 5; echo \"=== $n ended $(date -u +%H:%M:%SZ)\"; tail -n 1 $E/$n.wait",  # it held wakes on 2026-12-31
+            "until [ \"$(tail -n 1 \"$f\")\" = DONE ]; do sleep 5; done", "sleep 5; echo \"a $(date) b $(cat $(ls))\"",
             "tail -n 3 -f /x/a.log", "tail --follow /x/a.log | grep -m1 DONE",
             "export PATH=$PATH:$HOME/bin; shoal job wait --shoal s --slug r --name a & shoal job wait --shoal s --slug o --name b & wait",
             "cd /tmp && python3 /r/shoal/cli.py job wait --shoal s --slug r --name a 2>&1 | tail -3"))
@@ -254,6 +256,9 @@ class RemoteWaits(unittest.TestCase):
             "sleep 5; sed -i s/a/b/ f", "sleep 5; sort -o f f", "sleep 5; find /x -delete", "sleep 5; awk 1 f",
             "sleep 5; systemctl --user stop u.service", "sleep 5; systemctl restart u", "sleep 5; systemctl",
             "sleep $(rm f)", "for i in $(rm f); do sleep 1; done", "sleep 5; echo \"$(rm f)\"", "sleep 5; echo `rm f`",
+            "sleep 5; echo \"a $(date) b $(python3 x.py)\"", "sleep 5; echo \"$(echo \"a\"; rm \"f\")\"", "sleep 5; echo \"$(rm\"\" f)\"",
+            "sleep 5; echo \"$(cat $(rm f))\"", "sleep 5; echo \"$(echo ')'; rm f)\"", "sleep 5; echo \"$(date > f)\"",
+            "sleep 5; echo \"$(cat `ls`)\"", "sleep 5; echo \"$(date\"",
             "sleep 5; cat <(rm f)", "sleep 5; cat << E\nrm f\nE", "sleep 5\nrm f", "sleep 5; (rm f)", "sleep 5; X=1 rm f",
             "case x in y) sleep 5;; esac", "f() { sleep 5; }; f", "sleep 5; echo 'open", "sleep $(date"))
         for cmd in ("ssh", "ssh far", "ssh -q", "sleep 5", "bash -c 'sleep 5'", "ssh -o"):
