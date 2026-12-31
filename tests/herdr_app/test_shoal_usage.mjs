@@ -133,3 +133,12 @@ test("Google Antigravity: both quota groups (Gemini first) and unused window wit
   assert.equal(M.windowNote(cs[1].windows[0]), "unused");
   assert.equal(M.windowNote(cs[1].windows[1]), "unused");
 });
+
+test("a limit of one model alone has its card, also when it is handed over apart from the bar's rows", () => {
+  const main = { bucket: "claude", windows: [win("week", 40, 86400, 10080)] };
+  const own = { bucket: "fable", scope: "fable", windows: [win("week", 92, 86400, 10080)] };
+  const doc = (a) => ({ accounts: [{ provider: "claude", age_s: 5, stale: false, error: "", ...a }] });
+  const want = ["claude", "claude · fable"];
+  assert.deepEqual(M.cards(doc({ rows: [main], scoped: [own] }), NOW).map((c) => c.title), want);
+  assert.deepEqual(M.cards(doc({ rows: [main, own] }), NOW).map((c) => c.title), want);
+});

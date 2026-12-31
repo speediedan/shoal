@@ -1347,8 +1347,8 @@ def render_line(doc: dict, width: int = 0) -> str:
         if bits != ["ok"]:
             flagged.append(part)
             short.append(f"{tag[:6]}: {' '.join(bits)}")
-    usage = subscription_usage.summary(doc.get("usage") or {})
-    compact = subscription_usage.summary(doc.get("usage") or {}, compact=True)
+    meters = subscription_usage.apart(doc.get("usage") or {}, ui_config().get("usage_scoped") in (True, "on"))
+    usage, compact = subscription_usage.summary(meters), subscription_usage.summary(meters, compact=True)
 
     def join(parts, u):
         return " | ".join([*parts, *([u] if u else [])]) or "no shoals"

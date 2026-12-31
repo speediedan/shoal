@@ -133,7 +133,7 @@ export function cards(doc, now, maxAge = USAGE_MAX_AGE_S) {
     if (!a || typeof a.provider !== "string") continue;
     const base = { provider: a.provider, stale: a.stale === true, source: str(a.source), ageS: num(a.age_s),
                    error: str(a.error) };
-    const rows = arr(a.rows);
+    const rows = [...arr(a.rows), ...arr(a.scoped)]; // `scoped`: one model's own limit, kept off the status bar (`usage_scoped`)
     if (!rows.length) {
       out.push({ ...base, id: a.provider, title: a.provider, plan: "", blocked: false, windows: [],
                  error: base.error || "no reading yet" });

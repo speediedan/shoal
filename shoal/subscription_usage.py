@@ -491,7 +491,7 @@ def read_peers(provider):
                 continue
             for a in json.loads(p.stdout).get("accounts") or []:
                 if isinstance(a, dict) and a.get("provider") == provider:
-                    out.append((server, a))
+                    out.append((server, with_scoped(a)))
         except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
             continue
     return out
@@ -938,6 +938,25 @@ def compact_account(key, compact):
     return COMPACT_NAMES.get(prov, prov) + accounts.badge(prov, acct)
 
 
+def apart(doc, show):
+    """`doc` for the status bars: with `show` off (the UI setting `usage_scoped`), the limit of one model alone (a row with
+    a `scope`) leaves an account's `rows` for its `scoped`. A bar draws `rows`; the Usage page and another host's meter
+    (`with_scoped`) read both, so nothing is lost, and an app older than this shows the shorter bar too."""
+    if show:
+        return doc
+    out = []
+    for a in doc.get("accounts") or []:
+        own = [r for r in a.get("rows") or [] if r.get("scope")]
+        out.append({**a, "rows": [r for r in a["rows"] if not r.get("scope")], "scoped": own} if own else a)
+    return {**doc, "accounts": out}
+
+
+def with_scoped(row):
+    """An account's row as it was read, with what `apart` took out of its `rows`."""
+    own = row.get("scoped")
+    return {**row, "rows": [*(row.get("rows") or []), *own]} if own and isinstance(own, list) else row
+
+
 def summary(doc, compact=False):
     """The status-bar quick view: each provider's used percent for 5h, week and month, `-` where a window is
     not reported, e.g. `codex: 4%/23%/- | claude: 10%/87%/- | opencode: 4%/10%/13%`. Only exceptions add
@@ -948,9 +967,9 @@ def summary(doc, compact=False):
     for a in doc.get("accounts") or []:
         best, due, own = {}, False, []
         for r in a.get("rows", []):
-            if r.get("scope"):  # one model's limit is not the account's: named only from its warning on
+            if r.get("scope"):  # one model's limit is not the account's: here only with `usage_scoped` on (apart)
                 top = max((w["used_percent"] for w in r.get("windows", [])), default=0)
-                own += [f" {r['scope']} {round(top)}{'' if compact else '%'}"] if top >= 70 else []
+                own.append(f" {r['scope']} {round(top)}{'' if compact else '%'}")
                 continue
             for w in r.get("windows", []):
                 best[w["name"]] = max(best.get(w["name"], 0), w["used_percent"])
@@ -982,6 +1001,8 @@ def cmd_usage(a):
         collect(providers, force=True, bridge=ui_status.ui_config().get("usage_bridge"),
                 peers=False if getattr(a, "no_peers", False) else None)
     doc = snapshot(providers)
+    if a.json:
+        doc = apart(doc, ui_status.ui_config().get("usage_scoped") in (True, "on"))
     print(json.dumps(doc) if a.json else render(doc, color=ui_status.use_color(), width=ui_status.term_width()) or
           "No subscription providers configured; set usage_providers in the UI settings.")
     return 0

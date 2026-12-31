@@ -394,7 +394,8 @@ cells) to fit the terminal, and a terminal too narrow for the table gets one tex
 line per provider instead. The status line (the quick view in the tab bar)
 shows each provider's used percent for 5h, week and month, for example
 `codex: 4%/23%/- | claude: 10%/87%/- | opencode: 4%/10%/13%`, with `-` for a window the provider does not report and no reset times. Use `shoal ui usage` for the
-same snapshot outside Herdr. `--providers` temporarily chooses a comma-separated
+same snapshot outside Herdr. A limit of one model alone (Claude's weekly Fable limit) is on the Usage page, not in the
+status bars; `shoal ui set usage_scoped on` on the hosts adds it there. `--providers` temporarily chooses a comma-separated
 list; an empty `usage_providers` setting disables background collection. A subscription that reports nothing until
 its first use in a short window (Muse, `idle`) keeps its week: while the week's last reported reset is still ahead, the
 use last read in it stays shown (`carried`: an idle reading says only that the new 5h window is unused, so the week
