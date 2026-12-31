@@ -118,10 +118,12 @@ def autonomy_clause(view: View) -> str:
         who = grants.proxies(view, view.spec)
     except Exception:  # noqa: BLE001 - a wake never fails on its banner
         who = []
+    # a role takes a request that wakes it; mail to a saved seat is plain (ledger_cli.cmd_msg), its own watch reads it
+    ways = "; ".join(f"{h}: `msg --to {h} {'--ack' if h.startswith('ext:') else '--kind request --ack --wake'}`" for h in who)
     return ("They look in now and then: a word from them does not end this mode, only `offline off` does. Decide now what "
             "your STANDING GRANTS cover. "
             + (f"What they do not cover, ask a holder of the maintainer's authority, with the item and your recommendation: "
-               f"{', '.join(who)} (`msg --to <holder> --kind request --ack --wake`). " if who else
+               f"{ways}. " if who else
                "No role or seat holds the maintainer's own authority (no live grant of kind `proxy`). ")
             + "Record with `queue --ask` only what nobody's grant covers, stack ")
 
