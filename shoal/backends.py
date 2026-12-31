@@ -624,10 +624,26 @@ def _is_waiter(text: str, extra: tuple = ()) -> bool:
     return bool(WAITER_RE.search(text + " ")) or any(x and x in text for x in extra)
 
 
+def _quoted_substitutions(word: str) -> list[str] | None:
+    """The scripts of the `$(..)` inside one quoted word (`"done $(date -u)"`), None when one does not close. Quotes are
+    not read: a parenthesis inside one cuts the script short, and its open quote then stops _script_commands."""
+    out, at = [], word.find("$(")
+    while at >= 0:
+        depth, end = 1, at + 2
+        while end < len(word) and depth:
+            depth += {"(": 1, ")": -1}.get(word[end], 0)
+            end += 1
+        if depth:
+            return None
+        out.append(word[at + 2:end - 1])
+        at = word.find("$(", end)
+    return out
+
+
 def _script_commands(script: str) -> list[list[str]] | None:
-    """The simple commands of a shell script, each as its words, those inside `$(..)` too. None when it writes a file
-    (any redirection but to /dev/null or another descriptor), or holds what is not read here: a here-document, a process
-    substitution, a substitution inside quotes, backticks, quotes that do not close."""
+    """The simple commands of a shell script, each as its words, those inside `$(..)` too, quoted or not. None when it
+    writes a file (any redirection but to /dev/null or another descriptor), or holds what is not read here: a
+    here-document, a process substitution, backticks, quotes that do not close."""
     import shlex
     lex = shlex.shlex(script, posix=True, punctuation_chars=";|&()<>\n")
     lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
@@ -642,8 +658,14 @@ def _script_commands(script: str) -> list[list[str]] | None:
     while i < len(toks):
         t, nxt = toks[i], toks[i + 1] if i + 1 < len(toks) else ""
         i += 1
-        if "`" in t or "$(" in t:
+        if "`" in t:
             return None
+        if "$(" in t:
+            for inner in _quoted_substitutions(t) or [None]:
+                got = None if inner is None else _script_commands(inner)
+                if got is None:
+                    return None
+                out += got
         if not t or set(t) - set(";|&()<>\n"):
             cur.append(t)
         elif "<" in t or ">" in t:
