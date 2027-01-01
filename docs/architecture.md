@@ -1094,6 +1094,9 @@ continues after it; the verdict notes records nobody reported. The ledger watche
 emits a `JOB-ALERT` wake for unreported records on its second tick (a session's own waiter reports first; records
 added meanwhile do not restart that grace, or a job that keeps failing would never wake its role), and a
 delivered wake marks them reported. The remote state read carries the newest records for a job on another host.
+An alert of a running job that the role's wait does not name wakes it too (`ledger_watch.own_job_alert_wakes`), once the
+role has slept and written nothing for 5 minutes since; a job started over ssh by another host's own `job run` has no
+record here and is not seen.
 
 **A job that ends beside the waited one wakes its role.** A wait names one job, and a role often has several. The
 ledger watcher (`ledger_watch.own_job_end_wakes`, with `waittargets`) emits a `JOB-FAILED` wake for each of the role's
