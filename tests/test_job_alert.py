@@ -194,7 +194,8 @@ class Wrapper(Scratch):
     def test_a_fault_in_the_job_s_last_second_is_still_recorded_before_the_exit_code(self):
         """Found end to end: with a 10 s poll, a line printed in a job's final seconds was never scanned."""
         start = time.time()
-        rc, rc_file = self.run_wrapped("sleep 0.3; printf 'POOL-OOM fit33 (no newline)'; exit 1",
+        # 3 s: a scanner stopped before it has started reads nothing (0.3 s failed 2 runs of 8 at a load of 30)
+        rc, rc_file = self.run_wrapped("sleep 3; printf 'POOL-OOM fit33 (no newline)'; exit 1",
                                        {"re": FAULT_RE, "poll_s": 30})
         self.assertEqual((rc, rc_file), (1, "1"))
         self.assertLess(time.time() - start, 10)  # the wrapper waited for the scanner's last read, not a poll
@@ -439,6 +440,93 @@ class WatcherWakes(Base):
         self.add_alert(1)
         self.wakes()
         self.assertEqual(self.wakes(), [])
+
+
+class OwnJobAlertWakes(Base):
+    """An alert of a running job that the role's wait does not name (ledger_watch.own_job_alert_wakes)."""
+    AT = 1796378700.0  # 2026-12-04T10:05:00Z, the time add_alert writes
+
+    def view(self, wrote="2026-12-04T10:00:00Z", state="waiting", idle=False):
+        v = mock.Mock()
+        v.ledger.sid = SID
+        v.ledger.events.return_value = [{"by": SLUG, "ts": wrote}, {"by": "other", "ts": "2026-12-04T10:30:00Z"}]
+        v.role_state.return_value, v.is_idle.return_value = {"state": state}, idle
+        return v
+
+    def wakes(self, target="job:other-job", after=360, unit_state="active", **kw):
+        with mock.patch.object(jobs, "unit_state", return_value={"ActiveState": unit_state}):
+            return ledger_watch.own_job_alert_wakes(self.view(**kw), SLUG, target, self.AT + after)
+
+    def test_the_time_used_here_is_the_alert_s(self):
+        self.assertEqual(ledger_watch.utc_at(self.AT), "2026-12-04T10:05:00Z")
+
+    def test_a_stall_beside_the_waited_job_wakes_after_the_grace_and_once(self):
+        self.add_alert(1, kind="stall")
+        self.assertEqual(self.wakes(after=200), [])
+        (key, text), = self.wakes()
+        self.assertTrue(key.startswith(f"jobalert:{UNIT}@") and key.endswith("#1"))
+        self.assertIn("JOB-ALERT job:chain", text)
+        self.assertIn("your wait on job:other-job does not cover it", text)
+        ledger_watch.mark_alert_wakes(SID, [key])
+        self.assertEqual(self.wakes(), [])
+        self.add_alert(2)
+        self.assertTrue(self.wakes()[0][0].endswith("#2"))
+
+    def test_an_idle_role_is_told_too_and_a_working_one_is_not(self):
+        self.add_alert(1)
+        self.assertIn("your sleep status does not cover it", self.wakes(target="", state="idle", idle=True)[0][1])
+        self.assertEqual(self.wakes(state="active"), [])
+
+    def test_no_wake_for_the_waited_job_a_write_since_an_ended_or_a_stopped_job(self):
+        self.add_alert(1)
+        self.assertEqual(self.wakes(target=f"job:{NAME}"), [])
+        self.assertEqual(self.wakes(target=f"job:{UNIT}.service"), [])
+        self.assertEqual(self.wakes(wrote="2026-12-04T10:06:00Z"), [])
+        self.assertEqual(self.wakes(unit_state="inactive"), [])
+        Path(self.p["rc"]).write_text("0\n")
+        self.assertEqual(self.wakes(), [])
+
+    def test_no_wake_without_alert_options_or_for_another_role_s_job(self):
+        self.add_alert(1)
+        self.meta["slug"] = SLUG + "-e"  # `<slug>-` may begin another role's slug
+        self.save_meta()
+        self.assertEqual(self.wakes(), [])
+        self.meta["slug"] = SLUG
+        self.save_meta()
+        self.assertEqual(len(self.wakes()), 1)
+        del self.meta["alert"]
+        self.save_meta()
+        self.assertEqual(self.wakes(), [])
+
+    def test_a_job_on_another_host_is_read_there_and_an_ended_one_is_not_asked(self):
+        self.meta["host"] = "otherhost"
+        self.save_meta()
+        os.utime(self.p["meta"], (self.AT - 600, self.AT - 600))
+        st = {"ActiveState": "active", "alerts": [{"n": 1, "ts": "2026-12-04T10:05:00Z", "kind": "stall", "idle_min": 20.0}]}
+        with mock.patch.object(jobs, "remote_ends", return_value={}), \
+                mock.patch.object(jobs, "remote_state_cached", return_value=st) as read:
+            self.assertIn("job:chain on otherhost", self.wakes()[0][1])
+        with mock.patch.object(jobs, "remote_ends", return_value={UNIT: (self.AT + 60, "0")}), \
+                mock.patch.object(jobs, "remote_state_cached", return_value=st) as read:
+            self.assertEqual(self.wakes(), [])
+            read.assert_not_called()
+
+    def test_the_watcher_wakes_the_role_for_it(self):
+        import state
+        from ledger import Ledger, View
+        self.add_alert(1, kind="stall")
+        led = Ledger(SID, root=os.path.join(self.tmp.name, "ledgers"), sync=False)
+        os.makedirs(led.ldir, exist_ok=True)
+        Path(led.writer_path(SLUG)).write_text(json.dumps({"ts": "2026-12-04T10:00:00Z", "by": SLUG, "type": "state",
+                                                           "id": "aaaaaaaaaa", "state": "waiting"}) + "\n")
+        v = View(led)
+        spec = mock.Mock(features={"waittargets": True, "workwake": True})
+        wait = {"target": "time:2099-01-01T00:00:00Z", "sub": "research-proto", "since_utc": "2026-12-04T10:00:00Z"}
+        with mock.patch.object(state, "read_wait", return_value=wait), \
+                mock.patch.object(ledger_watch, "_wake_requests", return_value=[]), \
+                mock.patch.object(jobs, "unit_state", return_value={"ActiveState": "active"}):
+            out = ledger_watch.actionable(v, SLUG, None, spec, False)
+        self.assertEqual([k.split(":")[0] for k, _ in out], ["jobalert"])
 
 
 class OwnJobEndWakes(Base):

@@ -304,6 +304,62 @@ def own_job_end_wakes(view: View, slug: str, target: str = "", now: float | None
     return out
 
 
+def own_job_alert_wakes(view: View, slug: str, target: str = "", now: float | None = None) -> list[tuple[str, str]]:
+    """A wake for alerts (`job run --alert-re/--stall-min`) of the role's own jobs that its wait does not name, while the
+    role sleeps and has written nothing for OWN_END_GRACE_S since the first of them, and while the job still runs
+    (`job_alert_wakes` has the waited one). Measured 2027-01-01: a job hung in its first minute with a 20 min stall alert
+    set, its role slept on another job, and nobody was told. Replayed over the 110 alerts of six days: 44 came from a job
+    beside the waited one, and all but one were followed within 4 minutes by a write of the role or the job's end. A job
+    started on another host by ssh to its own `job run` has no record here and is not seen."""
+    import json as _json
+    import jobs
+    st = view.role_state(slug) or {}
+    if st.get("state") != "waiting" and not view.is_idle(slug):
+        return []
+    sid, now = view.ledger.sid, time.time() if now is None else now
+    ref = target[len("job:"):].removesuffix(".service") if target.startswith("job:") else ""
+    waited = (ref if ref.startswith("shoal-") else jobs.find_unit(sid, slug, ref)) if ref else ""
+    prefix = jobs.unit_name(sid, slug, "")
+    try:
+        with os.scandir(jobs.paths(sid, "x")["sdir"]) as entries:
+            files = {e.name: e.stat().st_mtime for e in entries if e.name.startswith(prefix)}
+    except OSError:
+        return []
+    wrote, out = None, []
+    for name, mtime in sorted(files.items()):
+        unit, _, ext = name.rpartition(".")
+        if ext != "json" or unit == waited or files.get(f"{unit}.rc", 0.0) >= mtime:
+            continue
+        try:
+            with open(jobs.paths(sid, unit)["meta"]) as fh:
+                meta = _json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict) or meta.get("slug") != slug or not meta.get("alert"):
+            continue
+        host, started = jobs.job_host(sid, unit), str(meta.get("started_utc") or "")
+        if host:
+            if now - mtime > OWN_REMOTE_START_S:
+                continue
+            end = jobs.remote_ends(host, prefix, OWN_REMOTE_START_S).get(unit, (0.0, ""))[0]
+            if end and utc_at(end) >= started:
+                continue
+        state = jobs.remote_state_cached(host, unit) if host else None
+        new = jobs.new_alerts(sid, unit, meta, jobs.job_alerts(sid, unit, meta, state))
+        if new and wrote is None:
+            wrote = max((str(e.get("ts") or "") for e in view.ledger.events() if e.get("by") == slug), default="")
+        new = [x for x in new if str(x.get("ts") or "") > (wrote or "")]  # one before its last write: it had a turn since
+        if not new or str(new[0]["ts"]) > utc_at(now - OWN_END_GRACE_S):
+            continue
+        if (state if host else jobs.unit_state(unit)).get("ActiveState") not in ("active", "activating"):
+            continue  # stopped or killed: it has no exit code, and its alerts are history
+        out.append((f"jobalert:{unit}@{started}#{new[-1]['n']}",
+                    f"JOB-ALERT job:{meta.get('name') or unit}{' on ' + host if host else ''} ({len(new)} new; the job is still "
+                    f"running): {short(jobs.alert_text(new[-1]), 300)}: your {'wait on ' + target if target else 'sleep status'} "
+                    f"does not cover it; act on it (stop the job, fix and re-run, or let it run), then write one `queue`"))
+    return out
+
+
 def own_job_fail_notes(view: View, slug: str, delivered: set[str] = frozenset(),
                        now: float | None = None) -> list[tuple[str, str, str]]:
     """[(run, end in UTC, text)] of the role's own jobs that failed in the last OWN_FAIL_NOTE_S, for the note a running
@@ -456,6 +512,7 @@ def actionable(view: View, slug: str, role, spec, board: bool) -> list[tuple[str
                     if pending is True and target.startswith("job:"):
                         out += job_alert_wakes(view.ledger.sid, slug, target, w.get("sub", ""))
             out += own_job_end_wakes(view, slug, target)
+            out += own_job_alert_wakes(view, slug, target)
         except Exception as exc:  # noqa: BLE001 - a wait check never breaks (or wakes) the watcher
             print(f"{now_iso()} wait-check error: {short(str(exc), 120)}", file=sys.stderr)
     # an idle role with only blocked next items is as starved as one with none (features.blockers):

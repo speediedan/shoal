@@ -651,7 +651,7 @@ shoal standby tick --dry-run                     # what the next check would do:
   alert on a new log line matching REGEX, or after N minutes with nothing written to the log or under the paths (a
   placed job's clock starts at its lease grant). `job wait` exits 7 with `JOB-ALERT <unit> ...` while the job runs on,
   and a re-armed wait continues after it; the watcher of a role waiting on `job:<name>` wakes it for an alert no waiter
-  reported. `job status` shows each such job's alert count and newest alert; alerts nobody saw are noted beside the
+  reported, and after 5 minutes for one of its other running jobs. `job status` shows each such job's alert count and newest alert; alerts nobody saw are noted beside the
   verdict. The scanner is copied to another host with the job, so it needs only `python3` there.
 - A host whose probe fails or is stale is ineligible, never an error: check it with
   `ssh <route> shoal pool probe --json`.
