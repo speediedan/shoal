@@ -20,6 +20,7 @@ from test_unlinked_reply import HealthFixture  # noqa: E402
 import cli  # noqa: E402
 import config  # noqa: E402
 import health  # noqa: E402
+import ledger  # noqa: E402
 import ledger_history as H  # noqa: E402
 import roles  # noqa: E402
 from ledger import Ledger, View  # noqa: E402
@@ -195,6 +196,66 @@ class Settings(Base):
         self.settings(doc="/x/one.md")
         sha = self.push()
         self.assertEqual(self.look()[2], [(sha, ['roles.doc: alice "/x/one.md"'])])
+
+    def save(self, how):
+        """This host saves the settings just as it has them."""
+        if how == "persist":
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.persist_spec(ShoalSpec.load(self.path), self.path)
+        else:
+            self.home.snapshot_spec(json.load(open(self.path)))
+
+    def one_word(self, was, now):
+        """A push from elsewhere that changes one word of the settings and leaves the rest of the file as it was written."""
+        p = os.path.join(self.other.dir, "shoal.json")
+        with open(p) as fh:
+            text = fh.read()
+        self.assertIn(was, text)
+        with open(p, "w") as fh:
+            fh.write(text.replace(was, now))
+        return self.push()
+
+    def test_a_save_that_changes_nothing_claims_no_commit_of_others(self):
+        self.save("persist")  # from here on the file is written the way this host writes it
+        self.look()
+        was = "/x/alice.md"
+        for i, how in enumerate(("persist", "snapshot")):
+            with self.subTest(how=how):
+                git(self.other.root, "pull", "-q")
+                sha = self.one_word(was, f"/tmp/other{i}.md")
+                was = f"/tmp/other{i}.md"
+                self.home.pull()
+                before = git(self.home.root, "rev-parse", "HEAD")
+                self.save(how)
+                self.assertEqual(git(self.home.root, "rev-parse", "HEAD"), before)  # there was nothing to commit
+                self.assertEqual(self.look()[2], [(sha, [f'roles.doc: alice "/tmp/other{i}.md"'])])
+
+    def test_a_push_during_a_save_is_still_from_elsewhere(self):
+        """The other host's commit lands after this save's commit and before its push."""
+        self.save("persist")
+        self.look()
+        git(self.other.root, "pull", "-q")
+        real, done = ledger.sync_push, []
+
+        def late(root, attempts=3):
+            done.append(self.one_word("/x/alice.md", "/tmp/other.md"))
+            return real(root, attempts)
+
+        with patch.object(ledger, "sync_push", late):
+            self.home.snapshot_spec(dict(json.load(open(self.path)), home="h"))
+        self.assertEqual(self.look()[2], [(done[0], ['roles.doc: alice "/tmp/other.md"'])])  # and the own save, rebased onto it, is no news
+
+    def test_an_own_save_sent_later_is_no_news(self):
+        self.home.snapshot_spec(dict(json.load(open(self.path)), home="h"), push=False)
+        for i in range(2):  # two pulls, two new names for the same commit
+            self.other.append("bob", "msg", to="alice", text=f"from elsewhere {i}")
+            git(self.other.root, "push", "-q", "origin", "HEAD:main")
+            was = git(self.home.root, "rev-parse", "HEAD")
+            self.home.pull()
+            self.assertNotEqual(git(self.home.root, "rev-parse", "HEAD"), was)
+        git(self.home.root, "push", "-q", "origin", "main")
+        self.assertEqual(json.loads(git(self.home.root, "show", "origin/main:shoals/t/shoal.json"))["home"], "h")
+        self.assertEqual(self.look()[2], [])
 
     def broken(self, text):
         p = os.path.join(self.other.dir, "shoal.json")

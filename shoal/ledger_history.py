@@ -49,9 +49,10 @@ def tip(root: str) -> str:
     return _out(root, "rev-parse", "--verify", "--quiet", name + "^{commit}").strip()
 
 
-def note_own_save(root: str, sid: str) -> None:
-    """Remember the newest settings commit as made by this host (called right after a save)."""
-    sha = _out(root, "log", "-1", "--format=%H", "--", f"{GROUPS_DIR}/{sid}/{SPEC_FILE}").strip()
+def note_own_save(root: str, sha: str = "") -> None:
+    """Remember HEAD (or `sha`) as a settings commit this host made. The caller holds the clone's Lock and has just made that
+    commit: a save with nothing to commit notes nothing, or the newest commit of somebody else would pass as this host's."""
+    sha = sha or _out(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").strip()
     if not sha:
         return
     path = os.path.join(root, ".git", OWN_SAVES)
@@ -77,6 +78,22 @@ def own_saves(root: str) -> list[str]:
             return fh.read().split()
     except OSError:
         return []
+
+
+def own_unsent(root: str, upstream: str) -> set[str]:
+    """What a rebase leaves alone (author, time, subject) of this host's own settings commits that `upstream` does not have."""
+    own = set(own_saves(root))
+    rows = [ln.split("\x02", 1) for ln in _out(root, "log", "--format=%H%x02%an%x02%ae%x02%at%x02%s", f"{upstream}..HEAD").splitlines()] if own else []
+    return {what for sha, what in rows if sha in own}
+
+
+def own_rebased(root: str, upstream: str, unsent: set[str]) -> None:
+    """After a rebase: the same commits under their new names. The caller holds the clone's Lock."""
+    if unsent:
+        for ln in _out(root, "log", "--reverse", "--format=%H%x02%an%x02%ae%x02%at%x02%s", f"{upstream}..HEAD").splitlines():
+            sha, what = ln.split("\x02", 1)
+            if what in unsent:
+                note_own_save(root, sha)
 
 
 NUMSTAT = ("--numstat", "--no-renames", "--text", "--no-ext-diff", "--no-textconv")  # `--text`: a NUL byte hides nothing

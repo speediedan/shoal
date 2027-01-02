@@ -480,6 +480,8 @@ def persist_spec(spec: ShoalSpec, path: str, note: str = "", attempts: int = 3) 
             _git(root, "add", "--", rel, check=False)
             c = _git(root, "commit", "--quiet", "-m", f"{spec.sid}: spec update{(' ' + note) if note else ''}",
                      "--", rel, check=False)
+            if c.returncode == 0:
+                _ledger_history.note_own_save(root)
             if not remote:
                 break
             branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
@@ -491,7 +493,6 @@ def persist_spec(spec: ShoalSpec, path: str, note: str = "", attempts: int = 3) 
                 # is ours) and merge again onto the fresh remote copy, never by rebase
                 _git(root, "reset", "--quiet", "--soft", "HEAD~1", check=False)
                 _git(root, "checkout", "--quiet", "HEAD", "--", rel, check=False)
-    _ledger_history.note_own_save(root, spec.sid)
     # the in-memory spec becomes what was saved, and the next save's base
     fresh = ShoalSpec.from_dict(merged)
     for f in dataclasses.fields(ShoalSpec):

@@ -419,14 +419,15 @@ def sync_pull_locked(root: str, timeout: int = 60) -> bool:
     # writer's file; a plain rebase refused it and the error killed the pulling watcher (FM-17,
     # measured 2026-10-13: ie-integration and it-arch-reviewer read NOWATCH). One file per writer,
     # so the stashed line always re-applies.
+    from ledger_history import own_rebased, own_unsent
+    unsent = own_unsent(root, f"origin/{branch}")
     r = git(root, "rebase", "--quiet", "--autostash", f"origin/{branch}", check=False, timeout=timeout)
-    if r.returncode != 0 and _keep_own_files_locked(root, timeout):
-        return True
-    if r.returncode != 0:
+    if r.returncode != 0 and not _keep_own_files_locked(root, timeout):
         git(root, "rebase", "--abort", check=False)
         raise LedgerError(f"rebase onto origin/{branch} failed (should be impossible: one file per "
                           f"writer, and shared append-only files merge by union): "
                           f"{(r.stdout + r.stderr).strip()[-300:]}")
+    own_rebased(root, f"origin/{branch}", unsent)
     return True
 
 
@@ -531,10 +532,11 @@ class Ledger:
         with Lock(self.root):
             git(self.root, "add", "--", os.path.relpath(p, self.root))
             r = git(self.root, "commit", "--quiet", "-m", f"{self.sid}: spec snapshot", check=False)
+            if r.returncode == 0:
+                from ledger_history import note_own_save
+                note_own_save(self.root)
         if push and self.sync and r.returncode == 0:
             sync_push(self.root)
-        from ledger_history import note_own_save
-        note_own_save(self.root, self.sid)
 
     # -- write
     def read_only(self) -> str:
