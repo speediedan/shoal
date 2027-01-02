@@ -92,8 +92,8 @@ by construction).
 
 **Trust model.** The ledger enforces permissions when it is read: a projection ignores an event its
 writer was not allowed to write, and `ledger-lint` lists the violations. Nothing authenticates a
-writer beyond git push access. Anyone who can push can write any file under any writer name, and the
-read-time rules then judge it by the name it claims. That is sound only while everyone with push
+writer beyond git push access. A line counts only in the file of the writer it names, but anyone who can
+push can write any file, or remove lines from it, and the read-time rules then judge a line by that file. That is sound only while everyone with push
 access is trusted.
 
 **Trigger.** Before anyone joins from a second account (a second host of the same maintainer is above).

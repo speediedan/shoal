@@ -29,7 +29,8 @@ Grammar (every line: ts, by, type, id; the rest per type):
 A retired shoal's ledger is read only: `append` refuses (retirement.py writes its own last events).
 
 Permissions (checked at read time, so a bad line is flagged and ignored,
-never silently honored): only `user` (and the `shoal` system writer) may
+never silently honored): a line counts only in its own writer's file, so a name in
+`by` that is not the file's gives no authority (`misplaced`, lint E3); only `user` (and the `shoal` system writer) may
 offer or withdraw; an offer or withdraw written by a role is a violation
 (flattened only, 2026-09-24). A role self-fills by
 claiming board items, and hands its own claim to a peer with `release
@@ -349,11 +350,16 @@ class Ledger:
         self.dir = group_dir(self.root, sid)
         self.ldir = os.path.join(self.dir, "ledger")
         self._events: list[dict] | None = None
+        self._misplaced: list[dict] = []
 
     # -- files
+    @staticmethod
+    def file_name(writer: str) -> str:
+        """The name of a writer's file, without its ending."""
+        return re.sub(r"[^A-Za-z0-9_.-]", "-", writer)
+
     def writer_path(self, writer: str) -> str:
-        safe = re.sub(r"[^A-Za-z0-9_.-]", "-", writer)
-        return os.path.join(self.ldir, f"{safe}.jsonl")
+        return os.path.join(self.ldir, f"{self.file_name(writer)}.jsonl")
 
     def exists(self) -> bool:
         return os.path.isdir(self.ldir)
@@ -465,9 +471,12 @@ class Ledger:
         return ok
 
     def events(self, reload: bool = False) -> list[dict]:
+        """Every event, oldest first. A line whose `by` is not the writer of the file it stands in is left out, for every
+        reader alike: one member could write `user` or a peer's name into its own file and so offer work, send the
+        maintainer's mail, end a peer's claim or overwrite its state. `misplaced` lists them."""
         if self._events is not None and not reload:
             return self._events
-        evs = []
+        evs, misplaced = [], []
         if os.path.isdir(self.ldir):
             for fn in sorted(os.listdir(self.ldir)):
                 if not fn.endswith(".jsonl"):
@@ -487,10 +496,15 @@ class Ledger:
                         e.setdefault("by", writer)
                         e["_writer_file"] = writer
                         e["_n"] = n
-                        evs.append(e)
+                        (evs if self.file_name(str(e["by"])) == writer else misplaced).append(e)
         evs.sort(key=lambda e: (e["ts"], e.get("by", ""), e["_n"]))
-        self._events = evs
+        self._events, self._misplaced = evs, misplaced
         return evs
+
+    def misplaced(self) -> list[dict]:
+        """The lines `events` leaves out: each stands in the file of another writer than the one it names."""
+        self.events()
+        return self._misplaced
 
     def landed_order(self, ids: list[str]) -> dict[str, int]:
         """Commit position of each event id on the current branch (0 = oldest).
@@ -1383,9 +1397,10 @@ def render_all(view: View, spec, candidates_for=None, hb_ages: dict[str, float] 
     if view.contested:
         L.append("")
         L.append("CONTESTED claims: " + "; ".join(f"{k}: {', '.join(c['by'] for c in cs)}" for k, cs in view.contested.items()))
-    if view.violations:
+    ignored = len(view.violations) + len(view.ledger.misplaced())
+    if ignored:
         L.append("")
-        L.append(f"permission violations ignored: {len(view.violations)} (see `shoal ledger-lint`)")
+        L.append(f"permission violations ignored: {ignored} (see `shoal ledger-lint`)")
     return "\n".join(L)
 
 
@@ -1424,9 +1439,10 @@ def lint(view: View) -> list[tuple[str, str]]:
         out.append(("E1", f"{e['ts']} {e.get('by')} {e.get('type')} {e.get('item') or e.get('to', '')}: {why}"))
     for key, cs in view.contested.items():
         out.append(("E2", f"contested claim on {key}: {', '.join(c['by'] for c in cs)} (loser must release kind=lost-race)"))
+    for e in view.ledger.misplaced():
+        out.append(("E3", f"{e['ts']} {e.get('type')} by {e.get('by')} lives in {e.get('_writer_file')}.jsonl "
+                          "(one writer per file): not read"))
     for e in view.ledger.events():
-        if e.get("_writer_file") != re.sub(r"[^A-Za-z0-9_.-]", "-", e.get("by", "")):
-            out.append(("E3", f"{e['ts']} event by {e.get('by')} lives in {e.get('_writer_file')}.jsonl (one writer per file)"))
         if e.get("type") == "release" and e.get("kind") not in RELEASE_KINDS:
             out.append(("W1", f"{e['ts']} release by {e.get('by')} kind={e.get('kind')!r} not in {RELEASE_KINDS}"))
         if e.get("type") == "msg" and e.get("kind", "info") not in MSG_KINDS:
