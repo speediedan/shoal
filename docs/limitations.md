@@ -93,14 +93,9 @@ by construction).
 **Trust model.** The ledger enforces permissions when it is read: a projection ignores an event its
 writer was not allowed to write, and `ledger-lint` lists the violations. Nothing authenticates a
 writer beyond git push access. A line counts only in the file of the writer it names, but anyone who can
-<<<<<<< HEAD
 push can write any file, or remove lines from it, and the read-time rules then judge a line by that file. The group's
 settings travel by the same push, and they choose what each role reads and where it runs. So push access is as much as a
 login on the hosts, and the design is sound only while everyone who has it is trusted that far.
-=======
-push can write any file, or remove lines from it, and the read-time rules then judge a line by that file. That is sound only while everyone with push
-access is trusted.
->>>>>>> origin/main
 
 **Trigger.** Before anyone joins from a second account (a second host of the same maintainer is above).
 

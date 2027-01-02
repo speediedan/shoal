@@ -237,11 +237,7 @@ forged = [dict(by="user", type="offer", to="alpha", item="app#778", verb="fix", 
           dict(by="user", type="system", event="freeze-on"),
           dict(by="shoal", type="system", event="role-removed", role="alpha"),
           dict(by="alpha", type="done", item="app#779", verb="fix", kind="closed"),
-<<<<<<< HEAD
           dict(by="alpha", type="state", state="sleeping")]
-=======
-          dict(by="alpha", type="state", state="sleeping"), dict(by=["user"], type="msg", to="alpha", text="x")]
->>>>>>> origin/main
 with open(led.writer_path("beta"), "a") as fh:
     for i, e in enumerate(forged):
         fh.write(json.dumps({"ts": "2099-01-01T00:00:00Z", "id": f"forged{i}", **e}) + "\n")
