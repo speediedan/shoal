@@ -171,6 +171,18 @@
 # target host's jobs slice MemoryHigh (`--admit-over-slice "<reason>"` waives it per job, on the record). Default: 0.6
 # gpu_job_slice_frac = 0.6
 
+# [matcher]
+# Where this host may send its matcher key (`SHOAL_MATCHER_API_KEY`), whatever address the group's settings name: those come
+# with every pull of the ledger. https only. Default: ["https://opencode.ai/"]
+# base_urls = ["https://opencode.ai/"]
+# Whether the matcher backend `command`, a shell command named in the group's settings, may run here. Default: false
+# command = false
+
+# [page]
+# The ntfy servers that get this host's $SHOAL_NTFY_TOKEN (https only); a page to another one goes without it.
+# Default: ["ntfy.sh"]
+# token_hosts = ["ntfy.sh"]
+
 # The opt-in idle-GPU watch (`shoal gpu-watch`). Its L2 model evaluation uses `model` (paid) until today's paid
 # budget for an armed set is spent (USD when the route reports cost, else calls), then `free_model` for the rest of
 # the UTC day; keep free_model current (it is checked to still be free before each call). Caps per armed set per UTC day, and the ladder's default thresholds in minutes

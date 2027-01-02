@@ -38,6 +38,7 @@ for _p in (PKG, HERE):
 
 import config  # noqa: E402
 import ui_status  # noqa: E402
+from ledger import Ledger, is_link, parse_line  # noqa: E402
 
 GRAPH_V = 1
 RATE_WINDOW_S = 300
@@ -99,6 +100,8 @@ class LedgerTail:
             key = f"{sid}/{fn}"
             st = self.files.setdefault(key, {"off": 0, "n": 0, "events": []})
             path = os.path.join(ldir, fn)
+            if is_link(path, os.path.dirname(os.path.dirname(os.path.dirname(ldir)))):
+                continue
             try:
                 size = os.path.getsize(path)
             except OSError:
@@ -126,13 +129,9 @@ class LedgerTail:
                 line = raw.strip()
                 if not line:
                     continue
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(e, dict) or "ts" not in e or "type" not in e:
-                    continue
-                e.setdefault("by", writer)
+                e, _ = parse_line(line, writer)
+                if e is None or Ledger.file_name(e["by"]) != writer:
+                    continue  # the lines `Ledger.events` leaves out
                 e.update(_writer_file=writer, _n=n, _off=start, _key=key, _sid=sid, _t=_epoch(e["ts"]))
                 st["events"].append(e)
                 new.append(e)

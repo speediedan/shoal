@@ -237,7 +237,7 @@ forged = [dict(by="user", type="offer", to="alpha", item="app#778", verb="fix", 
           dict(by="user", type="system", event="freeze-on"),
           dict(by="shoal", type="system", event="role-removed", role="alpha"),
           dict(by="alpha", type="done", item="app#779", verb="fix", kind="closed"),
-          dict(by="alpha", type="state", state="sleeping"), dict(by=["user"], type="msg", to="alpha", text="x")]
+          dict(by="alpha", type="state", state="sleeping")]
 with open(led.writer_path("beta"), "a") as fh:
     for i, e in enumerate(forged):
         fh.write(json.dumps({"ts": "2099-01-01T00:00:00Z", "id": f"forged{i}", **e}) + "\n")
@@ -556,6 +556,7 @@ print("restart snapshot merge ok")
 PY3
 echo "== a stale spec write never moves a role's session, the incarnation or a generation record backwards"
 python3 "$TESTD/test_spec_merge.py" || fail "stale spec write"
+python3 "$TESTD/test_ledger_shape.py" || fail "a pushed line, link or setting (tests/test_ledger_shape.py)"
 expect 0 $H sync --shoal t1shoal --ledger-dir "$B"
 echo "== multi-host: locality (a remote role is not watched, woken or launched from this host)"
 MH="$S/mh"; mkdir -p "$MH/shoals/t1shoal"

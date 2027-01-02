@@ -552,8 +552,16 @@ def call(route: dict, prompt: str, sid: str, timeout: float, env: dict) -> str:
         key = env.get(route.get("key_env", "SHOAL_MATCHER_API_KEY"), "")
         if not key:
             raise Unavailable(f"{route['model']}: no {route.get('key_env')} in {ENV_FILE}")
+        import config as _config
+        if not str(route["base_url"]).startswith(tuple(_config.matcher_urls())):
+            raise Unavailable(f"{route['model']}: this host sends its key to {', '.join(_config.matcher_urls())} only, not to "
+                              f"{route['base_url']} (host config `[matcher] base_urls`)")
         return call_openai(route["base_url"], route["model"], key, prompt, timeout)
     if route["backend"] == "command":  # tests: a local executable reads the prompt on stdin
+        import config as _config
+        if not _config.matcher_command():
+            raise Unavailable("the backend `command` runs only where the host's own config allows it "
+                              "(`[matcher] command = true`): the settings that name it come with every pull")
         p = subprocess.run(route["model"], shell=True, input=prompt, capture_output=True, text=True,
                            timeout=timeout)
         if p.returncode != 0:
