@@ -63,10 +63,10 @@ def now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _load(a, pull: bool = True, pulled: set | None = None):
+def _load(a, pull: bool = True, pulled: set | None = None, strict: bool = False):
     """(spec, ledger, view) of `a`'s shoal. `pulled`: the clones a command over several shoals has pulled already (one
-    clone usually holds them all), each pulled once."""
-    spec = ShoalSpec.load(find_spec(a.sid, getattr(a, "spec", "")))
+    clone usually holds them all), each pulled once. `strict`: settings that do not read are an error (ShoalSpec.read)."""
+    spec = ShoalSpec.load(find_spec(a.sid, getattr(a, "spec", "")), strict=strict)
     led = Ledger(spec.sid, root=getattr(a, "ledger_dir", "") or spec.ledger_dir or None,
                  sync=not getattr(a, "no_sync", False))
     if not led.exists():
@@ -1699,7 +1699,7 @@ def _offline_one(a) -> int:
 def _offline_plan(a, on: bool, me: str, proxies: list[dict], pulled: set) -> dict | None:
     """What a toggle does in one shoal, read before its record; None when there is nothing to do (said). Raises when
     the shoal cannot be read."""
-    spec, led, view = _load(a, pulled=pulled)
+    spec, led, view = _load(a, pulled=pulled, strict=True)
     cur = view.user_offline()
     level = "autonomous" if on and getattr(a, "autonomous", False) else "offline"
     was = "" if cur is None else str(cur.get("level") or "offline")

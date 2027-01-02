@@ -398,7 +398,7 @@ class OfflineOffTests(unittest.TestCase):
         ns = types.SimpleNamespace
         told, asked = [], []
 
-        def load(a, pull=True, pulled=None):
+        def load(a, pull=True, pulled=None, strict=False):
             spec = ns(sid=a.sid, ledger_dir="", effective_repos=["example/app"], roles=[ns(slug="r1")], features={},
                       path=a.spec)
             led = ns(append=lambda by, typ, **k: {"id": f"ev-{a.sid}", "ts": f"2026-12-03T16:0{len(told)}:00Z"},

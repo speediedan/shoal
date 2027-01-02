@@ -43,8 +43,8 @@ Subcommands:
   spec absolutize-docs   rewrite relative role docs to absolute paths under --base.
   spec sources           list, add or remove the boards a live shoal draws on (a GitHub project, a label).
   ledger verbs  offer | withdraw | claim | release | done | msg | show | fill |
-                sync | ledger-init | ledger-lint | ledger-watch (ledger_cli.py,
-                ledger_watch.py): the unified primitive, 2026-09-20.
+                sync | ledger-init | ledger-lint | ledger-watch | ledger-history
+                (ledger_cli.py, ledger_watch.py, ledger_history.py): the unified primitive, 2026-09-20.
 
 Flattened and ledger-only (2026-09-24): `start` creates shoals/<id>/ in the
 queue repo, every role gets the same brief and arms the same `ledger-watch`,
@@ -100,6 +100,7 @@ import context_cost as _context_cost  # noqa: E402
 import park as _park  # noqa: E402
 import move_role as _move_role  # noqa: E402
 import grants as _grants  # noqa: E402
+import ledger_history as _ledger_history  # noqa: E402
 import capability as _capability  # noqa: E402
 import startdoc as _startdoc  # noqa: E402
 import tidy as _tidy  # noqa: E402
@@ -468,9 +469,13 @@ def persist_spec(spec: ShoalSpec, path: str, note: str = "", attempts: int = 3) 
         with Lock(root):
             if remote:
                 sync_pull_locked(root)
-            if base is not None and os.path.exists(path):
-                with open(path) as fh:
-                    merged, conflicts = merge_spec(base, ours, json.load(fh))
+            if base is not None:
+                try:  # an unreadable copy that a push left is replaced by this save, on top of the last one that reads
+                    theirs = ShoalSpec.read(path)[0]
+                except FileNotFoundError:
+                    theirs = None
+                if theirs is not None:
+                    merged, conflicts = merge_spec(base, ours, theirs)
             ShoalSpec.from_dict(merged).save(path)
             _git(root, "add", "--", rel, check=False)
             c = _git(root, "commit", "--quiet", "-m", f"{spec.sid}: spec update{(' ' + note) if note else ''}",
@@ -486,6 +491,7 @@ def persist_spec(spec: ShoalSpec, path: str, note: str = "", attempts: int = 3) 
                 # is ours) and merge again onto the fresh remote copy, never by rebase
                 _git(root, "reset", "--quiet", "--soft", "HEAD~1", check=False)
                 _git(root, "checkout", "--quiet", "HEAD", "--", rel, check=False)
+    _ledger_history.note_own_save(root, spec.sid)
     # the in-memory spec becomes what was saved, and the next save's base
     fresh = ShoalSpec.from_dict(merged)
     for f in dataclasses.fields(ShoalSpec):
@@ -1697,6 +1703,7 @@ def main(argv: list[str] | None = None) -> int:
     _park.add_parser(sub)
     _move_role.add_parser(sub)
     _grants.add_parsers(sub)
+    _ledger_history.add_parser(sub)
     _capability.add_parsers(sub)
     _startdoc.add_parser(sub)
     _doctrim.add_parser(sub)

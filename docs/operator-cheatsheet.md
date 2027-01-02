@@ -32,6 +32,7 @@ export S=<id> SPEC=<path to the group's spec>
     shoal doctor --spec $SPEC
     shoal health --spec $SPEC --instance a --dry-run
     shoal ledger-lint --shoal $S
+    shoal ledger-history --shoal $S --from <commit>   # lines taken out, a rewritten branch, settings pushed from elsewhere
     ```
 
 - The board as a role sees it (ranked candidates, the semantic ranking, the switch bar):
