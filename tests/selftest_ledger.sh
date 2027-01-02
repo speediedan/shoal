@@ -556,6 +556,7 @@ print("restart snapshot merge ok")
 PY3
 echo "== a stale spec write never moves a role's session, the incarnation or a generation record backwards"
 python3 "$TESTD/test_spec_merge.py" || fail "stale spec write"
+python3 "$TESTD/test_commons.py" || fail "the commons tool against hostile teams (tests/test_commons.py)"
 python3 "$TESTD/test_ledger_history.py" || fail "lines taken out, a rewritten branch, pushed settings (tests/test_ledger_history.py)"
 python3 "$TESTD/test_ledger_shape.py" || fail "a pushed line, link or setting (tests/test_ledger_shape.py)"
 expect 0 $H sync --shoal t1shoal --ledger-dir "$B"
