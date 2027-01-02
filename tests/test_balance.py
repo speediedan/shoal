@@ -240,7 +240,7 @@ SPEC.ledger = {"dir": os.path.join(T, "ledgers")}
 with open(os.path.join(LED, "shoal.jsonl"), "w") as fh:
     for ts, v in ((now - 7200, 9.0), (now - 600, 12.5)):
         fh.write(json.dumps({"ts": iso(ts)[:19] + "Z", "by": "shoal", "type": "system", "kind": "host-beat",
-                             "host": "host-b", "spend": {"away": v}}) + "\n")
+                             "id": f"beat{v}", "host": "host-b", "spend": {"away": v}}) + "\n")
 check(role_spend.beat(SPEC) == {"lead": 6.5}, f"this host's beat: {role_spend.beat(SPEC)}")
 check(role_spend.beats(SPEC, now) == {"host-b": {"away": 12.5}}, "another host's latest beat")
 w = role_spend.weights([SPEC], now)
