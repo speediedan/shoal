@@ -29,6 +29,11 @@ ladders.
 - **Guard:** permissions are enforced at read time. Every projection ignores the line, so all
   readers agree. `ledger-lint` lists it (E1 for a forbidden event, E3 for an event in the wrong
   writer file). Roles write only through `shoal` verbs, which write only the caller's own file.
+  `Ledger.events` leaves out a line that names another writer than its file's, for every reader alike.
+  Until 2027-01-02 only queues, grants and capability records checked this, and lint alone saw the rest: a
+  role's file could carry an offer or mail by `user`, or a release, `done` or state by a peer.
+- **Not covered:** whoever can push can still write into another writer's file, or remove its lines. Nothing
+  binds a file to a person yet ([`limitations.md`](limitations.md), section 2).
 - **Signature:** a nonzero violation count in `ledger-lint` and in the report's ledger-lint section.
   The violator sees no error at write time, only in `show` or `ledger-lint`.
 
