@@ -248,7 +248,7 @@ assert "app#778" not in view.by_item and not any(m["id"].startswith("forged") fo
 assert (view.states.get("alpha") or {}).get("id") != "forged5" and not view.freeze()
 assert len([1 for c, _ in lint(view) if c == "E3"]) == len(forged)
 ok = Ledger("t1shoal", root=root, sync=False)   # a seat's name is changed for its file (`ext:seat` in ext-seat.jsonl) and is read
-ok.append("ext:seat", "msg", to="alpha", text="hello")
+ok.append("ext:seat", "msg", _commit=False, to="alpha", text="hello")
 assert any(e["by"] == "ext:seat" for e in ok.events())
 shutil.rmtree(root)
 PY
