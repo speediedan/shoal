@@ -586,24 +586,42 @@ LEAKS = (
 )
 
 
-def private_words() -> list[str]:
-    """Words that never leave: this machine's and this user's names, `private` in settings.json, and the lines of the files
-    `private_files` names there."""
+def private_words(st: dict | None = None) -> list[tuple[str, re.Pattern]]:
+    """What never leaves, each as (how to name it, what finds it): `private` in settings.json, the lines of the files
+    `private_files` names there, and this machine's and this user's names. A word counts however short it is, whole and
+    without regard to case; `re:<pattern>` is a pattern. Whatever does not read stops everything that goes out."""
     import getpass
     import socket
-    st = settings()
-    out = [str(w) for w in st.get("private") or []]
-    for f in st.get("private_files") or []:
+    st, said = settings() if st is None else st, []
+    for k in ("private", "private_files"):
+        v = st.get(k) or []
+        v = [v] if isinstance(v, str) else v
+        if not isinstance(v, list) or not all(isinstance(w, str) for w in v):
+            raise Refused(f"`{k}` in {os.path.join(home(), 'settings.json')} is no list of texts, so nothing goes out")
+        said.append(v)
+    words = list(said[0])
+    for f in said[1]:
         try:
-            with open(os.path.expanduser(str(f)), encoding="utf-8") as fh:
-                out += [ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")]
+            with open(os.path.expanduser(f), encoding="utf-8-sig") as fh:
+                words += [ln for ln in fh if not ln.startswith("#")]
         except (OSError, ValueError) as exc:
             raise Refused(f"cannot read the private words in {f}, so nothing goes out: {exc}") from None
-    with contextlib.suppress(Exception):
-        out.append(getpass.getuser())
-    with contextlib.suppress(OSError):
-        out.append(socket.gethostname().split(".")[0])
-    return sorted({w.strip().lower() for w in out if len(w.strip()) >= 3})
+    for name in (getpass.getuser, lambda: socket.gethostname().split(".")[0]):
+        with contextlib.suppress(Exception):
+            words += [w for w in [name()] if len(w) >= 3]  # not what the person chose: a user `a` would stop every text
+    out = {}
+    for w in filter(None, (w.strip() for w in words)):
+        if w[:3].lower() != "re:":
+            out[f"private word {w.lower()!r}"] = re.compile(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", re.I)
+            continue
+        try:
+            rx = re.compile(w[3:].strip(), re.I)
+        except (re.error, RecursionError, OverflowError) as exc:
+            raise Refused(f"the private pattern {w!r} does not read, so nothing goes out: {exc}") from None
+        if rx.search(""):
+            raise Refused(f"the private pattern {w!r} finds something in every text, so nothing goes out")
+        out[f"private pattern {w!r}"] = rx
+    return sorted(out.items())
 
 
 def _strings(v, where=""):
@@ -614,10 +632,9 @@ def _strings(v, where=""):
             yield from _strings(x, f"{where}.{k}" if where else k)
 
 
-def leaks(body: dict, words: list[str] | None = None) -> list[str]:
+def leaks(body: dict) -> list[str]:
     """What in a body says more about its writer than about the work, as `<field>: <what>`. It finds slips, not intent."""
-    words = private_words() if words is None else words
-    out = []
+    words, out = private_words(), []
     for where, text in _strings(body):
         if where in ("rows.sha256", "re", "by", "about", "finding", "repeats"):
             continue  # hashes and references
@@ -626,9 +643,10 @@ def leaks(body: dict, words: list[str] | None = None) -> list[str]:
             m = rx.search(text)
             if m and not (address and what.startswith(("a path", "a long run"))):  # a commit in an address is one
                 out.append(f"`{where}` has {what}: {m.group().strip()[:40]!r}")
-        for w in words:
-            if re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", text.lower()):
-                out.append(f"`{where}` has the private word {w!r}")
+        for what, rx in words:
+            m = rx.search(text)
+            if m:
+                out.append(f"`{where}` has the {what}" + (f": {m.group()[:40]!r}" if "pattern" in what[:16] else ""))
     return out
 
 
@@ -774,15 +792,20 @@ def send(d: dict, team: str) -> None:
              "--", url, f"{head}:refs/heads/{branch}", timeout=FETCH_S)
 
 
-def write_own(d: dict, ch: Chain, line: bytes, what: str, push: bool) -> None:
+def write_own(d: dict, ch: Chain, line: bytes, what: str, push: bool, stands=lambda: None) -> None:
+    """Add a record, commit it, and push it when asked. `stands` runs once the commit is made, whatever becomes of the push:
+    from there on the record counts here, and `push` sends it later. Without a commit the files are as they were."""
     path = os.path.join(d["dir"], FILE)
     for name in (FILE, "FINDINGS.md"):
         if os.path.islink(os.path.join(d["dir"], name)):
             raise Refused(f"{name} is a link in your repository")
     if push:
         outward(d, ch.name)  # before anything is written
-    with open(path, "ab") as fh:
-        fh.write(line + b"\n")
+    were = {}
+    for p in (path, os.path.join(d["dir"], "FINDINGS.md")):
+        with contextlib.suppress(FileNotFoundError), open(p, "rb") as fh:
+            were[p] = fh.read()
+    save(path, were.get(path, b"") + line + b"\n")
     save(os.path.join(d["dir"], "FINDINGS.md"), table(ch).encode("utf-8"))
     at, me = ch.records[-1]["at"], f"{ch.name}@users.noreply.invalid"
     env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",  # no filter, template or name of this user
@@ -792,7 +815,13 @@ def write_own(d: dict, ch: Chain, line: bytes, what: str, push: bool) -> None:
         _own_git(d, "-c", f"core.hooksPath={os.devnull}", "-c", "i18n.commitEncoding=UTF-8", "commit", "-q", "--no-verify", "--no-gpg-sign",
                  "--no-signoff", "--cleanup=verbatim", "-m", what + "\n", "--", FILE, "FINDINGS.md", env=env)
     except Refused as exc:
-        raise Refused(f"the record is in {path} but not committed: {exc}") from None
+        for p in (path, os.path.join(d["dir"], "FINDINGS.md")):
+            if p in were:
+                save(p, were[p])
+            else:
+                os.remove(p)
+        raise Refused(f"git did not commit the record, and nothing was written: {exc}") from None
+    stands()
     if push:
         try:
             send(d, ch.name)
@@ -817,7 +846,10 @@ def cmd_join(a) -> int:
             raise Refused("which words must never leave here (projects, people, machines, private repositories, your own short names for "
                           "things)? --private-words <file>, one a line, or --private-words none")
         if files:
-            save_json("settings.json", {**st, "private_files": sorted({*(st.get("private_files") or []), *files})})
+            had = st.get("private_files") or []
+            st = {**st, "private_files": sorted({*([had] if isinstance(had, str) else had), *files})}
+            private_words(st)  # a list that does not read is not kept
+            save_json("settings.json", st)
     body = {"name": a.team, "contact": a.contact, "licence": a.licence, "keys": [public_key(k) for k in a.key],
             "recovery": [public_key(k) for k in a.recovery_key]}
     if set(body["keys"]) & set(body["recovery"]):
@@ -828,10 +860,13 @@ def cmd_join(a) -> int:
     with locked():
         ch = Chain()
         line = make(ch, "team", body, a.recovery_key[0], team=a.team)
-        write_own({"dir": d}, ch, line, f"{a.team}: first record", a.push)
-        save_json("own.json", {"team": a.team, "dir": d, "id": ch.id, "key": os.path.abspath(os.path.expanduser(a.key[0])).removesuffix(".pub")})
-    print(f"joined as {a.team}\nid {ch.id}\nGive this id to the other teams by another way than the repository: it is what they know you by.\n"
-          f"Now take {os.path.expanduser(a.recovery_key[0])} off this machine.")
+
+        def stands():
+            save_json("own.json", {"team": a.team, "dir": d, "id": ch.id, "key": os.path.abspath(os.path.expanduser(a.key[0])).removesuffix(".pub")})
+            print(f"joined as {a.team}\nid {ch.id}\nGive this id to the other teams by another way than the repository: it is what they know "
+                  f"you by.\nNow take {os.path.expanduser(a.recovery_key[0])} off this machine.")
+
+        write_own({"dir": d}, ch, line, f"{a.team}: first record", a.push, stands)
     return 0
 
 
@@ -874,7 +909,10 @@ def cmd_push(a) -> int:
     d = own()
     with locked():
         ch = own_chain(d)
-        send(d, ch.name)
+        try:
+            send(d, ch.name)
+        except Refused as exc:
+            raise Refused(f"not sent: {exc}") from None
     print(f"sent: {len(ch.records)} record(s), the last {ch.head[:12]}")
     return 0
 
@@ -891,12 +929,15 @@ def cmd_keys(a) -> int:
         if a.void_from:
             body["void_from"] = a.void_from
         line = make(ch, "team", body, a.recovery_key)
-        write_own(d, ch, line, f"{ch.name}: keys", a.push)
-        d["key"] = os.path.abspath(os.path.expanduser(a.key[0])).removesuffix(".pub")
-        save_json("own.json", d)
-    print(f"record {len(ch.records)}: {len(body['keys'])} key(s) hold from here on"
-          + (f"; records from {a.void_from} on are void" if a.void_from else "")
-          + ("; readers ask you by another way before they take the new recovery keys" if a.new_recovery else ""))
+
+        def stands():  # the old key signs nothing any more, sent or not
+            d["key"] = os.path.abspath(os.path.expanduser(a.key[0])).removesuffix(".pub")
+            save_json("own.json", d)
+            print(f"record {len(ch.records)}: {len(body['keys'])} key(s) hold from here on"
+                  + (f"; records from {a.void_from} on are void" if a.void_from else "")
+                  + ("; readers ask you by another way before they take the new recovery keys" if a.new_recovery else ""))
+
+        write_own(d, ch, line, f"{ch.name}: keys", a.push, stands)
     return 0
 
 
@@ -1086,7 +1127,8 @@ def add_commands(sub) -> None:
     p.add_argument("--contact", required=True, help="an https address where a person of your team is reached")
     p.add_argument("--licence", required=True, help="the licence of everything you publish here")
     p.add_argument("--private-words", action="append", metavar="FILE|none", help="a file of words that never leave here, one a line "
-                   "(projects, people, machines, private repositories, your own short names), or `none`. Repeatable")
+                   "(projects, people, machines, private repositories, your own short names; `re:<pattern>` for a series of them), or "
+                   "`none`. Repeatable")
     p.add_argument("--push", action="store_true")
     p.set_defaults(commons=cmd_join)
     p = sub.add_parser("publish", help="sign and add one record; shows it first and asks for --approve. A person reads each text: " + SLIPS,

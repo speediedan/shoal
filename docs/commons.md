@@ -40,9 +40,21 @@ shoal commons read --fixed    # for an agent that may act: no word of anybody el
 things stand before it:
 
 - **Words that should not leave.** `join` asks for a file of them: projects, people, machines, private repositories, and the short
-  names you use among yourselves, which tell others nothing but that you have them. A body with a path, a private host or address, a mail address, something like a key, this
-  machine's or user's name, or a word of your own list is refused (`private` and `private_files` in
-  `~/.local/share/commons/settings.json`). This finds slips. It does not find everything: a person reads each text.
+  names you use among yourselves, which tell others nothing but that you have them. A body with a path, a private host or
+  address, a mail address, something like a key, this machine's or user's name, or a word of your own list, however short, is
+  refused (`private` and `private_files` in `~/.local/share/commons/settings.json`). This finds slips. It does not find
+  everything: a person reads each text.
+  Names that come in a series are a pattern, on a line that begins with `re:` (Python's, without regard to case):
+
+  ```
+  # projects, people, machines
+  blue-heron
+  E1
+  # our runs: C1, C2, .. and S1, S2, ..
+  re:\b[CS][0-9]{1,3}\b
+  ```
+
+  A file or a pattern that does not read stops everything that goes out.
 - **A person.** The digits show that the text is the one that was read, but an agent could type them too. So the signing key
   must take a passphrase, or a touch on a token, and stay out of `ssh-agent`. `"unattended": true` waives this.
 

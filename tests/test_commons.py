@@ -301,7 +301,7 @@ class Gate(Base):
         join = ("join", "--team", "north", "--dir", n.dir, "--key", key("north"), "--recovery-key", key("north-rec"), "--contact",
                 "https://example.invalid/blue-heron", "--licence", "x")
         self.assertIn("which words must never leave", n.run(*join, expect=2))
-        self.assertIn("cannot read the private words", n.run(*join, "--private-words", words, expect=2))
+        self.assertIn("cannot read the private words", n.run(*join, "--private-words", words + "-mistyped", expect=2))  # and is forgotten
         with open(words, "w") as fh:
             fh.write("blue-heron\n")
         self.assertIn("private word 'blue-heron'", n.run(*join, "--private-words", words, expect=2))
@@ -309,6 +309,99 @@ class Gate(Base):
         join = [x.replace("blue-heron", "t") for x in join]
         n.run(*join)  # the list is known by now
         self.assertIn("private word 'blue-heron'", n.publish(expect=2, method="by blue-heron"))
+
+    def test_short_words_and_patterns(self):
+        n, words = self.north, f"{self.top}/words"
+        with open(words, "w", encoding="utf-8-sig") as fh:  # some editors begin a file with a mark of their own
+            fh.write("Q7\n# r99 is a remark\nre:\\b[CSr][0-9]{1,3}\\b\nRE: probe\\D[0-9]+\n")
+        n.set(private=["E1", "x"], private_files=[words])
+        for text, why in (("row E1", "private word 'e1'"), ("as e1.", "private word 'e1'"), ("X marks it", "private word 'x'"), ("Q7 again", "private word 'q7'"),
+                          ("see C143", "'C143'"), ("from s36 on", "'s36'"), ("in (R400)", "'R400'"), ("the Probe 12", "'Probe 12'")):
+            said = n.publish(expect=2, method=text)
+            self.assertIn("says more than the work", said, text)
+            self.assertIn(why, said)
+        for text in ("layer E12, PE1", "C1234 and RC14", "r 99", "maximum", "a probe of 12"):
+            n.publish(method=text)
+        n.set(private="E1")  # one word, not two letters
+        self.assertIn("private word 'e1'", n.publish(expect=2, method="row E1"))
+        n.publish(method="the letter e and 1")
+
+    def test_a_pattern_that_says_nothing_stops_everything(self):
+        n, words = self.north, f"{self.top}/words"
+        for bad in ("re:[C", "re:(", "re:", "re:C*", "re:*"):
+            with self.subTest(bad=bad):
+                with open(words, "w") as fh:
+                    fh.write(f"blue-heron\n{bad}\n")
+                n.set(private_files=[words])
+                said = n.publish(expect=2)
+                self.assertIn("nothing goes out", said)
+                self.assertIn(bad, said)
+        for bad in (5, {"a": 1}, [5], [["E1"]]):
+            with self.subTest(bad=bad):
+                n.set(private=bad)
+                self.assertIn("nothing goes out", n.publish(expect=2))
+        self.assertEqual(len(n.lines()), 1)
+
+    def refusing(self, yes):
+        """The other side takes a look at everything, and no push, until it does."""
+        hook = f"{self.north.bare}/hooks/pre-receive"
+        if yes:
+            with open(hook, "w") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(hook, 0o755)
+        else:
+            os.remove(hook)
+
+    def test_a_join_that_was_not_sent(self):
+        n = self.north
+        os.remove(f"{n.home}/own.json")
+        shutil.rmtree(n.dir)
+        shutil.rmtree(n.bare)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", n.bare], check=True)
+        subprocess.run(["git", "clone", "-q", n.bare, n.dir], check=True, capture_output=True)
+        git(n.dir, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.refusing(True)
+        said = n.run("join", "--team", "north", "--dir", n.dir, "--key", key("north"), "--recovery-key", key("north-rec"), "--contact",
+                     "https://example.invalid/t", "--licence", "x", "--private-words", "none", "--push", expect=2)
+        tid = C.digest(n.lines()[0])
+        self.assertIn("`push` tries again", said)
+        self.assertIn(f"id {tid}", said)  # what the other teams need is said all the same
+        self.assertIn("not sent", n.run("push", expect=2))
+        self.refusing(False)
+        self.assertIn("sent: 1 record(s)", n.run("push"))
+        n.publish()
+        self.assertEqual(git(n.bare, "rev-list", "--count", "main").strip(), "2")
+
+    def test_new_keys_that_were_not_sent(self):
+        n = self.north
+        self.refusing(True)
+        self.assertIn("`push` tries again", n.run("keys", "--key", key("north2"), "--recovery-key", key("north-rec"), "--push", expect=2))
+        self.refusing(False)
+        n.run("push")
+        n.publish()  # signed with the new key
+        self.assertEqual(git(n.bare, "rev-list", "--count", "main").strip(), "3")
+
+    def test_a_record_that_git_does_not_commit_is_taken_back(self):
+        n = self.north
+        was = {f: open(f"{n.dir}/{f}", "rb").read() for f in (C.FILE, "FINDINGS.md")}
+        with open(f"{n.dir}/.git/index.lock", "w"):
+            pass
+        n.publish(expect=2)
+        n.run("keys", "--key", key("north2"), "--recovery-key", key("north-rec"), expect=2)
+        self.assertEqual({f: open(f"{n.dir}/{f}", "rb").read() for f in was}, was)
+        os.remove(f"{n.dir}/.git/index.lock")
+        n.publish()  # with the old key, which still holds
+        self.assertEqual(len(n.lines()), 2)
+        os.remove(f"{n.home}/own.json")
+        shutil.rmtree(n.dir)
+        subprocess.run(["git", "init", "-q", "-b", "main", n.dir], check=True)
+        join = ("join", "--team", "north", "--dir", n.dir, "--key", key("north"), "--recovery-key", key("north-rec"), "--contact",
+                "https://example.invalid/t", "--licence", "x", "--private-words", "none")
+        with open(f"{n.dir}/.git/index.lock", "w"):
+            pass
+        self.assertIn("nothing was written", n.run(*join, expect=2))
+        os.remove(f"{n.dir}/.git/index.lock")
+        n.run(*join)
 
     def test_a_person_is_told_what_the_check_is_worth(self):
         p = f"{self.top}/b.json"
