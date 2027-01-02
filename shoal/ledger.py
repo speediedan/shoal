@@ -465,7 +465,10 @@ class Ledger:
         self.ldir = os.path.join(self.dir, "ledger")
         self._events: list[dict] | None = None
         self._misplaced: list[dict] = []
+<<<<<<< HEAD
         self._malformed: list[dict] = []
+=======
+>>>>>>> origin/main
 
     # -- files
     @staticmethod
@@ -603,7 +606,11 @@ class Ledger:
         maintainer's mail, end a peer's claim or overwrite its state. `misplaced` lists them."""
         if self._events is not None and not reload:
             return self._events
+<<<<<<< HEAD
         evs, misplaced, malformed = [], [], []
+=======
+        evs, misplaced = [], []
+>>>>>>> origin/main
         if os.path.isdir(self.ldir):
             for fn in sorted(os.listdir(self.ldir)):
                 if not fn.endswith(".jsonl"):
@@ -621,6 +628,7 @@ class Ledger:
                             continue
                         e["_writer_file"] = writer
                         e["_n"] = n
+<<<<<<< HEAD
                         (evs if self.file_name(e["by"]) == writer else misplaced).append(e)
         evs.sort(key=lambda e: (e["ts"], e["by"], e["_n"]))
         self._events, self._misplaced, self._malformed = evs, misplaced, malformed
@@ -631,6 +639,13 @@ class Ledger:
         self.events()
         return self._malformed
 
+=======
+                        (evs if self.file_name(str(e["by"])) == writer else misplaced).append(e)
+        evs.sort(key=lambda e: (e["ts"], e.get("by", ""), e["_n"]))
+        self._events, self._misplaced = evs, misplaced
+        return evs
+
+>>>>>>> origin/main
     def misplaced(self) -> list[dict]:
         """The lines `events` leaves out: each stands in the file of another writer than the one it names."""
         self.events()
@@ -1527,7 +1542,11 @@ def render_all(view: View, spec, candidates_for=None, hb_ages: dict[str, float] 
     if view.contested:
         L.append("")
         L.append("CONTESTED claims: " + "; ".join(f"{k}: {', '.join(c['by'] for c in cs)}" for k, cs in view.contested.items()))
+<<<<<<< HEAD
     ignored = len(view.violations) + len(view.ledger.misplaced()) + len(view.ledger.malformed())
+=======
+    ignored = len(view.violations) + len(view.ledger.misplaced())
+>>>>>>> origin/main
     if ignored:
         L.append("")
         L.append(f"permission violations ignored: {ignored} (see `shoal ledger-lint`)")
@@ -1569,8 +1588,11 @@ def lint(view: View) -> list[tuple[str, str]]:
         out.append(("E1", f"{e['ts']} {e.get('by')} {e.get('type')} {e.get('item') or e.get('to', '')}: {why}"))
     for key, cs in view.contested.items():
         out.append(("E2", f"contested claim on {key}: {', '.join(c['by'] for c in cs)} (loser must release kind=lost-race)"))
+<<<<<<< HEAD
     for m in view.ledger.malformed():
         out.append(("E5", f"{m['file']}.jsonl line {m['line']}: {m['why']}: not read"))
+=======
+>>>>>>> origin/main
     for e in view.ledger.misplaced():
         out.append(("E3", f"{e['ts']} {e.get('type')} by {e.get('by')} lives in {e.get('_writer_file')}.jsonl "
                           "(one writer per file): not read"))
