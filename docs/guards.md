@@ -32,8 +32,8 @@ ladders.
   `Ledger.events` leaves out a line that names another writer than its file's, for every reader alike.
   Until 2027-01-02 only queues, grants and capability records checked this, and lint alone saw the rest: a
   role's file could carry an offer or mail by `user`, or a release, `done` or state by a peer.
-- **Not covered:** whoever can push can still write into another writer's file, or remove its lines. Nothing
-  binds a file to a person yet ([`limitations.md`](limitations.md), section 2).
+- **Not covered:** whoever can push can still write into another writer's file, or remove its lines (which is noticed,
+  below). Nothing binds a file to a person yet ([`limitations.md`](limitations.md), section 2).
 - **Signature:** a nonzero violation count in `ledger-lint` and in the report's ledger-lint section.
   The violator sees no error at write time, only in `show` or `ledger-lint`.
 
@@ -56,6 +56,23 @@ ladders.
   the hosts: give it only to people you would give a login.
 - **Signature:** E5 in `ledger-lint`, counted in the last line of `show`; `LedgerError: ... is a link`. An event field
   of a new type needs its entry in `FIELD_TYPES` first: older hosts leave such lines out.
+
+## History that is not only added to
+
+- **What goes wrong:** whoever can push can take lines out of a writer's file, change a word in one, rewrite the branch,
+  or edit the group's settings. Readers took all of it and nobody was told. Two cases stopped a host altogether: a
+  removed file in which a clone had a line not sent yet (every later pull failed, and its watchers ended), and settings
+  that no longer read (every command failed).
+- **Guard:** the home host's quorum compares the branch with its last look on every run (`ledger_history.py`) and tells
+  the operator seat once: which writers lost how many lines, by which commit, or which settings changed. Neither a
+  merge, a NUL byte nor git attributes hide it. A removed file with an unsent line is kept whole and sent again
+  (`ledger._keep_own_files_locked`), and unreadable settings are read from the last commit in which they read
+  (`roles.ShoalSpec.read`), until the next save writes them anew. Over 66,104 ledger commits one had taken lines out, a
+  planned migration, so this is no source of noise.
+- **Not covered:** nothing is undone, and the name on a commit is whatever its author wrote there. Settings saved on
+  another host of the same maintainer are reported too, since nothing here can tell that host from a stranger.
+- **Signature:** the `ledger-history` condition; `shoal ledger-history --from <commit>` lists every case, and exits 1
+  for lines taken out; `WARN ... cannot be read ... using it as of commit`.
 
 ## Unworkable item left unannounced
 

@@ -312,8 +312,8 @@ def ensure_gitignore(root: str) -> list[str]:
 
 UNION_RULE = "shoals/*/ledger/*.jsonl merge=union"
 # in the clone's own attributes only, which win over the repository's: a pushed `.gitattributes` cannot have git rewrite
-# these files on the way in (another encoding or line end, a filter), which would make every line unreadable
-PLAIN_RULE = "shoals/** !text !eol !ident !filter !working-tree-encoding"
+# these files on the way in (another encoding or line end, a filter), which would make every line unreadable, nor hide which lines a push took out
+PLAIN_RULE = "shoals/** diff !text !eol !ident !filter !working-tree-encoding"
 
 
 def _ensure_attributes_locked(root: str) -> list[str]:
@@ -420,12 +420,31 @@ def sync_pull_locked(root: str, timeout: int = 60) -> bool:
     # measured 2026-10-13: ie-integration and it-arch-reviewer read NOWATCH). One file per writer,
     # so the stashed line always re-applies.
     r = git(root, "rebase", "--quiet", "--autostash", f"origin/{branch}", check=False, timeout=timeout)
+    if r.returncode != 0 and _keep_own_files_locked(root, timeout):
+        return True
     if r.returncode != 0:
         git(root, "rebase", "--abort", check=False)
         raise LedgerError(f"rebase onto origin/{branch} failed (should be impossible: one file per "
                           f"writer, and shared append-only files merge by union): "
                           f"{(r.stdout + r.stderr).strip()[-300:]}")
     return True
+
+
+def _keep_own_files_locked(root: str, timeout: int = 60) -> bool:
+    """Caller holds the clone's Lock, inside a rebase that stopped. A push removed a writer's file in which this clone has a
+    line not sent yet: keep this clone's whole file, line included, and go on. True when the rebase went through. Without it
+    the clone never pulled again, and every watcher on the host ended after five tries. Any other conflict is not touched."""
+    for _ in range(200):  # one stop a commit
+        state = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no", check=False).stdout.split("\0")
+        stuck = [x for x in state if x[:2] in ("DD", "AU", "UD", "UA", "DU", "AA", "UU")]
+        ours = [x[3:] for x in stuck if x[:2] == "DU" and re.fullmatch(r"shoals/[^/]+/ledger/[^/]+\.jsonl", x[3:])]
+        if not ours or len(ours) != len(stuck):
+            return False
+        git(root, "add", "--", *ours)
+        r = git(root, "-c", "core.editor=true", "rebase", "--continue", check=False, timeout=timeout)
+        if r.returncode == 0:
+            return True
+    return False
 
 
 def sync_push(root: str, attempts: int = 3) -> bool:
@@ -514,6 +533,8 @@ class Ledger:
             r = git(self.root, "commit", "--quiet", "-m", f"{self.sid}: spec snapshot", check=False)
         if push and self.sync and r.returncode == 0:
             sync_push(self.root)
+        from ledger_history import note_own_save
+        note_own_save(self.root, self.sid)
 
     # -- write
     def read_only(self) -> str:

@@ -169,6 +169,9 @@ LADDERS = {
     # features.health.watch_checkouts: a shared checkout that cannot take its upstream. Sessions then route around it
     # and it only gets worse, so it is a page, after an hour so that one in use mid-rebase stays quiet
     "checkout-stuck": [(60, "page")],
+    # ledger_history.py: lines taken out of the ledger, a rewritten branch, or settings pushed from elsewhere. A page for the
+    # operator seat, or a note when the settings that changed decide little (an effort, an account)
+    "ledger-history": [(0, "page")],
     # features.health.watch_leases: a lease its provider marks orphaned, counted from when its owner ended. The provider's
     # reaper frees one within minutes (say a 5 min grace, run every 5 min), so still held at 30 is the reaper failing
     "lease-orphan": [(30, "page")],
@@ -227,7 +230,7 @@ RESTART_NOT_PAGE = ("wait-resolved", "wait-validity")
 # conditions that do not reach the role through its watcher, so a hold for an attached client does not hold their ladders
 HOLD_EXEMPT = ("wakes-held", "question-attached", "question-held", "wakes-deferred", "watcher-dead", "host-silent",
                "host-name-clash", "checkout-stuck", "lease-orphan", "harness-missing", "job-throttled", "claude-daemon",
-               "google-daemon", "handover-deferred", "parked-live", "host-memory", "session-memory", "standby-late",
+               "ledger-history", "google-daemon", "handover-deferred", "parked-live", "host-memory", "session-memory", "standby-late",
                "wait-chain")
 
 
@@ -2953,6 +2956,24 @@ def stuck_checkout(path: str, fetch: bool = True) -> tuple[str, str]:
     return "", ""
 
 
+HISTORY_KEEP_H = 24  # how long a finding of ledger_history.check stays a condition, so that its page can be answered
+
+
+def history_checks(spec: ShoalSpec, state: dict, dry_run: bool = False) -> list[dict]:
+    """What the ledger's history holds since this clone's last look that no append can do (ledger_history.py), told once.
+    Home only: every clone sees the same branch."""
+    if not is_home(spec):
+        return []
+    import ledger_history
+    got = ledger_history.check(spec.ledger_dir, spec.sid, keep=not dry_run)
+    rows = [r for r in state.get("ledger_history") or [] if (age_min(r["since"]) or 0.0) < HISTORY_KEEP_H * 60]
+    rows += [{"key": f"{f['kind']}:{got['new'][:12]}", "since": iso(), "note": not f["weighty"], "detail": f["text"]}
+             for f in ledger_history.describe(spec.sid, got)]
+    if rows or state.get("ledger_history"):
+        state["ledger_history"] = rows
+    return [{"slug": f"host:{config.server()}", "condition": "ledger-history", "first_seen": True, **r} for r in rows]
+
+
 def watched_checkouts(spec: ShoalSpec, dry_run: bool = False) -> list[dict]:
     """features.health.watch_checkouts: shared checkouts this host's quorum watches. List them on one spec per host,
     or each quorum pages about the same checkout. Off when unset."""
@@ -3354,6 +3375,10 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
     conds += google_daemon_checks(spec)
     conds += host_beats(spec, led, state, dry_run)
     conds += watched_checkouts(spec, dry_run)
+    try:
+        conds += history_checks(spec, state, dry_run)
+    except Exception as exc:  # noqa: BLE001 - a look at the history never breaks a health run
+        acts.append(("health", "ledger-history", f"skipped ({str(exc)[:80]})"))
     conds += orphaned_leases(spec)
     conds += throttled_jobs(spec)
     try:
@@ -3706,10 +3731,12 @@ def run(spec: ShoalSpec, instance: str, dry_run: bool = False, spec_path: str = 
                 if c.get("owner") and spec.role(c["owner"]) is not None and not dry_run:
                     led.append(SYSTEM_WRITER, "msg", to=c["owner"], kind="health", text=c["detail"][:500])
                     ch += f"; told {c['owner']}"
+            elif c["condition"] == "ledger-history" and c.get("note"):
+                ch = page_operator(spec, c["detail"], state, dry_run, note=True)
             elif c["condition"] == "google-daemon":
                 ch = page_operator(spec, f"{c['slug']}: {c['detail']}", state, dry_run, note=True)
             elif c["condition"] in ("host-silent", "standby-late", "host-name-clash", "context-restart", "checkout-stuck", "lease-orphan",
-                                    "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
+                                    "ledger-history", "wakes-held", "harness-missing", "job-throttled", "claude-daemon",
                                     "parked-live", "host-memory", "wait-chain"):
                 send = page_user if c["condition"] in PERSONAL_CONDITIONS else page_operator
                 ch = send(spec, f"{c['slug']}: {c['detail']}", state, dry_run, ladder=lad_key)

@@ -208,6 +208,16 @@ ROLE_WORDS = ("session", "model", "effort", "account", "server", "ecosystem")
 def check_names(d: dict) -> None:
     """Raise ValueError when settings name a group or a role that cannot be part of a path, or give a role a value that a
     command would read as an option. Settings come with every pull of the ledger, and a slug is written into paths as it is."""
+    for k, want in (("roles", list), ("features", dict), ("ledger", dict), ("repos", list), ("sources", list),
+                    ("generations", list), ("tooling", dict), ("dir", str), ("home", str), ("retired_utc", str)):
+        if d.get(k) is not None and not isinstance(d[k], want):
+            raise ValueError(f"`{k}` is a {type(d[k]).__name__}")
+    for r in d.get("roles") or []:
+        if not isinstance(r, dict) or not isinstance(r.get("slug"), str):
+            raise ValueError("a role that is no object with a `slug`")
+        bad = [k for k in ("title", "doc", "dir", "fill") if r.get(k) is not None and not isinstance(r[k], str)]
+        if bad:
+            raise ValueError(f"role {r['slug'][:60]}: `{bad[0]}` is no text")
     sid = d.get("shoal") or ""
     if sid and not NAME_RE.fullmatch(str(sid)):
         raise ValueError(f"shoal id {str(sid)[:60]!r}: letters, digits, `.`, `_` and `-` only")
@@ -401,20 +411,38 @@ class ShoalSpec:
         os.replace(tmp, path)
 
     @staticmethod
-    def load(path: str) -> "ShoalSpec":
+    def read(path: str) -> tuple[dict, "ShoalSpec"]:
+        """(the settings as written, as a spec). Settings in the ledger clone that a push left unreadable, or removed, are
+        read from the last commit in which they were readable, with a warning: one bad push stopped every command of the
+        group. The next save on any host writes a readable file again."""
         # `save` replaces the file in one step, but a sync of the ledger clone (git) writes it in place, so a reader can
         # meet it empty or half written: read it again for a second before calling it broken
-        for left in range(SPEC_READ_TRIES - 1, -1, -1):
-            with open(path) as fh:
-                text = fh.read()
-            try:
-                raw = json.loads(text)
-                break
-            except ValueError:
-                if not left:
-                    raise
-                time.sleep(SPEC_READ_WAIT_S)
-        spec = ShoalSpec.from_dict(raw)
+        try:
+            for left in range(SPEC_READ_TRIES - 1, -1, -1):
+                with open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+                try:
+                    raw = json.loads(text)
+                    break
+                except ValueError:
+                    if not left:
+                        raise
+                    time.sleep(SPEC_READ_WAIT_S)
+            return raw, ShoalSpec.from_dict(raw)
+        except (FileNotFoundError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            got = _last_readable(path)
+            if got is None:
+                raise
+            sha, raw, spec = got
+            if path not in _WARNED:
+                _WARNED.add(path)
+                print(f"WARN {path} cannot be read ({type(exc).__name__}: {str(exc)[:100]}): using it as of commit {sha[:12]}",
+                      file=sys.stderr)
+            return raw, spec
+
+    @staticmethod
+    def load(path: str) -> "ShoalSpec":
+        raw, spec = ShoalSpec.read(path)
         # what this process loaded, so a save can apply only ITS changes onto a copy another host
         # pushed meanwhile (cli.persist_spec): a whole-file save lost the other host's edits
         spec.base = json.loads(json.dumps(raw))
@@ -496,6 +524,30 @@ def default_spec_path(sid: str) -> str:
     ledger_root = config.ledger_dir()
     from layout import spec_path
     return spec_path(ledger_root, sid)
+
+
+_WARNED: set[str] = set()
+
+
+def _last_readable(path: str) -> tuple[str, dict, ShoalSpec] | None:
+    """(commit, settings, spec) of the newest committed version of `path` that reads, None when it is in no git clone."""
+    path = os.path.abspath(path)
+    root = os.path.dirname(path)
+    while not os.path.isdir(os.path.join(root, ".git")):
+        if os.path.dirname(root) == root:
+            return None
+        root = os.path.dirname(root)
+    from ledger import git
+    rel = os.path.relpath(path, root)
+    for sha in git(root, "log", "-n", "200", "--format=%H", "--", rel, check=False).stdout.split():
+        text = git(root, "show", f"{sha}:{rel}", check=False)
+        if text.returncode == 0:
+            try:
+                raw = json.loads(text.stdout)
+                return sha, raw, ShoalSpec.from_dict(raw)
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                continue
+    return None
 
 
 def find_spec(sid: str, explicit: str = "") -> str:
