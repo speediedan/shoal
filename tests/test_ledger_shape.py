@@ -3,6 +3,7 @@
 
 Every case writes as a member that can push does: by hand, into its own file, past every `shoal` verb. Scratch folders only.
 """
+import selftest_env  # noqa: F401
 import contextlib
 import io
 import json
