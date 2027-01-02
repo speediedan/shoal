@@ -49,7 +49,7 @@ ladders.
   control characters, and leaves out a line over 1 MB. Each clone has `core.symlinks=false` and its own attributes,
   which win over pushed ones; a ledger file that is a link all the same is neither read nor written. The `command`
   backend runs only where the host's own config allows it (`[matcher] command`, off by default); the matcher key and the
-  page token go only to the addresses the host config names (`[matcher] base_urls`, `[page] token_hosts`). A group id, a
+  page token go only to the addresses the host config names (`[matcher] base_urls`, `[pages] token_hosts`). A group id, a
   role slug and a session id must be plain names (`roles.check_names`), since they become paths; a session's state
   folder, which a reset deletes, is always one right below the state root (`exec_harness.sdir`).
 - **Not covered:** the settings still choose each role's start doc, folder and model, so push access stays access to
