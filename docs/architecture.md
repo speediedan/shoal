@@ -2408,6 +2408,8 @@ generic default.
 | `skill_homes` | `SHOAL_SKILL_HOMES` (path-separated) | the existing standard homes: `~/.claude/skills`, `~/.agents/skills`, `~/.config/opencode/skills` |
 | `[tool_env]` | an exported variable of the same name wins | none: extra variables for every tool call and generated systemd unit (e.g. `OPENCHAMBER_DATA_DIR` for a server kept apart from a desktop app) |
 | `[accounts.<name>]` | (file only) | none: another account of a provider (`provider`, `env`, optional `badge`); see below |
+| `[pages] token_hosts` | (file only) | `["ntfy.sh"]`: the ntfy servers that get this host's `$SHOAL_NTFY_TOKEN`, over https only, whatever channel the group's settings name |
+| `[matcher] command`, `base_urls` | (`SHOAL_MATCHER_COMMAND=1` for the first) | `false`; `["https://opencode.ai/"]`: whether the matcher's `command` backend may run here, and where the matcher key may be sent ([`guards.md`](guards.md)) |
 | `[pages] self_notify` | (file only) | none: harnesses whose own client notifies the maintainer that a session waits on them (`config.self_notify`, section 8 "Pages") |
 | `[offline] operator_seats` | (file only) | none: saved standalone seats (`<label>` here, or `<label>@<host>`) that `offline on` records as acting for the maintainer when it has no `--proxy`, and `offline off` tells of the return (section 4) |
 | `[standby] seat`, `primary`, `brief`, `also_ssh`, and the limits above | (file only) | none: this host is nobody's standby. `seat` is a saved seat here, `primary` is `<label>@<host>` with a route in `[hosts]` |

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = os.path.join(os.path.dirname(HERE), "shoal")
@@ -341,6 +342,13 @@ class Settings(Base):
             del os.environ["SHOAL_NTFY_TOKEN"]
         self.assertEqual(sent, {"https://ntfy.sh/topic": "Bearer k", "https://example.invalid/topic": None,
                                 "http://ntfy.sh/topic": None})
+
+    def test_the_token_hosts_stand_in_the_pages_section(self):
+        import config
+        for section, want in ((None, ["ntfy.sh"]), ({"self_notify": ["claude"]}, ["ntfy.sh"]),
+                              ({"token_hosts": ["Push.Example.invalid"], "self_notify": ["claude"]}, ["push.example.invalid"]), ({"token_hosts": []}, [])):
+            with patch.object(config, "file_values", lambda: {} if section is None else {"pages": section}):
+                self.assertEqual(config.page_token_hosts(), want)
 
     def test_names_in_the_settings_are_plain(self):
         good = spec_dict("/x")

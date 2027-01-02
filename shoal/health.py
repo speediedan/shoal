@@ -707,7 +707,7 @@ def ntfy_url(channel: str) -> str:
 def post_ntfy(channel: str, title: str, text: str) -> None:
     """One ntfy publish (raises on failure; the caller reports it like a failed gh-issue post).
     An access token, when the server needs one, comes from $SHOAL_NTFY_TOKEN, never the spec, and goes only to a server the
-    host names (`[page] token_hosts`), over https: the channel itself is the spec's."""
+    host names (`[pages] token_hosts`), over https: the channel itself is the spec's."""
     import urllib.parse
     import urllib.request
     import config

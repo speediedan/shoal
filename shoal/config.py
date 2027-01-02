@@ -333,8 +333,8 @@ def matcher_urls() -> list[str]:
 
 
 def page_token_hosts() -> list[str]:
-    """The ntfy servers this host sends its $SHOAL_NTFY_TOKEN to: `[page] token_hosts`. A page to another one goes without."""
-    v = file_values().get("page") or {}
+    """The ntfy servers this host sends its $SHOAL_NTFY_TOKEN to: `[pages] token_hosts`. A page to another one goes without."""
+    v = file_values().get("pages") or {}
     hosts = v.get("token_hosts") if isinstance(v, dict) else None
     return [str(h).lower() for h in hosts] if isinstance(hosts, list) else ["ntfy.sh"]
 
