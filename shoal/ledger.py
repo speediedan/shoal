@@ -154,6 +154,8 @@ def parse_line(raw: bytes, writer: str) -> tuple[dict | None, str]:
         return None, "no JSON"
     if not isinstance(e, dict):
         return None, "no JSON object"
+    if None in e.values():
+        e = {k: v for k, v in e.items() if v is not None}  # a null says what a missing field says
     e.setdefault("by", writer)
     for k in ("ts", "type", "id"):
         if not e.get(k):

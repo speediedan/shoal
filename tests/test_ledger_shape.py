@@ -165,6 +165,16 @@ class Shape(Base):
         r = self.next(led)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_a_null_is_a_missing_field(self):
+        led = self.one()
+        self.line(led, {"ts": NOW, "by": None, "type": "queue", "id": "n1", "version": 1, "active": None, "next": [], "prio": None})
+        self.read(led)
+        self.assertEqual(led.malformed(), [])
+        e = next(x for x in led.events() if x["id"] == "n1")
+        self.assertEqual((e["by"], "active" in e), ("mallory", False))
+        self.line(led, {"ts": NOW, "by": "mallory", "type": "msg", "id": None, "to": "alice"})
+        self.assertEqual([m["why"] for m in led.malformed()], ["no `id`"])
+
     def test_control_characters_do_not_reach_a_terminal(self):
         led = self.one()
         for i, text in enumerate(("\x1b]0;title\x07", "\x9b31m", "half \ud800", "tab\tand\nline")):
