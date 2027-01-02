@@ -7,6 +7,7 @@ import selftest_env  # noqa: F401
 import base64
 import contextlib
 import datetime
+import http.server
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -516,6 +518,63 @@ class Hostile(Base):
         self.assertIn("no end after 1 s", st["the-north"]["fetch_why"])
         self.assertLess(time.time() - t, 20)
         self.assertNotIn(f"sleep 7731.{os.getpid()}", subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout.splitlines())
+
+    def flooded(self, messages):
+        """What ends a fetch from a server that never stops talking, and how much it got rid of."""
+        sent, pkt = [0], lambda b: b"%04x" % (len(b) + 4) + b
+
+        class Flood(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def begin(self, what):
+                self.send_response(200)
+                self.send_header("Content-Type", f"application/x-git-upload-pack-{what}")
+                self.end_headers()
+
+            def pour(self, chunk):
+                with contextlib.suppress(OSError):
+                    while sent[0] < 3_000_000_000:
+                        self.wfile.write(chunk)
+                        sent[0] += len(chunk)
+
+            def do_GET(self):
+                self.begin("advertisement")
+                self.wfile.write(pkt(b"# service=git-upload-pack\n") + b"0000" + pkt(b"version 2\n"))
+                if messages:
+                    self.wfile.write(pkt(b"ls-refs\n") + pkt(b"fetch=shallow\n") + b"0000")
+                else:
+                    self.pour(pkt(b"x=y\n") * 9000)
+
+            def do_POST(self):
+                asked = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.begin("result")
+                if b"command=ls-refs" in asked:
+                    self.wfile.write(pkt(b"1" * 40 + b" HEAD\n") + b"0000")
+                    return
+                self.wfile.write(pkt(b"shallow-info\n") + pkt(b"shallow " + b"1" * 40) + b"0001" + pkt(b"packfile\n"))
+                self.pour(pkt(b"\x02" + b"all is well, please wait\n" * 1000))
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Flood)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with patch.object(C, "PROTOCOLS", ("http",)), patch.object(C, "check_url", lambda url: ""), self.assertRaises(C.Refused) as no:
+            C.fetch(f"http://127.0.0.1:{srv.server_port}/x.git")
+        return str(no.exception), sent[0]
+
+    @unittest.skipUnless(sys.platform == "linux", "the system does not hold a process to a size of memory")
+    def test_a_server_that_never_stops_answering(self):
+        why, sent = self.flooded(messages=False)
+        self.assertLess(sent, 1.5 * C.MEMORY_MAX)
+        self.assertNotIn("no end after", why)
+
+    def test_a_server_that_never_stops_talking(self):
+        why, sent = self.flooded(messages=True)
+        self.assertGreater(sent, 1_000_000, why)  # it did get to talk
+        self.assertLess(sent, 3 * C.DISK_MAX)
+        self.assertLess(len(why), 400)
 
     def test_nothing_of_a_foreign_repository_runs_or_lands(self):
         n, mark = self.north, f"{self.top}/ran"

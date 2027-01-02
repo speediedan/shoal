@@ -40,6 +40,7 @@ RECORDS_MAX = 5000  # of one team, in all
 PER_DAY = 50  # new records taken of one team in a day; the rest wait
 FIRST_DAY = 500  # the same on the day a person took the team up: its history so far
 DISK_MAX = 64_000_000  # what one fetch may write into one file
+MEMORY_MAX = 1_000_000_000  # what one git process may hold (address space; macOS does not enforce it)
 FETCH_S = 120
 AHEAD_S = 600  # a record dated further ahead than this is marked
 ZERO = "0" * 64
@@ -403,6 +404,8 @@ def _limits():
     resource.setrlimit(resource.RLIMIT_FSIZE, (DISK_MAX, DISK_MAX))
     resource.setrlimit(resource.RLIMIT_CPU, (FETCH_S, FETCH_S))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with contextlib.suppress(ValueError, OSError):  # a server that never stops answering is held in memory by git
+        resource.setrlimit(resource.RLIMIT_AS, (MEMORY_MAX, MEMORY_MAX))
 
 
 def _git(repo: str, *argv: str, timeout: float = 30) -> bytes:
@@ -413,19 +416,21 @@ def _git(repo: str, *argv: str, timeout: float = 30) -> bytes:
     conf = ["protocol.allow=never", *(f"protocol.{p}.allow=always" for p in PROTOCOLS), "credential.helper=", "http.followRedirects=false",
             f"core.hooksPath={os.devnull}", "fetch.fsckObjects=true", "core.bigFileThreshold=8m", "gc.auto=0", "submodule.recurse=false",
             "pack.threads=1", "fetch.writeCommitGraph=false"]
-    p = subprocess.Popen(["git", "--git-dir", repo, *(x for c in conf for x in ("-c", c)), *argv], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True, preexec_fn=_limits)
-    try:
-        out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise Refused(f"no end after {timeout:.0f} s") from None
-    finally:  # its helpers too, whatever happened
-        with contextlib.suppress(OSError):
-            os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
-    if p.returncode != 0:
-        said = HIDDEN_RE.sub(" ", err.decode("utf-8", "replace")).strip()
-        raise Refused(said[-200:] or f"git ended with {p.returncode} (too big, or too long)")
+    with tempfile.TemporaryFile() as said:  # a server's messages come this way too: a file ends at DISK_MAX, a pipe never
+        p = subprocess.Popen(["git", "--git-dir", repo, *(x for c in conf for x in ("-c", c)), *argv], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=said, env=env, start_new_session=True, preexec_fn=_limits)
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Refused(f"no end after {timeout:.0f} s") from None
+        finally:  # its helpers too, whatever happened
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+        if p.returncode != 0:
+            said.seek(max(0, said.seek(0, os.SEEK_END) - 1000))
+            why = HIDDEN_RE.sub(" ", said.read().decode("utf-8", "replace")).strip()
+            raise Refused(why[-200:] or f"git ended with {p.returncode} (too big, or too long)")
     return out
 
 

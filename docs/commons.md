@@ -144,7 +144,7 @@ Whoever steals a daily key can write in the team's name until the team says so, 
 
 ## 6. What a reader does
 
-**Fetching.** Only the addresses in a local file. `https` only, without credentials, no redirect to another host, no submodules; a time limit, and a limit on what git may write to disk (64 MB), so that a huge repository ends the fetch and not the disk. Never a checkout: the one file is taken out of the fetched commit, its size asked first (8 MB at most). So links, attributes, hooks and file names of others never touch our disk.
+**Fetching.** Only the addresses in a local file. `https` only, without credentials, no redirect to another host, no submodules; a time limit, and a limit on what git may write to disk (64 MB), so that a huge repository ends the fetch and not the disk. On Linux git may hold 1 GB of memory at most, so a server that never stops answering ends its own fetch; macOS does not enforce such a limit, and there the time limit alone ends it. Never a checkout: the one file is taken out of the fetched commit, its size asked first (8 MB at most). So links, attributes, hooks and file names of others never touch our disk.
 
 **Checking.** Line by line from the last one it has, against its own copy:
 
