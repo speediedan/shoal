@@ -48,8 +48,10 @@ ladders.
   type the readers use (`FIELD_TYPES`: over 92,197 events of live ledgers no field had a second one), replaces
   control characters, and leaves out a line over 1 MB. Each clone has `core.symlinks=false` and its own attributes,
   which win over pushed ones; a ledger file that is a link all the same is neither read nor written. The `command`
-  backend runs only with `SHOAL_MATCHER_COMMAND=1` in the host's own environment, and the matcher key goes only to the
-  addresses of the host config (`[matcher] base_urls`).
+  backend runs only where the host's own config allows it (`[matcher] command`, off by default); the matcher key and the
+  page token go only to the addresses the host config names (`[matcher] base_urls`, `[page] token_hosts`). A group id, a
+  role slug and a session id must be plain names (`roles.check_names`), since they become paths; a session's state
+  folder, which a reset deletes, is always one right below the state root (`exec_harness.sdir`).
 - **Not covered:** the settings still choose each role's start doc, folder and model, so push access stays access to
   the hosts: give it only to people you would give a login.
 - **Signature:** E5 in `ledger-lint`, counted in the last line of `show`; `LedgerError: ... is a link`. An event field

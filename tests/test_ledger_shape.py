@@ -296,6 +296,60 @@ class Settings(Base):
             matcher.call_openai = real
         self.assertEqual(sent, ["https://opencode.ai/zen/v1"])
 
+    def test_the_host_config_allows_the_command_backend(self):
+        import config
+        real, config.file_values = config.file_values, lambda: {"matcher": {"command": True, "base_urls": [
+            "https://example.invalid/v1", "http://plain.invalid"]}}
+        old = os.environ.pop("SHOAL_MATCHER_COMMAND", None)
+        try:
+            self.assertTrue(config.matcher_command())
+            self.assertEqual(config.matcher_urls(), ["https://example.invalid/v1/"])
+            config.file_values = lambda: {"matcher": {"command": "yes"}}
+            self.assertFalse(config.matcher_command())
+        finally:
+            config.file_values = real
+            if old is not None:
+                os.environ["SHOAL_MATCHER_COMMAND"] = old
+
+    def test_the_page_token_goes_where_the_host_says(self):
+        import urllib.request
+        import health
+        sent = {}
+
+        @contextlib.contextmanager
+        def urlopen(req, timeout=0):
+            sent[req.full_url] = req.get_header("Authorization")
+            yield io.BytesIO(b"")
+        real, urllib.request.urlopen = urllib.request.urlopen, urlopen
+        os.environ["SHOAL_NTFY_TOKEN"] = "k"
+        try:
+            for channel in ("ntfy:topic", "ntfy:https://example.invalid/topic", "ntfy:http://ntfy.sh/topic"):
+                health.post_ntfy(channel, "t", "x")
+        finally:
+            urllib.request.urlopen = real
+            del os.environ["SHOAL_NTFY_TOKEN"]
+        self.assertEqual(sent, {"https://ntfy.sh/topic": "Bearer k", "https://example.invalid/topic": None,
+                                "http://ntfy.sh/topic": None})
+
+    def test_names_in_the_settings_are_plain(self):
+        good = spec_dict("/x")
+        ShoalSpec.from_dict(good)
+        role = good["roles"][0]
+        for k, v in (("slug", "../../x"), ("slug", "-x"), ("slug", "a b"), ("session", "../../.."), ("session", "--last"),
+                     ("session", "a/../../b"), ("model", "--flag"), ("effort", "high\n"), ("server", "-oProxyCommand=x"),
+                     ("account", "$(x)")):
+            with self.assertRaises(ValueError, msg=f"{k}={v!r}"):
+                ShoalSpec.from_dict(dict(good, roles=[dict(role, **{k: v})]))
+        with self.assertRaises(ValueError):
+            ShoalSpec.from_dict(dict(good, shoal="../t"))
+        ShoalSpec.from_dict(dict(good, roles=[dict(role, model="opus[1m]"), dict(role, slug="b", model="a/b-c:free")]))
+
+    def test_no_session_id_leaves_the_state_folder(self):
+        import exec_harness
+        for s in ("", ".", "..", "../x", "a/b", "/x", "../../.."):
+            self.assertEqual(os.path.dirname(os.path.abspath(exec_harness.sdir(self.top, s))), self.top, s)
+        self.assertEqual(exec_harness.sdir(self.top, "ab-1"), os.path.join(self.top, "ab-1"))
+
 
 if __name__ == "__main__":
     unittest.main()

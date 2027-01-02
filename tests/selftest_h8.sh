@@ -19,7 +19,7 @@ shoal_test_setup "$S"
 ROOT="$S/root"
 SID=h8selftest; SPEC="$ROOT/shoals/$SID/shoal.json"; A="$S/cloneA"
 export SHOAL_SPEC="$SPEC"
-export SHOAL_MATCHER_COMMAND=1  # the fake models below run through the `command` backend, which a host must allow
+export SHOAL_MATCHER_COMMAND=1  # the fake models below run through the `command` backend, which a host must allow (`[matcher] command`)
 H="python3 $SHOALD/cli.py"; export SHOALD PYTHONPATH="$SHOALD"
 fail() { echo "SELFTEST FAIL: $*" >&2; exit 1; }
 check() { local pat=$1; shift; local out; out=$("$@" 2>&1 || true); grep -q -- "$pat" <<<"$out" || fail "expected '$pat' in: $* :: $(tail -c 600 <<<"$out")"; }

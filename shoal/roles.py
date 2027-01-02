@@ -200,6 +200,27 @@ class Role:
         return self.context or scope_to_context(self.scope)
 
 
+NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")  # a group id or a role slug: part of file, unit and lock names
+WORD_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+\[\]-]*")  # a value that becomes one argument of a command
+ROLE_WORDS = ("session", "model", "effort", "account", "server", "ecosystem")
+
+
+def check_names(d: dict) -> None:
+    """Raise ValueError when settings name a group or a role that cannot be part of a path, or give a role a value that a
+    command would read as an option. Settings come with every pull of the ledger, and a slug is written into paths as it is."""
+    sid = d.get("shoal") or ""
+    if sid and not NAME_RE.fullmatch(str(sid)):
+        raise ValueError(f"shoal id {str(sid)[:60]!r}: letters, digits, `.`, `_` and `-` only")
+    for r in d.get("roles") or []:
+        slug = r.get("slug") or ""
+        if slug and not NAME_RE.fullmatch(str(slug)):
+            raise ValueError(f"role slug {str(slug)[:60]!r}: letters, digits, `.`, `_` and `-` only")
+        for k in ROLE_WORDS:
+            v = str(r.get(k) or "")
+            if v and (not WORD_RE.fullmatch(v) or ".." in v.split("/")):
+                raise ValueError(f"role {slug}: {k} {v[:60]!r} is no plain word")
+
+
 def scope_to_context(scope: dict | None) -> dict:
     """Mechanical conversion of a legacy hard `scope` into a soft working context:
     repos become affinity weights, labels_any strong label weights, labels_none
@@ -351,6 +372,7 @@ class ShoalSpec:
 
     @staticmethod
     def from_dict(d: dict) -> "ShoalSpec":
+        check_names(d)
         gen = d.get("gen", "") or ""
         if "incarnation" in d:
             inc = int(d.get("incarnation") or 0)

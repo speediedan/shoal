@@ -703,15 +703,17 @@ def ntfy_url(channel: str) -> str:
 
 def post_ntfy(channel: str, title: str, text: str) -> None:
     """One ntfy publish (raises on failure; the caller reports it like a failed gh-issue post).
-    An access token, when the server needs one, comes from $SHOAL_NTFY_TOKEN, never the spec."""
+    An access token, when the server needs one, comes from $SHOAL_NTFY_TOKEN, never the spec, and goes only to a server the
+    host names (`[page] token_hosts`), over https: the channel itself is the spec's."""
+    import urllib.parse
     import urllib.request
     import config
     req = urllib.request.Request(ntfy_url(channel), data=text.encode(), method="POST")
     req.add_header("Title", title)
     req.add_header("Priority", "high")
     req.add_header("Tags", "warning")
-    token = config.env("NTFY_TOKEN")
-    if token:
+    token, at = config.env("NTFY_TOKEN"), urllib.parse.urlsplit(ntfy_url(channel))
+    if token and at.scheme == "https" and (at.hostname or "") in config.page_token_hosts():
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 - the URL is the spec's own
         resp.read()

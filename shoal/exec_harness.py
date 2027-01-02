@@ -93,7 +93,9 @@ def state_root(env_name: str, prefix: str) -> str:
 
 
 def sdir(root: str, session: str, create: bool = False) -> str:
-    d = os.path.join(root, session)
+    # always a folder right below `root`: the id comes from the group's settings, and a reset deletes this folder whole
+    name = session.replace("/", "_")
+    d = os.path.join(root, "_none" if name in ("", ".", "..") else name)
     if create:
         os.makedirs(d, exist_ok=True)
     return d

@@ -317,6 +317,28 @@ def prune_standalone() -> bool:
     return str(v).strip().lower() not in ("0", "false", "no", "off")
 
 
+def matcher_command() -> bool:
+    """Whether the matcher's `command` backend may run here: `[matcher] command = true`, or SHOAL_MATCHER_COMMAND=1. Off when
+    neither says so: the command comes with the group's settings, which whoever can push to the ledger can change."""
+    v = file_values().get("matcher") or {}
+    return bool(env("MATCHER_COMMAND")) or (isinstance(v, dict) and v.get("command") is True)
+
+
+def matcher_urls() -> list[str]:
+    """Where this host may send its matcher key: `[matcher] base_urls` (https only), whatever address the settings name."""
+    v = file_values().get("matcher") or {}
+    urls = v.get("base_urls") if isinstance(v, dict) else None
+    return [str(u).rstrip("/") + "/" for u in urls if str(u).startswith("https://")] if isinstance(urls, list) \
+        else ["https://opencode.ai/"]
+
+
+def page_token_hosts() -> list[str]:
+    """The ntfy servers this host sends its $SHOAL_NTFY_TOKEN to: `[page] token_hosts`. A page to another one goes without."""
+    v = file_values().get("page") or {}
+    hosts = v.get("token_hosts") if isinstance(v, dict) else None
+    return [str(h).lower() for h in hosts] if isinstance(hosts, list) else ["ntfy.sh"]
+
+
 def operator_seats() -> list[str]:
     """`[offline] operator_seats` in the host config: the saved standalone seats that act for the maintainer while
     they are offline, each `<label>` (a seat on this host) or `<label>@<host>`. `offline on` without `--proxy` records
