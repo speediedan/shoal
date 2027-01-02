@@ -41,6 +41,7 @@ Subcommands:
                 task kind, `value` cost and clean share over every group, `cost`
                 one local role's spend in a UTC window (read-only).
   spec absolutize-docs   rewrite relative role docs to absolute paths under --base.
+  commons       signed records shared between teams that stay apart (commons.py, docs/commons.md).
   spec sources           list, add or remove the boards a live shoal draws on (a GitHub project, a label).
   ledger verbs  offer | withdraw | claim | release | done | msg | show | fill |
                 sync | ledger-init | ledger-lint | ledger-watch | ledger-history
@@ -101,6 +102,7 @@ import park as _park  # noqa: E402
 import move_role as _move_role  # noqa: E402
 import grants as _grants  # noqa: E402
 import ledger_history as _ledger_history  # noqa: E402
+import commons as _commons  # noqa: E402
 import capability as _capability  # noqa: E402
 import startdoc as _startdoc  # noqa: E402
 import tidy as _tidy  # noqa: E402
@@ -1704,6 +1706,7 @@ def main(argv: list[str] | None = None) -> int:
     _move_role.add_parser(sub)
     _grants.add_parsers(sub)
     _ledger_history.add_parser(sub)
+    _commons.add_parser(sub)
     _capability.add_parsers(sub)
     _startdoc.add_parser(sub)
     _doctrim.add_parser(sub)

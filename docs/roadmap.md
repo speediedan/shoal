@@ -47,6 +47,8 @@ without connecting to every host.
 
 ## 2. Several users collaborating in one shoal (aspirational)
 
+Teams that stay apart and only share what they learn need none of this: [`commons.md`](commons.md).
+
 If the multi-host pattern proves itself, a natural widening is collaboration across users. Another
 person could join a shoal and contribute sessions to a shared body of work, possibly without the owner
 granting them push access to the owner's ledger. That is a substantial protocol and system refactor.
