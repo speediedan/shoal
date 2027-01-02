@@ -411,10 +411,11 @@ class ShoalSpec:
         os.replace(tmp, path)
 
     @staticmethod
-    def read(path: str) -> tuple[dict, "ShoalSpec"]:
+    def read(path: str, strict: bool = False) -> tuple[dict, "ShoalSpec"]:
         """(the settings as written, as a spec). Settings in the ledger clone that a push left unreadable, or removed, are
         read from the last commit in which they were readable, with a warning: one bad push stopped every command of the
-        group. The next save on any host writes a readable file again."""
+        group. The next save on any host writes a readable file again. `strict`: raise instead, for a verb that acts for the
+        maintainer on what the settings say now."""
         # `save` replaces the file in one step, but a sync of the ledger clone (git) writes it in place, so a reader can
         # meet it empty or half written: read it again for a second before calling it broken
         try:
@@ -430,7 +431,7 @@ class ShoalSpec:
                     time.sleep(SPEC_READ_WAIT_S)
             return raw, ShoalSpec.from_dict(raw)
         except (FileNotFoundError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-            got = _last_readable(path)
+            got = None if strict else _last_readable(path)
             if got is None:
                 raise
             sha, raw, spec = got
@@ -441,8 +442,8 @@ class ShoalSpec:
             return raw, spec
 
     @staticmethod
-    def load(path: str) -> "ShoalSpec":
-        raw, spec = ShoalSpec.read(path)
+    def load(path: str, strict: bool = False) -> "ShoalSpec":
+        raw, spec = ShoalSpec.read(path, strict)
         # what this process loaded, so a save can apply only ITS changes onto a copy another host
         # pushed meanwhile (cli.persist_spec): a whole-file save lost the other host's edits
         spec.base = json.loads(json.dumps(raw))

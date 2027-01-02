@@ -67,7 +67,8 @@ ladders.
   the operator seat once: which writers lost how many lines, by which commit, or which settings changed. Neither a
   merge, a NUL byte nor git attributes hide it. A removed file with an unsent line is kept whole and sent again
   (`ledger._keep_own_files_locked`), and unreadable settings are read from the last commit in which they read
-  (`roles.ShoalSpec.read`), until the next save writes them anew. Over 66,104 ledger commits one had taken lines out, a
+  (`roles.ShoalSpec.read`), until the next save writes them anew; `offline` alone still refuses them, and its exit code
+  says so. Over 66,104 ledger commits one had taken lines out, a
   planned migration, so this is no source of noise.
 - **Not covered:** nothing is undone, and the name on a commit is whatever its author wrote there. Settings saved on
   another host of the same maintainer are reported too, since nothing here can tell that host from a stranger.
