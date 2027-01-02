@@ -24,7 +24,8 @@ It is not a way into a shoal. A shoal's ledger trusts everybody who can push to 
 # once: an empty public repository, cloned; a daily key; a recovery key that you then take off this machine
 ssh-keygen -t ed25519 -f ~/.ssh/commons && ssh-keygen -t ed25519 -f ~/.ssh/commons-recovery
 shoal commons join --team north --dir ~/commons-north --key ~/.ssh/commons --recovery-key ~/.ssh/commons-recovery \
-    --contact https://example.org/north --licence "<your choice>" --push
+    --contact https://example.org/north --licence "<your choice>" \
+    --private-words ~/private-words.txt --push      # one a line: see below; `none` when there are none
 
 shoal commons publish finding --body finding.json          # shows it, and the digits that approve exactly this text
 shoal commons publish finding --body finding.json --approve <digits> --push
@@ -38,11 +39,18 @@ shoal commons read --fixed    # for an agent that may act: no word of anybody el
 **Publishing can not be undone.** A withdrawal marks a record; the text stays in the file and in everybody's copy. So two
 things stand before it:
 
-- **Words that should not leave.** A body with a path, a private host or address, a mail address, something like a key, this
+- **Words that should not leave.** `join` asks for a file of them: projects, people, machines, private repositories, and the short
+  names you use among yourselves, which tell others nothing but that you have them. A body with a path, a private host or address, a mail address, something like a key, this
   machine's or user's name, or a word of your own list is refused (`private` and `private_files` in
-  `~/.local/share/commons/settings.json`: project names, roles, people). This finds slips. It does not find everything.
+  `~/.local/share/commons/settings.json`). This finds slips. It does not find everything: a person reads each text.
 - **A person.** The digits show that the text is the one that was read, but an agent could type them too. So the signing key
   must take a passphrase, or a touch on a token, and stay out of `ssh-agent`. `"unattended": true` waives this.
+
+**A push takes only the records along.** The commits are made in your team's name (`<team>@users.noreply.invalid`) and in UTC,
+with none of your git settings, hooks or signatures, so no person's name, address or time zone goes out with them. `--push`, or
+`shoal commons push` later, looks at every commit the repository does not have yet and refuses when one was not made by this
+tool or holds another file; push such a commit yourself if everybody may see it. The account you push with is still visible to
+the service that hosts the repository, and often to everybody.
 
 A finding as a file:
 

@@ -56,7 +56,7 @@ class Team:
         self.url, self.path = f"file://{self.bare}", f"{self.dir}/{C.FILE}"
         self.set(unattended=True)  # the keys here have no passphrase
         self.run("join", "--team", name, "--dir", self.dir, "--key", key(name), "--recovery-key", key(name + "-rec"),
-                 "--contact", "https://example.invalid/t", "--licence", "test", "--push")
+                 "--contact", "https://example.invalid/t", "--licence", "test", "--private-words", "none", "--push")
         self.id = C.digest(self.lines()[0])
 
     def set(self, **kw):
@@ -288,11 +288,132 @@ class Gate(Base):
         os.remove(f"{n.home}/own.json")
         os.remove(n.path)
         said = n.run("join", "--team", "north", "--dir", n.dir, "--key", key("north"), "--recovery-key", key("north-rec"), "--contact",
-                     "https://box.internal/x", "--licence", "x", expect=2)
+                     "https://box.internal/x", "--licence", "x", "--private-words", "none", expect=2)
         self.assertIn("private host", said)
         said = n.run("join", "--team", "north", "--dir", n.dir, "--key", key("north"), "--recovery-key", key("north"), "--contact",
-                     "https://example.invalid/x", "--licence", "x", expect=2)
+                     "https://example.invalid/x", "--licence", "x", "--private-words", "none", expect=2)
         self.assertIn("another key than the daily one", said)
+
+    def test_join_asks_for_the_private_words(self):
+        n, words = self.north, f"{self.top}/words"
+        os.remove(f"{n.home}/own.json")
+        os.remove(n.path)
+        join = ("join", "--team", "north", "--dir", n.dir, "--key", key("north"), "--recovery-key", key("north-rec"), "--contact",
+                "https://example.invalid/blue-heron", "--licence", "x")
+        self.assertIn("which words must never leave", n.run(*join, expect=2))
+        self.assertIn("cannot read the private words", n.run(*join, "--private-words", words, expect=2))
+        with open(words, "w") as fh:
+            fh.write("blue-heron\n")
+        self.assertIn("private word 'blue-heron'", n.run(*join, "--private-words", words, expect=2))
+        self.assertFalse(os.path.exists(n.path))
+        join = [x.replace("blue-heron", "t") for x in join]
+        n.run(*join)  # the list is known by now
+        self.assertIn("private word 'blue-heron'", n.publish(expect=2, method="by blue-heron"))
+
+    def test_a_person_is_told_what_the_check_is_worth(self):
+        p = f"{self.top}/b.json"
+        with open(p, "w") as fh:
+            json.dump(FINDING, fh)
+        self.assertIn("finds slips only", self.north.run("publish", "finding", "--body", p, expect=3))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            C.main(["publish", "--help"])
+        self.assertIn("finds slips only", " ".join(out.getvalue().split()))
+
+    def test_a_commit_names_the_team_and_nobody(self):
+        n, mark = self.north, f"{self.top}/ran"
+        user = f"{self.top}/user"
+        os.mkdir(user)
+        with open(f"{user}/.gitconfig", "w") as fh:
+            fh.write("[user]\n name = Real Person\n email = real.person@example.org\n signingKey = x\n[commit]\n gpgSign = true\n"
+                     f"[push]\n gpgSign = if-asked\n[core]\n attributesFile = {self.top}/attr\n[filter \"loud\"]\n clean = tr a-z A-Z\n")
+        with open(f"{self.top}/attr", "w") as fh:
+            fh.write("*.jsonl filter=loud\n")
+        for hook in ("prepare-commit-msg", "commit-msg", "post-commit", "pre-push"):
+            with open(f"{n.dir}/.git/hooks/{hook}", "w") as fh:
+                fh.write(f'#!/bin/sh\ntouch {mark}\n[ -z "$1" ] || echo "By: Real Person" >> "$1"\n')
+            os.chmod(f"{n.dir}/.git/hooks/{hook}", 0o755)
+        git(n.dir, "config", "user.name", "Real Person")
+        git(n.dir, "config", "commit.gpgSign", "true")
+        more = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "filter.low.clean", "GIT_CONFIG_VALUE_0": "tr A-Z a-z",
+                "GIT_CONFIG_KEY_1": "core.attributesFile", "GIT_CONFIG_VALUE_1": f"{self.top}/attr2"}
+        with open(f"{self.top}/attr2", "w") as fh:
+            fh.write("*.md filter=low\n")
+        with patch.dict(os.environ, more, HOME=user, TZ="Asia/Tokyo", GIT_AUTHOR_NAME="Real Person", GIT_COMMITTER_EMAIL="real.person@example.org"):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            n.publish()
+            for k in more:
+                del os.environ[k]
+            n.run("keys", "--key", key("north2"), "--recovery-key", key("north-rec"), "--push")
+        commits = git(n.bare, "rev-list", "--reverse", "--all").split()
+        recs = [json.loads(ln) for ln in n.lines()]
+        self.assertEqual(len(commits), len(recs))
+        for sha, rec, what in zip(commits, recs, ("first record", "finding 2", "keys")):
+            at = int(C.parse_time(rec["at"]).timestamp())
+            raw = [ln for ln in subprocess.run(["git", "-C", n.bare, "cat-file", "commit", sha], capture_output=True, text=True).stdout.split("\n")
+                   if not ln.startswith(("tree ", "parent "))]
+            me = f"north <north@users.noreply.invalid> {at} +0000"
+            self.assertEqual(raw, [f"author {me}", f"committer {me}", "", f"north: {what}", ""])
+        self.assertFalse(os.path.exists(mark))
+        self.assertEqual(git(n.bare, "cat-file", "blob", "main~1:FINDINGS.md").splitlines()[0], "# Findings of north")
+        with open(n.path) as fh:
+            self.assertEqual(git(n.bare, "cat-file", "blob", f"main:{C.FILE}"), fh.read())
+
+    def test_inside_a_hook_of_another_repository(self):
+        n, other = self.north, f"{self.top}/other"
+        subprocess.run(["git", "init", "-q", other], check=True)
+        with patch.dict(os.environ, GIT_DIR=f"{other}/.git", GIT_INDEX_FILE=f"{other}/.git/index", GIT_WORK_TREE=other):
+            n.publish()
+        self.assertEqual(git(n.bare, "rev-list", "--count", "main").strip(), "2")
+        self.assertEqual(git(other, "for-each-ref"), "")
+
+    def test_a_push_takes_nothing_else_along(self):
+        n = self.north
+        tip = lambda: git(n.bare, "rev-parse", "main").strip()  # noqa: E731
+        with open(f"{n.dir}/notes.txt", "w") as fh:
+            fh.write("ours\n")
+        git(n.dir, "branch", "drafts")
+        git(n.dir, "tag", "-a", "-m", "x", "mine")
+        git(n.dir, "config", "remote.origin.push", "+refs/*:refs/*")
+        git(n.dir, "config", "push.followTags", "true")
+        n.publish()
+        self.assertEqual(git(n.bare, "for-each-ref", "--format=%(refname)").split(), ["refs/heads/main"])
+        was, had = tip(), len(n.lines())
+        git(n.dir, "add", "notes.txt")
+        git(n.dir, "commit", "-q", "-m", "north: finding 3")
+        by_hand = git(n.dir, "rev-parse", "HEAD")[:12]
+        n.publish(expect=2)
+        self.assertIn(f"would also send commit {by_hand}, which was not made by this tool", n.run("push", expect=2))
+        self.assertEqual((tip(), len(n.lines())), (was, had))  # refused before a record was written
+        me = ("-c", "user.name=north", "-c", "user.email=north@users.noreply.invalid")
+        with patch.dict(os.environ, GIT_AUTHOR_DATE="2027-01-01T00:00:00Z", GIT_COMMITTER_DATE="2027-01-01T00:00:00Z"):
+            git(n.dir, *me, "commit", "-q", "--amend", "--reset-author", "-m", "north: finding 3")
+        self.assertIn("which has 'notes.txt'", n.run("push", expect=2))
+        git(n.dir, "reset", "-q", "--soft", "HEAD~1")  # still staged: a record takes only its own two files
+        n.publish()
+        self.assertEqual(git(n.bare, "ls-tree", "--name-only", "main").split(), ["FINDINGS.md", C.FILE])
+        # somebody else's commit there, another branch than the readers', two places to push to
+        was = tip()
+        git(n.bare, "update-ref", "refs/heads/main", git(n.bare, "commit-tree", "-p", was, "-m", "x", f"{was}^{{tree}}").strip())
+        self.assertIn("commits this clone has not", n.run("push", expect=2))
+        git(n.bare, "update-ref", "refs/heads/main", was)
+        git(n.dir, "checkout", "-q", "drafts")
+        self.assertIn("readers take 'main'", n.run("push", expect=2))
+        git(n.dir, "checkout", "-q", "main")
+        git(n.dir, "remote", "set-url", "--add", "--push", "origin", n.bare)
+        git(n.dir, "remote", "set-url", "--add", "--push", "origin", f"{self.top}/elsewhere")
+        self.assertIn("2 addresses", n.run("push", expect=2))
+
+    def test_a_record_kept_back_is_sent_later(self):
+        n, p = self.north, f"{self.top}/b.json"
+        with open(p, "w") as fh:
+            json.dump(FINDING, fh)
+        token = n.run("publish", "finding", "--body", p, expect=3).rsplit("--approve ", 1)[1].split()[0]
+        self.assertIn("`push` sends it", n.run("publish", "finding", "--body", p, "--approve", token))
+        self.assertEqual(git(n.bare, "rev-list", "--count", "main").strip(), "1")
+        self.assertIn("sent: 2 record(s)", n.run("push"))
+        self.assertEqual(git(n.bare, "rev-list", "--count", "main").strip(), "2")
 
 
 class Hostile(Base):

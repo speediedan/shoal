@@ -573,6 +573,8 @@ def fixed(row: dict) -> dict:
 
 # ---- the gate outwards -------------------------------------------------------
 
+SLIPS = "the check for paths, hosts, keys and your private words finds slips only."
+
 LEAKS = (
     ("a path of a machine", re.compile(r"(?:^|[\s\"'(=:`])(?:/(?:home|users|mnt|root|tmp|var|etc|opt|srv|data|media|scratch|private|workspace)/|~/|[a-z]:\\)", re.I)),
     ("the name of a private host", re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|lan|internal|intranet|corp|home|ts\.net)\b|\blocalhost\b", re.I)),
@@ -702,23 +704,100 @@ def table(ch: Chain) -> str:
     return "\n".join(out) + "\n"
 
 
+ELSEWHERE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX")
+
+
+def _own_git(d: dict, *argv: str, env: dict | None = None, timeout: float = 60) -> str:
+    """git in the team's own clone, with this user's settings (a push needs their credentials). Inside a git hook the environment
+    names another repository, which would win over `-C`."""
+    env = {k: v for k, v in (os.environ if env is None else env).items() if k not in ELSEWHERE}
+    try:
+        r = subprocess.run(["git", "-C", d["dir"], *argv], capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"git {argv[0]}: no end after {timeout:.0f} s") from None
+    if r.returncode != 0:
+        raise Refused(f"git {argv[0]}: {(r.stderr or r.stdout).strip()[-200:]}")
+    return r.stdout
+
+
+def who(team: str) -> str:
+    return f"{team} <{team}@users.noreply.invalid>"  # a public commit names the team, and nobody's name, address or time zone
+
+
+def not_ours(d: dict, team: str, sha: str) -> str:
+    """Why a commit is none that this tool made, "" when it is one: it holds nothing but the two files and the team's name."""
+    raw = _own_git(d, "cat-file", "commit", sha)
+    me = re.escape(who(team))
+    if not re.fullmatch(r"tree [0-9a-f]+\n(parent [0-9a-f]+\n)?" rf"author {me} [0-9]+ \+0000\ncommitter {me} [0-9]+ \+0000\n\n"
+                        rf"{re.escape(team)}: (first record|keys|({'|'.join(CONTENT)}) [0-9]+)\n", raw):
+        return "was not made by this tool"
+    files = _own_git(d, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames", sha).split("\0")
+    other = [f for f in files if f and f not in (FILE, "FINDINGS.md")]
+    return f"has {other[0]!r}" if other else ""
+
+
+def outward(d: dict, team: str) -> tuple[str, str]:
+    """(address, branch) a push goes to, after a look at all it would send. A push sends every commit the other side does not
+    have, so one made by hand in this clone would go out with the record, name and mail address included."""
+    urls = _own_git(d, "remote", "get-url", "--push", "--all", "origin").split()
+    if len(urls) != 1:
+        raise Refused(f"`origin` has {len(urls)} addresses to push to; one, please")
+    branch = _own_git(d, "symbolic-ref", "--short", "HEAD").strip()
+    there, theirs = {}, ""
+    for ln in _own_git(d, "ls-remote", "--symref", "--", urls[0], "HEAD", f"refs/heads/{branch}").splitlines():
+        what, _, name = ln.partition("\t")
+        if what.startswith("ref: refs/heads/") and name == "HEAD":
+            theirs = what[len("ref: refs/heads/"):]
+        else:
+            there[name] = what
+    if "HEAD" in there and theirs and theirs != branch:
+        raise Refused(f"this clone is on {branch!r}, and readers take {theirs!r}, the default branch there")
+    tip = there.get(f"refs/heads/{branch}", "")
+    if tip:
+        try:
+            _own_git(d, "merge-base", "--is-ancestor", tip, "HEAD")
+        except Refused:
+            raise Refused(f"the repository has commits this clone has not ({tip[:12]}); look at them, and pull") from None
+    here = _own_git(d, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}").split()
+    for sha in _own_git(d, "rev-list", *here, *([f"^{tip}"] if tip else [])).split() if here else []:
+        why = not_ours(d, team, sha)
+        if why:
+            raise Refused(f"a push would also send commit {sha[:12]}, which {why}. If everybody may see it, push it yourself first; "
+                          "else take it out")
+    return urls[0], branch
+
+
+def send(d: dict, team: str) -> None:
+    url, branch = outward(d, team)
+    head = _own_git(d, "rev-parse", "HEAD").strip()
+    _own_git(d, "-c", "push.pushOption=", "push", "--quiet", "--no-verify", "--no-follow-tags", "--no-signed", "--recurse-submodules=no",
+             "--", url, f"{head}:refs/heads/{branch}", timeout=FETCH_S)
+
+
 def write_own(d: dict, ch: Chain, line: bytes, what: str, push: bool) -> None:
     path = os.path.join(d["dir"], FILE)
     for name in (FILE, "FINDINGS.md"):
         if os.path.islink(os.path.join(d["dir"], name)):
             raise Refused(f"{name} is a link in your repository")
+    if push:
+        outward(d, ch.name)  # before anything is written
     with open(path, "ab") as fh:
         fh.write(line + b"\n")
     save(os.path.join(d["dir"], "FINDINGS.md"), table(ch).encode("utf-8"))
-    run = lambda *a: subprocess.run(["git", "-C", d["dir"], *a], capture_output=True, text=True)  # noqa: E731
-    run("add", "--", FILE, "FINDINGS.md")
-    r = run("commit", "-q", "-m", what, "--", FILE, "FINDINGS.md")
-    if r.returncode != 0:
-        raise Refused(f"the record is in {path} but git did not commit it: {(r.stderr or r.stdout).strip()[:200]}")
+    at, me = ch.records[-1]["at"], f"{ch.name}@users.noreply.invalid"
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",  # no filter, template or name of this user
+           **{f"GIT_{x}_{k}": v for x in ("AUTHOR", "COMMITTER") for k, v in (("NAME", ch.name), ("EMAIL", me), ("DATE", at))}}
+    try:
+        _own_git(d, "add", "--", FILE, "FINDINGS.md", env=env)
+        _own_git(d, "-c", f"core.hooksPath={os.devnull}", "-c", "i18n.commitEncoding=UTF-8", "commit", "-q", "--no-verify", "--no-gpg-sign",
+                 "--no-signoff", "--cleanup=verbatim", "-m", what + "\n", "--", FILE, "FINDINGS.md", env=env)
+    except Refused as exc:
+        raise Refused(f"the record is in {path} but not committed: {exc}") from None
     if push:
-        r = run("push", "-q")
-        if r.returncode != 0:
-            raise Refused(f"the record is committed but not pushed: {r.stderr.strip()[:200]}")
+        try:
+            send(d, ch.name)
+        except Refused as exc:
+            raise Refused(f"the record is committed but not sent (`push` tries again): {exc}") from None
 
 
 # ---- commands ----------------------------------------------------------------
@@ -731,6 +810,14 @@ def cmd_join(a) -> int:
         raise Refused(f"{d} is no git repository: make an empty public one that only your team can write, and clone it")
     if os.path.exists(os.path.join(d, FILE)):
         raise Refused(f"{d} has a {FILE} already")
+    if a.private_words != ["none"]:
+        st = settings()
+        files = [os.path.abspath(os.path.expanduser(f)) for f in a.private_words or []]
+        if not files and not st.get("private_files") and not st.get("private"):
+            raise Refused("which words must never leave here (projects, people, machines, private repositories, your own short names for "
+                          "things)? --private-words <file>, one a line, or --private-words none")
+        if files:
+            save_json("settings.json", {**st, "private_files": sorted({*(st.get("private_files") or []), *files})})
     body = {"name": a.team, "contact": a.contact, "licence": a.licence, "keys": [public_key(k) for k in a.key],
             "recovery": [public_key(k) for k in a.recovery_key]}
     if set(body["keys"]) & set(body["recovery"]):
@@ -775,11 +862,20 @@ def cmd_publish(a) -> int:
         if a.approve != token:
             print(json.dumps(body, indent=2, ensure_ascii=False))
             print(f"\nNot published{' (--approve names another text, or the file has grown since)' if a.approve else ''}. Everybody can read and "
-                  f"keep what is published; a withdrawal does not take it back.\nTo publish exactly this: --approve {token}")
+                  f"keep what is published; a withdrawal does not take it back.\nRead every word yourself: {SLIPS}\nTo publish exactly this: --approve {token}")
             return 3
         line = make(ch, a.kind, body, d["key"])
         write_own(d, ch, line, f"{ch.name}: {a.kind} {len(ch.records)}", a.push)
-    print(f"published {ref_of(ch.records[-1])}" + ("" if a.push else " in your repository; `git push` sends it"))
+    print(f"published {ref_of(ch.records[-1])}" + ("" if a.push else " in your clone; `push` sends it"))
+    return 0
+
+
+def cmd_push(a) -> int:
+    d = own()
+    with locked():
+        ch = own_chain(d)
+        send(d, ch.name)
+    print(f"sent: {len(ch.records)} record(s), the last {ch.head[:12]}")
     return 0
 
 
@@ -989,14 +1085,19 @@ def add_commands(sub) -> None:
     p.add_argument("--recovery-key", action="append", required=True, help="a key kept away from the machines your agents use; it alone changes keys. Repeatable")
     p.add_argument("--contact", required=True, help="an https address where a person of your team is reached")
     p.add_argument("--licence", required=True, help="the licence of everything you publish here")
+    p.add_argument("--private-words", action="append", metavar="FILE|none", help="a file of words that never leave here, one a line "
+                   "(projects, people, machines, private repositories, your own short names), or `none`. Repeatable")
     p.add_argument("--push", action="store_true")
     p.set_defaults(commons=cmd_join)
-    p = sub.add_parser("publish", help="sign and add one record; shows it first and asks for --approve")
+    p = sub.add_parser("publish", help="sign and add one record; shows it first and asks for --approve. A person reads each text: " + SLIPS,
+                       description="Sign and add one record. It is shown first, and a person reads every word of it: " + SLIPS)
     p.add_argument("kind", choices=CONTENT)
     p.add_argument("--body", required=True, help="a JSON file with the fields of this kind, or - for stdin")
     p.add_argument("--approve", default="", help="the digits the first run printed: a person has read exactly this text")
     p.add_argument("--push", action="store_true")
     p.set_defaults(commons=cmd_publish)
+    p = sub.add_parser("push", help="send the records that are not out yet, and refuse when anything else would go with them")
+    p.set_defaults(commons=cmd_push)
     p = sub.add_parser("keys", help="name the keys that hold from now on (signed with a recovery key)")
     p.add_argument("--key", action="append", required=True)
     p.add_argument("--recovery-key", required=True, help="a recovery key that holds now")
