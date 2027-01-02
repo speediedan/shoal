@@ -1411,7 +1411,7 @@ def cmd_tail(a) -> int:
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))  # the overview's `l` runs this as a child: Ctrl-C only goes back
     from roles import ShoalSpec
     files: dict[str, tuple[str, int]] = {}
-    from ledger import Ledger
+    from ledger import Ledger, parse_line
     for p in ui_status.discover_all(a.ledger_root, a.ids or None):
         spec = ShoalSpec.load(p)
         ldir = Ledger(spec.sid, root=spec.ledger_dir or None, sync=False).ldir
@@ -1427,15 +1427,15 @@ def cmd_tail(a) -> int:
                 size = os.path.getsize(f)
                 if size <= off:
                     continue
-                with open(f) as fh:
+                with open(f, "rb") as fh:
                     fh.seek(off)
                     chunk = fh.read()
-                files[f] = (sid, off + len(chunk.encode()))
-                for line in chunk.splitlines():
-                    try:
-                        new.append((sid, json.loads(line)))
-                    except ValueError:
-                        continue
+                files[f] = (sid, off + len(chunk))
+                writer = os.path.basename(f)[:-6]
+                for line in chunk.split(b"\n"):
+                    e, _ = parse_line(line, writer)
+                    if e is not None and Ledger.file_name(e["by"]) == writer:
+                        new.append((sid, e))
             except OSError:
                 continue
         for sid, e in sorted(new, key=lambda x: x[1].get("ts", "")):

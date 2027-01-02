@@ -1657,7 +1657,7 @@ def quiet_snapshot(ids: list[str] | None = None) -> dict:
             key = f"{spec.sid}/{r.slug}"
             lines = 0
             try:
-                lines = sum(1 for _ in open(led.writer_path(r.slug)))
+                lines = sum(1 for _ in open(led.writer_path(r.slug), "rb"))
             except OSError:
                 pass
             ev = {"harness": r.ecosystem, "ledger_lines": lines, "session": session_state(r, rows, False)}

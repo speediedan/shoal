@@ -40,6 +40,11 @@ anyone may msg anyone. Claims: the claim that LANDED on the remote first
 wins — `claim()` checks before and after its push and a loser records
 `release kind=lost-race` itself.
 
+Shape (also checked at read time): a push can put any bytes into a ledger file, so `parse_line` gives an
+event only for a line whose fields have the types the readers use (FIELD_TYPES); any other line is left out
+and listed (`malformed`, lint E5), since one of them used to end every reader of the group. Links in the
+repository are not checked out as links, and a ledger file that is one is neither read nor written.
+
 Concurrency: one local clone per host, shared by every session on it; all
 mutating git operations run under an flock so two sessions on one host
 cannot interleave a rebase. Offline: an append that cannot push stays
@@ -50,6 +55,7 @@ from __future__ import annotations
 
 import datetime
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -90,6 +96,92 @@ DEFAULT_PRIO = 50
 
 class LedgerError(RuntimeError):
     pass
+
+
+# The type of each field the readers use. Measured 2027-01-02 over 92,197 events of live ledgers: no field had a second
+# one. A field that is not named here is taken as it is; one added to the readers belongs here too
+# (tests/test_ledger_shape.py gives every field a wrong type and runs the readers).
+STR_FIELDS = ("ts", "by", "type", "id", "item", "verb", "base", "to", "text", "kind", "re", "src", "note", "reason", "retry",
+              "cls", "suggest", "url", "sha", "state", "sub", "holder", "target", "blocked_on", "blocked", "rescan_utc",
+              "monitor", "session", "host", "tag", "active", "status", "posture", "event", "mode", "level", "until", "since",
+              "role", "scope", "grant", "while", "sig", "from", "to_shoal", "from_shoal", "fill", "req", "owner", "server",
+              "instance", "gen", "model", "effort", "task", "result", "subject", "evidence", "target_key", "set_by")
+FIELD_TYPES = {**dict.fromkeys(STR_FIELDS, str), "prio": int, "version": int, "ack": bool, "wake": bool, "now": bool,
+               "part": bool, "next": list, "asks": list, "asks_held": list, "proxy": list, "dropped": list, "order": list,
+               "features": list, "next_blocked": dict, "next_blocked_meta": dict, "spend": dict, "servers": dict,
+               "lifecycle_checkpoint": dict, "handover_deferral": dict}
+MEMBER_TYPES = {"next": str, "asks": str, "order": str, "features": str, "next_blocked": str, "next_blocked_meta": dict,
+                "asks_held": dict, "dropped": dict, "proxy": dict, "servers": dict}  # of each entry of a list or a dict
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z")
+LINE_MAX = 1_000_000  # bytes; the longest line measured had 85,762
+# what a terminal would obey (an escape sequence in a message), and half a surrogate pair, which no reader can print
+CONTROL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+CONTROL_BYTES = re.compile(rb"\\(?:u00[01789]|u[dD][89a-fA-F]|[bf])|[\x7f\xc2]")  # where a line may hold one (raw: only these parse)
+
+
+def _plain(v):
+    """`v` with every control character in its strings replaced, at any depth."""
+    if isinstance(v, str):
+        return CONTROL_RE.sub("\ufffd", v)
+    if isinstance(v, list):
+        return [_plain(x) for x in v]
+    if isinstance(v, dict):
+        return {_plain(k): _plain(x) for k, x in v.items()}
+    return v
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_day(day: str) -> bool:
+    try:
+        datetime.date.fromisoformat(day)
+        return True
+    except ValueError:
+        return False
+
+
+def parse_line(raw: bytes, writer: str) -> tuple[dict | None, str]:
+    """(event, "") for one line of `writer`'s file, or (None, why) for a line no reader may use; (None, "") when empty."""
+    raw = raw.strip()
+    if not raw:
+        return None, ""
+    if len(raw) > LINE_MAX:
+        return None, f"{len(raw)} bytes in one line"
+    try:
+        e = json.loads(raw.decode("utf-8"))
+        if (b"\\" in raw or b"\xc2" in raw or b"\x7f" in raw) and CONTROL_BYTES.search(raw):  # three quick looks first
+            e = _plain(e)
+    except (ValueError, RecursionError):
+        return None, "no JSON"
+    if not isinstance(e, dict):
+        return None, "no JSON object"
+    e.setdefault("by", writer)
+    for k in ("ts", "type", "id"):
+        if not e.get(k):
+            return None, f"no `{k}`"
+    for k, v in e.items():
+        want = FIELD_TYPES.get(k)
+        if want is None:
+            continue
+        if type(v) is not want:
+            return None, f"`{k[:40]}` is a {type(v).__name__}"
+        if want is list or want is dict:
+            each = MEMBER_TYPES.get(k)
+            if each is not None and any(type(x) is not each for x in (v.values() if want is dict else v)):
+                return None, f"an entry of `{k}` has another type"
+    if not TS_RE.fullmatch(e["ts"]) or not _is_day(e["ts"][:10]):
+        return None, "`ts` is no time"
+    return e, ""
+
+
+def is_link(path: str, root: str) -> bool:
+    """Whether `path`, or a folder between it and the clone's `root`, is a symbolic link: what it names can be outside."""
+    root = os.path.abspath(root)
+    path = os.path.abspath(path)
+    while len(path) > len(root):
+        if os.path.islink(path):
+            return True
+        path = os.path.dirname(path)
+    return False
 
 
 def utcnow() -> datetime.datetime:
@@ -217,6 +309,9 @@ def ensure_gitignore(root: str) -> list[str]:
 
 
 UNION_RULE = "shoals/*/ledger/*.jsonl merge=union"
+# in the clone's own attributes only, which win over the repository's: a pushed `.gitattributes` cannot have git rewrite
+# these files on the way in (another encoding or line end, a filter), which would make every line unreadable
+PLAIN_RULE = "shoals/** !text !eol !ident !filter !working-tree-encoding"
 
 
 def _ensure_attributes_locked(root: str) -> list[str]:
@@ -235,13 +330,15 @@ def _ensure_attributes_locked(root: str) -> list[str]:
             text = open(path).read()
         except OSError:
             text = ""
-        if UNION_RULE in {ln.strip() for ln in text.splitlines()}:
+        have = {ln.strip() for ln in text.splitlines()}
+        add = [x for x in ((UNION_RULE,) if commit else (PLAIN_RULE, UNION_RULE)) if x not in have]
+        if not add:
             continue
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a") as fh:
             if text and not text.endswith("\n"):
                 fh.write("\n")
-            fh.write(UNION_RULE + "\n")
+            fh.write("".join(x + "\n" for x in add))
         done.append(path)
         if commit:
             git(root, "add", "--", ".gitattributes", check=False)
@@ -250,9 +347,23 @@ def _ensure_attributes_locked(root: str) -> list[str]:
     return done
 
 
+def _no_links_locked(root: str) -> None:
+    """Caller holds the clone's Lock. Git writes a link of the repository as a small text file here, never as a link: a
+    pushed link in a writer's place sent that role's next event into a file outside the ledger."""
+    path = os.path.join(root, ".git", "config")
+    try:
+        with open(path) as fh:
+            if re.search(r"^\s*symlinks\s*=\s*false\s*$", fh.read(), re.M):
+                return
+    except OSError:
+        return
+    git(root, "config", "core.symlinks", "false", check=False)
+
+
 def ensure_gitattributes(root: str) -> list[str]:
     """`_ensure_attributes_locked` under the clone's Lock; returns the files changed."""
     with Lock(root):
+        _no_links_locked(root)
         return _ensure_attributes_locked(root)
 
 
@@ -265,7 +376,7 @@ def ensure_clone(root: str = LEDGER_DIR, remote: str = DEFAULT_LEDGER_REPO,
         raise LedgerError(f"no ledger clone at {root} and no ledger repo to clone: pass --ledger-repo "
                           "or set `ledger_repo` in the host config (SHOAL_LEDGER_REPO)")
     os.makedirs(os.path.dirname(root), exist_ok=True)
-    r = subprocess.run(["git", "clone", "--quiet", remote, root], capture_output=True,
+    r = subprocess.run(["git", "clone", "--quiet", "-c", "core.symlinks=false", remote, root], capture_output=True,
                        text=True, timeout=120, env=GIT_ENV)
     if r.returncode != 0:
         raise LedgerError(f"clone {remote} -> {root} failed: {(r.stdout + r.stderr).strip()[-300:]}")
@@ -298,6 +409,7 @@ def sync_pull_locked(root: str, timeout: int = 60) -> bool:
         return False
     if r.returncode != 0:
         return False
+    _no_links_locked(root)
     _ensure_attributes_locked(root)  # cheap when present; an older clone gets the union rule here
     branch = git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     # --autostash: a multi-line write (`queue`: claim, state and queue appended, then ONE commit)
@@ -351,6 +463,7 @@ class Ledger:
         self.ldir = os.path.join(self.dir, "ledger")
         self._events: list[dict] | None = None
         self._misplaced: list[dict] = []
+        self._malformed: list[dict] = []
 
     # -- files
     @staticmethod
@@ -438,8 +551,7 @@ class Ledger:
         path = self.writer_path(by)
         line = json.dumps(ev, separators=(",", ":"), ensure_ascii=False)
         with Lock(self.root):
-            with open(path, "a") as fh:
-                fh.write(line + "\n")
+            self._write(path, line + "\n")
             if _commit:
                 rel = os.path.relpath(path, self.root)
                 git(self.root, "add", "--", rel)
@@ -450,6 +562,19 @@ class Ledger:
         if _commit and push:
             sync_push(self.root)
         return ev
+
+    def _write(self, path: str, text: str) -> None:
+        """Append to a writer's file, never through a link: one that a push put there would send the event into a file
+        outside the ledger. A file whose last line has no end gets one first, or both lines would be lost."""
+        if is_link(path, self.root):
+            raise LedgerError(f"{os.path.relpath(path, self.root)} is a link, or stands in a linked folder: nothing written. "
+                              "A push replaced it: look at `git log` of that path")
+        with open(path, "ab+") as fh:
+            if fh.tell():
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    text = "\n" + text
+            fh.write(text.encode("utf-8", "replace"))
 
     def commit_own(self, by: str, subject: str) -> None:
         """Commit lines appended with `_commit=False` to `by`'s file as ONE commit
@@ -476,30 +601,33 @@ class Ledger:
         maintainer's mail, end a peer's claim or overwrite its state. `misplaced` lists them."""
         if self._events is not None and not reload:
             return self._events
-        evs, misplaced = [], []
+        evs, misplaced, malformed = [], [], []
         if os.path.isdir(self.ldir):
             for fn in sorted(os.listdir(self.ldir)):
                 if not fn.endswith(".jsonl"):
                     continue
-                writer = fn[:-6]
-                with open(os.path.join(self.ldir, fn)) as fh:
+                writer, path = fn[:-6], os.path.join(self.ldir, fn)
+                if is_link(path, self.root) or not os.path.isfile(path):
+                    malformed.append({"file": writer, "line": 0, "why": "a link or no regular file: nothing in it is read"})
+                    continue
+                with open(path, "rb") as fh:
                     for n, line in enumerate(fh):
-                        line = line.strip()
-                        if not line:
+                        e, why = parse_line(line, writer)
+                        if e is None:
+                            if why:
+                                malformed.append({"file": writer, "line": n + 1, "why": why})
                             continue
-                        try:
-                            e = json.loads(line)
-                        except Exception:
-                            continue
-                        if not isinstance(e, dict) or "ts" not in e or "type" not in e:
-                            continue
-                        e.setdefault("by", writer)
                         e["_writer_file"] = writer
                         e["_n"] = n
-                        (evs if self.file_name(str(e["by"])) == writer else misplaced).append(e)
-        evs.sort(key=lambda e: (e["ts"], e.get("by", ""), e["_n"]))
-        self._events, self._misplaced = evs, misplaced
+                        (evs if self.file_name(e["by"]) == writer else misplaced).append(e)
+        evs.sort(key=lambda e: (e["ts"], e["by"], e["_n"]))
+        self._events, self._misplaced, self._malformed = evs, misplaced, malformed
         return evs
+
+    def malformed(self) -> list[dict]:
+        """The lines no reader may use: {file, line (from 1; 0 for the whole file), why}."""
+        self.events()
+        return self._malformed
 
     def misplaced(self) -> list[dict]:
         """The lines `events` leaves out: each stands in the file of another writer than the one it names."""
@@ -1397,7 +1525,7 @@ def render_all(view: View, spec, candidates_for=None, hb_ages: dict[str, float] 
     if view.contested:
         L.append("")
         L.append("CONTESTED claims: " + "; ".join(f"{k}: {', '.join(c['by'] for c in cs)}" for k, cs in view.contested.items()))
-    ignored = len(view.violations) + len(view.ledger.misplaced())
+    ignored = len(view.violations) + len(view.ledger.misplaced()) + len(view.ledger.malformed())
     if ignored:
         L.append("")
         L.append(f"permission violations ignored: {ignored} (see `shoal ledger-lint`)")
@@ -1439,6 +1567,8 @@ def lint(view: View) -> list[tuple[str, str]]:
         out.append(("E1", f"{e['ts']} {e.get('by')} {e.get('type')} {e.get('item') or e.get('to', '')}: {why}"))
     for key, cs in view.contested.items():
         out.append(("E2", f"contested claim on {key}: {', '.join(c['by'] for c in cs)} (loser must release kind=lost-race)"))
+    for m in view.ledger.malformed():
+        out.append(("E5", f"{m['file']}.jsonl line {m['line']}: {m['why']}: not read"))
     for e in view.ledger.misplaced():
         out.append(("E3", f"{e['ts']} {e.get('type')} by {e.get('by')} lives in {e.get('_writer_file')}.jsonl "
                           "(one writer per file): not read"))

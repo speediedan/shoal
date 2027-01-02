@@ -209,6 +209,7 @@ def beats(spec, now: float | None = None) -> dict[str, dict[str, float]]:
     """{host: {slug: M per day}} from the newest `host-beat` with spend of each host in the shoal's ledger, read from the
     tail of the system writer's file; beats older than the spend window are left out."""
     import layout
+    from ledger import parse_line
     now = time.time() if now is None else now
     path = os.path.join(layout.group_dir(spec.ledger_dir, spec.sid), "ledger", "shoal.jsonl")
     try:
@@ -222,9 +223,8 @@ def beats(spec, now: float | None = None) -> dict[str, dict[str, float]]:
     for ln in lines:
         if b'"host-beat"' not in ln or b'"spend"' not in ln:
             continue
-        try:
-            e = json.loads(ln)
-        except ValueError:
+        e, _ = parse_line(ln, "shoal")
+        if e is None:
             continue
         host, sp, ts = e.get("host"), e.get("spend"), str(e.get("ts") or "")
         t = _parse(ts)

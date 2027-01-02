@@ -37,6 +37,24 @@ ladders.
 - **Signature:** a nonzero violation count in `ledger-lint` and in the report's ledger-lint section.
   The violator sees no error at write time, only in `show` or `ledger-lint`.
 
+## A pushed file that is no ledger
+
+- **What goes wrong:** a push can put any bytes into the ledger repository, by mistake as well as on purpose. One line
+  with a number as its time, item or queue, with no id, or with bytes that are no text, ended every reader of the
+  group. A link in the place of a writer's file sent that writer's next event into the file it named. Settings that
+  named the matcher's `command` backend ran that command on the host that read them (all tried on scratch ledgers,
+  2027-01-02).
+- **Guard:** every reader takes its lines from `ledger.parse_line`, which gives an event only when each field has the
+  type the readers use (`FIELD_TYPES`: over 92,197 events of live ledgers no field had a second one), replaces
+  control characters, and leaves out a line over 1 MB. Each clone has `core.symlinks=false` and its own attributes,
+  which win over pushed ones; a ledger file that is a link all the same is neither read nor written. The `command`
+  backend runs only with `SHOAL_MATCHER_COMMAND=1` in the host's own environment, and the matcher key goes only to the
+  addresses of the host config (`[matcher] base_urls`).
+- **Not covered:** the settings still choose each role's start doc, folder and model, so push access stays access to
+  the hosts: give it only to people you would give a login.
+- **Signature:** E5 in `ledger-lint`, counted in the last line of `show`; `LedgerError: ... is a link`. An event field
+  of a new type needs its entry in `FIELD_TYPES` first: older hosts leave such lines out.
+
 ## Unworkable item left unannounced
 
 - **What goes wrong:** a role skips an item it cannot or should not work and says nothing, so the

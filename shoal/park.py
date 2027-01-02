@@ -220,17 +220,15 @@ def note_unparked(led, slug: str, was: dict, by: str, cause: str, note: str = ""
 def unparked_at(sid: str, root: str) -> dict[str, str]:
     """{slug: when its last park ended}, from the `role-unparked` events. Reads the system writer's file alone: the app's
     plan asks for it every two minutes."""
-    import json
-    from ledger import SYSTEM_WRITER, Ledger
+    from ledger import SYSTEM_WRITER, Ledger, parse_line
     out: dict[str, str] = {}
     try:
-        with open(Ledger(sid, root=root or "", sync=False).writer_path(SYSTEM_WRITER)) as fh:
+        with open(Ledger(sid, root=root or "", sync=False).writer_path(SYSTEM_WRITER), "rb") as fh:
             for line in fh:
-                if '"role-unparked"' not in line:
+                if b'"role-unparked"' not in line:
                     continue
-                try:
-                    e = json.loads(line)
-                except ValueError:
+                e, _ = parse_line(line, SYSTEM_WRITER)
+                if e is None:
                     continue
                 if e.get("event") == "role-unparked" and e.get("role"):
                     out[str(e["role"])] = max(out.get(str(e["role"]), ""), str(e.get("ts") or ""))
